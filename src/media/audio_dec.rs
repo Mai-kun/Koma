@@ -551,7 +551,7 @@ impl FfmpegAudioDecoder {
         let converted = unsafe {
             av::swr_convert(
                 self.swr.as_mut_ptr(),
-                out_ptrs.as_ptr() as *const *mut u8,
+                out_ptrs.as_ptr(),
                 cap as i32,
                 frame.extended_data as *const *const u8,
                 n,
@@ -608,7 +608,7 @@ impl AudioDecoder for FfmpegAudioDecoder {
                         let drained = unsafe {
                             av::swr_convert(
                                 self.swr.as_mut_ptr(),
-                                out_ptrs.as_ptr() as *const *mut u8,
+                                out_ptrs.as_ptr(),
                                 4096,
                                 core::ptr::null(),
                                 0,

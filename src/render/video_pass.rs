@@ -46,9 +46,9 @@ const DROP_LOG_EVERY: u64 = 30;
 /// Лимит буфера переупорядочивания на UI-стороне (страховка от потока кадров).
 const REORDER_CAP: usize = 12;
 
-/// `pl_render_default_params` — C-глобал libplacebo (deband/dither/tone-map
-/// дефолты). В биндинги bindgen не попал (allowlist `PL_.*` — верхний регистр),
-/// объявляем вручную; символ проверен в libplacebo.so.
+// `pl_render_default_params` — C-глобал libplacebo (deband/dither/tone-map
+// дефолты). В биндинги bindgen не попал (allowlist `PL_.*` — верхний регистр),
+// объявляем вручную; символ проверен в libplacebo.so.
 unsafe extern "C" {
     static pl_render_default_params: placebo::pl_render_params;
 }
@@ -531,7 +531,7 @@ impl VideoPass {
             let cur_serial = src.serial.load(Ordering::Relaxed);
             loop {
                 match src.frame_rx.try_recv() {
-                    Ok(FrameMsg::Frame(mut f)) => {
+                    Ok(FrameMsg::Frame(f)) => {
                         if f.serial != cur_serial {
                             // Устаревшее поколение (после seek) — дроп.
                             self.dropped += 1;
@@ -566,7 +566,7 @@ impl VideoPass {
                 // порогу LATE_DROP_US).
                 for old in self.queue.drain(0..idx) {
                     self.dropped += 1;
-                    if self.dropped % DROP_LOG_EVERY == 0 {
+                    if self.dropped.is_multiple_of(DROP_LOG_EVERY) {
                         tracing::debug!(
                             target: "video",
                             total_drops = self.dropped,
@@ -618,7 +618,7 @@ impl VideoPass {
 
         // Целевой фрейм: обёртка текущего FBO (см. ImagePass).
         // SAFETY: gpu валиден, параметры корректны.
-        let mut target_tex: placebo::pl_tex = unsafe {
+        let target_tex: placebo::pl_tex = unsafe {
             placebo::pl_opengl_wrap(
                 gpu,
                 &placebo::pl_opengl_wrap_params {
@@ -726,7 +726,7 @@ impl VideoPass {
     /// GL-контекст current, `gpu`/`renderer` валидны, текстуры кадра загружены.
     unsafe fn draw_frame(
         &self,
-        gpu: placebo::pl_gpu,
+        _gpu: placebo::pl_gpu,
         renderer: placebo::pl_renderer,
         cur: &Current,
         target_tex: placebo::pl_tex,
