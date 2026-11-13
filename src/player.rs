@@ -127,7 +127,13 @@ impl Player {
         if self.output.is_some() {
             return Ok(());
         }
-        let (output, producer) = AudioOutput::new()?;
+        let (output, producer) = {
+            let t0 = std::time::Instant::now();
+            let res = AudioOutput::new();
+            crate::prof::mark_once("audio: cpal-поток запущен (AudioOutput::new)");
+            tracing::info!(target: "audio", elapsed_ms = t0.elapsed().as_millis() as u64, "аудиовыход инициализирован");
+            res?
+        };
         let clock = output.clock();
         let clear_flag = output.clear_flag();
         let worker = {
@@ -176,7 +182,13 @@ impl Player {
         self.stop_video();
         self.ensure_output()?;
         let output_rate = self.output.as_ref().map_or(48_000, |o| o.sample_rate);
-        let mut session = VideoSession::open(path, output_rate, opts)?;
+        let mut session = {
+            let t0 = std::time::Instant::now();
+            let res = VideoSession::open(path, output_rate, opts);
+            crate::prof::mark_once("video: VideoSession::open (demux + декодеры)");
+            tracing::info!(target: "video", elapsed_ms = t0.elapsed().as_millis() as u64, path = %path.display(), "видео-сессия открыта");
+            res?
+        };
         let info = session.info.clone();
 
         // Общий сброс состояния часов/кольца (как в play()).
@@ -363,6 +375,7 @@ fn decode_worker(
                         wait_cleared(&clear);
                         match audio_dec::open_decoder(&path, output_rate) {
                             Ok(mut dec) => {
+                                crate::prof::mark_once("audio: декодер открыт (symphonia / FFmpeg-фолбэк)");
                                 let cover = dec.extract_cover_art();
                                 events
                                     .send(AudioEvent::Started {

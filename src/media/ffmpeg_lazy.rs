@@ -38,6 +38,7 @@ impl FfmpegRuntime {
     pub fn get() -> Result<&'static FfmpegRuntime, &'static str> {
         FFMPEG
             .get_or_init(|| {
+                let t0 = std::time::Instant::now();
                 // Логи libav* идут в stderr на уровне C-библиотеки; WARNING —
                 // достаточно для диагностики битых потоков без шума.
                 unsafe { ffmpeg_sys_next::av_log_set_level(ffmpeg_sys_next::AV_LOG_WARNING) };
@@ -46,6 +47,8 @@ impl FfmpegRuntime {
                 // локальных файлов безопасна. Код запоминаем для диагностики.
                 let code = unsafe { ffmpeg_sys_next::avformat_network_init() };
                 tracing::debug!(target: "media", code, "ffmpeg: инициализация (avformat_network_init)");
+                crate::prof::mark_once("ffmpeg: ленивая инициализация libav* (OnceLock)");
+                tracing::info!(target: "media", elapsed_ms = t0.elapsed().as_millis() as u64, "ffmpeg: инициализация завершена");
                 Result::<_, String>::Ok(FfmpegRuntime {
                     network_init_done: code >= 0,
                 })

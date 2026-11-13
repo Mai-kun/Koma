@@ -108,6 +108,7 @@ pub struct MediaFile {
 /// Скан родительской директории `path` на поддерживаемые медиафайлы,
 /// натуральная сортировка по имени (img2 < img10).
 pub fn scan_playlist(path: &Path) -> Vec<MediaFile> {
+    let t0 = std::time::Instant::now();
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut items = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
@@ -136,6 +137,16 @@ pub fn scan_playlist(path: &Path) -> Vec<MediaFile> {
             .to_lowercase();
         natural_cmp(&an, &bn)
     });
+    // Метка профилировщика старта (скан выполняется в фоновом потоке —
+    // см. spawn_playlist_scan в main.rs).
+    crate::prof::mark_once("playlist: скан родительской папки");
+    tracing::debug!(
+        target: "app",
+        items = items.len(),
+        elapsed_ms = t0.elapsed().as_millis() as u64,
+        dir = %dir.display(),
+        "скан плейлиста завершён"
+    );
     items
 }
 

@@ -92,6 +92,7 @@ impl PlaceboContext {
         // SAFETY: `placebo_log_cb` — глобальный C-коллбэк без состояния.
         let log = unsafe { placebo::pl_log_create_360(placebo::PL_API_VER as c_int, &log_params) };
         anyhow::ensure!(!log.is_null(), "pl_log_create вернул NULL");
+        crate::prof::mark_once("render: pl_log_create");
 
         let params = {
             // Трансмутация `'a`-ссылки в `'static` — единственный способ
@@ -120,6 +121,7 @@ impl PlaceboContext {
         // SAFETY: `params` живёт до конца вызова; `proc_ctx` — до конца процесса.
         let gl = unsafe { placebo::pl_opengl_create(log, &params) };
         anyhow::ensure!(!gl.is_null(), "pl_opengl_create вернул NULL");
+        crate::prof::mark_once("render: pl_opengl_create (жадное разрешение GL-символов)");
 
         // pl_opengl_t хранит pl_gpu первым полем (opengl.h) — забираем оттуда.
         // SAFETY: разыменование валидного `pl_opengl`, полей не изменяем.
@@ -128,6 +130,7 @@ impl PlaceboContext {
 
         let renderer = unsafe { placebo::pl_renderer_create(log, gpu) };
         anyhow::ensure!(!renderer.is_null(), "pl_renderer_create вернул NULL");
+        crate::prof::mark_once("render: pl_renderer_create");
 
         // SAFETY: только чтение полей для лога.
         let (major, minor) = unsafe { ((*gl).major, (*gl).minor) };

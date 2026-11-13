@@ -41,6 +41,8 @@ pub struct Renderer {
     ctx: Option<context::PlaceboContext>,
     gl: Option<glow::Context>,
     first_underlay_logged: bool,
+    /// Первый `AfterRendering` обработан (breakdown старта напечатан).
+    first_frame_done: bool,
 }
 
 impl Renderer {
@@ -51,6 +53,7 @@ impl Renderer {
             ctx: None,
             gl: None,
             first_underlay_logged: false,
+            first_frame_done: false,
         }
     }
 
@@ -101,7 +104,15 @@ impl Renderer {
             slint::RenderingState::RenderingSetup => self.setup(api),
             slint::RenderingState::BeforeRendering => self.render_underlay(),
             slint::RenderingState::RenderingTeardown => self.teardown(),
-            slint::RenderingState::AfterRendering => {}
+            slint::RenderingState::AfterRendering => {
+                // Первый завершённый кадр: печатаем breakdown холодного
+                // старта (профайлер сам гарантирует однократность).
+                if !self.first_frame_done {
+                    self.first_frame_done = true;
+                    crate::prof::mark("render: первый AfterRendering (кадр завершён)");
+                    crate::prof::print_summary_once();
+                }
+            }
             _ => {}
         }
     }
@@ -121,6 +132,7 @@ impl Renderer {
                 get_proc_address(c.as_c_str())
             })
         };
+        crate::prof::mark_once("render: glow-контекст готов (RenderingSetup)");
 
         // Лимит текстур контекста — для тайлинга изображений больше текстуры.
         // SAFETY: константный запрос состояния, контекст current.
@@ -152,6 +164,10 @@ impl Renderer {
     }
 
     fn render_underlay(&mut self) {
+        // Первая фаза BeforeRendering — метка профилировщика старта.
+        if !self.first_underlay_logged {
+            crate::prof::mark_once("render: первый BeforeRendering (underlay)");
+        }
         let (Some(gl), Some(ctx)) = (&self.gl, &self.ctx) else {
             if !self.first_underlay_logged {
                 self.first_underlay_logged = true;

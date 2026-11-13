@@ -16,11 +16,12 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 mod audio;
 mod media;
 mod player;
+mod prof;
 mod render;
 mod router;
 mod settings;
@@ -210,8 +211,10 @@ fn arm_hud_hide(timer: &Rc<slint::Timer>, weak: &slint::Weak<MainWindow>) {
 }
 
 fn main() -> anyhow::Result<()> {
-    // Условный ноль времени старта: первая строка main().
-    let start = Instant::now();
+    // Условный ноль времени старта: первая строка main(). Далее все фазы
+    // старта фиксируются лёгкими метками prof::mark (breakdown печатается
+    // после первого завершённого кадра — см. Renderer::notify).
+    prof::init();
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -219,14 +222,13 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    prof::mark("main: трассировка инициализирована");
 
     let ui = MainWindow::new()?;
-    tracing::info!(
-        elapsed_ms = start.elapsed().as_millis() as u64,
-        "окно создано (включая компиляцию загруженного UI)"
-    );
+    prof::mark("ui: окно Slint создано (включая компиляцию UI)");
 
     let audio_device = audio::output::AudioOutput::default_device_name();
+    prof::mark("audio: имя устройства по умолчанию (cpal)");
     tracing::info!(
         device = audio_device.as_deref().unwrap_or("<нет>"),
         "аудиовыход по умолчанию"
@@ -323,6 +325,7 @@ fn main() -> anyhow::Result<()> {
             std::thread::spawn(move || {
                 tracing::info!(target: "app", path = %path.display(), "рабочий поток: декодирование изображения");
                 let result = render::image_pass::decode_image_file(&path);
+                prof::mark_once("decode: изображение декодировано (zune-image)");
                 if let Err(err) = &result {
                     tracing::error!(target: "app", path = %path.display(), error = %err, "декодирование не удалось");
                 }
@@ -341,6 +344,7 @@ fn main() -> anyhow::Result<()> {
             let tx = tx.clone();
             std::thread::spawn(move || {
                 let result = render::image_pass::decode_image_bytes(&cover);
+                prof::mark_once("decode: обложка декодирована");
                 if let Err(err) = &result {
                     tracing::warn!(target: "audio", error = %err, "декодирование обложки не удалось");
                 }
@@ -1134,10 +1138,7 @@ fn main() -> anyhow::Result<()> {
             winit::event::WindowEvent::RedrawRequested => {
                 if !flag.get() {
                     flag.set(true);
-                    tracing::info!(
-                        elapsed_ms = start.elapsed().as_millis() as u64,
-                        "первый кадр отрисован"
-                    );
+                    prof::mark("ui: первый кадр отрисован (RedrawRequested)");
                 }
             }
             winit::event::WindowEvent::DroppedFile(path) => {
