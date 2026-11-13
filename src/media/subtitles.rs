@@ -401,8 +401,13 @@ impl SubtitleEngine {
             for i in 0..n {
                 // SAFETY: индекс < n_events (гарантия libass).
                 let ev = unsafe { &*events.add(i as usize) };
-                let start_ms = ev.Start * 10; // Start в центисекундах
-                let end_ms = start_ms + ev.Duration; // Duration в мс
+                // ВАЖНО: Start и Duration в ASS_Event уже в миллисекундах
+                // (/usr/include/ass/ass_types.h: `long long Start; // ms`),
+                // НЕ в центисекундах формата «H:MM:SS.CC» — множитель *10
+                // сдвигал окна PlainText-субтитров в 10 раз (тест
+                // plain_text_mode_strips_tags_and_respects_windows).
+                let start_ms = ev.Start;
+                let end_ms = start_ms + ev.Duration;
                 if now_ms >= start_ms && now_ms < end_ms {
                     // SAFETY: Text — валидная C-строка активного события.
                     let text = unsafe {
@@ -722,7 +727,7 @@ mod tests {
         assert!((b - 1.0).abs() < 1e-3, "b={b}");
         assert!((a - 1.0).abs() < 1e-3, "a={a}");
         // Тень BackColour &H64000000 -> чёрный с alpha 0.61.
-        let [r, g, b, a] = ass_color_to_rgba(0x0000_0064);
+        let [r, .., a] = ass_color_to_rgba(0x0000_0064);
         assert!((r - 0.0).abs() < 1e-3);
         assert!((a - (1.0 - 100.0 / 255.0)).abs() < 1e-3, "a={a}");
     }
@@ -783,5 +788,51 @@ mod render_tests {
             let bitmaps = engine.render(ms * 1000).expect("renderable");
             assert!(!bitmaps.is_empty(), "{label}: нет битмапов в окне {ms} мс");
         }
+    }
+
+    /// PlainText: чистый текст без тегов в окнах событий; render() в этом
+    /// режиме всегда None; вне окон событий — None.
+    #[test]
+    fn plain_text_mode_strips_tags_and_respects_windows() {
+        let mut engine = SubtitleEngine::new().expect("init");
+        engine.set_mode(SubMode::PlainText);
+        let header = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,DejaVu Sans,64,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,3,1,2,2,40,40,50,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+        engine.set_container_track(Some(header.as_bytes().to_vec()));
+        engine.feed_event("Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\an8}Привет,\\N{\\b1}мир{\\b0}!".into());
+        // \\h (хард-спейс) живёт в тексте вне теговых блоков — блок {\\h}
+        // вырезался бы целиком как тег.
+        engine.feed_event("Dialogue: 0,0:00:03.00,0:00:05.00,Default,,0,0,0,,{\\i1}Курсив\\hстрока{\\i0}".into());
+
+        // Вне окна — None.
+        assert_eq!(engine.plain_text(0), None, "до начала первого события");
+        assert_eq!(engine.plain_text(6_000_000), None, "после конца последнего");
+
+        // Окно первого события: теги вырезаны, \\N — перенос строки.
+        let text = engine.plain_text(2_000_000).expect("текст в окне ev1");
+        assert_eq!(text, "Привет,\nмир!");
+
+        // Окно второго события: \\h — пробел.
+        let text = engine.plain_text(4_000_000).expect("текст в окне ev2");
+        assert_eq!(text, "Курсив строка");
+
+        // Режим PlainText: растровый рендер не вызывается.
+        assert!(engine.render(2_000_000).is_none(), "render() в PlainText запрещён");
+        assert_eq!(engine.mode(), SubMode::PlainText);
+    }
+
+    /// strip_ass_tags: граничные случаи — незакрытый блок, вложенные скобки
+    /// текста, эскейпы.
+    #[test]
+    fn strip_ass_tags_edge_cases() {
+        // Незакрытый блок: всё после '{' выбрасывается (libass сделал бы то же).
+        assert_eq!(strip_ass_tags("текст {незакрыт"), "текст ");
+        // Текст с фигурными скобками вне блоков не искажается.
+        assert_eq!(strip_ass_tags("a{b}c"), "ac");
+        assert_eq!(strip_ass_tags("{\\pos(1,2)}начало"), "начало");
+        // Множественные эскейпы подряд.
+        assert_eq!(strip_ass_tags("A\\N\\hB"), "A\n B");
+        // Пустая строка и только теги.
+        assert_eq!(strip_ass_tags(""), "");
+        assert_eq!(strip_ass_tags("{\\an2}{\\an8}"), "");
     }
 }
