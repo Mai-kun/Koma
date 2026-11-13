@@ -1,34 +1,342 @@
-//! Роутер: переключение между экранами приложения (плеер, настройки).
+//! Роутер медиа: определение типа файла, смешанный плейлист и навигация.
 //!
-//! Пока — минимальный каркас; связывание с UI появится вместе с навигацией.
+//! По расширению (плюс magic bytes для неизвестных расширений) файл
+//! классифицируется как Image/Audio/Video. При открытии файла автоматически
+//! сканируется родительская директория на все поддерживаемые медиафайлы
+//! (натуральная сортировка) и формируется смешанный плейлист — Next/Prev
+//! переключают между картинками и треками одной папки.
+//!
+//! Изображения и symphonia-аудио не требуют FFmpeg: при переключении между
+//! ними FFmpeg НЕ инициализируется (инвариант AGENT.md №2). Video пока
+//! заглушка до этапа видео.
 
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
+
+/// Тип медиафайла.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Route {
-    Player,
-    Settings,
+pub enum MediaKind {
+    Image,
+    Audio,
+    Video,
 }
 
-#[derive(Debug)]
-pub struct Router {
-    route: Route,
+const IMAGE_EXTS: &[&str] = &[
+    "jpg", "jpeg", "png", "bmp", "webp", "qoi", "ppm", "pgm", "pbm", "pam", "tga", "hdr", "ff",
+];
+const AUDIO_EXTS: &[&str] = &[
+    "flac", "mp3", "ogg", "oga", "opus", "wav", "m4a", "aac", "aif", "aiff", "alac", "caf",
+];
+const VIDEO_EXTS: &[&str] = &[
+    "mp4", "mkv", "webm", "avi", "mov", "ts", "m2ts", "flv", "wmv", "mpg", "mpeg", "m4v", "ogv",
+    "3gp", "vob",
+];
+
+/// Классификация файла: по расширению, для неизвестных расширений — magic
+/// bytes. `None` — файл не похож ни на один поддерживаемый медиаформат.
+pub fn classify(path: &Path) -> Option<MediaKind> {
+    if let Some(ext) = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+    {
+        if IMAGE_EXTS.contains(&ext.as_str()) {
+            return Some(MediaKind::Image);
+        }
+        if AUDIO_EXTS.contains(&ext.as_str()) {
+            return Some(MediaKind::Audio);
+        }
+        if VIDEO_EXTS.contains(&ext.as_str()) {
+            return Some(MediaKind::Video);
+        }
+    }
+    sniff_magic(path)
 }
 
-impl Router {
-    pub fn new() -> Self {
-        Self { route: Route::Player }
+/// Определение типа по magic bytes (для файлов без известного расширения).
+fn sniff_magic(path: &Path) -> Option<MediaKind> {
+    use std::io::Read;
+    let mut magic = [0u8; 16];
+    let read = std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut magic))
+        .ok()?;
+    let m = &magic[..read];
+
+    let starts = |prefix: &[u8]| m.starts_with(prefix);
+    // RIFF-контейнеры: подтип по смещению 8.
+    let riff_kind = if starts(b"RIFF") && m.len() >= 12 {
+        match &m[8..12] {
+            b"WAVE" => Some(MediaKind::Audio),
+            b"WEBP" => Some(MediaKind::Image),
+            b"AVI " => Some(MediaKind::Video),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    riff_kind.or_else(|| {
+        if starts(b"fLaC")
+            || starts(b"OggS")
+            || starts(b"ID3")
+            // Синхронизация MPEG-аудио: 0xFF E0/Fx (11 младших бит = 1).
+            || (m.len() >= 2 && m[0] == 0xFF && m[1] & 0xE0 == 0xE0)
+        {
+            Some(MediaKind::Audio)
+        } else if starts(b"\x89PNG")
+            || starts(b"\xFF\xD8\xFF")
+            || starts(b"GIF8")
+            || starts(b"BM")
+        {
+            Some(MediaKind::Image)
+        } else if m.len() >= 8 && &m[4..8] == b"ftyp" {
+            // ISO MP4: без расширения считаем видео (m4a уточняется по нему).
+            Some(MediaKind::Video)
+        } else {
+            None
+        }
+    })
+}
+
+/// Элемент смешанного плейлиста.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaFile {
+    pub path: PathBuf,
+    pub kind: MediaKind,
+}
+
+/// Скан родительской директории `path` на поддерживаемые медиафайлы,
+/// натуральная сортировка по имени (img2 < img10).
+pub fn scan_playlist(path: &Path) -> Vec<MediaFile> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut items = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            if let Some(kind) = classify(&p) {
+                items.push(MediaFile { path: p, kind });
+            }
+        }
+    }
+    items.sort_by(|a, b| {
+        let an = a
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_lowercase();
+        let bn = b
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_lowercase();
+        natural_cmp(&an, &bn)
+    });
+    items
+}
+
+/// Натуральное сравнение строк: последовательные цифры сравниваются как
+/// числа (по длине значащей части, затем лексикографически), остальное —
+/// побайтово (UTF-8 сохраняет порядок кодовых точек).
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let (da, db) = (a.as_bytes()[i].is_ascii_digit(), b.as_bytes()[j].is_ascii_digit());
+        match (da, db) {
+            (true, true) => {
+                // Число: пропускаем ведущие нули, сравниваем значащие части.
+                let s0 = i;
+                while i < a.len() && a.as_bytes()[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let t0 = j;
+                while j < b.len() && b.as_bytes()[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let na = &a.as_bytes()[s0..i];
+                let nb = &b.as_bytes()[t0..j];
+                let sa = na
+                    .iter()
+                    .position(|&c| c != b'0')
+                    .unwrap_or(na.len());
+                let sb = nb
+                    .iter()
+                    .position(|&c| c != b'0')
+                    .unwrap_or(nb.len());
+                let (ma, mb) = (&na[sa..], &nb[sb..]);
+                let ord = ma.len().cmp(&mb.len()).then_with(|| ma.cmp(mb));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            _ => {
+                let ord = a.as_bytes()[i].cmp(&b.as_bytes()[j]);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    // Хвост: более длинная строка больше.
+    (a.len() - i).cmp(&(b.len() - j))
+}
+
+/// Смешанный плейлист с курсором текущего файла.
+#[derive(Debug, Default, Clone)]
+pub struct Playlist {
+    items: Vec<MediaFile>,
+    index: usize,
+}
+
+impl Playlist {
+    /// Построить плейлист вокруг открытого файла: скан родительской
+    /// директории, курсор на открытый файл (он остаётся текущим, даже если
+    /// появился в скане позже позиции сортировки).
+    pub fn new_around(path: &Path) -> Self {
+        let items = scan_playlist(path);
+        let index = items
+            .iter()
+            .position(|m| m.path == path)
+            .unwrap_or_default();
+        Self { items, index }
     }
 
-    pub fn route(&self) -> Route {
-        self.route
+    pub fn len(&self) -> usize {
+        self.items.len()
     }
 
-    pub fn navigate(&mut self, route: Route) {
-        self.route = route;
+    /// Пуст ли плейлист.
+    #[allow(dead_code)] // используется в тестах и будущих этапах
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Текущий файл.
+    pub fn current(&self) -> Option<&MediaFile> {
+        self.items.get(self.index)
+    }
+
+    /// Следующий файл (по кругу). Курсор не двигается для плейлиста из
+    /// одного элемента.
+    pub fn next(&mut self) -> Option<&MediaFile> {
+        if self.items.is_empty() {
+            return None;
+        }
+        self.index = (self.index + 1) % self.items.len();
+        self.current()
+    }
+
+    /// Предыдущий файл (по кругу).
+    pub fn prev(&mut self) -> Option<&MediaFile> {
+        if self.items.is_empty() {
+            return None;
+        }
+        self.index = (self.index + self.items.len() - 1) % self.items.len();
+        self.current()
     }
 }
 
-impl Default for Router {
-    fn default() -> Self {
-        Self::new()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn natural_cmp_numbers() {
+        assert_eq!(natural_cmp("img2.png", "img10.png"), Ordering::Less);
+        assert_eq!(natural_cmp("img10.png", "img9.png"), Ordering::Greater);
+        assert_eq!(natural_cmp("img002.png", "img2.png"), Ordering::Equal);
+        assert_eq!(natural_cmp("track 1.flac", "track 2.flac"), Ordering::Less);
+        assert_eq!(natural_cmp("a1b1", "a1b2"), Ordering::Less);
+        assert_eq!(natural_cmp("abc", "abd"), Ordering::Less);
+        assert_eq!(natural_cmp("", ""), Ordering::Equal);
+        assert_eq!(natural_cmp("ab", "abc"), Ordering::Less);
+        // Многозначные числа без переполнения.
+        assert_eq!(natural_cmp("99999999999999999999", "100000000000000000000"), Ordering::Less);
+    }
+
+    #[test]
+    fn classify_by_extension() {
+        assert_eq!(classify(Path::new("a/b.png")), Some(MediaKind::Image));
+        assert_eq!(classify(Path::new("A/B.JPG")), Some(MediaKind::Image));
+        assert_eq!(classify(Path::new("x/y.FLAC")), Some(MediaKind::Audio));
+        assert_eq!(classify(Path::new("x/y.m4a")), Some(MediaKind::Audio));
+        assert_eq!(classify(Path::new("x/y.OGG")), Some(MediaKind::Audio));
+        assert_eq!(classify(Path::new("x/y.mkv")), Some(MediaKind::Video));
+        assert_eq!(classify(Path::new("x/y.txt")), None);
+    }
+
+    #[test]
+    fn classify_by_magic() {
+        let dir = std::env::temp_dir().join("koma-test-router");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cases: &[(&str, &[u8], MediaKind)] = &[
+            ("noext_flac", b"fLaC\x00\x00", MediaKind::Audio),
+            ("noext_ogg", b"OggS\x00\x02", MediaKind::Audio),
+            ("noext_id3", b"ID3\x04\x00", MediaKind::Audio),
+            ("noext_mp3sync", &[0xFF, 0xFB, 0x90, 0x00], MediaKind::Audio),
+            ("noext_wav", b"RIFF\x04\x00\x00\x00WAVE", MediaKind::Audio),
+            ("noext_webp", b"RIFF\x04\x00\x00\x00WEBPVP8 ", MediaKind::Image),
+            ("noext_png", b"\x89PNG\r\n\x1a\n", MediaKind::Image),
+            ("noext_jpg", b"\xFF\xD8\xFF\xE0", MediaKind::Image),
+            ("noext_gif", b"GIF89a", MediaKind::Image),
+            ("noext_mp4", b"\x00\x00\x00\x18ftypisom", MediaKind::Video),
+        ];
+        for (name, bytes, kind) in cases {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            assert_eq!(classify(&p), Some(*kind), "файл {name}");
+        }
+        // Неизвестные байты — None.
+        let p = dir.join("noext_unknown");
+        std::fs::write(&p, b"hello world this is text").unwrap();
+        assert_eq!(classify(&p), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn playlist_navigation_wraps() {
+        let dir = std::env::temp_dir().join("koma-test-playlist");
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = ["10.mp3", "2.png", "1.jpg"];
+        for n in names {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let opened = dir.join("2.png");
+        let mut pl = Playlist::new_around(&opened);
+        assert_eq!(pl.len(), 3);
+        // Натуральный порядок: 1.jpg, 2.png, 10.mp3.
+        assert_eq!(pl.current().unwrap().path, opened);
+        assert_eq!(pl.next().unwrap().path, dir.join("10.mp3"));
+        assert_eq!(pl.next().unwrap().path, dir.join("1.jpg"));
+        assert_eq!(pl.next().unwrap().path, opened, "обход по кругу");
+        assert_eq!(pl.prev().unwrap().path, dir.join("1.jpg"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn playlist_empty_and_single() {
+        let mut pl = Playlist::default();
+        assert!(pl.is_empty());
+        assert!(pl.next().is_none());
+        assert!(pl.prev().is_none());
+        assert!(pl.current().is_none());
+
+        let dir = std::env::temp_dir().join("koma-test-single");
+        std::fs::create_dir_all(&dir).unwrap();
+        let only = dir.join("only.flac");
+        std::fs::write(&only, b"x").unwrap();
+        let mut pl = Playlist::new_around(&only);
+        assert_eq!(pl.len(), 1);
+        // Один элемент: next возвращает тот же файл, курсор не смещается.
+        assert_eq!(pl.next().unwrap().path, only);
+        assert_eq!(pl.current().unwrap().path, only);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

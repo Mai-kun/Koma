@@ -1,0 +1,373 @@
+//! Контроллер плеера: аудио-поток декодирования (Box<dyn AudioDecoder> ->
+//! ring buffer), команды и события.
+//!
+//! Поток декодирования живёт в выделенном потоке (инвариант AGENT.md №3):
+//! читает пакеты из декодера и пишет стерео PCM в producer-конец SPSC-кольца
+//! с мягким сном, когда буфер полон. seek/замена трека запрашивают осушение
+//! кольца через атомарный флаг: RT-колбэк вычитает и выбрасывает содержимое
+//! при ближайшем вызове, а поток декодирования дожидается подтверждения
+//! перед записью нового PCM — без щелчков.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use crossbeam_channel::{Receiver, Sender};
+
+use crate::audio::clock::AudioClock;
+use crate::audio::output::AudioOutput;
+use crate::media::audio_dec::{self, AudioDecoder};
+
+/// Команды UI-потока -> потоку декодирования.
+#[derive(Debug)]
+pub enum AudioCommand {
+    /// Загрузить трек (открыть декодер и начать воспроизведение с 0).
+    Load(PathBuf),
+    Play,
+    Pause,
+    /// Перемотка, мкс.
+    Seek(u64),
+    /// Остановить текущий трек (кольцо осушается, пауза).
+    Stop,
+    Shutdown,
+}
+
+/// События потока декодирования -> UI-поток.
+#[derive(Debug)]
+pub enum AudioEvent {
+    /// Трек открыт и пошёл в кольцо.
+    Started {
+        sample_rate: u32,
+        channels: u16,
+        duration_us: Option<u64>,
+        cover: Option<Vec<u8>>,
+    },
+    /// Трек дослушан до конца (кольцо осушено).
+    Ended,
+    /// Неисправимая ошибка декодирования.
+    Error(String),
+}
+
+/// Контроллер аудио. Живёт в UI-потоке; аудиовыход и поток декодирования
+/// создаются лениво — при первом треке (изображения вообще не касаются
+/// аудиоподсистемы, а FFmpeg не инициализируется: инвариант AGENT.md №2).
+pub struct Player {
+    ctrl_tx: Sender<AudioCommand>,
+    ctrl_rx: Receiver<AudioCommand>,
+    events_tx: Sender<AudioEvent>,
+    events_rx: Receiver<AudioEvent>,
+    output: Option<AudioOutput>,
+    clock: Option<Arc<AudioClock>>,
+    /// Флаг осушения кольца, общий с RT-колбэком (осушение подтверждается
+    /// сбросом флага; поток декодирования дожидается перед записью).
+    clear_flag: Option<Arc<AtomicBool>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Player {
+    pub fn new() -> Self {
+        let (ctrl_tx, ctrl_rx) = crossbeam_channel::unbounded();
+        let (events_tx, events_rx) = crossbeam_channel::unbounded();
+        Self {
+            ctrl_tx,
+            ctrl_rx,
+            events_tx,
+            events_rx,
+            output: None,
+            clock: None,
+            clear_flag: None,
+            worker: None,
+        }
+    }
+
+    /// Канал событий (UI-поток опрашивает).
+    pub fn events(&self) -> &Receiver<AudioEvent> {
+        &self.events_rx
+    }
+
+    /// Часы воспроизведения (после первого трека; для диагностики/UI).
+    #[allow(dead_code)]
+    pub fn clock(&self) -> Option<&Arc<AudioClock>> {
+        self.clock.as_ref()
+    }
+
+    /// Слышимая позиция трека, мкс (None — аудио ещё не запускалось).
+    pub fn position_us(&self) -> Option<u64> {
+        self.clock.as_ref().map(|c| c.position_us())
+    }
+
+    /// Ленивая инициализация аудиовыхода + запуск потока декодирования.
+    fn ensure_output(&mut self) -> anyhow::Result<()> {
+        if self.output.is_some() {
+            return Ok(());
+        }
+        let (output, producer) = AudioOutput::new()?;
+        let clock = output.clock();
+        let clear_flag = output.clear_flag();
+        let worker = {
+            let ctrl_rx = self.ctrl_rx.clone();
+            let events_tx = self.events_tx.clone();
+            let clock = Arc::clone(&clock);
+            let clear = Arc::clone(&clear_flag);
+            let output_rate = output.sample_rate;
+            thread::Builder::new()
+                .name("audio-decode".into())
+                .spawn(move || decode_worker(ctrl_rx, events_tx, producer, clock, clear, output_rate))?
+        };
+        self.output = Some(output);
+        self.clock = Some(clock);
+        self.clear_flag = Some(clear_flag);
+        self.worker = Some(worker);
+        Ok(())
+    }
+
+    /// Открыть трек и играть с нуля.
+    pub fn play(&mut self, path: &Path) -> anyhow::Result<()> {
+        self.ensure_output()?;
+        if let Some(clock) = &self.clock {
+            clock.set_position_us(0);
+            clock.set_latency_us(0);
+            clock.set_paused(false);
+        }
+        if let Some(flag) = &self.clear_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.ctrl_tx.send(AudioCommand::Load(path.to_path_buf()))?;
+        Ok(())
+    }
+
+    /// Перемотка, мкс.
+    pub fn seek(&mut self, pos_us: u64) -> anyhow::Result<()> {
+        if let Some(clock) = &self.clock {
+            clock.set_position_us(pos_us);
+        }
+        if let Some(flag) = &self.clear_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.ctrl_tx.send(AudioCommand::Seek(pos_us))?;
+        Ok(())
+    }
+
+    /// Возобновить воспроизведение.
+    pub fn resume(&mut self) {
+        if let Some(clock) = &self.clock {
+            clock.set_paused(false);
+        }
+        let _ = self.ctrl_tx.send(AudioCommand::Play);
+    }
+
+    /// Пауза.
+    pub fn pause(&mut self) {
+        if let Some(clock) = &self.clock {
+            clock.set_paused(true);
+        }
+        let _ = self.ctrl_tx.send(AudioCommand::Pause);
+    }
+
+    /// Остановить воспроизведение (декодер выгружается, кольцо осушается,
+    /// часы замирают на нуле).
+    pub fn stop(&mut self) {
+        if self.output.is_none() {
+            return; // аудио ещё не запускалось — нечего останавливать
+        }
+        if let Some(clock) = &self.clock {
+            clock.set_paused(true);
+            clock.set_position_us(0);
+            clock.set_latency_us(0);
+        }
+        if let Some(flag) = &self.clear_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+        let _ = self.ctrl_tx.send(AudioCommand::Stop);
+    }
+
+    /// Громкость 0..1.
+    pub fn set_volume(&self, volume: f32) {
+        if let Some(out) = &self.output {
+            out.volume().set_volume(volume);
+        }
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        if let Some(out) = &self.output {
+            out.volume().set_muted(muted);
+        }
+    }
+}
+
+impl Default for Player {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        let _ = self.ctrl_tx.send(AudioCommand::Shutdown);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Поток декодирования: пакеты декодера -> стерео PCM в кольцо.
+///
+/// Осушение кольца (seek/load/stop): UI-поток ставит `clear`-флаг, RT-колбэк
+/// вычитает содержимое и сбрасывает флаг; перед записью нового PCM поток
+/// дожидается сброса флага — старые данные гарантированно не смешаются с
+/// новыми.
+fn decode_worker(
+    ctrl: Receiver<AudioCommand>,
+    events: Sender<AudioEvent>,
+    mut producer: rtrb::Producer<f32>,
+    clock: Arc<AudioClock>,
+    clear: Arc<AtomicBool>,
+    output_rate: u32,
+) {
+    let mut current: Option<Box<dyn AudioDecoder>> = None;
+    // Хвост пакета, не поместившийся в кольцо (записывается по индексу).
+    let mut pending: Vec<f32> = Vec::new();
+    let mut pending_off = 0usize;
+    // Переиспользуемый буфер пакета (декодер очищает его сам).
+    let mut pcm = Vec::new();
+    let mut eof = false;
+    let mut ended_sent = false;
+    // Ёмкость кольца: slots() пустого буфера == capacity.
+    let capacity = producer.slots().max(1);
+
+    // Дождаться подтверждения осушения кольца от RT-колбэка.
+    let wait_cleared = |clear: &AtomicBool| {
+        while clear.load(Ordering::Relaxed) {
+            thread::park_timeout(Duration::from_millis(2));
+        }
+    };
+
+    loop {
+        // Команды: drain всей очереди.
+        loop {
+            match ctrl.try_recv() {
+                Ok(cmd) => match cmd {
+                    AudioCommand::Load(path) => {
+                        pending.clear();
+                        pending_off = 0;
+                        eof = false;
+                        ended_sent = false;
+                        clear.store(true, Ordering::Relaxed);
+                        clock.set_position_us(0);
+                        wait_cleared(&clear);
+                        match audio_dec::open_decoder(&path, output_rate) {
+                            Ok(mut dec) => {
+                                let cover = dec.extract_cover_art();
+                                events
+                                    .send(AudioEvent::Started {
+                                        sample_rate: dec.sample_rate(),
+                                        channels: dec.channels(),
+                                        duration_us: dec.duration_us(),
+                                        cover,
+                                    })
+                                    .ok();
+                                current = Some(dec);
+                            }
+                            Err(err) => {
+                                current = None;
+                                clock.set_paused(true);
+                                events.send(AudioEvent::Error(err.to_string())).ok();
+                            }
+                        }
+                    }
+                    AudioCommand::Play => clock.set_paused(false),
+                    AudioCommand::Pause => clock.set_paused(true),
+                    AudioCommand::Seek(pos_us) => {
+                        pending.clear();
+                        pending_off = 0;
+                        eof = false;
+                        ended_sent = false;
+                        clear.store(true, Ordering::Relaxed);
+                        clock.set_position_us(pos_us);
+                        wait_cleared(&clear);
+                        if let Some(dec) = current.as_mut()
+                            && let Err(err) = dec.seek(pos_us)
+                        {
+                            events.send(AudioEvent::Error(err.to_string())).ok();
+                        }
+                    }
+                    AudioCommand::Stop => {
+                        current = None;
+                        pending.clear();
+                        pending_off = 0;
+                        eof = false;
+                        ended_sent = true;
+                        clear.store(true, Ordering::Relaxed);
+                        clock.set_paused(true);
+                    }
+                    AudioCommand::Shutdown => return,
+                },
+                Err(crossbeam_channel::TryRecvError::Empty) => break,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => return,
+            }
+        }
+
+        // Декодирование: на паузе не работаем.
+        if !clock.is_paused() {
+            // Дозаписать хвост прошлого пакета; если не влез — ждём места.
+            while pending_off < pending.len() {
+                match producer.push(pending[pending_off]) {
+                    Ok(()) => pending_off += 1,
+                    Err(rtrb::PushError::Full(_)) => break,
+                }
+            }
+            if pending_off == pending.len() {
+                pending.clear();
+                pending_off = 0;
+            }
+
+            // Новые пакеты, пока есть место (и нет недозаписанного хвоста).
+            if pending.is_empty() {
+                if eof {
+                    // Трек дослушан и кольцо осушено RT-колбэком — конец.
+                    if producer.slots() == capacity && !ended_sent {
+                        ended_sent = true;
+                        tracing::debug!(target: "audio", "трек дослушан: кольцо осушено");
+                        events.send(AudioEvent::Ended).ok();
+                    }
+                } else if let Some(dec) = current.as_mut() {
+                    match dec.decode_next_packet(&mut pcm) {
+                        Ok(audio_dec::DecodeStatus::Progress) => {
+                            // Записать сколько влезет, остаток — в pending.
+                            let mut idx = 0;
+                            while idx < pcm.len() {
+                                match producer.push(pcm[idx]) {
+                                    Ok(()) => idx += 1,
+                                    Err(rtrb::PushError::Full(_)) => break,
+                                }
+                            }
+                            if idx < pcm.len() {
+                                pending.extend_from_slice(&pcm[idx..]);
+                                pending_off = 0;
+                            }
+                            pcm.clear();
+                        }
+                        Ok(audio_dec::DecodeStatus::Eof) => {
+                            eof = true;
+                        }
+                        Err(err) => {
+                            tracing::error!(target: "audio", error = %err, "ошибка декодирования пакета");
+                            events.send(AudioEvent::Error(err.to_string())).ok();
+                            current = None;
+                            clock.set_paused(true);
+                        }
+                    }
+                } else {
+                    // Нет трека и не пауза — тихий сон.
+                    thread::park_timeout(Duration::from_millis(20));
+                    continue;
+                }
+            }
+        }
+
+        // Мягкий сон: кольцо полное или пауза — не крутим CPU впустую.
+        thread::park_timeout(Duration::from_millis(2));
+    }
+}
