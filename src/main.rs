@@ -13,7 +13,7 @@
 //! только при видимом HUD и играющем треке.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -224,6 +224,27 @@ fn main() -> anyhow::Result<()> {
         .init();
     prof::mark("main: трассировка инициализирована");
 
+    // ---- Ранний декод CLI-изображения (t = 0) ----
+    // Канал декодирования создаётся до окна: если в CLI передано изображение,
+    // zune-image декодирует его ПАРАЛЛЕЛЬНО созданию окна и OpenGL-контекста
+    // (результат уходит в общий канал, UI заберёт его первым poll-тиком).
+    let (decode_tx, decode_rx) = crossbeam_channel::bounded::<DecodeResult>(4);
+    let cli_arg = std::env::args().nth(1).map(PathBuf::from);
+    let early_decode = cli_arg
+        .as_ref()
+        .is_some_and(|p| router::classify(p) == Some(router::MediaKind::Image));
+    if early_decode {
+        let path = cli_arg.clone().expect("проверено выше");
+        let tx = decode_tx.clone();
+        std::thread::spawn(move || {
+            tracing::info!(target: "app", path = %path.display(), "ранний декод изображения (до окна)");
+            let result = render::image_pass::decode_image_file(&path);
+            prof::mark_once("decode: изображение декодировано (zune-image, ранний старт)");
+            // Отправляем даже при ошибке — UI покажет статус.
+            let _ = tx.send(result);
+        });
+    }
+
     let ui = MainWindow::new()?;
     prof::mark("ui: окно Slint создано (включая компиляцию UI)");
 
@@ -244,10 +265,10 @@ fn main() -> anyhow::Result<()> {
         move |state, api| renderer.borrow_mut().notify(state, api)
     })?;
 
-    // ---- Канал декодирования + опрос результатов ----
+    // ---- Опрос результатов декодирования ----
+    // (сам канал создан выше — до окна, ради раннего декода CLI-изображения).
     // Таймер живёт только пока есть незавершённые декодирования: poll()
     // останавливает его, когда результаты забраны и задач больше нет.
-    let (decode_tx, decode_rx) = crossbeam_channel::bounded::<DecodeResult>(4);
     let decode_pending = Rc::new(Cell::new(0usize));
     let poll_timer = Rc::new(slint::Timer::default());
 
@@ -452,8 +473,33 @@ fn main() -> anyhow::Result<()> {
         })
     };
 
+    // UI-состояние ветки Image: общее для open_path и раннего CLI-декода
+    // (декод в обоих случаях запускается вызывающей стороной).
+    let show_image_ui: Rc<dyn Fn(&Path)> = {
+        let ui = ui.as_weak();
+        let player = Rc::clone(&player);
+        let audio_timer = Rc::clone(&audio_timer);
+        let video_timer = Rc::clone(&video_timer);
+        let spawn_playlist_scan = Rc::clone(&spawn_playlist_scan);
+        let wake_hud = Rc::clone(&wake_hud);
+        Rc::new(move |path: &Path| {
+            let Some(ui) = ui.upgrade() else { return };
+            player.borrow_mut().stop();
+            audio_timer.stop();
+            video_timer.stop();
+            ui.set_has_audio(false);
+            ui.set_has_video(false);
+            ui.set_subtitle_text(String::new().into());
+            ui.set_playing(false);
+            ui.set_track_title(String::new().into());
+            spawn_playlist_scan(path.to_path_buf());
+            wake_hud();
+        })
+    };
+
     // Открытие медиафайла: классификация, плейлист, декод/воспроизведение.
     let open_path: Rc<dyn Fn(PathBuf)> = {
+        let show_image_ui = Rc::clone(&show_image_ui);
         let ui = ui.as_weak();
         let renderer = Rc::clone(&renderer);
         let player = Rc::clone(&player);
@@ -470,17 +516,8 @@ fn main() -> anyhow::Result<()> {
             tracing::info!(target: "app", path = %path.display(), "открытие медиафайла");
             match router::classify(&path) {
                 Some(router::MediaKind::Image) => {
-                    player.borrow_mut().stop();
-                    audio_timer.stop();
-                    video_timer.stop();
-                    ui.set_has_audio(false);
-                    ui.set_has_video(false);
-                    ui.set_subtitle_text(String::new().into());
-                    ui.set_playing(false);
-                    ui.set_track_title(String::new().into());
-                    spawn_playlist_scan(path.clone());
+                    show_image_ui(&path);
                     spawn_decode(path);
-                    wake_hud();
                 }
                 Some(router::MediaKind::Audio) => {
                     // Скрыть старое изображение: обложка придёт из метаданных.
@@ -1239,10 +1276,16 @@ fn main() -> anyhow::Result<()> {
     }
 
     // ---- CLI-аргумент: путь к медиафайлу ----
-    if let Some(arg) = std::env::args().nth(1) {
-        let path = PathBuf::from(arg);
-        tracing::info!(target: "app", path = %path.display(), "медиафайл из CLI-аргумента");
-        open_path(path);
+    if let Some(path) = cli_arg {
+        if early_decode {
+            // Изображение уже декодируется с t=0 (параллельно окну/GL):
+            // повторный spawn_decode не нужен — только UI-состояние и взвод
+            // таймера опроса результата.
+            start_poll();
+            show_image_ui(&path);
+        } else {
+            open_path(path);
+        }
     }
 
     ui.run()?;
