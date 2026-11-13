@@ -1,13 +1,130 @@
-// Заглушка титульной панели: кнопки окна, заголовок файла.
-// Прозрачный фон — титульная панель лежит поверх кадра.
+// Титульная панель: заголовок файла, режим HUD (overlay/fixed), переключатель
+// no-frame, кнопки окна и перетаскивание окна.
+// Прозрачный фон — панель лежит поверх кадра libplacebo.
+
+component WindowButton inherits Rectangle {
+    in property <string> label;
+    in property <color> hover-color: #ffffff14;
+    callback clicked();
+
+    min-width: 40px;
+    height: 28px;
+    border-radius: 5px;
+    background: ta.has-hover ? hover-color : transparent;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => root.clicked();
+    }
+    Text {
+        text: root.label;
+        font-size: 14px;
+        color: ta.pressed ? #ffffff : #c8c8d4;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component ToggleChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback toggled(bool);
+
+    height: 22px;
+    border-radius: 11px;
+    border-width: 1px;
+    border-color: active ? #7aa2ff : #3a3a50;
+    background: active ? #7aa2ff22 : transparent;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(!root.active); }
+    }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            text: root.label;
+            font-size: 11px;
+            color: active ? #a8bcff : #9a9aa8;
+            vertical-alignment: center;
+        }
+    }
+}
 
 export component TitleBar inherits Rectangle {
+    in property <string> file-title: "";
+    in property <bool> no-frame: false;
+    in-out property <bool> overlay-hud: true;
+
+    callback minimize-requested();
+    callback maximize-requested();
+    callback close-requested();
+    callback no-frame-changed(bool);
+    callback hud-mode-changed(bool);
+    callback start-drag();
+
+    background: transparent;
+    clip: true;
+
+    // overlay: полупрозрачная шапка поверх кадра; fixed: закреплённая панель
+    // с лёгким тёмным фоном, чтобы не сливаться с контентом.
+    Rectangle {
+        background: root.overlay-hud ? #a0000000 : #e60f0f14;
+    }
+
+    // Перетаскивание окна за свободную часть панели (важно при no-frame).
+    TouchArea {
+        property <bool> dragging: false;
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.up {
+                self.dragging = false;
+            }
+        }
+        moved => {
+            if !self.dragging {
+                self.dragging = true;
+                root.start-drag();
+            }
+        }
+    }
+
     HorizontalLayout {
-        padding: 8px;
+        padding: 4px;
+        padding-left: 10px;
+        padding-right: 6px;
         spacing: 8px;
+
         Text {
-            text: "media-player";
+            text: root.file-title == "" ? "media-player" : root.file-title;
             vertical-alignment: center;
+            overflow: elide;
+            color: #d8d8e0;
+            font-size: 13px;
+            horizontal-stretch: 1;
+        }
+
+        ToggleChip {
+            label: root.overlay-hud ? "HUD: overlay" : "HUD: fixed";
+            active: root.overlay-hud;
+            toggled(v) => {
+                root.overlay-hud = v;
+                root.hud-mode-changed(v);
+            }
+        }
+
+        ToggleChip {
+            label: "no-frame";
+            active: root.no-frame;
+            toggled(v) => { root.no-frame-changed(v); }
+        }
+
+        WindowButton { label: "_"; clicked => root.minimize-requested(); }
+        WindowButton { label: "□"; clicked => root.maximize-requested(); }
+        WindowButton {
+            label: "×";
+            hover-color: #e0555555;
+            clicked => root.close-requested();
         }
     }
 }

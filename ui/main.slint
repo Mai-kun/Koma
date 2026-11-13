@@ -1,7 +1,17 @@
 // Корневое окно приложения.
 //
-// Инвариант (AGENT.md №1): `background: transparent` обязателен — иначе Slint
-// затрёт кадр libplacebo, отрисованный в RenderingState::BeforeRendering.
+// Инвариант (AGENT.md №1): `background: transparent` обязателен — Slint
+// очищает backbuffer прозрачным до RenderingState::BeforeRendering, где
+// libplacebo рисует кадр (или непрозрачный фон пустого состояния).
+//
+// TitleBar живёт в двух режимах:
+// - `overlay`: полупрозрачная шапка поверх контента (absolute, поверх кадра),
+//   скрывается вместе с HUD при загрузке изображения; показывается при
+//   наведении курсора на верхнюю кромку окна (без таймеров — по has-hover).
+// - `fixed`: закреплённая панель сверху, контент начинается ниже неё.
+//
+// HUD (hud.slint) — плавающая панель плеера снизу: автоскрытие по
+// `hud-visible` (мышь, таймер в Rust), таймлайн/громкость — аудио.
 
 import { TitleBar } from "titlebar.slint";
 import { Hud } from "hud.slint";
@@ -10,16 +20,200 @@ import { SettingsPanel } from "settings.slint";
 export component MainWindow inherits Window {
     background: transparent;
     title: "media-player";
+    // Кастомное имя: `no-frame` — встроенное свойство Window.
+    in-out property <bool> frameless: false;
+    no-frame: root.frameless;
 
-    VerticalLayout {
-        TitleBar {
-            height: 32px;
+    in property <bool> has-image: false;
+    in property <bool> has-audio: false;
+    in property <string> file-title: "";
+    in property <string> status-text: "";
+    in-out property <bool> overlay-hud: true;
+
+    // Состояние плеера (обновляется из Rust).
+    in property <bool> playing: false;
+    in property <float> position-sec: 0.0;
+    in property <float> duration-sec: 0.0;
+    in property <string> position-text: "";
+    in property <string> duration-text: "";
+    in property <string> track-title: "";
+    in property <float> volume: 1.0;
+    in property <bool> muted: false;
+    // Автоскрытие HUD: true — панель управления видна.
+    in-out property <bool> hud-visible: true;
+    // Курсор над панелью управления (не скрывать HUD, пока true).
+    in property <bool> hud-hover: hud.hud-hover;
+
+    callback open-file();
+    callback minimize-requested();
+    callback maximize-requested();
+    callback close-requested();
+    callback no-frame-changed(bool);
+    callback start-drag();
+    // Ввод изображения: factor — множитель зума, координаты — логические px.
+    callback zoom-at(float, length, length);
+    callback pan-by(length, length);
+    callback reset-view();
+    // Управление плеером.
+    callback toggle-play();
+    callback next-track();
+    callback prev-track();
+    callback seek-to(float); // секунды
+    callback set-volume(float); // 0..1
+    callback toggle-mute();
+
+    // Есть ли вообще контент (картинка или аудио): для заглушки HUD.
+    property <bool> has-media: root.has-image || root.has-audio;
+
+    // Панель видна всегда в fixed-режиме и в overlay при пустом HUD; поверх
+    // загруженного изображения — после наведения на верхнюю кромку, до клика
+    // по изображению (защёлка: без неё панель мигает при уходе с полоски).
+    property <bool> titlebar-latched: false;
+    property <bool> titlebar-visible: !root.overlay-hud || !root.has-media || root.titlebar-latched;
+
+    // Курсор grab — только когда изображение реально загружено.
+    // Первый ребёнок => нижний слой: элементы UI остаются кликабельными.
+    ta := TouchArea {
+        property <length> last-x;
+        property <length> last-y;
+        property <bool> panning: false;
+        mouse-cursor: root.has-image ? (self.panning ? MouseCursor.grabbing : MouseCursor.grab) : MouseCursor.default;
+
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down {
+                self.last-x = self.mouse-x;
+                self.last-y = self.mouse-y;
+                self.panning = root.has-image;
+                root.titlebar-latched = false;
+            }
+            if ev.kind == PointerEventKind.up {
+                self.panning = false;
+            }
         }
-        Hud {
+        moved => {
+            if self.panning {
+                root.pan-by(self.mouse-x - self.last-x, self.mouse-y - self.last-y);
+                self.last-x = self.mouse-x;
+                self.last-y = self.mouse-y;
+            }
+        }
+        scroll-event(ev) => {
+            if root.has-image {
+                // Плавный зум: линейный отклик на дельту колеса/тачпада
+                // (delta — length, приводим к безразмерной через 1px).
+                root.zoom-at(1.0 + (ev.delta-y / 1px) * 0.0015, self.mouse-x, self.mouse-y);
+                accept
+            } else {
+                reject
+            }
+        }
+        double-clicked => {
+            if root.has-image {
+                root.reset-view();
+            }
+        }
+    }
+
+    // Контент: в overlay-режиме занимает всё окно (шапка поверх кадра),
+    // в fixed — оставляет место под закреплённую панель.
+    VerticalLayout {
+        padding-top: root.overlay-hud ? 0 : 36px;
+        hud := Hud {
             vertical-stretch: 1;
+            has-image: root.has-image;
+            has-audio: root.has-audio;
+            status-text: root.status-text;
+            overlay-hud <=> root.overlay-hud;
+
+            playing: root.playing;
+            position-sec: root.position-sec;
+            duration-sec: root.duration-sec;
+            position-text: root.position-text;
+            duration-text: root.duration-text;
+            track-title: root.track-title;
+            volume: root.volume;
+            muted: root.muted;
+            hud-visible: root.hud-visible;
+
+            open-requested => root.open-file();
+            toggle-play => root.toggle-play();
+            next-track => root.next-track();
+            prev-track => root.prev-track();
+            seek-to(sec) => root.seek-to(sec);
+            set-volume(v) => root.set-volume(v);
+            toggle-mute => root.toggle-mute();
         }
         SettingsPanel {
-            height: 48px;
+            height: 28px;
         }
+    }
+
+    // Полоска показа шапки в overlay-режиме: курсор у верхней кромки
+    // защёлкивает панель (без таймеров, чистый has-hover).
+    reveal-strip := TouchArea {
+        y: 0;
+        width: 100%;
+        height: 6px;
+        enabled: root.overlay-hud && root.has-media;
+        changed has-hover => {
+            if self.has-hover {
+                root.titlebar-latched = true;
+            }
+        }
+    }
+
+    TitleBar {
+        y: 0;
+        width: 100%;
+        height: 36px;
+        visible: root.titlebar-visible;
+        file-title: root.file-title;
+        no-frame <=> root.frameless;
+        overlay-hud <=> root.overlay-hud;
+
+        minimize-requested => root.minimize-requested();
+        maximize-requested => root.maximize-requested();
+        close-requested => root.close-requested();
+        no-frame-changed(v) => {
+            root.frameless = v;
+            root.no-frame-changed(v);
+        }
+        hud-mode-changed => {}
+        start-drag => root.start-drag();
+    }
+
+    // Горячие клавиши: O — открыть, Space — play/pause, Left/Right — ±5 c,
+    // Up/Down — громкость.
+    FocusScope {
+        key-pressed(e) => {
+            if e.text == "o" || e.text == "O" || e.text == "о" || e.text == "О" {
+                root.open-file();
+                return accept;
+            }
+            if e.text == " " {
+                if root.has-audio {
+                    root.toggle-play();
+                }
+                return accept;
+            }
+            if e.text == Key.LeftArrow && root.has-audio {
+                root.seek-to(Math.max(root.position-sec - 5.0, 0.0));
+                return accept;
+            }
+            if e.text == Key.RightArrow && root.has-audio {
+                root.seek-to(Math.min(root.position-sec + 5.0, root.duration-sec));
+                return accept;
+            }
+            if e.text == Key.UpArrow {
+                root.set-volume(Math.min(root.volume + 0.1, 1.0));
+                return accept;
+            }
+            if e.text == Key.DownArrow {
+                root.set-volume(Math.max(root.volume - 0.1, 0.0));
+                return accept;
+            }
+            return reject;
+        }
+        init => self.focus();
     }
 }
