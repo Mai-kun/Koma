@@ -187,7 +187,7 @@ impl ChannelAudioDecoder {
         let converted = unsafe {
             av::swr_convert(
                 self.swr.as_mut_ptr(),
-                out_ptrs.as_ptr() as *const *mut u8,
+                out_ptrs.as_ptr(),
                 cap as i32,
                 frame.extended_data as *const *const u8,
                 n,
@@ -213,7 +213,7 @@ impl ChannelAudioDecoder {
         let drained = unsafe {
             av::swr_convert(
                 self.swr.as_mut_ptr(),
-                out_ptrs.as_ptr() as *const *mut u8,
+                out_ptrs.as_ptr(),
                 4096,
                 core::ptr::null(),
                 0,
@@ -331,6 +331,9 @@ pub struct VideoSession {
     pub serial: Arc<AtomicU64>,
     /// Флаг конца видео (кадровое поколение EOF, ставится видео-потоком).
     pub eof: Arc<AtomicBool>,
+    /// Флаг остановки сессии: видео-поток проверяет его при забитом кадровом
+    /// буфере (иначе Drop с join повис бы на заблокированной отправке).
+    quit: Arc<AtomicBool>,
     pub info: VideoInfo,
     /// Аудио-декодер (None — видео без звуковой дорожки).
     pub audio_decoder: Option<ChannelAudioDecoder>,
@@ -351,11 +354,13 @@ impl VideoSession {
         let (audio_pkt_tx, audio_pkt_rx) = bounded::<Option<OwnedPacket>>(AUDIO_PKT_QUEUE);
         let serial = Arc::new(AtomicU64::new(0));
         let eof = Arc::new(AtomicBool::new(false));
+        let quit = Arc::new(AtomicBool::new(false));
 
         let demux_path = path.to_path_buf();
         let demux_join = {
             let serial = Arc::clone(&serial);
             let eof = Arc::clone(&eof);
+            let quit = Arc::clone(&quit);
             std::thread::Builder::new()
                 .name("video-demux".into())
                 .spawn(move || {
@@ -371,6 +376,7 @@ impl VideoSession {
                         audio_pkt_rx,
                         serial,
                         eof,
+                        quit,
                     )
                 })?
         };
@@ -404,6 +410,7 @@ impl VideoSession {
             frame_rx,
             serial,
             eof,
+            quit,
             info: init.info,
             audio_decoder,
             threads,
@@ -423,6 +430,7 @@ impl VideoSession {
 
 impl Drop for VideoSession {
     fn drop(&mut self) {
+        self.quit.store(true, Ordering::Relaxed);
         let _ = self.ctrl_tx.send(DemuxCommand::Stop);
         for h in self.threads.drain(..) {
             let _ = h.join();
@@ -433,12 +441,14 @@ impl Drop for VideoSession {
 
 /// Видеопоток: декодирование пакетов в кадры и публикация в очередь
 /// (capacity 4 — обратное давление на demux-поток).
+#[allow(clippy::too_many_arguments)]
 fn video_thread(
     mut codec: ffi::AvCodecCtx,
     pkt_rx: Receiver<Option<OwnedPacket>>,
     frame_tx: Sender<FrameMsg>,
     serial: Arc<AtomicU64>,
     eof: Arc<AtomicBool>,
+    quit: Arc<AtomicBool>,
     time_base: av::AVRational,
     base_us: i64,
 ) {
@@ -499,8 +509,8 @@ fn video_thread(
                                 pts_us,
                                 serial: my_serial,
                             });
-                            if frame_tx.send(msg).is_err() {
-                                return; // потребитель ушёл (Renderer закрыт)
+                            if !send_frame(&frame_tx, msg, &quit) {
+                                return; // потребитель ушёл или сессия остановлена
                             }
                         }
                         ffi::Receive::NeedInput | ffi::Receive::Eof => break,
@@ -521,35 +531,31 @@ fn video_thread(
                     if code < 0 && code != AVERROR_EOF {
                         tracing::warn!(target: "video", code, "ffmpeg: сброс видеодекодера (EOF)");
                     }
-                    loop {
-                        match ffi::receive_frame(codec.as_mut_ptr(), frame.as_mut_ptr()) {
-                            ffi::Receive::Frame => {
-                                // SAFETY: перемещение заполненного кадра.
-                                let owned_frame =
-                                    unsafe { ffi::AvFrame::take_from(frame.as_mut_ptr()) };
-                                // SAFETY: чтение полей валидного кадра.
-                                let pts_us = unsafe {
-                                    let f = &*owned_frame.as_ptr();
-                                    let p = (f.best_effort_timestamp > 0)
-                                        .then_some(f.best_effort_timestamp)
-                                        .unwrap_or(f.pts.max(0));
-                                    let us = av::av_rescale_q(
-                                        p,
-                                        time_base,
-                                        av::AVRational { num: 1, den: 1_000_000 },
-                                    );
-                                    (us - base_us).max(0) as u64
-                                };
-                                let msg = FrameMsg::Frame(VideoFrame {
-                                    frame: owned_frame,
-                                    pts_us,
-                                    serial: my_serial,
-                                });
-                                if frame_tx.send(msg).is_err() {
-                                    return;
-                                }
-                            }
-                            _ => break,
+                    while let ffi::Receive::Frame = ffi::receive_frame(codec.as_mut_ptr(), frame.as_mut_ptr()) {
+                        // SAFETY: перемещение заполненного кадра.
+                        let owned_frame = unsafe { ffi::AvFrame::take_from(frame.as_mut_ptr()) };
+                        // SAFETY: чтение полей валидного кадра.
+                        let pts_us = unsafe {
+                            let f = &*owned_frame.as_ptr();
+                            let p = if f.best_effort_timestamp > 0 {
+                                f.best_effort_timestamp
+                            } else {
+                                f.pts.max(0)
+                            };
+                            let us = av::av_rescale_q(
+                                p,
+                                time_base,
+                                av::AVRational { num: 1, den: 1_000_000 },
+                            );
+                            (us - base_us).max(0) as u64
+                        };
+                        let msg = FrameMsg::Frame(VideoFrame {
+                            frame: owned_frame,
+                            pts_us,
+                            serial: my_serial,
+                        });
+                        if !send_frame(&frame_tx, msg, &quit) {
+                            return;
                         }
                     }
                     eof.store(true, Ordering::Relaxed);
@@ -557,6 +563,30 @@ fn video_thread(
                 }
             }
             Err(crossbeam_channel::RecvError) => return, // конвейер остановлен
+        }
+    }
+}
+
+/// Отправка кадра в очередь с ожиданием места, но без вечной блокировки:
+/// при остановке сессии (`quit`) или уходе потребителя — отказ. Возвращает
+/// `true`, если кадр отправлен.
+fn send_frame(
+    frame_tx: &Sender<FrameMsg>,
+    msg: FrameMsg,
+    quit: &std::sync::atomic::AtomicBool,
+) -> bool {
+    let mut msg = Some(msg);
+    loop {
+        match frame_tx.try_send(msg.take().expect("сообщение кадра не потреблено")) {
+            Ok(()) => return true,
+            Err(crossbeam_channel::TrySendError::Full(m)) => {
+                msg = Some(m);
+                if quit.load(Ordering::Relaxed) {
+                    return false;
+                }
+                std::thread::park_timeout(Duration::from_millis(2));
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => return false,
         }
     }
 }
@@ -576,6 +606,7 @@ fn demux_thread(
     audio_pkt_rx: Receiver<Option<OwnedPacket>>,
     serial: Arc<AtomicU64>,
     eof: Arc<AtomicBool>,
+    quit: Arc<AtomicBool>,
 ) {
     // ---- Открытие: строго в этом потоке (UI-поток не читает диск) ----
     let opened = (|| -> Result<(ffi::AvFormat, ffi::AvCodecCtx, SessionParts), String> {
@@ -603,7 +634,7 @@ fn demux_thread(
             // Поворот: DISPLAYMATRIX в side data параметров кодека.
             let sd = av::av_packet_side_data_get(
                 (*par).coded_side_data,
-                (*par).nb_coded_side_data as i32,
+                (*par).nb_coded_side_data,
                 av::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX,
             );
             let rotation = if !sd.is_null() && !(*sd).data.is_null() {
@@ -709,6 +740,7 @@ fn demux_thread(
             let frame_tx = frame_tx.clone();
             let serial = Arc::clone(&serial);
             let eof = Arc::clone(&eof);
+            let quit = Arc::clone(&quit);
             move || {
                 video_thread(
                     video_codec,
@@ -716,6 +748,7 @@ fn demux_thread(
                     frame_tx,
                     serial,
                     eof,
+                    quit,
                     parts.time_base,
                     parts.base_us,
                 )
@@ -800,9 +833,12 @@ fn demux_thread(
             if code != AVERROR_EOF {
                 tracing::warn!(target: "video", code, "demux: av_read_frame (остановка потока)");
             }
-            // Конец файла: однократные маркеры EOF обоим декодерам.
-            let _ = video_pkt_tx.try_send(None);
-            let _ = audio_pkt_tx.try_send(None);
+            // Конец файла: маркер EOF декодерам и флаг конца видео (ставит
+            // demux-поток — не зависит от дренирования кадровой очереди
+            // рендером, который может быть приостановлен композитором).
+            send_eof_marker(&video_pkt_tx, &ctrl_rx);
+            send_eof_marker(&audio_pkt_tx, &ctrl_rx);
+            eof.store(true, Ordering::Relaxed);
             fmt_eof = true;
             continue;
         }
@@ -818,6 +854,23 @@ fn demux_thread(
         }
         // SAFETY: пакет больше никому не передан (take) либо не нужен.
         unsafe { av::av_packet_unref(pkt.as_mut_ptr()) };
+    }
+}
+
+/// Отправка маркера EOF в очередь пакетов: ждём места (маркер терять нельзя),
+/// команды Stop проверяются между попытками.
+fn send_eof_marker(tx: &Sender<Option<OwnedPacket>>, ctrl_rx: &Receiver<DemuxCommand>) {
+    loop {
+        match tx.try_send(None) {
+            Ok(()) => return,
+            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                if let Ok(DemuxCommand::Stop) = ctrl_rx.try_recv() {
+                    return;
+                }
+                std::thread::park_timeout(Duration::from_millis(2));
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => return,
+        }
     }
 }
 
