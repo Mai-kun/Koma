@@ -449,8 +449,18 @@ impl HwFramePool {
             self.entries[idx].busy = false;
             return Err(AvError::new(code, "av_hwframe_transfer_data"));
         }
+        // Копирование свойств (pts/pkt_dts/duration/SAR/цвет + side data:
+        // поворот, HDR-метаданные — документация frame.h: «Side data is also
+        // copied»). Ошибка не фатальна, но свойства терять нельзя — лог.
         // SAFETY: dst/src валидны (копирование метаданных).
-        unsafe { av::av_frame_copy_props(dst.as_mut_ptr(), src) };
+        let props = unsafe { av::av_frame_copy_props(dst.as_mut_ptr(), src) };
+        if props < 0 {
+            tracing::warn!(
+                target: "video",
+                code = props,
+                "hwaccel: av_frame_copy_props не удался (pts/HDR side data потеряны)"
+            );
+        }
         Ok((
             dst,
             PoolSlot {

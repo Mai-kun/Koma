@@ -1386,7 +1386,9 @@ fn extract_attachments(fmt: &mut ffi::AvFormat) -> Vec<(String, Vec<u8>)> {
             }
             attachment_name(fmt, index).is_some_and(|n| {
                 let lower = n.to_ascii_lowercase();
-                lower.ends_with(".ttf") || lower.ends_with(".otf")
+                // ttf/otf + ttc (TrueType Collection — FreeType берёт первый
+                // face; libass допускает).
+                lower.ends_with(".ttf") || lower.ends_with(".otf") || lower.ends_with(".ttc")
             })
         }
     };

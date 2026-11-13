@@ -1179,6 +1179,11 @@ impl VideoPass {
                 repr: placebo::pl_color_repr {
                     sys: placebo::pl_color_system_PL_COLOR_SYSTEM_RGB,
                     levels: placebo::pl_color_levels_PL_COLOR_LEVELS_FULL,
+                    // ВАЖНО: именно INDEPENDENT (straight). Цвета из libass —
+                    // прямые RGBA; в renderer.c mono-путь при INDEPENDENT
+                    // делает color.a *= tex.r и блендит SRC_ALPHA, при
+                    // PREMULTIPLIED — color.rgba *= tex.r и blend ONE (наш
+                    // не-premultiplied цвет дал бы тёмные ореолы).
                     alpha: placebo::pl_alpha_mode_PL_ALPHA_INDEPENDENT,
                     ..unsafe { zeroed() }
                 },
