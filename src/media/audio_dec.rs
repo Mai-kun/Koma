@@ -1,6 +1,8 @@
-//! Декодеры аудио на symphonia (flac, mp3, ogg/vorbis, wav, aac, alac,
-//! isomp4). Аудио из FFmpeg не декодируется, пока symphonia поддерживает
-//! формат (AGENT.md, инвариант 2).
+//! Декодеры аудио: symphonia (flac, mp3, ogg/vorbis, wav, aac, alac, isomp4)
+//! как основной бэкенд и FFmpeg как фолбэк для форматов, которые symphonia
+//! не поддерживает (DTS, TrueHD, AC3, ...). Аудио, поддерживаемое symphonia,
+//! FFmpeg НЕ декодируется и НЕ инициализируется (AGENT.md, инвариант 2) —
+//! фолбэк активируется только после ошибки symphonia.
 //!
 //! Общий контракт — трейт [`AudioDecoder`]: выдаёт interleaved stereo f32 на
 //! целевой частоте устройства (даунмикс N каналов + простой линейный
@@ -8,6 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
+use ffmpeg_sys_next as av;
 use symphonia::core::audio::AudioSpec;
 use symphonia::core::codecs::audio::{AudioDecoder as SymphAudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::CodecParameters;
@@ -34,6 +37,14 @@ pub enum AudioError {
     UnsupportedFormat(String),
     #[error("symphonia: {0}")]
     Symphonia(String),
+    #[error("ffmpeg: {0}")]
+    Ffmpeg(String),
+}
+
+impl From<super::ffmpeg_lazy::AvError> for AudioError {
+    fn from(err: super::ffmpeg_lazy::AvError) -> Self {
+        Self::Ffmpeg(err.to_string())
+    }
 }
 
 impl From<SymphError> for AudioError {
@@ -62,10 +73,25 @@ pub trait AudioDecoder: Send {
     fn extract_cover_art(&mut self) -> Option<Vec<u8>>;
 }
 
-/// Открыть декодер для файла по расширению/содержимому. Пока единственный
-/// бэкенд — symphonia (FFmpeg не инициализируется: инвариант AGENT.md №2).
+/// Открыть декодер для файла по расширению/содержимому.
+///
+/// Основной бэкенд — symphonia (FFmpeg не инициализируется: инвариант
+/// AGENT.md №2). Если symphonia не смогла открыть файл (неподдерживаемый
+/// контейнер или кодек — DTS, TrueHD, AC3, Opus в специфичном контейнере и
+/// т.п.), декодер прозрачно подменяется на [`FfmpegAudioDecoder`].
 pub fn open_decoder(path: &Path, target_rate: u32) -> Result<Box<dyn AudioDecoder>, AudioError> {
-    SymphoniaDecoder::open(path, target_rate).map(|d| Box::new(d) as Box<dyn AudioDecoder>)
+    match SymphoniaDecoder::open(path, target_rate) {
+        Ok(d) => Ok(Box::new(d) as Box<dyn AudioDecoder>),
+        Err(err) => {
+            tracing::debug!(
+                target: "audio",
+                path = %path.display(),
+                error = %err,
+                "symphonia не смогла открыть файл — фолбэк на FFmpeg"
+            );
+            FfmpegAudioDecoder::open(path, target_rate).map(|d| Box::new(d) as Box<dyn AudioDecoder>)
+        }
+    }
 }
 
 /// Простой линейный (first-order) ресемплинг стерео: интерполяция между
@@ -417,6 +443,287 @@ impl AudioDecoder for SymphoniaDecoder {
     }
 }
 
+/// Декодер FFmpeg (фолбэк): libavformat (демультиплексирование) +
+/// libavcodec + libswresample -> interleaved stereo f32 на частоте устройства.
+/// Инициализирует FFmpeg через [`super::ffmpeg_lazy::FfmpegRuntime::get`].
+pub struct FfmpegAudioDecoder {
+    fmt: super::ffmpeg_lazy::ffi::AvFormat,
+    stream_index: usize,
+    /// Time base аудиопотока (для пересчёта seek).
+    time_base: av::AVRational,
+    codec: super::ffmpeg_lazy::ffi::AvCodecCtx,
+    swr: super::ffmpeg_lazy::ffi::Swr,
+    pkt: super::ffmpeg_lazy::ffi::AvPacket,
+    frame: super::ffmpeg_lazy::ffi::AvFrame,
+    sample_rate: u32,
+    channels: u16,
+    duration_us: Option<u64>,
+    target_rate: u32,
+    /// Конец демультиплексированного потока (далее — сброс декодера).
+    src_eof: bool,
+    /// Декодер сброшен (null-пакет отправлен) — после этого только Eof.
+    eof_flushed: bool,
+    /// Скратч: выход swr (interleaved stereo f32) текущего кадра.
+    scratch: Vec<f32>,
+}
+
+impl FfmpegAudioDecoder {
+    pub fn open(path: &Path, target_rate: u32) -> Result<Self, AudioError> {
+        // Инвариант №2: инициализация строго здесь (фолбэк symphonia).
+        super::ffmpeg_lazy::FfmpegRuntime::get().map_err(|e| AudioError::Ffmpeg(e.to_string()))?;
+        let fmt = super::ffmpeg_lazy::ffi::AvFormat::open(path)?;
+        let stream_index = fmt.best_stream(av::AVMediaType::AVMEDIA_TYPE_AUDIO)?;
+        let stream = unsafe { fmt.stream(stream_index) };
+        let codec = super::ffmpeg_lazy::ffi::AvCodecCtx::open_decoder(stream)?;
+
+        let (time_base, codecpar_duration) = unsafe {
+            let tb = (*stream).time_base;
+            let dur = (*stream).duration;
+            (tb, dur)
+        };
+        let sample_rate = unsafe { (*codec.as_ptr()).sample_rate };
+        let channels = unsafe { (*codec.as_ptr()).ch_layout.nb_channels };
+        let sample_fmt = unsafe { (*codec.as_ptr()).sample_fmt };
+        let in_rate = unsafe { (*codec.as_ptr()).sample_rate };
+        let duration_us = fmt
+            .duration_us()
+            .or_else(|| {
+                // Потоковая длительность: кадры * time_base -> мкс.
+                (codecpar_duration > 0)
+                    .then(|| unsafe { av::av_rescale_q(codecpar_duration, time_base, av::AVRational { num: 1, den: 1_000_000 }) })
+                    .and_then(|us| u64::try_from(us).ok())
+            });
+
+        let swr = super::ffmpeg_lazy::ffi::Swr::to_stereo_f32(
+            unsafe { &(*codec.as_ptr()).ch_layout },
+            sample_fmt,
+            in_rate,
+            target_rate as i32,
+        )?;
+
+        tracing::info!(
+            target: "audio",
+            path = %path.display(),
+            stream_index,
+            sample_rate,
+            channels,
+            duration_us = duration_us.unwrap_or(0),
+            "декодер ffmpeg готов (фолбэк symphonia)"
+        );
+
+        Ok(Self {
+            fmt,
+            stream_index,
+            time_base,
+            codec,
+            swr,
+            pkt: super::ffmpeg_lazy::ffi::AvPacket::new(),
+            frame: super::ffmpeg_lazy::ffi::AvFrame::new(),
+            sample_rate: u32::try_from(sample_rate).unwrap_or(target_rate),
+            channels: u16::try_from(channels).unwrap_or(2),
+            duration_us,
+            target_rate,
+            src_eof: false,
+            eof_flushed: false,
+            scratch: Vec::new(),
+        })
+    }
+
+    /// Конверсия декодированного `AVFrame` в stereo f32 на целевой частоте
+    /// (swr; выход дописывается в `out`).
+    fn convert_frame(&mut self, out: &mut Vec<f32>) {
+        // SAFETY: frame валиден (заполнен avcodec_receive_frame).
+        let frame = unsafe { &*self.frame.as_ptr() };
+        let n = frame.nb_samples;
+        if n <= 0 {
+            return;
+        }
+        // Ёмкость с запасом на ресемплинг (target/src может быть > 1).
+        let cap = (f64::from(n) * f64::from(self.target_rate) / f64::from(self.sample_rate.max(1)))
+            .ceil() as usize
+            + 64;
+        self.scratch.clear();
+        self.scratch.resize(cap * 2, 0.0);
+        let out_ptr = self.scratch.as_mut_ptr() as *mut u8;
+        let out_ptrs: [*mut u8; 1] = [out_ptr];
+        // SAFETY: extended_data указывает на планы входного кадра (nb_samples
+        // валидных сэмплов); выходной буфер — cap*2 f32.
+        let converted = unsafe {
+            av::swr_convert(
+                self.swr.as_mut_ptr(),
+                out_ptrs.as_ptr() as *const *mut u8,
+                cap as i32,
+                frame.extended_data as *const *const u8,
+                n,
+            )
+        };
+        if converted > 0 {
+            out.extend_from_slice(&self.scratch[..converted as usize * 2]);
+        }
+    }
+}
+
+impl AudioDecoder for FfmpegAudioDecoder {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    fn duration_us(&self) -> Option<u64> {
+        self.duration_us
+    }
+
+    fn decode_next_packet(&mut self, out_pcm: &mut Vec<f32>) -> Result<DecodeStatus, AudioError> {
+        out_pcm.clear();
+        loop {
+            match super::ffmpeg_lazy::ffi::receive_frame(self.codec.as_mut_ptr(), self.frame.as_mut_ptr()) {
+                super::ffmpeg_lazy::ffi::Receive::Frame => {
+                    self.convert_frame(out_pcm);
+                    if !out_pcm.is_empty() {
+                        return Ok(DecodeStatus::Progress);
+                    }
+                    // Пустой кадр (тримирование/дроп) — продолжаем.
+                }
+                super::ffmpeg_lazy::ffi::Receive::NeedInput => {
+                    if self.src_eof {
+                        if self.eof_flushed {
+                            return Ok(DecodeStatus::Eof);
+                        }
+                        self.eof_flushed = true;
+                        // SAFETY: null-пакет = сигнал сброса декодера.
+                        let code =
+                            unsafe { av::avcodec_send_packet(self.codec.as_mut_ptr(), core::ptr::null()) };
+                        if code < 0 && code != super::ffmpeg_lazy::AVERROR_EOF {
+                            return Err(super::ffmpeg_lazy::AvError::new(code, "avcodec_send_packet(flush)").into());
+                        }
+                        // Вытолкнуть остаток ресемплера swr (внутренняя задержка).
+                        let out_ptr = self.scratch.as_mut_ptr() as *mut u8;
+                        let out_ptrs: [*mut u8; 1] = [out_ptr];
+                        self.scratch.clear();
+                        self.scratch.resize(4096 * 2, 0.0);
+                        // SAFETY: null-вход = дренаж внутреннего буфера swr.
+                        let drained = unsafe {
+                            av::swr_convert(
+                                self.swr.as_mut_ptr(),
+                                out_ptrs.as_ptr() as *const *mut u8,
+                                4096,
+                                core::ptr::null(),
+                                0,
+                            )
+                        };
+                        if drained > 0 {
+                            let stereo = &self.scratch[..drained as usize * 2];
+                            out_pcm.extend_from_slice(stereo);
+                        }
+                        if !out_pcm.is_empty() {
+                            return Ok(DecodeStatus::Progress);
+                        }
+                        continue;
+                    }
+                    // SAFETY: оба указателя валидны.
+                    let code = unsafe { av::av_read_frame(self.fmt.as_mut_ptr(), self.pkt.as_mut_ptr()) };
+                    if code < 0 {
+                        if code == super::ffmpeg_lazy::AVERROR_EOF {
+                            self.src_eof = true;
+                            continue;
+                        }
+                        return Err(super::ffmpeg_lazy::AvError::new(code, "av_read_frame").into());
+                    }
+                    // SAFETY: чтение индекса валидного пакета.
+                    let pkt_stream = unsafe { (*self.pkt.as_mut_ptr()).stream_index };
+                    if pkt_stream as usize != self.stream_index {
+                        // Не аудио-дорожка (обложки/тексты) — пропускаем.
+                        unsafe { av::av_packet_unref(self.pkt.as_mut_ptr()) };
+                        continue;
+                    }
+                    // SAFETY: пакет и контекст валидны.
+                    let code = unsafe { av::avcodec_send_packet(self.codec.as_mut_ptr(), self.pkt.as_mut_ptr()) };
+                    unsafe { av::av_packet_unref(self.pkt.as_mut_ptr()) };
+                    if code < 0 && code != super::ffmpeg_lazy::AVERROR_EAGAIN {
+                        // Повреждённый пакет — пропускаем, декодирование
+                        // продолжается (как в symphonia-пути).
+                        tracing::warn!(
+                            target: "audio",
+                            code,
+                            "ffmpeg: пакет пропущен (ошибка send_packet)"
+                        );
+                    }
+                }
+                super::ffmpeg_lazy::ffi::Receive::Eof => return Ok(DecodeStatus::Eof),
+                super::ffmpeg_lazy::ffi::Receive::Err(code) => {
+                    // Ошибка декодирования кадра — пропускаем и продолжаем.
+                    tracing::warn!(target: "audio", code, "ffmpeg: кадр пропущен (ошибка receive_frame)");
+                }
+            }
+        }
+    }
+
+    fn seek(&mut self, pos_us: u64) -> Result<(), AudioError> {
+        // SAFETY: чистая арифметическая функция libavutil.
+        let ts = unsafe {
+            av::av_rescale_q(
+                pos_us as i64,
+                av::AVRational { num: 1, den: 1_000_000 },
+                self.time_base,
+            )
+        };
+        // SAFETY: контекст валиден; seek по индексу потока в его time_base.
+        let code = unsafe {
+            av::av_seek_frame(
+                self.fmt.as_mut_ptr(),
+                self.stream_index as i32,
+                ts,
+                av::AVSEEK_FLAG_BACKWARD,
+            )
+        };
+        if code < 0 {
+            // Фолбэк: seek по времени контейнера (AV_TIME_BASE, мкс).
+            // SAFETY: контекст валиден; -1 = seek в AV_TIME_BASE-единицах.
+            let code2 = unsafe {
+                av::av_seek_frame(
+                    self.fmt.as_mut_ptr(),
+                    -1,
+                    pos_us as i64,
+                    av::AVSEEK_FLAG_BACKWARD,
+                )
+            };
+            if code2 < 0 {
+                return Err(super::ffmpeg_lazy::AvError::new(code2, "av_seek_frame").into());
+            }
+        }
+        // SAFETY: контекст валиден.
+        unsafe { av::avcodec_flush_buffers(self.codec.as_mut_ptr()) };
+        self.src_eof = false;
+        self.eof_flushed = false;
+        Ok(())
+    }
+
+    fn extract_cover_art(&mut self) -> Option<Vec<u8>> {
+        // Встроенная обложка (attached pic): контейнер кладёт готовый пакет
+        // с изображением в `stream.attached_pic`.
+        // SAFETY: перебор валидных потоков открытого контекста.
+        unsafe {
+            let nb = (*self.fmt.as_ptr()).nb_streams;
+            for i in 0..nb as usize {
+                let st = self.fmt.stream(i);
+                if (*st).disposition & av::AV_DISPOSITION_ATTACHED_PIC != 0 {
+                    let pic = &(*st).attached_pic;
+                    if !pic.data.is_null() && pic.size > 0 {
+                        let bytes =
+                            std::slice::from_raw_parts(pic.data, pic.size as usize).to_vec();
+                        tracing::info!(target: "audio", bytes = bytes.len(), "ffmpeg: обложка (attached pic)");
+                        return Some(bytes);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,5 +923,44 @@ mod tests {
     fn natural_unsupported_error_message() {
         let err = AudioError::UnsupportedFormat("xyz".into());
         assert_eq!(err.to_string(), "неподдерживаемый аудиоформат: xyz");
+    }
+
+    /// Полный прогон FFmpeg-декодера (фолбэк-путь libavformat -> libavcodec ->
+    /// swr): открытие WAV, декодирование до EOF, seek, продолжение.
+    #[test]
+    fn ffmpeg_wav_decode_and_seek() {
+        let dir = std::env::temp_dir().join("koma-test-ffmpeg-wav");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sine.wav");
+        write_wav(&path, 48_000, 3.0);
+
+        let mut dec = FfmpegAudioDecoder::open(&path, 48_000).unwrap();
+        assert_eq!(dec.sample_rate(), 48_000);
+        let dur = dec.duration_us().expect("WAV даёт длительность");
+        assert!((2.9..=3.1).contains(&(dur as f64 / 1.0e6)), "dur={dur}");
+
+        let mut pcm = Vec::new();
+        let mut total_frames = 0u64;
+        while let DecodeStatus::Progress = dec.decode_next_packet(&mut pcm).unwrap() {
+            assert_eq!(pcm.len() % 2, 0, "interleaved stereo");
+            total_frames += (pcm.len() / 2) as u64;
+        }
+        // ~3 секунды на 48 кГц (допуск на padding декодера).
+        assert!(
+            (140_000..=148_000).contains(&total_frames),
+            "кадров: {total_frames}"
+        );
+
+        // Seek в середину и продолжение декодирования до EOF.
+        dec.seek(1_500_000).unwrap();
+        let mut frames_after = 0u64;
+        while let DecodeStatus::Progress = dec.decode_next_packet(&mut pcm).unwrap() {
+            frames_after += (pcm.len() / 2) as u64;
+        }
+        assert!(
+            (65_000..=80_000).contains(&frames_after),
+            "кадров после seek: {frames_after}"
+        );
+        std::fs::remove_file(&path).ok();
     }
 }
