@@ -350,4 +350,70 @@ mod tests {
         assert_eq!(pl.current().unwrap().path, only);
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// Скан плейлиста: подкаталоги и неподдерживаемые файлы игнорируются,
+    /// смешанная папка даёт полный список в натуральном порядке.
+    #[test]
+    fn scan_playlist_skips_dirs_and_unsupported() {
+        let dir = std::env::temp_dir().join("koma-test-scan");
+        std::fs::create_dir_all(&dir).unwrap();
+        let subdir = dir.join("subdir");
+        std::fs::create_dir_all(&subdir).unwrap();
+        // Изображение внутри подкаталога не должно попасть в плейлист.
+        std::fs::write(subdir.join("nested.png"), b"x").unwrap();
+        std::fs::write(dir.join("readme.txt"), b"x").unwrap();
+        std::fs::write(dir.join("10.jpg"), b"x").unwrap();
+        std::fs::write(dir.join("2.flac"), b"x").unwrap();
+        std::fs::write(dir.join("1.mkv"), b"x").unwrap();
+
+        let opened = dir.join("2.flac");
+        let pl = Playlist::new_around(&opened);
+        assert_eq!(pl.len(), 3, "только файлы верхнего уровня поддерживаемых типов");
+        // Обход от курсора открытого файла: плейлист отсортирован натурально
+        // (1.mkv < 2.flac < 10.jpg), обход идёт по кругу от 2.flac.
+        let names: Vec<String> = {
+            let mut cur = Playlist::new_around(&opened);
+            let mut out = Vec::new();
+            for _ in 0..cur.len() {
+                let name = cur
+                    .current()
+                    .unwrap()
+                    .path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                out.push(name);
+                cur.next();
+            }
+            out
+        };
+        assert_eq!(names, ["2.flac", "10.jpg", "1.mkv"], "натуральный циклический порядок");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Открытый файл, отсутствующий на диске (или не попавший в скан):
+    /// плейлист строится вокруг родительской папки, курсор — 0.
+    #[test]
+    fn new_around_missing_file_falls_back_to_index_zero() {
+        let dir = std::env::temp_dir().join("koma-test-missing");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.png"), b"x").unwrap();
+        std::fs::write(dir.join("b.png"), b"x").unwrap();
+
+        let ghost = dir.join("deleted.png");
+        let pl = Playlist::new_around(&ghost);
+        assert_eq!(pl.len(), 2, "файлы папки найдены");
+        assert_eq!(pl.current().unwrap().path, dir.join("a.png"), "курсор на первом элементе");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Аудио-расширения контейнеров (m4a/aif) не путаются с видео (m4v).
+    #[test]
+    fn classify_container_audio_vs_video() {
+        assert_eq!(classify(Path::new("x/song.m4a")), Some(MediaKind::Audio));
+        assert_eq!(classify(Path::new("x/clip.m4v")), Some(MediaKind::Video));
+        assert_eq!(classify(Path::new("x/a.IFI")), None);
+        assert_eq!(classify(Path::new("x/a.aif")), Some(MediaKind::Audio));
+    }
 }

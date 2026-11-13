@@ -839,6 +839,75 @@ mod tests {
         assert!(tile_rects(10, 10, 0).is_err());
     }
 
+    /// Реалистичный случай тайлинга > MAX_TEXTURE_SIZE: панорама 9000x6000
+    /// на GPU с лимитом 4096 (типичный desktop-лимит GL_MAX_TEXTURE_SIZE).
+    #[test]
+    fn tile_rects_exceeds_max_texture_size_4096() {
+        const MAX: u32 = 4096;
+        let rects = tile_rects(9000, 6000, MAX).unwrap();
+        // Сетка ceil(9000/4096)=3 x ceil(6000/4096)=2.
+        assert_eq!(rects.len(), 6);
+        assert!(rects.iter().all(|r| r.w <= MAX && r.h <= MAX));
+        // Площадь покрытия точна, тайлы не пересекаются.
+        let area: u64 = rects.iter().map(|r| r.w as u64 * r.h as u64).sum();
+        assert_eq!(area, 9000u64 * 6000);
+        for (i, a) in rects.iter().enumerate() {
+            for b in &rects[i + 1..] {
+                let overlap = a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+                assert!(!overlap, "тайлы пересекаются: {a:?} vs {b:?}");
+            }
+        }
+        // Стыки без зазоров: каждый следующий тайл в строке начинается там,
+        // где кончается предыдущий.
+        let mut row0: Vec<&Rect> = rects.iter().filter(|r| r.y == 0).collect();
+        row0.sort_by_key(|r| r.x);
+        for pair in row0.windows(2) {
+            assert_eq!(pair[0].x + pair[0].w, pair[1].x, "зазор/нахлёст по X");
+        }
+    }
+
+    /// Гигантское изображение (экспорт из ГИС/фотошопа) на лимите 16384:
+    /// 50000x30000 -> сетка 4x2, последний столбец/строка — остатки.
+    #[test]
+    fn tile_rects_huge_image_at_16384() {
+        const MAX: u32 = 16384;
+        let rects = tile_rects(50_000, 30_000, MAX).unwrap();
+        assert_eq!(rects.len(), 8); // ceil(50000/16384)=4, ceil(30000/16384)=2
+        assert!(rects.iter().all(|r| r.w <= MAX && r.h <= MAX));
+        // Правый столбец: остаток 50000 - 3*16384 = 848.
+        let right: Vec<&Rect> = rects.iter().filter(|r| r.x + r.w == 50_000).collect();
+        assert_eq!(right.len(), 2, "остаточный столбец в обеих строках");
+        assert!(right.iter().all(|r| r.w == 848));
+        // Нижняя строка: остаток 30000 - 16384 = 13616.
+        let bottom: Vec<&Rect> = rects.iter().filter(|r| r.y + r.h == 30_000).collect();
+        assert_eq!(bottom.len(), 4);
+        assert!(bottom.iter().all(|r| r.h == 13_616));
+        let area: u64 = rects.iter().map(|r| r.w as u64 * r.h as u64).sum();
+        assert_eq!(area, 50_000u64 * 30_000);
+    }
+
+    /// Изображение ровно на лимите — один тайл без нарезки (граница
+    /// включительно); на пиксель больше — уже 2 тайла по одной оси.
+    #[test]
+    fn tile_rects_boundary_at_exact_limit() {
+        assert_eq!(tile_rects(4096, 4096, 4096).unwrap().len(), 1);
+        let rects = tile_rects(4097, 4096, 4096).unwrap();
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[1].w, 1, "остаток в 1 пиксель");
+    }
+
+    /// Фолбэк RGBA8: конверсия 16-бит и float в 8 бит с округлением/clamp.
+    #[test]
+    fn pixels_to_rgba8_downgrade() {
+        let u16px = Pixels::U16(vec![0x00FF, 0x8000, 0xFFFF, u16::MAX]);
+        // Стрелка >>8: 0x00FF->0, 0x8000->128, 0xFFFF->255 (включая альфу).
+        assert_eq!(u16px.to_rgba8(), vec![0, 128, 255, 255]);
+
+        let f32px = Pixels::F32(vec![-0.5, 0.25, 1.5, 1.0]);
+        // clamp(0..1)*255 с округлением: -0.5->0, 0.25->64, 1.5->255, 1.0->255.
+        assert_eq!(f32px.to_rgba8(), vec![0, 64, 255, 255]);
+    }
+
     #[test]
     fn decode_png_roundtrip() {
         // Генерируем PNG средствами zune-image и декодируем обратно —

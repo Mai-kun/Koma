@@ -71,6 +71,7 @@ impl AudioClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn position_accounts_latency() {
@@ -103,5 +104,62 @@ mod tests {
         assert!(!clock.is_paused());
         clock.set_paused(true);
         assert!(clock.is_paused());
+    }
+
+    /// Конкурентность: RT-колбэк (писатель) против UI-потока (читатель).
+    /// Фаза 1 (стабильная латентность): позиция строго монотонна. Фаза 2
+    /// (дрожание оценки латентности): «слышимая» позиция может проседать
+    /// только в пределах дрожания — `saturating_sub` гарантирует неотрицательность.
+    #[test]
+    fn concurrent_writer_reader_monotonic() {
+        let clock = Arc::new(AudioClock::new());
+        clock.set_position_us(500_000); // стартовая позиция > задержки
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let clock = Arc::clone(&clock);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                // Имитация RT-колбэка: 48 кадров на 48 кГц каждую итерацию.
+                let mut iter = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    clock.add_samples_played(48, 48_000);
+                    if iter >= 2_000 {
+                        // Фаза 2: дрожание латентности 0..5000 мкс.
+                        clock.set_latency_us((iter * 7) % 5000);
+                    }
+                    iter += 1;
+                }
+            })
+        };
+
+        let mut last = clock.position_us();
+        for i in 0..10_000 {
+            let now = clock.position_us();
+            if i < 2_000 {
+                assert!(now >= last, "фаза 1 (стабильная латентность): {last} -> {now}");
+            } else {
+                // Проседание не больше максимального дрожания латентности.
+                assert!(
+                    now + 5_000 >= last,
+                    "фаза 2: проседание больше дрожания латентности: {last} -> {now}"
+                );
+            }
+            last = now;
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+    }
+
+    /// Seek: set_position_us перезаписывает накопленную позицию (часы не
+    /// суммируют старое с новым).
+    #[test]
+    fn seek_overwrites_position() {
+        let clock = AudioClock::new();
+        clock.add_samples_played(480, 48_000); // 10 мс
+        assert_eq!(clock.position_us(), 10_000);
+        clock.set_position_us(60_000_000);
+        clock.add_samples_played(48, 48_000);
+        assert_eq!(clock.position_us(), 60_001_000, "позиция после seek = новая + 1 мс");
     }
 }
