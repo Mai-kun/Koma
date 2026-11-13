@@ -236,6 +236,9 @@ fn main() -> anyhow::Result<()> {
 
     // ---- Рендер-пайплайн (libplacebo underlay) ----
     let renderer = Rc::new(RefCell::new(render::Renderer::new()));
+    // Плейлист объявлен до poll-цикла: готовые сканы из фонового потока
+    // применяются в poll/audio_poll (см. spawn_playlist_scan).
+    let playlist: Rc<RefCell<router::Playlist>> = Rc::new(RefCell::new(router::Playlist::default()));
     ui.window().set_rendering_notifier({
         let renderer = Rc::clone(&renderer);
         move |state, api| renderer.borrow_mut().notify(state, api)
@@ -248,15 +251,46 @@ fn main() -> anyhow::Result<()> {
     let decode_pending = Rc::new(Cell::new(0usize));
     let poll_timer = Rc::new(slint::Timer::default());
 
+    // ---- Скан плейлиста в фоновом потоке ----
+    // Сканирование родительской папки (read_dir + классификация каждого
+    // файла, для расширений без соответствия — чтение magic bytes с диска)
+    // выполняется ПОСЛЕ показа первого кадра: `open_path` лишь ставит задачу
+    // в поток, готовый плейлист приходит каналом и применяется в poll-циклах.
+    // До его прихода действует предыдущий плейлист (Next/Prev могут на
+    // мгновение переключить по устаревшему списку — для холодного старта это
+    // десятки мс выигрыша на папках с тысячами файлов).
+    let (playlist_tx, playlist_rx) = crossbeam_channel::bounded::<router::Playlist>(2);
+    let spawn_playlist_scan = {
+        let tx = playlist_tx.clone();
+        Rc::new(move |path: PathBuf| {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let pl = router::Playlist::new_around(&path);
+                tracing::info!(target: "app", items = pl.len(), path = %path.display(), "фон. поток: плейлист собран");
+                // Отправляем всегда; при переполнении канала (быстрое
+                // переключение треков) последний скан важнее — но ёмкость 2
+                // и опрос в каждом кадре переполнение практически исключают.
+                let _ = tx.send(pl);
+            });
+        })
+    };
+
     // Обработчик результата декодирования: общая логика для poll-цикла.
     let poll_ui = ui.as_weak();
     let poll_renderer = Rc::clone(&renderer);
+    let poll_playlist = Rc::clone(&playlist);
+    let poll_playlist_rx = playlist_rx.clone();
     let poll_cursor = Rc::new(Cell::new(false));
     let poll = {
         let pending = Rc::clone(&decode_pending);
         let timer = Rc::clone(&poll_timer);
         move || {
             let Some(ui) = poll_ui.upgrade() else { return };
+
+            // Готовые плейлисты из фонового скана (см. spawn_playlist_scan).
+            while let Ok(pl) = poll_playlist_rx.try_recv() {
+                *poll_playlist.borrow_mut() = pl;
+            }
 
             while let Ok(result) = decode_rx.try_recv() {
                 pending.set(pending.get().saturating_sub(1));
@@ -355,7 +389,6 @@ fn main() -> anyhow::Result<()> {
 
     // ---- Плеер, плейлист, таймеры ----
     let player = Rc::new(RefCell::new(player::Player::new()));
-    let playlist = Rc::new(RefCell::new(router::Playlist::default()));
     let audio_timer = Rc::new(slint::Timer::default());
     let hud_hide_timer = Rc::new(slint::Timer::default());
     // Таймер перерисовки видео: живёт только пока видео играет (энергия —
@@ -424,7 +457,6 @@ fn main() -> anyhow::Result<()> {
         let ui = ui.as_weak();
         let renderer = Rc::clone(&renderer);
         let player = Rc::clone(&player);
-        let playlist = Rc::clone(&playlist);
         let spawn_decode = Rc::clone(&spawn_decode);
         let audio_timer = Rc::clone(&audio_timer);
         let wake_hud = Rc::clone(&wake_hud);
@@ -432,6 +464,7 @@ fn main() -> anyhow::Result<()> {
         let video_timer = Rc::clone(&video_timer);
         let start_video_timer = Rc::clone(&start_video_timer);
         let video_prefs = Rc::clone(&video_prefs);
+        let spawn_playlist_scan = Rc::clone(&spawn_playlist_scan);
         Rc::new(move |path: PathBuf| {
             let Some(ui) = ui.upgrade() else { return };
             tracing::info!(target: "app", path = %path.display(), "открытие медиафайла");
@@ -445,7 +478,7 @@ fn main() -> anyhow::Result<()> {
                     ui.set_subtitle_text(String::new().into());
                     ui.set_playing(false);
                     ui.set_track_title(String::new().into());
-                    *playlist.borrow_mut() = router::Playlist::new_around(&path);
+                    spawn_playlist_scan(path.clone());
                     spawn_decode(path);
                     wake_hud();
                 }
@@ -456,7 +489,7 @@ fn main() -> anyhow::Result<()> {
                     ui.set_subtitle_text(String::new().into());
                     video_timer.stop();
                     renderer.borrow_mut().clear_image();
-                    *playlist.borrow_mut() = router::Playlist::new_around(&path);
+                    spawn_playlist_scan(path.clone());
 
                     let title = path
                         .file_name()
@@ -494,8 +527,9 @@ fn main() -> anyhow::Result<()> {
                     ui.set_subtitle_text(String::new().into());
                     renderer.borrow_mut().clear_image();
                     // Смешанный плейлист (как для картинок/аудио): Next/Prev
-                    // и авто-переключение по концу трека.
-                    *playlist.borrow_mut() = router::Playlist::new_around(&path);
+                    // и авто-переключение по концу трека. Скан папки — в
+                    // фоновом потоке (первый кадр не ждёт read_dir).
+                    spawn_playlist_scan(path.clone());
 
                     // Единый demux-поток открывает файл; аудиопоток (если
                     // есть) декодируется в общий AudioOutput/AudioClock.
@@ -656,9 +690,14 @@ fn main() -> anyhow::Result<()> {
         let timer = Rc::clone(&audio_timer);
         let track_ended = Rc::clone(&track_ended);
         let spawn_cover = Rc::clone(&spawn_cover_decode);
+        let playlist = Rc::clone(&playlist);
         move || {
             let Some(ui) = ui.upgrade() else { return };
 
+            // Готовые плейлисты из фонового скана (см. spawn_playlist_scan).
+            while let Ok(pl) = playlist_rx.try_recv() {
+                *playlist.borrow_mut() = pl;
+            }
             // Видео без аудиопотока: конец по кадровому EOF (с аудио конец
             // приходит через AudioEvent::Ended из потока декодирования).
             {
