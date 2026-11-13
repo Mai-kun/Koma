@@ -19,6 +19,10 @@ pub const AVERROR_EOF: c_int = -541478725;
 /// AVERROR(EAGAIN): повторить позже (пустой декодер/очередь).
 pub const AVERROR_EAGAIN: c_int = -(libc::EAGAIN as c_int);
 
+/// AV_NOPTS_VALUE (libavutil: `((int64_t)UINT64_C(0x8000000000000000))`) —
+/// «штамп времени неизвестен».
+pub const AV_NOPTS_VALUE: i64 = i64::MIN;
+
 pub struct FfmpegRuntime {
     pub network_init_done: bool,
 }
@@ -254,8 +258,8 @@ pub mod ffi {
         /// (`av_frame_move_ref`: `src` остаётся чистым для reuse).
         ///
         /// # Safety
-        /// `src.as_mut_ptr()` — валидный `AVFrame*`.
-        pub unsafe fn take_from(src: &mut av::AVFrame) -> Self {
+        /// `src` — валидный `*mut AVFrame` (заполненный или пустой).
+        pub unsafe fn take_from(src: *mut av::AVFrame) -> Self {
             let mut dst = Self::new();
             unsafe { av::av_frame_move_ref(dst.as_mut_ptr(), src) };
             dst
