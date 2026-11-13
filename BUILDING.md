@@ -6,9 +6,10 @@ Windows (статическая линковка урезанных FFmpeg / lib
 Целевые метрики холодного старта: **15–25 мс** фото/аудио, **35–50 мс** видео.
 Профиль старта печатается в лог после первого кадра (`tracing`, target
 `startup`); breakdown по фазам — окно Slint, `pl_opengl_create`, декод
-zune-image, cpal+symphonia, ленивая инициализация FFmpeg, скан плейлиста
-(фоновый поток). Уровень лога: `RUST_LOG=info` (метки старта), `RUST_LOG=debug`
-(+ подробности libplacebo/libass).
+zune-image (для CLI-изображений — ранний декод на t=0, параллельно окну),
+cpal+symphonia, ленивая инициализация FFmpeg, скан плейлиста (фоновый
+поток), ленивая загрузка GTK. Уровень лога: `RUST_LOG=info` (метки старта),
+`RUST_LOG=debug` (+ подробности libplacebo/libass).
 
 ---
 
@@ -49,6 +50,15 @@ cargo build --release
 
 `build.rs` ищет `libplacebo`/`libass` через `pkg-config`, генерирует биндинги
 bindgen (нужен `clang`) и линкует динамически (`dylib=placebo`, `dylib=ass`).
+
+### Диалоги открытия файлов (ленивый GTK)
+
+На Linux диалоги (`O` в HUD, шейдеры, ICC) открываются через **ленивый
+dlopen** `libgtk-3.so.0` (`src/dialog/gtk.rs`) — GTK-стек не линкуется
+(нет в DT_NEEDED), поэтому ~30–37 мс загрузки GTK при exec не тратятся:
+библиотека грузится при первом диалоге. `libgtk-3` должен быть установлен
+в системе (runtime), заголовки для сборки не нужны. На Windows/маке
+используется `rfd` (IFileDialog/NSOpenPanel), dlopen не нужен.
 
 ### Проверка размера бинарника
 

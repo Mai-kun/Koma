@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod audio;
+mod dialog;
 mod media;
 mod player;
 mod prof;
@@ -41,15 +42,17 @@ type LateFnSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 
 /// Открыть файл через диалог (кнопка HUD / клавиша O).
 fn pick_file() -> Option<PathBuf> {
-    let path = rfd::FileDialog::new()
-        .set_title("Открыть медиафайл")
-        .add_filter(
-            "Изображения",
-            &["jpg", "jpeg", "png", "bmp", "webp", "qoi", "ppm", "pgm", "pbm", "pam", "tga", "hdr", "ff"],
-        )
-        .add_filter("Аудио", &["flac", "mp3", "ogg", "oga", "opus", "wav", "m4a", "aac", "aif", "aiff"])
-        .add_filter("Видео", &["mp4", "mkv", "webm", "avi", "mov", "ts", "m4v", "ogv"]);
-    let path = path.pick_file();
+    let path = dialog::pick_file(
+        "Открыть медиафайл",
+        &[
+            (
+                "Изображения",
+                &["jpg", "jpeg", "png", "bmp", "webp", "qoi", "ppm", "pgm", "pbm", "pam", "tga", "hdr", "ff"],
+            ),
+            ("Аудио", &["flac", "mp3", "ogg", "oga", "opus", "wav", "m4a", "aac", "aif", "aiff"]),
+            ("Видео", &["mp4", "mkv", "webm", "avi", "mov", "ts", "m4v", "ogv"]),
+        ],
+    );
     if path.is_none() {
         tracing::info!(target: "app", "диалог открытия файла отменён");
     }
@@ -1099,14 +1102,14 @@ fn main() -> anyhow::Result<()> {
         let weak = ui.as_weak();
         ui.on_settings_load_shaders(move || {
             let Some(ui) = weak.upgrade() else { return };
-            let paths = rfd::FileDialog::new()
-                .set_title("Пользовательские шейдеры libplacebo")
-                .add_filter("Шейдеры (Anime4K, FSRCNNX и др.)", &["glsl", "hook", "ash"])
-                .pick_files();
-            let Some(paths) = paths else {
+            let paths = dialog::pick_files(
+                "Пользовательские шейдеры libplacebo",
+                &[("Шейдеры (Anime4K, FSRCNNX и др.)", &["glsl", "hook", "ash"])],
+            );
+            if paths.is_empty() {
                 tracing::info!(target: "app", "выбор шейдеров отменён");
                 return;
-            };
+            }
             let picked = paths.len();
             let g = settings::global();
             let base = g.shader_paths().len();
@@ -1149,11 +1152,10 @@ fn main() -> anyhow::Result<()> {
         let weak = ui.as_weak();
         ui.on_settings_load_icc(move || {
             let Some(ui) = weak.upgrade() else { return };
-            let Some(path) = rfd::FileDialog::new()
-                .set_title("ICC-профиль монитора")
-                .add_filter("ICC-профиль", &["icc", "icm"])
-                .pick_file()
-            else {
+            let Some(path) = dialog::pick_file(
+                "ICC-профиль монитора",
+                &[("ICC-профиль", &["icc", "icm"])],
+            ) else {
                 tracing::info!(target: "app", "выбор ICC-профиля отменён");
                 return;
             };

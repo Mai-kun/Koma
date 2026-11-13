@@ -10,10 +10,6 @@ crossbeam-channel = "0.5.17"
 ffmpeg-sys-next = "9.0.0"
 glow = "0.18.0"
 libc = "0.2"
-# Диалог «Открыть файл» (кнопка в HUD / клавиша `O`); Linux-бэкенд — GTK3
-# (динамическая линковка libgtk-3; портальный бэкенд xdg-portal тянет zbus/
-# ashpd ~2 МБ .text — отключён вместе с default-features).
-rfd = { version = "0.15", default-features = false, features = ["gtk3"] }
 rtrb = "0.4.1"
 # Компактный бинарник: отключаем default-features Slint (accessibility тянет
 # zbus/zvariant/accesskit/ksni ~4 МБ .text, software-renderer ~0.3 МБ).
@@ -48,6 +44,19 @@ anyhow = "1.0.104"
 bindgen = "0.72.1"
 pkg-config = "0.3.34"
 slint-build = "1.18.1"
+
+# Диалог «Открыть файл» (кнопка в HUD / клавиша `O`):
+# - Linux — НЕ rfd: собственный ленивый GTK3-диалог через dlopen (src/dialog/),
+#   libgtk-3.so.0 не попадает в DT_NEEDED (минус ~30-37 мс на загрузке
+#   GTK-стека при старте, замер dlopen RTLD_LAZY);
+# - Windows/прочие — rfd (IFileDialog / NSOpenPanel), Linux-фичи не нужны.
+# ВАЖНО: target-секции — строго после [dependencies] (заголовок таблицы
+# переключает контекст: попавшие под него ключи уходят в target-зависимости).
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading = "0.8"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rfd = { version = "0.15", default-features = false }
 
 # Релизный профиль: компактный и быстрый бинарник.
 # - lto "thin" + codegen-units 1: кросс-крейтовая оптимизация (~5-10% скорости
