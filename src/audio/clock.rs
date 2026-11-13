@@ -110,21 +110,25 @@ mod tests {
     /// Фаза 1 (стабильная латентность): позиция строго монотонна. Фаза 2
     /// (дрожание оценки латентности): «слышимая» позиция может проседать
     /// только в пределах дрожания — `saturating_sub` гарантирует неотрицательность.
+    /// Фазы переключает ЧИТАТЕЛЬ общим флагом — счётчики сторон не связаны
+    /// (иначе быстрый писатель начинал дрожать во время фазы 1 читателя).
     #[test]
     fn concurrent_writer_reader_monotonic() {
         let clock = Arc::new(AudioClock::new());
         clock.set_position_us(500_000); // стартовая позиция > задержки
 
         let stop = Arc::new(AtomicBool::new(false));
+        let jitter_on = Arc::new(AtomicBool::new(false));
         let writer = {
             let clock = Arc::clone(&clock);
             let stop = Arc::clone(&stop);
+            let jitter_on = Arc::clone(&jitter_on);
             std::thread::spawn(move || {
                 // Имитация RT-колбэка: 48 кадров на 48 кГц каждую итерацию.
                 let mut iter = 0u64;
                 while !stop.load(Ordering::Relaxed) {
                     clock.add_samples_played(48, 48_000);
-                    if iter >= 2_000 {
+                    if jitter_on.load(Ordering::Relaxed) {
                         // Фаза 2: дрожание латентности 0..5000 мкс.
                         clock.set_latency_us((iter * 7) % 5000);
                     }
@@ -134,17 +138,21 @@ mod tests {
         };
 
         let mut last = clock.position_us();
-        for i in 0..10_000 {
+        for _ in 0..10_000 {
             let now = clock.position_us();
-            if i < 2_000 {
-                assert!(now >= last, "фаза 1 (стабильная латентность): {last} -> {now}");
-            } else {
-                // Проседание не больше максимального дрожания латентности.
-                assert!(
-                    now + 5_000 >= last,
-                    "фаза 2: проседание больше дрожания латентности: {last} -> {now}"
-                );
-            }
+            assert!(now >= last, "фаза 1 (стабильная латентность): {last} -> {now}");
+            last = now;
+        }
+
+        // Фаза 2: включаем дрожание латентности и ослабляем инвариант.
+        jitter_on.store(true, Ordering::Relaxed);
+        for _ in 0..10_000 {
+            let now = clock.position_us();
+            // Проседание не больше максимального дрожания латентности.
+            assert!(
+                now + 5_000 >= last,
+                "фаза 2: проседание больше дрожания латентности: {last} -> {now}"
+            );
             last = now;
         }
         stop.store(true, Ordering::Relaxed);
