@@ -15,6 +15,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod audio;
@@ -230,6 +231,10 @@ fn main() -> anyhow::Result<()> {
     let playlist = Rc::new(RefCell::new(router::Playlist::default()));
     let audio_timer = Rc::new(slint::Timer::default());
     let hud_hide_timer = Rc::new(slint::Timer::default());
+    // Таймер перерисовки видео: живёт только пока видео играет (энергия —
+    // AGENT.md, инвариант про постоянные таймеры). Тикает ~8 мс: проверяет
+    // `VideoPass::needs_redraw` и запрашивает перерисовку к моменту показа.
+    let video_timer = Rc::new(slint::Timer::default());
 
     // Показ HUD + взвод таймера автоскрытия (2.5 с неактивности мыши).
     let wake_hud = {
@@ -251,6 +256,30 @@ fn main() -> anyhow::Result<()> {
         }
     };
 
+    // Запуск таймера перерисовки видео: ~8 мс проверка `needs_redraw`
+    // (ранний кадр ждёт; кадр «на время» -> request_redraw к моменту
+    // показа). Пока видео на паузе/закончилось — запросов нет.
+    let start_video_timer: Rc<dyn Fn()> = {
+        let timer = Rc::clone(&video_timer);
+        let renderer = Rc::clone(&renderer);
+        let weak = ui.as_weak();
+        Rc::new(move || {
+            let renderer = Rc::clone(&renderer);
+            let weak = weak.clone();
+            timer.start(
+                slint::TimerMode::Repeated,
+                Duration::from_millis(8),
+                move || {
+                    if renderer.borrow_mut().video_pass_mut().needs_redraw()
+                        && let Some(ui) = weak.upgrade()
+                    {
+                        ui.window().request_redraw();
+                    }
+                },
+            );
+        })
+    };
+
     // Открытие медиафайла: классификация, плейлист, декод/воспроизведение.
     let open_path: Rc<dyn Fn(PathBuf)> = {
         let ui = ui.as_weak();
@@ -261,6 +290,8 @@ fn main() -> anyhow::Result<()> {
         let audio_timer = Rc::clone(&audio_timer);
         let wake_hud = Rc::clone(&wake_hud);
         let start_audio_poll = Rc::clone(&start_audio_poll_slot);
+        let video_timer = Rc::clone(&video_timer);
+        let start_video_timer = Rc::clone(&start_video_timer);
         Rc::new(move |path: PathBuf| {
             let Some(ui) = ui.upgrade() else { return };
             tracing::info!(target: "app", path = %path.display(), "открытие медиафайла");
@@ -268,6 +299,7 @@ fn main() -> anyhow::Result<()> {
                 Some(router::MediaKind::Image) => {
                     player.borrow_mut().stop();
                     audio_timer.stop();
+                    video_timer.stop();
                     ui.set_has_audio(false);
                     ui.set_playing(false);
                     ui.set_track_title(String::new().into());
@@ -278,6 +310,7 @@ fn main() -> anyhow::Result<()> {
                 Some(router::MediaKind::Audio) => {
                     // Скрыть старое изображение: обложка придёт из метаданных.
                     ui.set_has_image(false);
+                    video_timer.stop();
                     renderer.borrow_mut().clear_image();
                     *playlist.borrow_mut() = router::Playlist::new_around(&path);
 
@@ -308,9 +341,68 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
                 Some(router::MediaKind::Video) => {
-                    // FFmpeg не инициализируется: инвариант AGENT.md №2.
-                    tracing::info!(target: "app", "видео: поддержка появится на этапе видео");
-                    ui.set_status_text("Видео будет поддерживаться на следующем этапе".into());
+                    // Остановить предыдущее воспроизведение, скрыть картинку.
+                    player.borrow_mut().stop();
+                    audio_timer.stop();
+                    video_timer.stop();
+                    ui.set_has_image(false);
+                    renderer.borrow_mut().clear_image();
+                    // Смешанный плейлист (как для картинок/аудио): Next/Prev
+                    // и авто-переключение по концу трека.
+                    *playlist.borrow_mut() = router::Playlist::new_around(&path);
+
+                    // Единый demux-поток открывает файл; аудиопоток (если
+                    // есть) декодируется в общий AudioOutput/AudioClock.
+                    // (Результат выносим из borrow_mut: match держит
+                    // временный заём до конца веток.)
+                    let opened = player.borrow_mut().play_video(&path);
+                    match opened {
+                        Ok(info) => {
+                            ui.set_has_audio(info.has_audio);
+                            // Подключить очередь кадров к VideoPass.
+                            {
+                                let p = player.borrow();
+                                if let Some(session) = p.video_session() {
+                                    let clock = p.clock().expect("аудиовыход создан play_video").clone();
+                                    renderer.borrow_mut().video_pass_mut().set_source(
+                                        render::video_pass::VideoSource {
+                                            frame_rx: session.frame_rx.clone(),
+                                            serial: Arc::clone(&session.serial),
+                                            clock,
+                                            has_audio_stream: session.audio_decoder.is_some(),
+                                            info: info.clone(),
+                                            ended: Arc::clone(&session.eof),
+                                            path: path.clone(),
+                                        },
+                                    );
+                                }
+                            }
+                            let title = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("видео")
+                                .to_string();
+                            ui.set_file_title(title.clone().into());
+                            ui.set_track_title(title.into());
+                            ui.set_status_text(String::new().into());
+                            let dur = info.duration_us.unwrap_or(0);
+                            ui.set_duration_sec(dur as f32 / 1.0e6);
+                            ui.set_duration_text(fmt_time(dur).into());
+                            ui.set_position_sec(0.0);
+                            ui.set_position_text("0:00".into());
+                            ui.set_playing(true);
+                            wake_hud();
+                            run_start_audio_poll(&start_audio_poll);
+                            // Таймер перерисовки видео (кадры по A/V-часам).
+                            start_video_timer();
+                            ui.window().request_redraw();
+                        }
+                        Err(err) => {
+                            tracing::error!(target: "app", error = %err, "не удалось открыть видео");
+                            ui.set_status_text(format!("Видео: {err}").into());
+                            ui.set_playing(false);
+                        }
+                    }
                 }
                 None => {
                     ui.set_status_text("Неподдерживаемый формат файла".into());
@@ -365,6 +457,19 @@ fn main() -> anyhow::Result<()> {
         let spawn_cover = Rc::clone(&spawn_cover_decode);
         move || {
             let Some(ui) = ui.upgrade() else { return };
+
+            // Видео без аудиопотока: конец по кадровому EOF (с аудио конец
+            // приходит через AudioEvent::Ended из потока декодирования).
+            {
+                let p = player.borrow();
+                if p.has_video() && !p.video_has_audio() && p.video_ended() {
+                    drop(p);
+                    timer.stop();
+                    ui.set_playing(false);
+                    track_ended();
+                    return;
+                }
+            }
 
             // События собираем под коротким borrow: обработка (track_ended →
             // advance → open_path) сама берёт player.borrow_mut() — RefCell
@@ -515,7 +620,9 @@ fn main() -> anyhow::Result<()> {
     {
         let player = Rc::clone(&player);
         let timer = Rc::clone(&audio_timer);
+        let video_timer = Rc::clone(&video_timer);
         let start_audio_poll = Rc::clone(&start_audio_poll);
+        let start_video_timer = Rc::clone(&start_video_timer);
         let weak = ui.as_weak();
         ui.on_toggle_play(move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -524,6 +631,10 @@ fn main() -> anyhow::Result<()> {
                 player.pause();
                 ui.set_playing(false);
                 timer.stop(); // пауза — таймер таймлайна не нужен
+                // Видео: перерисовки на паузе не запрашиваются (сон).
+                if player.has_video() {
+                    video_timer.stop();
+                }
             } else {
                 // Трек на конце — начать с нуля.
                 let dur_us = (ui.get_duration_sec() * 1.0e6) as u64;
@@ -536,6 +647,10 @@ fn main() -> anyhow::Result<()> {
                 player.resume();
                 ui.set_playing(true);
                 start_audio_poll();
+                if player.has_video() {
+                    start_video_timer();
+                    ui.window().request_redraw();
+                }
             }
         });
     }
@@ -547,11 +662,14 @@ fn main() -> anyhow::Result<()> {
     }
     {
         let player = Rc::clone(&player);
+        let renderer = Rc::clone(&renderer);
         let weak = ui.as_weak();
         ui.on_seek_to(move |sec| {
             let Some(ui) = weak.upgrade() else { return };
             let us = (sec.max(0.0) * 1.0e6) as u64;
             let _ = player.borrow_mut().seek(us);
+            // Видео: сброс локальных Instant-часов (кадры нового поколения).
+            renderer.borrow_mut().video_pass_mut().on_seek();
             ui.set_position_sec(sec.max(0.0));
             ui.set_position_text(fmt_time(us).into());
             ui.window().request_redraw();

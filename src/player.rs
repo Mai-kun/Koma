@@ -19,12 +19,15 @@ use crossbeam_channel::{Receiver, Sender};
 use crate::audio::clock::AudioClock;
 use crate::audio::output::AudioOutput;
 use crate::media::audio_dec::{self, AudioDecoder};
+use crate::media::video_dec::VideoSession;
 
 /// Команды UI-потока -> потоку декодирования.
-#[derive(Debug)]
 pub enum AudioCommand {
     /// Загрузить трек (открыть декодер и начать воспроизведение с 0).
     Load(PathBuf),
+    /// Подключить готовый декодер (аудиопоток из видео-контейнера: пакеты
+    /// приходят из единого demux-потока, см. `video_dec::ChannelAudioDecoder`).
+    LoadExternal(Box<dyn AudioDecoder>),
     Play,
     Pause,
     /// Перемотка, мкс.
@@ -32,6 +35,22 @@ pub enum AudioCommand {
     /// Остановить текущий трек (кольцо осушается, пауза).
     Stop,
     Shutdown,
+}
+
+impl std::fmt::Debug for AudioCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Декодер не Debug (сырые FFI-хэндлы) — печатаем только вариант.
+        let name = match self {
+            Self::Load(p) => return write!(f, "Load({p:?})"),
+            Self::LoadExternal(_) => "LoadExternal(<decoder>)",
+            Self::Play => "Play",
+            Self::Pause => "Pause",
+            Self::Seek(us) => return write!(f, "Seek({us})"),
+            Self::Stop => "Stop",
+            Self::Shutdown => "Shutdown",
+        };
+        f.write_str(name)
+    }
 }
 
 /// События потока декодирования -> UI-поток.
@@ -53,6 +72,8 @@ pub enum AudioEvent {
 /// Контроллер аудио. Живёт в UI-потоке; аудиовыход и поток декодирования
 /// создаются лениво — при первом треке (изображения вообще не касаются
 /// аудиоподсистемы, а FFmpeg не инициализируется: инвариант AGENT.md №2).
+/// Видео-сессия (если есть) живёт рядом: аудиопоток из контейнера
+/// декодируется тем же потоком декодирования, кадры уходят в VideoPass.
 pub struct Player {
     ctrl_tx: Sender<AudioCommand>,
     ctrl_rx: Receiver<AudioCommand>,
@@ -64,6 +85,8 @@ pub struct Player {
     /// сбросом флага; поток декодирования дожидается перед записью).
     clear_flag: Option<Arc<AtomicBool>>,
     worker: Option<JoinHandle<()>>,
+    /// Активная видео-сессия (demux + декодеры + очередь кадров).
+    video: Option<VideoSession>,
 }
 
 impl Player {
@@ -79,6 +102,7 @@ impl Player {
             clock: None,
             clear_flag: None,
             worker: None,
+            video: None,
         }
     }
 
@@ -125,6 +149,7 @@ impl Player {
 
     /// Открыть трек и играть с нуля.
     pub fn play(&mut self, path: &Path) -> anyhow::Result<()> {
+        self.stop_video();
         self.ensure_output()?;
         if let Some(clock) = &self.clock {
             clock.set_position_us(0);
@@ -134,8 +159,75 @@ impl Player {
         if let Some(flag) = &self.clear_flag {
             flag.store(true, Ordering::Relaxed);
         }
-        self.ctrl_tx.send(AudioCommand::Load(path.to_path_buf()))?;
+        self.ctrl_tx
+            .send(AudioCommand::Load(path.to_path_buf()))
+            .map_err(|_| anyhow::anyhow!("поток декодирования не отвечает"))?;
         Ok(())
+    }
+
+    /// Открыть видео: единый demux-поток открывает файл, аудиопоток (если
+    /// есть) декодируется существующим потоком декодирования в общий
+    /// `AudioOutput`/`AudioClock` (audio-master). Возвращает метаданные.
+    pub fn play_video(&mut self, path: &Path) -> anyhow::Result<crate::media::video_dec::VideoInfo> {
+        self.stop_video();
+        self.ensure_output()?;
+        let output_rate = self.output.as_ref().map_or(48_000, |o| o.sample_rate);
+        let mut session = VideoSession::open(path, output_rate)?;
+        let info = session.info.clone();
+
+        // Общий сброс состояния часов/кольца (как в play()).
+        if let Some(clock) = &self.clock {
+            clock.set_position_us(0);
+            clock.set_latency_us(0);
+            clock.set_paused(false);
+        }
+        if let Some(flag) = &self.clear_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+
+        // Аудиопоток из контейнера — в существующий поток декодирования.
+        if let Some(decoder) = session.audio_decoder.take() {
+            self.ctrl_tx
+                .send(AudioCommand::LoadExternal(Box::new(decoder)))
+                .map_err(|_| anyhow::anyhow!("поток декодирования не отвечает"))?;
+        }
+        // Видео без звука: часы ведёт VideoPass (системные Instant-часы),
+        // поток декодирования без трека тихо спит. ВАЖНО: команда Stop здесь
+        // НЕ отправляется — её обработчик ставит общие часы на паузу.
+        self.video = Some(session);
+        Ok(info)
+    }
+
+    /// Активная видео-сессия (для подключения VideoPass к рендеру).
+    pub fn video_session(&self) -> Option<&VideoSession> {
+        self.video.as_ref()
+    }
+
+    pub fn has_video(&self) -> bool {
+        self.video.is_some()
+    }
+
+    /// Есть ли аудиопоток в активном видео.
+    pub fn video_has_audio(&self) -> bool {
+        self.video.as_ref().is_some_and(|v| v.info.has_audio)
+    }
+
+    /// Конец видео-потока (кадровый EOF; для видео без аудио — сигнал
+    /// авто-переключения трека).
+    pub fn video_ended(&self) -> bool {
+        self.video.as_ref().is_some_and(|v| v.is_ended())
+    }
+
+    /// Остановить видео-сессию (без события Ended в плеере: сначала Stop
+    /// потоку декодирования, чтобы Disconnected канала не сработал как
+    /// конец трека).
+    pub fn stop_video(&mut self) {
+        if self.video.is_none() {
+            return;
+        }
+        let _ = self.ctrl_tx.send(AudioCommand::Stop);
+        // Drop VideoSession: команда Stop демультиплексору + join потоков.
+        self.video = None;
     }
 
     /// Перемотка, мкс.
@@ -146,7 +238,14 @@ impl Player {
         if let Some(flag) = &self.clear_flag {
             flag.store(true, Ordering::Relaxed);
         }
-        self.ctrl_tx.send(AudioCommand::Seek(pos_us))?;
+        // Видео: инкремент поколения кадров + seek демультиплексора (аудио
+        // перематывается тем же seek'ом — файл открывается один раз).
+        if let Some(video) = &self.video {
+            video.seek(pos_us);
+        }
+        self.ctrl_tx
+            .send(AudioCommand::Seek(pos_us))
+            .map_err(|_| anyhow::anyhow!("поток декодирования не отвечает"))?;
         Ok(())
     }
 
@@ -167,8 +266,9 @@ impl Player {
     }
 
     /// Остановить воспроизведение (декодер выгружается, кольцо осушается,
-    /// часы замирают на нуле).
+    /// часы замирают на нуле). Видео-сессия останавливается тоже.
     pub fn stop(&mut self) {
+        self.stop_video();
         if self.output.is_none() {
             return; // аудио ещё не запускалось — нечего останавливать
         }
@@ -276,6 +376,27 @@ fn decode_worker(
                                 events.send(AudioEvent::Error(err.to_string())).ok();
                             }
                         }
+                    }
+                    AudioCommand::LoadExternal(dec) => {
+                        // Готовый декодер (аудиопоток из видео-контейнера):
+                        // пакеты уже идут из demux-потока видеосессии.
+                        pending.clear();
+                        pending_off = 0;
+                        eof = false;
+                        ended_sent = false;
+                        clear.store(true, Ordering::Relaxed);
+                        clock.set_position_us(0);
+                        wait_cleared(&clear);
+                        let mut dec = dec;
+                        events
+                            .send(AudioEvent::Started {
+                                sample_rate: dec.sample_rate(),
+                                channels: dec.channels(),
+                                duration_us: dec.duration_us(),
+                                cover: dec.extract_cover_art(),
+                            })
+                            .ok();
+                        current = Some(dec);
                     }
                     AudioCommand::Play => clock.set_paused(false),
                     AudioCommand::Pause => clock.set_paused(true),

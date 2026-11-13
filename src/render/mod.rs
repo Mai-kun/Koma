@@ -37,6 +37,7 @@ pub struct Renderer {
     // Порядок полей = порядок Drop: текстуры пассов должны быть уничтожены
     // ДО pl_renderer/pl_opengl/pl_log (инвариант AGENT.md №5).
     image_pass: image_pass::ImagePass,
+    video_pass: video_pass::VideoPass,
     ctx: Option<context::PlaceboContext>,
     gl: Option<glow::Context>,
     first_underlay_logged: bool,
@@ -46,6 +47,7 @@ impl Renderer {
     pub fn new() -> Self {
         Self {
             image_pass: image_pass::ImagePass::new(),
+            video_pass: video_pass::VideoPass::new(),
             ctx: None,
             gl: None,
             first_underlay_logged: false,
@@ -57,9 +59,19 @@ impl Renderer {
         &mut self.image_pass
     }
 
+    /// Пасс видео: подключение очереди кадров видеосессии и A/V-синхронизация.
+    pub fn video_pass_mut(&mut self) -> &mut video_pass::VideoPass {
+        &mut self.video_pass
+    }
+
     /// Есть ли изображение для рендера (UI: курсор grab, HUD).
     pub fn has_image(&self) -> bool {
         self.image_pass.has_image()
+    }
+
+    /// Есть ли активное видео (UI: таймеры перерисовки).
+    pub fn has_video(&self) -> bool {
+        self.video_pass.has_video()
     }
 
     /// Очистить изображение (например, обложку аудиотрека).
@@ -148,6 +160,25 @@ impl Renderer {
             return;
         };
 
+        // Видео активно — рендерим его (кадры из очереди, A/V-синхронизация);
+        // иначе — пасс изображений/обложек.
+        if self.video_pass.has_video() {
+            match self.video_pass.render(ctx, gl) {
+                Ok(true) => {
+                    if !self.first_underlay_logged {
+                        self.first_underlay_logged = true;
+                        tracing::info!(target: "render", "первый underlay-кадр отрисован через pl_render_image");
+                    }
+                }
+                // Кадра пока нет — фон уже залит непрозрачным тёмным цветом.
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::error!(target: "render", error = %err, "ошибка рендера видео");
+                }
+            }
+            return;
+        }
+
         match self.image_pass.render(ctx, gl) {
             Ok(true) => {
                 if !self.first_underlay_logged {
@@ -166,6 +197,7 @@ impl Renderer {
     fn teardown(&mut self) {
         // pl_tex -> pl_renderer -> pl_opengl -> pl_log (порядок полей + Drop).
         self.image_pass.destroy_tex();
+        self.video_pass.destroy_tex();
         self.ctx = None;
         self.gl = None;
         self.first_underlay_logged = false;
