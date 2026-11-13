@@ -2991,6 +2991,7 @@ dependencies = [
  "crossbeam-channel",
  "ffmpeg-sys-next",
  "glow",
+ "libc",
  "pkg-config",
  "rfd",
  "rtrb",

@@ -1,24 +1,416 @@
-//! Ленивая инициализация FFmpeg.
+//! Ленивая инициализация FFmpeg + общие RAII-обёртки над `libav*`.
 //!
 //! Инвариант (AGENT.md №2): при старте приложения и при открытии изображений
 //! или аудио, поддерживаемого symphonia, FFmpeg НЕ инициализируется. Вся
-//! работа с `libav*` разрешена только после обращения к [`runtime`].
+//! работа с `libav*` разрешена только после первого успешного обращения к
+//! [`FfmpegRuntime::get`] (изображения и symphonia-аудио его не вызывают).
+//!
+//! [`ffi`] — минимальные RAII-обёртки (`AVFormatContext`/`AVCodecContext`/
+//! `AVFrame`/`AVPacket`/`SwrContext`) с корректным порядком уничтожения,
+//! общие для аудио-фолбэка (`audio_dec`) и видео-конвейера (`video_dec`).
 
+use std::ffi::c_int;
 use std::sync::OnceLock;
+
+/// AVERROR_EOF (libavutil/error.h: `FFERRTAG('E','O','F',' ')`). Макрос в
+/// биндинги bindgen не попадает — значение зафиксировано по заголовку.
+pub const AVERROR_EOF: c_int = -541478725;
+
+/// AVERROR(EAGAIN): повторить позже (пустой декодер/очередь).
+pub const AVERROR_EAGAIN: c_int = -(libc::EAGAIN as c_int);
 
 pub struct FfmpegRuntime {
     pub network_init_done: bool,
 }
 
-static RUNTIME: OnceLock<FfmpegRuntime> = OnceLock::new();
+static FFMPEG: OnceLock<Result<FfmpegRuntime, String>> = OnceLock::new();
 
-/// Точка входа в FFmpeg: первый вызов инициализирует `libav*`.
-pub fn runtime() -> &'static FfmpegRuntime {
-    RUNTIME.get_or_init(|| {
-        let code = unsafe { ffmpeg_sys_next::avformat_network_init() };
-        tracing::debug!(code, "ffmpeg: avformat_network_init");
-        FfmpegRuntime {
-            network_init_done: code >= 0,
+/// Точка входа в FFmpeg: первый вызов инициализирует `libav*` (строго один
+/// раз, потокобезопасно через `OnceLock`). Ошибка инициализации кешируется —
+/// повторные вызовы не пытаются снова.
+impl FfmpegRuntime {
+    pub fn get() -> Result<&'static FfmpegRuntime, &'static str> {
+        FFMPEG
+            .get_or_init(|| {
+                // Логи libav* идут в stderr на уровне C-библиотеки; WARNING —
+                // достаточно для диагностики битых потоков без шума.
+                unsafe { ffmpeg_sys_next::av_log_set_level(ffmpeg_sys_next::AV_LOG_WARNING) };
+
+                // Сетевая подсистема нужна только сетевым протоколам; для
+                // локальных файлов безопасна. Код запоминаем для диагностики.
+                let code = unsafe { ffmpeg_sys_next::avformat_network_init() };
+                tracing::debug!(target: "media", code, "ffmpeg: инициализация (avformat_network_init)");
+                Result::<_, String>::Ok(FfmpegRuntime {
+                    network_init_done: code >= 0,
+                })
+            })
+            .as_ref()
+            .map_err(|e| e.as_str())
+    }
+}
+
+/// Человекочитаемая ошибка libav* с кодом.
+#[derive(Debug, thiserror::Error)]
+#[error("ffmpeg ({code}): {message}")]
+pub struct AvError {
+    pub code: c_int,
+    pub message: String,
+}
+
+impl AvError {
+    /// Обернуть отрицательный код libav* (например, возвращённый
+    /// `av_read_frame`/`avcodec_*`).
+    pub fn new(code: c_int, context: &str) -> Self {
+        Self { code, message: context.to_string() }
+    }
+
+    pub fn is_eof(&self) -> bool {
+        self.code == AVERROR_EOF
+    }
+}
+
+pub mod ffi {
+    //! RAII-обёртки libav*. Объекты владеют хэндлами эксклюзивно и передаются
+    //! между потоками по значению (без конкурентного доступа) — поэтому `Send`.
+
+    use core::ffi::c_int;
+    use std::path::Path;
+
+    use super::{AvError, AVERROR_EOF};
+    use crate::media::ffmpeg_lazy::AVERROR_EAGAIN;
+    use ffmpeg_sys_next as av;
+
+    /// `AVFormatContext` + `avformat_close_input`.
+    pub struct AvFormat {
+        ptr: *mut av::AVFormatContext,
+    }
+
+    // SAFETY: владение эксклюзивное; libav-контексты используются только
+    // из потока-владельца (передача по значению).
+    unsafe impl Send for AvFormat {}
+
+    impl AvFormat {
+        /// Открыть файл (`avformat_open_input` + `avformat_find_stream_info`).
+        pub fn open(path: &Path) -> Result<Self, AvError> {
+            // Строго после FfmpegRuntime::get (инвариант №2).
+            debug_assert!(super::super::ffmpeg_lazy::FfmpegRuntime::get().is_ok());
+            let cpath = match path.to_str() {
+                Some(p) => match std::ffi::CString::new(p) {
+                    Ok(c) => c,
+                    Err(_) => return Err(AvError::new(-1, "путь не является валидной C-строкой")),
+                },
+                None => return Err(AvError::new(-1, "путь не является валидным UTF-8")),
+            };
+            let mut ptr: *mut av::AVFormatContext = core::ptr::null_mut();
+            // SAFETY: cpath — валидная C-строка; ps — корректный out-параметр.
+            let code = unsafe {
+                av::avformat_open_input(&mut ptr, cpath.as_ptr(), core::ptr::null_mut(), core::ptr::null_mut())
+            };
+            if code < 0 {
+                return Err(AvError::new(code, "avformat_open_input"));
+            }
+            // SAFETY: ptr валиден после успешного open_input.
+            let code = unsafe { av::avformat_find_stream_info(ptr, core::ptr::null_mut()) };
+            if code < 0 {
+                unsafe { av::avformat_close_input(&mut ptr) };
+                return Err(AvError::new(code, "avformat_find_stream_info"));
+            }
+            Ok(Self { ptr })
         }
-    })
+
+        pub fn as_mut_ptr(&mut self) -> *mut av::AVFormatContext {
+            self.ptr
+        }
+
+        pub fn as_ptr(&self) -> *const av::AVFormatContext {
+            self.ptr
+        }
+
+        /// Длительность контейнера в микросекундах (AV_TIME_BASE), если известна.
+        pub fn duration_us(&self) -> Option<u64> {
+            // SAFETY: чтение поля валидного контекста.
+            let d = unsafe { (*self.ptr).duration };
+            if d >= 0 {
+                Some(u64::try_from(d).ok()?) // AV_TIME_BASE == 1_000_000 (мкс)
+            } else {
+                None
+            }
+        }
+
+        /// Индекс лучшего потока заданного типа (`av_find_best_stream`).
+        pub fn best_stream(&self, media_type: av::AVMediaType) -> Result<usize, AvError> {
+            // SAFETY: ptr валиден; декодер не выбираем (avcodec_find_decoder
+            // выполняется отдельно по codecpar->codec_id).
+            let code = unsafe {
+                av::av_find_best_stream(self.ptr, media_type, -1, -1, core::ptr::null_mut(), 0)
+            };
+            if code < 0 {
+                return Err(AvError::new(code, "av_find_best_stream: поток не найден"));
+            }
+            Ok(code as usize)
+        }
+
+        /// Поток по индексу (без проверки границ — вызвать только с индексом
+        /// из `nb_streams`).
+        ///
+        /// # Safety
+        /// `index < (*self.ptr).nb_streams`.
+        pub unsafe fn stream(&self, index: usize) -> *mut av::AVStream {
+            unsafe { *(*self.ptr).streams.add(index) }
+        }
+    }
+
+    impl Drop for AvFormat {
+        fn drop(&mut self) {
+            // SAFETY: единственный владелец контекста.
+            unsafe { av::avformat_close_input(&mut self.ptr) };
+        }
+    }
+
+    /// `AVCodecContext` + `avcodec_free_context`.
+    pub struct AvCodecCtx {
+        ptr: *mut av::AVCodecContext,
+    }
+
+    unsafe impl Send for AvCodecCtx {}
+
+    impl AvCodecCtx {
+        /// Создать и открыть декодер по параметрам потока.
+        pub fn open_decoder(stream: *mut av::AVStream) -> Result<Self, AvError> {
+            // SAFETY: `stream` — валидный AVStream открытого контекста.
+            let (codecpar, codec_id) = unsafe {
+                let par = (*stream).codecpar;
+                (par, (*par).codec_id)
+            };
+            let codec = unsafe { av::avcodec_find_decoder(codec_id) };
+            if codec.is_null() {
+                return Err(AvError::new(-1, "декодер не найден (avcodec_find_decoder)"));
+            }
+            // SAFETY: codec — валидный AVCodec.
+            let ctx = unsafe { av::avcodec_alloc_context3(codec) };
+            if ctx.is_null() {
+                return Err(AvError::new(-1, "avcodec_alloc_context3"));
+            }
+            let mut ctx = Self { ptr: ctx };
+            {
+                let ptr = ctx.as_mut_ptr();
+                // SAFETY: оба указателя валидны; копирует параметры в контекст.
+                let code = unsafe { av::avcodec_parameters_to_context(ptr, codecpar) };
+                if code < 0 {
+                    return Err(AvError::new(code, "avcodec_parameters_to_context"));
+                }
+                // Автоматическое число потоков декодирования (0 = auto).
+                unsafe { (*ptr).thread_count = 0 };
+                // SAFETY: контекст настроен, декодер валиден.
+                let code = unsafe { av::avcodec_open2(ptr, codec, core::ptr::null_mut()) };
+                if code < 0 {
+                    return Err(AvError::new(code, "avcodec_open2"));
+                }
+            }
+            Ok(ctx)
+        }
+
+        pub fn as_mut_ptr(&mut self) -> *mut av::AVCodecContext {
+            self.ptr
+        }
+
+        pub fn as_ptr(&self) -> *const av::AVCodecContext {
+            self.ptr
+        }
+    }
+
+    impl Drop for AvCodecCtx {
+        fn drop(&mut self) {
+            // SAFETY: единственный владелец контекста.
+            unsafe { av::avcodec_free_context(&mut self.ptr) };
+        }
+    }
+
+    /// `AVFrame` + `av_frame_free` (декодированные кадры, `av_frame_move_ref`).
+    pub struct AvFrame {
+        ptr: *mut av::AVFrame,
+    }
+
+    unsafe impl Send for AvFrame {}
+
+    impl AvFrame {
+        pub fn new() -> Self {
+            // SAFETY: av_frame_alloc не имеет предусловий; NULL обрабатываем
+            // panic'ом — исчерпание памяти на аллокации кадра фатально.
+            let ptr = unsafe { av::av_frame_alloc() };
+            assert!(!ptr.is_null(), "av_frame_alloc: нет памяти");
+            Self { ptr }
+        }
+
+        pub fn as_mut_ptr(&mut self) -> *mut av::AVFrame {
+            self.ptr
+        }
+
+        pub fn as_ptr(&self) -> *const av::AVFrame {
+            self.ptr
+        }
+
+        /// Переместить ссылку из `src` в новый владелец
+        /// (`av_frame_move_ref`: `src` остаётся чистым для reuse).
+        ///
+        /// # Safety
+        /// `src.as_mut_ptr()` — валидный `AVFrame*`.
+        pub unsafe fn take_from(src: &mut av::AVFrame) -> Self {
+            let mut dst = Self::new();
+            unsafe { av::av_frame_move_ref(dst.as_mut_ptr(), src) };
+            dst
+        }
+
+        /// Свежий выделенный кадр: указатель сбрасывается в NULL и
+        /// перевыделяется (старый уничтожается).
+        pub fn reset(&mut self) {
+            // SAFETY: единственный владелец.
+            unsafe { av::av_frame_free(&mut self.ptr) };
+            *self = Self::new();
+        }
+    }
+
+    impl Drop for AvFrame {
+        fn drop(&mut self) {
+            // SAFETY: единственный владелец.
+            unsafe { av::av_frame_free(&mut self.ptr) };
+        }
+    }
+
+    /// `AVPacket` + `av_packet_free` (владение передаётся между потоками
+    /// через ограниченные очереди).
+    pub struct AvPacket {
+        ptr: *mut av::AVPacket,
+    }
+
+    unsafe impl Send for AvPacket {}
+
+    impl AvPacket {
+        pub fn new() -> Self {
+            // SAFETY: av_packet_alloc не имеет предусловий.
+            let ptr = unsafe { av::av_packet_alloc() };
+            assert!(!ptr.is_null(), "av_packet_alloc: нет памяти");
+            Self { ptr }
+        }
+
+        pub fn as_mut_ptr(&mut self) -> *mut av::AVPacket {
+            self.ptr
+        }
+
+        /// Забрать пакет: переместить ссылку из `self` в нового владельца
+        /// (`av_packet_move_ref`); `self` остаётся пустым, но валидным для
+        /// повторного `av_read_frame`.
+        pub fn take(&mut self) -> Self {
+            let mut dst = Self::new();
+            // SAFETY: оба указателя — валидные AVPacket.
+            unsafe { av::av_packet_move_ref(dst.as_mut_ptr(), self.as_mut_ptr()) };
+            dst
+        }
+    }
+
+    impl Drop for AvPacket {
+        fn drop(&mut self) {
+            // SAFETY: единственный владелец.
+            unsafe { av::av_packet_free(&mut self.ptr) };
+        }
+    }
+
+    /// `SwrContext` + `swr_free`: конверсия любого входного аудиоформата в
+    /// interleaved stereo f32 на целевой частоте (даунмикс + ресемплинг).
+    pub struct Swr {
+        ptr: *mut av::SwrContext,
+    }
+
+    unsafe impl Send for Swr {}
+
+    impl Swr {
+        /// Стерео f32 на `out_rate` из конфигурации декодера.
+        pub fn to_stereo_f32(
+            in_layout: *const av::AVChannelLayout,
+            in_fmt: av::AVSampleFormat,
+            in_rate: c_int,
+            out_rate: c_int,
+        ) -> Result<Self, AvError> {
+            let mut out_layout: av::AVChannelLayout = unsafe { core::mem::zeroed() };
+            // SAFETY: out_layout — валидный out-параметр (стерео-раскладка).
+            unsafe { av::av_channel_layout_default(&mut out_layout, 2) };
+            let mut ptr: *mut av::SwrContext = core::ptr::null_mut();
+            // SAFETY: все указатели/значения валидны; out — interleaved f32.
+            let code = unsafe {
+                av::swr_alloc_set_opts2(
+                    &mut ptr,
+                    &out_layout,
+                    av::AVSampleFormat::AV_SAMPLE_FMT_FLT,
+                    out_rate,
+                    in_layout,
+                    in_fmt,
+                    in_rate,
+                    0,
+                    core::ptr::null_mut(),
+                )
+            };
+            if code < 0 {
+                return Err(AvError::new(code, "swr_alloc_set_opts2"));
+            }
+            // SAFETY: ptr настроен выше.
+            let code = unsafe { av::swr_init(ptr) };
+            if code < 0 {
+                unsafe { av::swr_free(&mut ptr) };
+                return Err(AvError::new(code, "swr_init"));
+            }
+            Ok(Self { ptr })
+        }
+
+        pub fn as_mut_ptr(&mut self) -> *mut av::SwrContext {
+            self.ptr
+        }
+    }
+
+    impl Drop for Swr {
+        fn drop(&mut self) {
+            // SAFETY: единственный владелец.
+            unsafe { av::swr_free(&mut self.ptr) };
+        }
+    }
+
+    /// Классификация результата `avcodec_receive_frame` для цикла декодера.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Receive {
+        /// Кадр получен.
+        Frame,
+        /// Декодеру нужен вход (`AVERROR(EAGAIN)`).
+        NeedInput,
+        /// Конец потока после сброса (`AVERROR_EOF`).
+        Eof,
+        /// Неисправимая ошибка (код).
+        Err(c_int),
+    }
+
+    /// `avcodec_receive_frame` -> [`Receive`].
+    pub fn receive_frame(ctx: *mut av::AVCodecContext, frame: *mut av::AVFrame) -> Receive {
+        // SAFETY: оба указателя валидны (контракт вызывающего).
+        match unsafe { av::avcodec_receive_frame(ctx, frame) } {
+            0 => Receive::Frame,
+            code if code == AVERROR_EAGAIN => Receive::NeedInput,
+            code if code == AVERROR_EOF => Receive::Eof,
+            code => Receive::Err(code),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Изображение и symphonia-аудио НЕ инициализируют FFmpeg (инвариант №2):
+    /// до первого `FfmpegRuntime::get()` статическая ячейка пуста.
+    #[test]
+    fn lazy_init_only_on_get() {
+        assert!(FFMPEG.get().is_none(), "FFmpeg инициализирован до get()");
+        let rt = FfmpegRuntime::get().expect("инициализация FFmpeg");
+        // avformat_network_init на локальной системе успешен.
+        assert!(rt.network_init_done);
+        // Повторный вызов — тот же экземпляр, без повторной инициализации.
+        assert!(core::ptr::eq(rt, FfmpegRuntime::get().unwrap()));
+    }
 }

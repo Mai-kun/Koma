@@ -9,6 +9,7 @@ cpal = "0.18.2"
 crossbeam-channel = "0.5.17"
 ffmpeg-sys-next = "9.0.0"
 glow = "0.18.0"
+libc = "0.2"
 # Диалог «Открыть файл» (кнопка в HUD / клавиша `O`); Linux-бэкенд — GTK3.
 rfd = "0.15"
 rtrb = "0.4.1"
