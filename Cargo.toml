@@ -9,12 +9,16 @@ cpal = "0.18.2"
 crossbeam-channel = "0.5.17"
 ffmpeg-sys-next = "9.0.0"
 glow = "0.18.0"
+# Диалог «Открыть файл» (кнопка в HUD / клавиша `O`); Linux-бэкенд — GTK3.
+rfd = "0.15"
 rtrb = "0.4.1"
 slint = { version = "1.18.1", features = ["backend-winit", "renderer-femtovg", "unstable-winit-030"] }
 symphonia = { version = "0.6.1", features = ["flac", "mp3", "ogg", "vorbis", "wav", "aac", "alac", "isomp4"] }
 thiserror = "2.0.21"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# Явная зависимость для ColorSpace/BitDepth (та же версия, что у zune-image).
+zune-core = "0.5.3"
 zune-image = "0.5.0"
 
 [build-dependencies]
