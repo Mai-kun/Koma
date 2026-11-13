@@ -24,6 +24,8 @@ pub const AVERROR_EAGAIN: c_int = -(libc::EAGAIN as c_int);
 pub const AV_NOPTS_VALUE: i64 = i64::MIN;
 
 pub struct FfmpegRuntime {
+    /// Диагностика: доступность сетевой подсистемы (используется в тестах).
+    #[allow(dead_code)]
     pub network_init_done: bool,
 }
 
@@ -68,6 +70,7 @@ impl AvError {
         Self { code, message: context.to_string() }
     }
 
+    #[allow(dead_code)] // используется тестами/будущими пассами
     pub fn is_eof(&self) -> bool {
         self.code == AVERROR_EOF
     }
@@ -162,6 +165,13 @@ pub mod ffi {
         pub unsafe fn stream(&self, index: usize) -> *mut av::AVStream {
             unsafe { *(*self.ptr).streams.add(index) }
         }
+
+        /// Число потоков контейнера (включая субтитры и attachments).
+        pub fn nb_streams(&self) -> usize {
+            // SAFETY: чтение поля валидного контекста.
+            let n = unsafe { (*self.ptr).nb_streams };
+            usize::try_from(n).unwrap_or(0)
+        }
     }
 
     impl Drop for AvFormat {
@@ -182,10 +192,19 @@ pub mod ffi {
         /// Создать и открыть декодер по параметрам потока.
         pub fn open_decoder(stream: *mut av::AVStream) -> Result<Self, AvError> {
             // SAFETY: `stream` — валидный AVStream открытого контекста.
-            let (codecpar, codec_id) = unsafe {
-                let par = (*stream).codecpar;
-                (par, (*par).codec_id)
-            };
+            let codecpar = unsafe { (*stream).codecpar };
+            Self::open_decoder_par(codecpar, None)
+        }
+
+        /// Создать и открыть декодер по копии `AVCodecParameters`.
+        ///
+        /// `hw_setup` (см. [`crate::media::hwaccel`]) подключается ДО
+        /// `avcodec_open2`: ставит `get_format`-коллбэк и `hw_device_ctx`.
+        pub fn open_decoder_par(
+            codecpar: *const av::AVCodecParameters,
+            hw_setup: Option<&dyn Fn(*mut av::AVCodecContext) -> bool>,
+        ) -> Result<Self, AvError> {
+            let codec_id = unsafe { (*codecpar).codec_id };
             let codec = unsafe { av::avcodec_find_decoder(codec_id) };
             if codec.is_null() {
                 return Err(AvError::new(-1, "декодер не найден (avcodec_find_decoder)"));
@@ -205,6 +224,12 @@ pub mod ffi {
                 }
                 // Автоматическое число потоков декодирования (0 = auto).
                 unsafe { (*ptr).thread_count = 0 };
+                // Аппаратное ускорение: get_format + hw_device_ctx (до open2).
+                if let Some(setup) = hw_setup
+                    && !setup(ptr)
+                {
+                    return Err(AvError::new(-1, "настройка hw-ускорения не удалась"));
+                }
                 // SAFETY: контекст настроен, декодер валиден.
                 let code = unsafe { av::avcodec_open2(ptr, codec, core::ptr::null_mut()) };
                 if code < 0 {
@@ -267,10 +292,27 @@ pub mod ffi {
 
         /// Свежий выделенный кадр: указатель сбрасывается в NULL и
         /// перевыделяется (старый уничтожается).
+        #[allow(dead_code)] // утилита RAII-обёртки
         pub fn reset(&mut self) {
             // SAFETY: единственный владелец.
             unsafe { av::av_frame_free(&mut self.ptr) };
             *self = Self::new();
+        }
+
+        /// Новый владелец, разделяющий буферы `src` (`av_frame_ref`,
+        /// +1 к счётчику ссылок). Используется пулом аппаратного переноса:
+        /// слот пула держит свою ссылку, потребитель — свою.
+        ///
+        /// # Safety
+        /// `src` — валидный `*mut AVFrame`.
+        pub unsafe fn ref_from(src: *mut av::AVFrame) -> Result<Self, AvError> {
+            let mut dst = Self::new();
+            // SAFETY: оба указателя валидны (контракт вызывающего).
+            let code = unsafe { av::av_frame_ref(dst.as_mut_ptr(), src) };
+            if code < 0 {
+                return Err(AvError::new(code, "av_frame_ref"));
+            }
+            Ok(dst)
         }
     }
 
@@ -298,6 +340,10 @@ pub mod ffi {
         }
 
         pub fn as_mut_ptr(&mut self) -> *mut av::AVPacket {
+            self.ptr
+        }
+
+        pub fn as_ptr(&self) -> *const av::AVPacket {
             self.ptr
         }
 
@@ -374,6 +420,49 @@ pub mod ffi {
         fn drop(&mut self) {
             // SAFETY: единственный владелец.
             unsafe { av::swr_free(&mut self.ptr) };
+        }
+    }
+
+    /// Копия `AVCodecParameters` (`avcodec_parameters_alloc/copy/free`).
+    /// Позволяет видео-потоку переоткрыть декодер (откат HW -> SW) без доступа
+    /// к `AVFormatContext` демультиплексора.
+    pub struct AvCodecParams {
+        ptr: *mut av::AVCodecParameters,
+    }
+
+    unsafe impl Send for AvCodecParams {}
+
+    impl AvCodecParams {
+        /// Копировать параметры из потока открытого контейнера.
+        ///
+        /// # Safety
+        /// `src` — валидный `codecpar` потока открытого `AVFormatContext`.
+        pub unsafe fn copy_from_stream(src: *const av::AVCodecParameters) -> Result<Self, AvError> {
+            // SAFETY: avcodec_parameters_alloc не имеет предусловий.
+            let ptr = unsafe { av::avcodec_parameters_alloc() };
+            if ptr.is_null() {
+                return Err(AvError::new(-1, "avcodec_parameters_alloc"));
+            }
+            // SAFETY: оба указателя валидны.
+            let code = unsafe { av::avcodec_parameters_copy(ptr, src) };
+            if code < 0 {
+                let mut freed = ptr;
+                // SAFETY: единственный владелец.
+                unsafe { av::avcodec_parameters_free(&mut freed) };
+                return Err(AvError::new(code, "avcodec_parameters_copy"));
+            }
+            Ok(Self { ptr })
+        }
+
+        pub fn as_mut_ptr(&mut self) -> *mut av::AVCodecParameters {
+            self.ptr
+        }
+    }
+
+    impl Drop for AvCodecParams {
+        fn drop(&mut self) {
+            // SAFETY: единственный владелец.
+            unsafe { av::avcodec_parameters_free(&mut self.ptr) };
         }
     }
 

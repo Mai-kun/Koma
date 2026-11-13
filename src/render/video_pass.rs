@@ -17,7 +17,7 @@
 //! (системные `Instant`-часы). На паузе новых перерисовок не запрашивается,
 //! текущий кадр остаётся отрисованным.
 
-use core::ffi::{c_int, c_uint, c_void};
+use core::ffi::{c_char, c_int, c_uint, c_void};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,7 +32,9 @@ use super::context::{CLEAR_COLOR, PlaceboContext};
 use super::gl_state::GlStateGuard;
 use super::placebo;
 use crate::audio::clock::AudioClock;
-use crate::media::video_dec::{FrameMsg, VideoFrame, VideoInfo};
+use crate::media::subtitles::{SubBitmap, SubtitleEngine};
+use crate::media::video_dec::{ExternalSub, FrameMsg, SubEvent, VideoFrame, VideoInfo};
+use crate::settings::{self, Quality, SubMode};
 
 /// `GL_RGBA8` — внутренний формат target-обёртки (см. `pl_opengl_wrap_params`).
 const GL_RGBA8: c_int = 0x8058;
@@ -45,12 +47,17 @@ const LATE_DROP_US: u64 = 20_000;
 const DROP_LOG_EVERY: u64 = 30;
 /// Лимит буфера переупорядочивания на UI-стороне (страховка от потока кадров).
 const REORDER_CAP: usize = 12;
+/// Максимальная сторона атласа субтитров (R8, байт/пиксель: 16 МБ).
+const ATLAS_MAX: i32 = 4096;
 
-// `pl_render_default_params` — C-глобал libplacebo (deband/dither/tone-map
-// дефолты). В биндинги bindgen не попал (allowlist `PL_.*` — верхний регистр),
-// объявляем вручную; символ проверен в libplacebo.so.
+// C-глобалы libplacebo (пресеты рендера). В биндинги bindgen не попали
+// (allowlist `PL_.*` — верхний регистр), объявляем вручную; символы проверены
+// в libplacebo.so (nm: pl_render_default_params/pl_render_fast_params/
+// pl_render_high_quality_params).
 unsafe extern "C" {
     static pl_render_default_params: placebo::pl_render_params;
+    static pl_render_fast_params: placebo::pl_render_params;
+    static pl_render_high_quality_params: placebo::pl_render_params;
 }
 
 /// Источник кадров (хэндлы видеосессии, перенаправленные из main.rs).
@@ -71,6 +78,34 @@ pub struct VideoSource {
 struct Current {
     frame: VideoFrame,
     textures: Vec<placebo::pl_tex>,
+}
+
+/// Контейнер оверлеев субтитров текущего кадра: атлас-текстура R8 + части.
+/// Все векторы держат память, на которую ссылаются `pl_overlay` при вызове
+/// `pl_render_image`.
+struct SubOverlays {
+    /// R8-атлас (упакованные альфа-битмапы libass).
+    atlas: placebo::pl_tex,
+    /// Размер атласа (пересоздание только при смене).
+    atlas_w: i32,
+    atlas_h: i32,
+    /// Части (source-прямоугольники в атласе + позиции в кадре).
+    parts: Vec<placebo::pl_overlay_part>,
+    /// Оверлеи (по одному на битмап libass).
+    overlays: Vec<placebo::pl_overlay>,
+}
+
+/// Состояние субтитрового слоя.
+struct Subtitles {
+    engine: SubtitleEngine,
+    /// Канал декодированных событий (демультиплексор -> рендер).
+    events: Receiver<SubEvent>,
+    /// Загруженные оверлеи текущего кадра.
+    overlays: Option<SubOverlays>,
+    /// CPU-буфер атласа (переиспользуется между кадрами).
+    atlas_buf: Vec<u8>,
+    /// Чистый текст текущего кадра (PlainText, для Slint UI).
+    plain_text: Option<String>,
 }
 
 /// Спецификация плана пиксельного формата (для `pl_plane_data`).
@@ -375,10 +410,25 @@ pub struct VideoPass {
     dropped: u64,
     /// Логирован ли уже первый показ (диагностика запуска).
     first_displayed: bool,
+    /// Субтитровый слой (libass + атлас-оверлеи).
+    subs: Option<Subtitles>,
+    /// Диагностика: номер кадра для дампа (KOMA_SHOT=<N> -> /tmp/koma-shot-N.ppm).
+    shot_at: Option<u64>,
+    /// Счётчик отрисованных кадров.
+    rendered: u64,
+    /// Разобранные пользовательские шейдеры (`pl_mpv_user_shader_parse`),
+    /// принадлежат текущему gpu.
+    user_hooks: Vec<*const placebo::pl_hook>,
+    /// ICC-профиль монитора (`pl_icc_open`), применяется к target-кадру.
+    icc: Option<placebo::pl_icc_object>,
 }
 
 impl VideoPass {
     pub fn new() -> Self {
+        // Диагностика визуального рендера: KOMA_SHOT=<N> сохраняет N-й кадр.
+        let shot_at = std::env::var("KOMA_SHOT")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok());
         Self {
             source: None,
             queue: VecDeque::new(),
@@ -387,6 +437,68 @@ impl VideoPass {
             wall_last: None,
             dropped: 0,
             first_displayed: false,
+            subs: None,
+            shot_at,
+            rendered: 0,
+            user_hooks: Vec::new(),
+            icc: None,
+        }
+    }
+
+    /// Дамп отрисованного кадра в PPM (диагностика; GL-контекст current).
+    fn maybe_capture(&self, gl: &glow::Context, vp_w: i32, vp_h: i32) {
+        if self.shot_at != Some(self.rendered) || vp_w <= 0 || vp_h <= 0 {
+            return;
+        }
+        // SAFETY: GL-контекст current (BeforeRendering); чтение текущего
+        // фреймбуфера сразу после pl_render_image.
+        let mut px = vec![0u8; (vp_w * vp_h * 4) as usize];
+        unsafe {
+            gl.read_pixels(
+                0,
+                0,
+                vp_w,
+                vp_h,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut px)),
+            );
+        }
+        // GL origin снизу-слева -> PPM сверху-вниз; RGBA -> RGB.
+        let mut rgb = Vec::with_capacity((vp_w * vp_h * 3) as usize);
+        for row in (0..vp_h).rev() {
+            let base = (row * vp_w * 4) as usize;
+            for col in 0..(vp_w * 4) as usize {
+                if col % 4 == 3 {
+                    continue;
+                }
+                rgb.push(px[base + col]);
+            }
+        }
+        let path = format!("/tmp/koma-shot-{}.ppm", self.rendered);
+        let header = format!("P6\n{vp_w} {vp_h}\n255\n");
+        let mut out = header.into_bytes();
+        out.extend_from_slice(&rgb);
+        match std::fs::write(&path, out) {
+            Ok(()) => tracing::info!(target: "video", path = %path, "KOMA_SHOT: кадр сохранён"),
+            Err(err) => tracing::warn!(target: "video", error = %err, "KOMA_SHOT: запись не удалась"),
+        }
+        // Диагностика оверлеев: содержимое атласа + прямоугольники.
+        if let Some(subs) = &self.subs
+            && let Some(ovl) = &subs.overlays
+        {
+            let apath = "/tmp/koma-atlas.pgm";
+            let ahead = format!("P5\n{} {}\n255\n", ovl.atlas_w, ovl.atlas_h);
+            let mut aout = ahead.into_bytes();
+            aout.extend_from_slice(&subs.atlas_buf);
+            let _ = std::fs::write(apath, aout);
+            tracing::info!(
+                target: "video",
+                overlays = ovl.overlays.len(),
+                atlas = format!("{}x{}", ovl.atlas_w, ovl.atlas_h),
+                first_part = ?ovl.parts.first().map(|p| (p.dst.x0, p.dst.y0, p.dst.x1, p.dst.y1, p.src.x0, p.src.y0)),
+                "KOMA_SHOT: оверлеи"
+            );
         }
     }
 
@@ -404,17 +516,70 @@ impl VideoPass {
         self.source = Some(source);
     }
 
+    /// Подключить субтитровый слой: вшитые шрифты, заголовок ASS-дорожки
+    /// (CodecPrivate), внешний файл и канал событий.
+    pub fn set_sub_context(
+        &mut self,
+        fonts: &[(String, Vec<u8>)],
+        sub_extradata: Option<Vec<u8>>,
+        external: Option<&ExternalSub>,
+        events: Receiver<SubEvent>,
+        video_w: u32,
+        video_h: u32,
+    ) {
+        let mut engine = match SubtitleEngine::new() {
+            Ok(e) => e,
+            Err(err) => {
+                tracing::error!(target: "video", error = %err, "libass: инициализация не удалась");
+                return;
+            }
+        };
+        engine.register_fonts(fonts);
+        engine.set_frame_size(video_w as i32, video_h as i32);
+        match external {
+            Some(ext) => {
+                engine.set_external_file(ext.bytes.clone());
+                tracing::info!(target: "video", name = %ext.name, "субтитры: внешний файл подключён");
+            }
+            None => {
+                engine.set_container_track(sub_extradata);
+            }
+        }
+        self.subs = Some(Subtitles {
+            engine,
+            events,
+            overlays: None,
+            atlas_buf: Vec::new(),
+            plain_text: None,
+        });
+    }
+
+    /// Перемотка: пересборка трека субтитров (сброс дублей событий,
+    /// считанных повторно после отката позиции) и дренаж канала.
+    pub fn on_sub_seek(&mut self) {
+        let Some(subs) = &mut self.subs else { return };
+        while subs.events.try_recv().is_ok() {}
+        subs.engine.rebuild();
+    }
+
+    /// Чистый текст субтитров текущего кадра (PlainText — для Slint UI).
+    pub fn subtitle_text(&self) -> Option<String> {
+        self.subs.as_ref().and_then(|s| s.plain_text.clone())
+    }
+
     /// Есть ли активное видео (UI: курсор, таймеры).
     pub fn has_video(&self) -> bool {
         self.source.is_some()
     }
 
     /// Пауза (по часам; UI-таймер не запрашивает перерисовки).
+    #[allow(dead_code)]
     pub fn is_paused(&self) -> bool {
         self.source.as_ref().is_some_and(|s| s.clock.is_paused())
     }
 
     /// Конец видео-потока (для авто-переключения плейлиста).
+    #[allow(dead_code)]
     pub fn is_ended(&self) -> bool {
         self.source
             .as_ref()
@@ -422,6 +587,7 @@ impl VideoPass {
     }
 
     /// Информация о видео (для UI).
+    #[allow(dead_code)]
     pub fn info(&self) -> Option<&VideoInfo> {
         self.source.as_ref().map(|s| &s.info)
     }
@@ -431,7 +597,8 @@ impl VideoPass {
         self.wall_last = None;
     }
 
-    /// Очистить пасс (смена файла / остановка).
+    /// Очистить пасс (смена файла / остановка). Субтитровый слой тоже
+    /// сбрасывается: контекст подключается заново на новой сессии.
     pub fn clear(&mut self) {
         self.queue.clear();
         self.destroy_tex();
@@ -439,17 +606,37 @@ impl VideoPass {
         self.wall_last = None;
         self.dropped = 0;
         self.first_displayed = false;
+        self.subs = None;
     }
 
-    /// Освободить текстуры текущего кадра (teardown / пересоздание).
+    /// Освободить текстуры текущего кадра и атлас субтитров
+    /// (teardown / пересоздание).
     pub fn destroy_tex(&mut self) {
-        if let Some(mut cur) = self.current.take()
-            && let Some(gpu) = self.gpu
-        {
-            for tex in cur.textures.drain(..) {
-                let mut tex = tex;
-                // SAFETY: единственная обёртка pl_tex для этой текстуры.
-                unsafe { placebo::pl_tex_destroy(gpu, &mut tex) };
+        if let Some(gpu) = self.gpu {
+            if let Some(mut cur) = self.current.take() {
+                for tex in cur.textures.drain(..) {
+                    let mut tex = tex;
+                    // SAFETY: единственная обёртка pl_tex для этой текстуры.
+                    unsafe { placebo::pl_tex_destroy(gpu, &mut tex) };
+                }
+            }
+            if let Some(subs) = &mut self.subs
+                && let Some(overlays) = subs.overlays.take()
+            {
+                let mut atlas = overlays.atlas;
+                // SAFETY: единственная обёртка атласа.
+                unsafe { placebo::pl_tex_destroy(gpu, &mut atlas) };
+            }
+            // Пользовательские шейдеры привязаны к gpu — пересоздать при
+            // новом контексте.
+            for hook in self.user_hooks.drain(..) {
+                // SAFETY: хук разобран pl_mpv_user_shader_parse в этом gpu.
+                unsafe { placebo::pl_mpv_user_shader_destroy(&mut { hook }) };
+            }
+            if let Some(icc) = self.icc.take() {
+                let mut icc: placebo::pl_icc_object = icc;
+                // SAFETY: единственная ссылка на объект ICC.
+                unsafe { placebo::pl_icc_close(&mut icc) };
             }
         }
     }
@@ -500,13 +687,22 @@ impl VideoPass {
     /// `BeforeRendering` (GL current). Возвращает `true`, если кадр
     /// отрисован.
     pub fn render(&mut self, ctx: &PlaceboContext, gl: &glow::Context) -> anyhow::Result<bool> {
-        let Some(src) = self.source.as_ref() else {
-            return Ok(false);
-        };
+        // gpu/шейдеры/ICC до заёма `self.source` (update_* требуют &mut self).
         let gpu = ctx.gpu;
         if self.gpu.is_none() {
             self.gpu = Some(gpu);
         }
+        self.update_user_shaders(gpu);
+        self.update_icc(ctx.log());
+
+        let Some(src) = self.source.as_ref() else {
+            return Ok(false);
+        };
+        // Клоны хэндлов источника: заём `src` заканчивается здесь (ниже
+        // требуются `&mut self` вызовы).
+        let clock = Arc::clone(&src.clock);
+        let frame_rx = src.frame_rx.clone();
+        let cur_serial = src.serial.load(Ordering::Relaxed);
 
         // Кадр-страж: сохранить состояние FemtoVG; на выходе восстановить.
         let guard = GlStateGuard::new(gl);
@@ -524,13 +720,12 @@ impl VideoPass {
             return Ok(false);
         }
 
-        let paused = src.clock.is_paused();
+        let paused = clock.is_paused();
 
         // ---- Pull: очередь сессии -> буфер переупорядочивания ----
         if !paused {
-            let cur_serial = src.serial.load(Ordering::Relaxed);
             loop {
-                match src.frame_rx.try_recv() {
+                match frame_rx.try_recv() {
                     Ok(FrameMsg::Frame(f)) => {
                         if f.serial != cur_serial {
                             // Устаревшее поколение (после seek) — дроп.
@@ -551,7 +746,7 @@ impl VideoPass {
 
         // ---- Выкладка: показываем новейший кадр, «наступивший» по часам ----
         if !paused {
-            let clock_us = src.clock.position_us();
+            let clock_us = clock.position_us();
             // Индекс новейшего кадра с pts <= clock + slack (ранние — ждут).
             let mut due = None;
             for (i, f) in self.queue.iter().enumerate() {
@@ -601,6 +796,9 @@ impl VideoPass {
             }
         }
 
+        // ---- Субтитры: события, режим, атлас ----
+        self.update_subtitles(gpu, clock.position_us(), vp_w as f32, vp_h as f32)?;
+
         // ---- Рендер ----
         let Some(cur) = self.current.as_ref() else {
             drop(guard);
@@ -644,9 +842,11 @@ impl VideoPass {
         // SAFETY: единственная обёртка этой текстуры.
         unsafe { placebo::pl_tex_destroy(gpu, &mut t) };
 
-        drop(guard);
         result?;
+        self.rendered += 1;
+        self.maybe_capture(gl, vp_w, vp_h);
 
+        drop(guard);
         Ok(true)
     }
 
@@ -716,6 +916,281 @@ impl VideoPass {
         // Новые текстуры готовы — старые больше не нужны.
         self.destroy_tex();
         self.current = Some(Current { frame, textures });
+        Ok(())
+    }
+
+    /// Обновление субтитрового слоя: дренаж событий, синхронизация режима,
+    /// рендер libass и упаковка битмапов в атлас-оверлеи.
+    fn update_subtitles(
+        &mut self,
+        gpu: placebo::pl_gpu,
+        clock_us: u64,
+        vp_w: f32,
+        vp_h: f32,
+    ) -> anyhow::Result<()> {
+        let Some(subs) = &mut self.subs else { return Ok(()) };
+
+        // Синхронизация режима с глобальными настройками.
+        subs.engine.set_mode(settings::global().sub_mode());
+        let mode = subs.engine.mode();
+
+        match mode {
+            SubMode::Off => {
+                subs.plain_text = None;
+                self.drop_sub_overlays(gpu);
+            }
+            SubMode::PlainText => {
+                // Рендер libass не вызывается: чистый текст — в Slint UI.
+                subs.plain_text = subs.engine.plain_text(clock_us);
+                self.drop_sub_overlays(gpu);
+            }
+            SubMode::FullAss | SubMode::SimplifiedAss => {
+                subs.plain_text = None;
+                while let Ok(ev) = subs.events.try_recv() {
+                    subs.engine.feed_event(ev.line);
+                }
+                let rendered = subs.engine.render(clock_us);
+                match rendered {
+                    Some(bitmaps) => self.build_sub_overlays(gpu, &bitmaps, vp_w, vp_h)?,
+                    None => self.drop_sub_overlays(gpu),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Освободить атлас-текстуру субтитров.
+    fn drop_sub_overlays(&mut self, gpu: placebo::pl_gpu) {
+        if let Some(subs) = &mut self.subs
+            && let Some(overlays) = subs.overlays.take()
+        {
+            let mut atlas = overlays.atlas;
+            // SAFETY: единственная обёртка атласа.
+            unsafe { placebo::pl_tex_destroy(gpu, &mut atlas) };
+        }
+    }
+
+    /// Упаковать битмапы libass в R8-атлас и собрать массив `pl_overlay`
+    /// (по одному на битмап, координаты — в пикселях окна через масштаб
+    /// dest-прямоугольника).
+    fn build_sub_overlays(
+        &mut self,
+        gpu: placebo::pl_gpu,
+        bitmaps: &[SubBitmap],
+        vp_w: f32,
+        vp_h: f32,
+    ) -> anyhow::Result<()> {
+        if bitmaps.is_empty() {
+            self.drop_sub_overlays(gpu);
+            return Ok(());
+        }
+
+        // ---- Геометрия атласа: полочная упаковка ----
+        // Площадь с 1px запасом (защита от билинейного «протекания» соседей).
+        let total: u64 = bitmaps
+            .iter()
+            .map(|b| u64::from(b.w + 1) * u64::from(b.h + 1))
+            .sum();
+        let mut atlas_w = ((total as f64).sqrt().ceil() as i32)
+            .clamp(64, ATLAS_MAX)
+            // +1 на зазор упаковки: битмап ширины W занимает W+1 колонку.
+            .max(bitmaps.iter().map(|b| b.w as i32 + 1).max().unwrap_or(2));
+        let mut atlas_h = atlas_w;
+        let fit = |bitmaps: &[SubBitmap], w: i32, h: i32| -> Option<Vec<(i32, i32)>> {
+            let mut positions = Vec::with_capacity(bitmaps.len());
+            let (mut x, mut y, mut shelf) = (0, 0, 0);
+            for b in bitmaps {
+                let (bw, bh) = (b.w as i32 + 1, b.h as i32 + 1);
+                if bw > w {
+                    return None; // битмап шире атласа
+                }
+                if x + bw > w {
+                    x = 0;
+                    y += shelf;
+                    shelf = 0;
+                }
+                if y + bh > h {
+                    return None; // не влезло — расширяем атлас
+                }
+                positions.push((x, y));
+                x += bw;
+                shelf = shelf.max(bh);
+            }
+            Some(positions)
+        };
+        let mut positions = fit(bitmaps, atlas_w, atlas_h);
+        // Расширяем: если есть битмап шире атласа — ширину, иначе высоту
+        // (блюр/тени дают крупные битмапы).
+        let widest = bitmaps.iter().map(|b| b.w as i32 + 1).max().unwrap_or(2);
+        while positions.is_none() && (atlas_w < ATLAS_MAX || atlas_h < ATLAS_MAX) {
+            if atlas_h < ATLAS_MAX && widest <= atlas_w {
+                atlas_h = (atlas_h * 2).min(ATLAS_MAX);
+            } else if atlas_w < ATLAS_MAX {
+                atlas_w = (atlas_w * 2).min(ATLAS_MAX);
+            } else if atlas_h < ATLAS_MAX {
+                atlas_h = (atlas_h * 2).min(ATLAS_MAX);
+            } else {
+                break;
+            }
+            positions = fit(bitmaps, atlas_w, atlas_h);
+        }
+        let Some(positions) = positions else {
+            tracing::warn!(target: "video", "атлас субтитров переполнен — часть битмапов пропущена");
+            // Плотно прижаться к максимуму: сверх лимита не влезают только
+            // самые крупные битмапы — попробовать с меньшим числом.
+            return self.build_sub_overlays(gpu, &bitmaps[..bitmaps.len() / 2], vp_w, vp_h);
+        };
+
+        let Some(subs) = self.subs.as_mut() else { return Ok(()) };
+
+        // ---- Заполнение буфера альфы ----
+        let buf_len = (atlas_w as usize) * (atlas_h as usize);
+        subs.atlas_buf.clear();
+        subs.atlas_buf.resize(buf_len, 0);
+        for (b, (x, y)) in bitmaps.iter().zip(&positions) {
+            let (bw, bh, stride) = (b.w as usize, b.h as usize, b.stride as usize);
+            let base = (*y as usize) * (atlas_w as usize) + (*x as usize);
+            for row in 0..bh {
+                let dst = base + row * (atlas_w as usize);
+                let src = row * stride;
+                let len = if row + 1 == bh { bw } else { stride };
+                // Последняя строка может быть короче страйда.
+                let len = len.min(b.data.len().saturating_sub(src));
+                if len > 0 && dst + len <= buf_len {
+                    subs.atlas_buf[dst..dst + len]
+                        .copy_from_slice(&b.data[src..src + len]);
+                }
+            }
+        }
+
+        // ---- Текстура атласа (пересоздание только при смене размера) ----
+        let resize_needed = subs
+            .overlays
+            .as_ref()
+            .is_none_or(|o| o.atlas_w != atlas_w || o.atlas_h != atlas_h);
+        if resize_needed {
+            if let Some(old) = subs.overlays.take() {
+                let mut atlas = old.atlas;
+                // SAFETY: единственная обёртка атласа.
+                unsafe { placebo::pl_tex_destroy(gpu, &mut atlas) };
+            }
+            // SAFETY: gpu валиден; формат R8 (стандартный UNORM-формат).
+            let fmt = unsafe { placebo::pl_find_named_fmt(gpu, c"r8".as_ptr()) };
+            anyhow::ensure!(!fmt.is_null(), "R8-формат недоступен на этом GPU");
+            // SAFETY: параметры корректны; единственный владелец.
+            let atlas = unsafe {
+                placebo::pl_tex_create(
+                    gpu,
+                    &placebo::pl_tex_params {
+                        w: atlas_w,
+                        h: atlas_h,
+                        d: 0,
+                        format: fmt,
+                        sampleable: true,
+                        host_writable: true,
+                        ..zeroed()
+                    },
+                )
+            };
+            anyhow::ensure!(
+                !atlas.is_null(),
+                "создание атласа субтитров ({atlas_w}x{atlas_h}) не удалось"
+            );
+            subs.overlays = Some(SubOverlays {
+                atlas,
+                parts: Vec::new(),
+                overlays: Vec::new(),
+                atlas_w,
+                atlas_h,
+            });
+        }
+        let overlays = subs.overlays.as_mut().expect("атлас создан выше");
+        overlays.parts.clear();
+        overlays.overlays.clear();
+        overlays.atlas_w = atlas_w;
+        overlays.atlas_h = atlas_h;
+
+        // SAFETY: загрузка атласа в текстуру (ptr ссылается на буфер размера
+        // W*H, row_pitch = W).
+        let ok = unsafe {
+            placebo::pl_tex_upload(
+                gpu,
+                &placebo::pl_tex_transfer_params {
+                    tex: overlays.atlas,
+                    row_pitch: atlas_w as usize,
+                    ptr: subs.atlas_buf.as_mut_ptr().cast::<c_void>(),
+                    ..zeroed()
+                },
+            )
+        };
+        anyhow::ensure!(ok, "pl_tex_upload атласа не удался");
+
+        // ---- pl_overlay: по одному на битмап ----
+        // Координаты — DST_FRAME (пиксели окна); масштаб от dest-прямоуголь-
+        // ника видео (видео масштабируется letterbox'ом, libass рендерит в
+        // координатах видео). Поворот видео (смена осей) оверлеями не
+        // отслеживается — редкий случай.
+        let (dx, dy, dw, dh) = match &self.source {
+            Some(src) => {
+                let info = &src.info;
+                let sar = if info.sar > 0.0 { info.sar } else { 1.0 };
+                let rot = rotation_of(info.rotation_deg);
+                dest_rect(info.width, info.height, sar, rot, vp_w, vp_h)
+            }
+            None => (0.0, 0.0, 0.0, 0.0),
+        };
+        let (video_w, video_h) = self
+            .source
+            .as_ref()
+            .map_or((0.0, 0.0), |s| (s.info.width as f32, s.info.height as f32));
+        let sx = if video_w > 0.0 { dw / video_w } else { 1.0 };
+        let sy = if video_h > 0.0 { dh / video_h } else { 1.0 };
+
+        for (b, (x, y)) in bitmaps.iter().zip(&positions) {
+            if b.w == 0 || b.h == 0 {
+                continue;
+            }
+            let [r, g, bl, a] = crate::media::subtitles::ass_color_to_rgba(b.color);
+            // src — фрагмент атласа; dst — позиция битмапа в кадре (b.x/b.y
+            // от libass), масштабированная dest-прямоугольником видео.
+            overlays.parts.push(placebo::pl_overlay_part {
+                src: placebo::pl_rect2df {
+                    x0: *x as f32,
+                    y0: *y as f32,
+                    x1: (*x + b.w as i32) as f32,
+                    y1: (*y + b.h as i32) as f32,
+                },
+                dst: placebo::pl_rect2df {
+                    x0: dx + (b.x as f32) * sx,
+                    y0: dy + (b.y as f32) * sy,
+                    x1: dx + ((b.x + b.w as i32) as f32) * sx,
+                    y1: dy + ((b.y + b.h as i32) as f32) * sy,
+                },
+                color: [r, g, bl, a],
+            });
+        }
+        // Оверлеи собираются после заполнения parts: указатели на элементы
+        // parts должны быть стабильны на время pl_render_image.
+        for part in &overlays.parts {
+            overlays.overlays.push(placebo::pl_overlay {
+                tex: overlays.atlas,
+                mode: placebo::pl_overlay_mode_PL_OVERLAY_MONOCHROME,
+                coords: placebo::pl_overlay_coords_PL_OVERLAY_COORDS_DST_FRAME,
+                repr: placebo::pl_color_repr {
+                    sys: placebo::pl_color_system_PL_COLOR_SYSTEM_RGB,
+                    levels: placebo::pl_color_levels_PL_COLOR_LEVELS_FULL,
+                    alpha: placebo::pl_alpha_mode_PL_ALPHA_INDEPENDENT,
+                    ..unsafe { zeroed() }
+                },
+                color: placebo::pl_color_space {
+                    primaries: placebo::pl_color_primaries_PL_COLOR_PRIM_BT_709,
+                    transfer: placebo::pl_color_transfer_PL_COLOR_TRC_SRGB,
+                    ..unsafe { zeroed() }
+                },
+                parts: part,
+                num_parts: 1,
+            });
+        }
         Ok(())
     }
 
@@ -841,6 +1316,8 @@ impl VideoPass {
                 // SDR автоматически по разнице source/target.
                 hdr: unsafe { zeroed() },
             },
+            // ICC-профиль монитора (если загружен в настройках).
+            icc: self.icc.unwrap_or_else(core::ptr::null),
             crop: placebo::pl_rect2df {
                 x0: dx,
                 y0: dy,
@@ -848,18 +1325,121 @@ impl VideoPass {
                 y1: dy + dh,
             },
             rotation: placebo::PL_ROTATION_0 as i32,
+            // Субтитровый слой libass (может быть пуст — Off/PlainText).
+            overlays: self
+                .subs
+                .as_ref()
+                .and_then(|s| s.overlays.as_ref())
+                .map_or(core::ptr::null(), |o| o.overlays.as_ptr()),
+            num_overlays: self
+                .subs
+                .as_ref()
+                .and_then(|s| s.overlays.as_ref())
+                .map_or(0, |o| o.overlays.len() as c_int),
             ..unsafe { zeroed() }
         };
 
-        // Дефолтные параметры рендера: YUV->RGB, HDR tone mapping (SDR-цель),
-        // дебандинг и дизеринг включены дефолтами libplacebo.
-        let params: &placebo::pl_render_params = unsafe { &*core::ptr::addr_of!(pl_render_default_params) };
+        // ---- Параметры рендера: пресет качества + тумблеры ----
+        let mut params: placebo::pl_render_params = match settings::global().quality() {
+            Quality::Fast => unsafe { core::ptr::read(std::ptr::addr_of!(pl_render_fast_params)) },
+            Quality::Default => {
+                unsafe { core::ptr::read(std::ptr::addr_of!(pl_render_default_params)) }
+            }
+            Quality::High => unsafe {
+                core::ptr::read(std::ptr::addr_of!(pl_render_high_quality_params))
+            },
+        };
+        if !settings::global().deband() {
+            params.deband_params = core::ptr::null_mut();
+        }
+        if !settings::global().dither() {
+            params.dither_params = core::ptr::null_mut();
+        }
+        // Пользовательские шейдеры (.glsl/.hook через pl_mpv_user_shader_parse).
+        if !self.user_hooks.is_empty() {
+            params.hooks = self.user_hooks.as_ptr();
+            params.num_hooks = self.user_hooks.len() as c_int;
+        }
 
+        // Основной кадр с оверлеями субтитров (target.overlays): libplacebo
+        // рисует их поверх выкладки в том же проходе. Отдельный вызов с
+        // image=NULL не подходит — он очищает target перед рисованием
+        // (clear_target в draw_empty_overlays).
         // Проверяем возвращаемый bool! Подробности ошибки напишет libplacebo
         // через C-колбэк pl_log_params -> tracing.
-        let ok = unsafe { placebo::pl_render_image(renderer, &image, &target, params) };
+        let ok = unsafe { placebo::pl_render_image(renderer, &image, &target, &params) };
         anyhow::ensure!(ok, "pl_render_image вернул false (см. лог libplacebo выше)");
         Ok(())
+    }
+
+    /// Разобрать пользовательские шейдеры (только при доступном gpu; тексты
+    /// уже прочитаны рабочим потоком). Вызывается из `render`.
+    fn update_user_shaders(&mut self, gpu: placebo::pl_gpu) {
+        let sources = settings::global().take_dirty_shaders();
+        if sources.is_empty() {
+            return;
+        }
+        // Новая порция источников: переразобрать весь список (старые хуки
+        // освобождаем — они созданы в этом gpu).
+        for hook in self.user_hooks.drain(..) {
+            // SAFETY: хук разобран pl_mpv_user_shader_parse в этом gpu.
+            unsafe { placebo::pl_mpv_user_shader_destroy(&mut { hook }) };
+        }
+        for src in sources {
+            // SAFETY: gpu валиден; src.data живёт на время вызова
+            // (libplacebo копирует разобранное в структуру хука).
+            let hook = unsafe {
+                placebo::pl_mpv_user_shader_parse(
+                    gpu,
+                    src.data.as_ptr().cast::<c_char>(),
+                    src.data.len(),
+                )
+            };
+            if hook.is_null() {
+                tracing::warn!(target: "video", shader = %src.name, "шейдер не разобран libplacebo");
+            } else {
+                tracing::info!(target: "video", shader = %src.name, "шейдер подключён");
+                self.user_hooks.push(hook);
+            }
+        }
+    }
+
+    /// Разобрать (или снять) ICC-профиль монитора. Требует `pl_log` контекста.
+    fn update_icc(&mut self, log: placebo::pl_log) {
+        let Some(update) = settings::global().take_dirty_icc() else { return };
+        if let Some(old) = self.icc.take() {
+            let mut old: placebo::pl_icc_object = old;
+            // SAFETY: единственная ссылка на объект ICC.
+            unsafe { placebo::pl_icc_close(&mut old) };
+        }
+        let Some((path, bytes)) = update else { return };
+        // SAFETY: log валиден; bytes живёт на время вызова (объект держит
+        // свою копию профиля), hash — произвольная сигнатура кеша.
+        let obj = unsafe {
+            placebo::pl_icc_open(
+                log,
+                &placebo::pl_icc_profile {
+                    data: bytes.as_ptr().cast::<c_void>(),
+                    len: bytes.len(),
+                    signature: {
+                        // FNV-1a: стабильная сигнатура содержимого профиля.
+                        let mut h: u64 = 0xcbf29ce484222325;
+                        for &b in &bytes {
+                            h ^= u64::from(b);
+                            h = h.wrapping_mul(0x100000001b3);
+                        }
+                        h
+                    },
+                },
+                core::ptr::null(),
+            )
+        };
+        if obj.is_null() {
+            tracing::warn!(target: "video", path = %path.display(), "ICC-профиль не открыт");
+        } else {
+            tracing::info!(target: "video", path = %path.display(), "ICC-профиль применён");
+            self.icc = Some(obj);
+        }
     }
 }
 

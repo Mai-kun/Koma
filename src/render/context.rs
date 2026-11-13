@@ -70,6 +70,11 @@ pub struct PlaceboContext {
 }
 
 impl PlaceboContext {
+    /// Хэндл `pl_log` (для независимых подсистем: `pl_icc_open`).
+    pub fn log(&self) -> placebo::pl_log {
+        self.log
+    }
+
     /// Создание контекста. Вызывается из `RenderingState::RenderingSetup`,
     /// когда GL-контекст Slint current (оттуда же приходит GL-loader).
     pub fn new(get_proc_address: &dyn Fn(&CStr) -> *const c_void) -> anyhow::Result<Self> {

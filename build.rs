@@ -16,6 +16,8 @@ const PLACEBO_HEADERS: &[&str] = &[
     "libplacebo/renderer.h",
     "libplacebo/utils/libav.h",
     "libplacebo/shaders/custom.h",
+    // pl_deband_params (пресеты качества / переключатель дебандинга).
+    "libplacebo/shaders/sampling.h",
 ];
 
 const ASS_HEADERS: &[&str] = &["ass/ass.h"];

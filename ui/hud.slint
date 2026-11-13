@@ -52,6 +52,7 @@ export component Hud inherits Rectangle {
     callback seek-to(float); // секунды
     callback set-volume(float); // 0..1
     callback toggle-mute();
+    callback settings-requested();
 
     // fixed-режим: панель занимает своё место с непрозрачным фоном;
     // overlay-режим: полностью прозрачный оверлей.
@@ -221,6 +222,12 @@ export component Hud inherits Rectangle {
             ControlButton {
                 glyph: root.muted ? "×" : "♪";
                 clicked => root.toggle-mute();
+            }
+
+            // Панель настроек (или клавиша C).
+            ControlButton {
+                glyph: "⚙";
+                clicked => root.settings-requested();
             }
 
             vol-bar := Rectangle {

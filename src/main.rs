@@ -23,7 +23,9 @@ mod media;
 mod player;
 mod render;
 mod router;
+mod settings;
 
+use slint::SharedString;
 slint::include_modules!();
 
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
@@ -62,6 +64,127 @@ fn fmt_time(us: u64) -> String {
     } else {
         format!("{m}:{s:02}")
     }
+}
+
+/// Выбор субтитровой дорожки (панель настроек).
+#[derive(Debug, Clone, PartialEq, Default)]
+enum SubSelection {
+    /// Авто: лучшая дорожка контейнера.
+    #[default]
+    Auto,
+    /// Без субтитров.
+    Off,
+    /// Конкретная дорожка контейнера (индекс потока).
+    Container(usize),
+    /// Внешний файл рядом с видео.
+    External,
+}
+
+/// Предпочтения воспроизведения видео (дорожки + состояние контейнера).
+#[derive(Debug, Clone, Default)]
+struct VideoPrefs {
+    /// Выбранная аудиодорожка (индекс потока; None — лучшая).
+    audio: Option<usize>,
+    /// Выбранные субтитры.
+    sub: SubSelection,
+    /// Аудио- и субтитровые дорожки текущего контейнера.
+    audio_streams: Vec<media::video_dec::StreamInfo>,
+    sub_streams: Vec<media::video_dec::StreamInfo>,
+    /// Внешний субтитровый файл найден.
+    has_external: bool,
+    /// Текущий путь видео (для переоткрытия при смене дорожки).
+    path: Option<PathBuf>,
+}
+
+impl VideoPrefs {
+    /// Опции открытия из текущих предпочтений.
+    fn to_options(&self) -> media::video_dec::VideoOpenOptions {
+        media::video_dec::VideoOpenOptions {
+            hwaccel: settings::global().hwaccel(),
+            audio_pref: self.audio,
+            sub_pref: match self.sub {
+                SubSelection::Auto => None,
+                SubSelection::Off | SubSelection::External => Some(None),
+                SubSelection::Container(i) => Some(Some(i)),
+            },
+        }
+    }
+
+    /// Описание аудиодорожки для ComboBox.
+    fn audio_label(&self, info: &media::video_dec::StreamInfo) -> String {
+        let mut parts = Vec::new();
+        if !info.title.is_empty() {
+            parts.push(info.title.clone());
+        }
+        if !info.language.is_empty() {
+            parts.push(format!("[{}]", info.language));
+        }
+        if !info.codec.is_empty() {
+            parts.push(format!("({})", info.codec));
+        }
+        if parts.is_empty() {
+            format!("Дорожка {}", info.index)
+        } else {
+            parts.join(" ")
+        }
+    }
+}
+
+/// Заполнить модели дорожек панели настроек и синхронизировать значения
+/// пресетов из глобальных настроек.
+fn refresh_settings_panel(ui: &MainWindow, prefs: &VideoPrefs) {
+    let g = settings::global();
+    // Аудио: «По умолчанию» + список дорожек.
+    let mut audio: Vec<SharedString> = vec!["По умолчанию".into()];
+    audio.extend(prefs.audio_streams.iter().map(|s| prefs.audio_label(s).into()));
+    ui.set_audio_tracks(slint::ModelRc::new(slint::VecModel::from(audio)));
+    ui.set_audio_track_index(prefs.audio.map_or(
+        0,
+        |idx| {
+            prefs
+                .audio_streams
+                .iter()
+                .position(|s| s.index == idx)
+                .map_or(0, |p| p + 1) as i32
+        },
+    ));
+
+    // Субтитры: «Авто», «Отключены», дорожки контейнера, внешний файл.
+    let mut subs: Vec<SharedString> = vec!["Авто".into(), "Отключены".into()];
+    subs.extend(prefs.sub_streams.iter().map(|s| {
+        let mut label = prefs.audio_label(s);
+        if label.is_empty() {
+            label = format!("Дорожка {}", s.index);
+        }
+        label.into()
+    }));
+    if prefs.has_external {
+        subs.push("Внешний файл".into());
+    }
+    ui.set_sub_tracks(slint::ModelRc::new(slint::VecModel::from(subs)));
+    let sub_index: i32 = match prefs.sub {
+        SubSelection::Auto => 0,
+        SubSelection::Off => 1,
+        SubSelection::Container(idx) => prefs
+            .sub_streams
+            .iter()
+            .position(|s| s.index == idx)
+            .map_or(0, |p| p as i32 + 2),
+        SubSelection::External => (2 + prefs.sub_streams.len()) as i32,
+    };
+    ui.set_sub_track_index(sub_index);
+    ui.set_sub_mode_index(g.sub_mode() as u8 as i32);
+    ui.set_quality_index(g.quality() as u8 as i32);
+    ui.set_deband(g.deband());
+    ui.set_dither(g.dither());
+    ui.set_hwaccel(g.hwaccel());
+    ui.set_shader_count(g.shader_paths().len() as i32);
+    ui.set_icc_path(
+        g.icc_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+            .into(),
+    );
 }
 
 /// Взвести SingleShot-таймер автоскрытия HUD (2.5 с без движения мыши).
@@ -235,6 +358,10 @@ fn main() -> anyhow::Result<()> {
     // AGENT.md, инвариант про постоянные таймеры). Тикает ~8 мс: проверяет
     // `VideoPass::needs_redraw` и запрашивает перерисовку к моменту показа.
     let video_timer = Rc::new(slint::Timer::default());
+    // Состояние видео: выбранные дорожки, текущий файл (переоткрытие при
+    // смене дорожки), полноэкранный режим.
+    let video_prefs = Rc::new(RefCell::new(VideoPrefs::default()));
+    let fullscreen = Rc::new(Cell::new(false));
 
     // Показ HUD + взвод таймера автоскрытия (2.5 с неактивности мыши).
     let wake_hud = {
@@ -270,9 +397,17 @@ fn main() -> anyhow::Result<()> {
                 slint::TimerMode::Repeated,
                 Duration::from_millis(8),
                 move || {
-                    if renderer.borrow_mut().video_pass_mut().needs_redraw()
-                        && let Some(ui) = weak.upgrade()
-                    {
+                    let Some(ui) = weak.upgrade() else { return };
+                    // Чистый текст субтитров (Plain Text) — опрос в UI.
+                    let text = renderer
+                        .borrow()
+                        .video_pass()
+                        .subtitle_text()
+                        .unwrap_or_default();
+                    if ui.get_subtitle_text() != text {
+                        ui.set_subtitle_text(text.into());
+                    }
+                    if renderer.borrow_mut().video_pass_mut().needs_redraw() {
                         ui.window().request_redraw();
                     }
                 },
@@ -292,6 +427,7 @@ fn main() -> anyhow::Result<()> {
         let start_audio_poll = Rc::clone(&start_audio_poll_slot);
         let video_timer = Rc::clone(&video_timer);
         let start_video_timer = Rc::clone(&start_video_timer);
+        let video_prefs = Rc::clone(&video_prefs);
         Rc::new(move |path: PathBuf| {
             let Some(ui) = ui.upgrade() else { return };
             tracing::info!(target: "app", path = %path.display(), "открытие медиафайла");
@@ -301,6 +437,8 @@ fn main() -> anyhow::Result<()> {
                     audio_timer.stop();
                     video_timer.stop();
                     ui.set_has_audio(false);
+                    ui.set_has_video(false);
+                    ui.set_subtitle_text(String::new().into());
                     ui.set_playing(false);
                     ui.set_track_title(String::new().into());
                     *playlist.borrow_mut() = router::Playlist::new_around(&path);
@@ -310,6 +448,8 @@ fn main() -> anyhow::Result<()> {
                 Some(router::MediaKind::Audio) => {
                     // Скрыть старое изображение: обложка придёт из метаданных.
                     ui.set_has_image(false);
+                    ui.set_has_video(false);
+                    ui.set_subtitle_text(String::new().into());
                     video_timer.stop();
                     renderer.borrow_mut().clear_image();
                     *playlist.borrow_mut() = router::Playlist::new_around(&path);
@@ -346,6 +486,8 @@ fn main() -> anyhow::Result<()> {
                     audio_timer.stop();
                     video_timer.stop();
                     ui.set_has_image(false);
+                    ui.set_has_video(false);
+                    ui.set_subtitle_text(String::new().into());
                     renderer.borrow_mut().clear_image();
                     // Смешанный плейлист (как для картинок/аудио): Next/Prev
                     // и авто-переключение по концу трека.
@@ -353,13 +495,18 @@ fn main() -> anyhow::Result<()> {
 
                     // Единый demux-поток открывает файл; аудиопоток (если
                     // есть) декодируется в общий AudioOutput/AudioClock.
-                    // (Результат выносим из borrow_mut: match держит
-                    // временный заём до конца веток.)
-                    let opened = player.borrow_mut().play_video(&path);
+                    // Выбор дорожек и HWAccel — из настроек.
+                    {
+                        let mut prefs = video_prefs.borrow_mut();
+                        prefs.path = Some(path.clone());
+                    }
+                    let opts = video_prefs.borrow().to_options();
+                    let opened = player.borrow_mut().play_video(&path, opts);
                     match opened {
                         Ok(info) => {
                             ui.set_has_audio(info.has_audio);
-                            // Подключить очередь кадров к VideoPass.
+                            ui.set_has_video(true);
+                            // Подключить очередь кадров и субтитровый слой.
                             {
                                 let p = player.borrow();
                                 if let Some(session) = p.video_session() {
@@ -369,14 +516,36 @@ fn main() -> anyhow::Result<()> {
                                             frame_rx: session.frame_rx.clone(),
                                             serial: Arc::clone(&session.serial),
                                             clock,
-                                            has_audio_stream: session.audio_decoder.is_some(),
+                                            // ВАЖНО: по наличию аудиопотока в контейнере (audio_decoder уже
+                                            // забран take() в play_video: проверка по нему давала
+                                            // false, VideoPass вёл часы сам поверх аудио-часов —
+                                            // видео шло вдвое быстрее).
+                                            has_audio_stream: info.has_audio,
                                             info: info.clone(),
                                             ended: Arc::clone(&session.eof),
                                             path: path.clone(),
                                         },
                                     );
+                                    let external = match video_prefs.borrow().sub {
+                                        SubSelection::External => session.external_sub.as_ref(),
+                                        _ => None,
+                                    };
+                                    renderer.borrow_mut().video_pass_mut().set_sub_context(
+                                        &session.fonts,
+                                        session.sub_extradata.clone(),
+                                        external,
+                                        session.sub_rx.clone(),
+                                        info.width,
+                                        info.height,
+                                    );
+                                    // Дорожки контейнера — в состояние prefs.
+                                    let mut prefs = video_prefs.borrow_mut();
+                                    prefs.audio_streams = session.streams.audio.clone();
+                                    prefs.sub_streams = session.streams.subs.clone();
+                                    prefs.has_external = session.external_sub.is_some();
                                 }
                             }
+                            refresh_settings_panel(&ui, &video_prefs.borrow());
                             let title = path
                                 .file_name()
                                 .and_then(|n| n.to_str())
@@ -426,6 +595,32 @@ fn main() -> anyhow::Result<()> {
         })
     };
 
+    // Переоткрытие видео на текущей позиции (смена дорожек/HWAccel):
+    // конвейер пересоздаётся — дорожка меняется корректно для всех потоков.
+    let reopen_video: Rc<dyn Fn()> = {
+        let player = Rc::clone(&player);
+        let renderer = Rc::clone(&renderer);
+        let video_prefs = Rc::clone(&video_prefs);
+        let open_path = Rc::clone(&open_path);
+        let weak = ui.as_weak();
+        Rc::new(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let path = video_prefs.borrow().path.clone();
+            let pos = player.borrow().position_us().unwrap_or(0);
+            let Some(path) = path else { return };
+            tracing::info!(target: "app", pos_us = pos, "переоткрытие видео (смена дорожки/настройки)");
+            open_path(path);
+            if pos > 0 {
+                let _ = player.borrow_mut().seek(pos);
+                renderer.borrow_mut().video_pass_mut().on_seek();
+                renderer.borrow_mut().video_pass_mut().on_sub_seek();
+                ui.set_position_sec(pos as f32 / 1.0e6);
+                ui.set_position_text(fmt_time(pos).into());
+            }
+            ui.window().request_redraw();
+        })
+    };
+
     // Окончание трека: авто-переключение (или стоп для одиночного трека).
     let track_ended: Rc<dyn Fn()> = {
         let playlist = Rc::clone(&playlist);
@@ -438,6 +633,8 @@ fn main() -> anyhow::Result<()> {
             if playlist.borrow().len() <= 1 {
                 player.borrow_mut().stop();
                 ui.set_playing(false);
+                ui.set_has_video(false);
+                ui.set_subtitle_text(String::new().into());
                 ui.set_position_sec(0.0);
                 ui.set_position_text("0:00".into());
             } else {
@@ -668,8 +865,10 @@ fn main() -> anyhow::Result<()> {
             let Some(ui) = weak.upgrade() else { return };
             let us = (sec.max(0.0) * 1.0e6) as u64;
             let _ = player.borrow_mut().seek(us);
-            // Видео: сброс локальных Instant-часов (кадры нового поколения).
+            // Видео: сброс локальных Instant-часов (кадры нового поколения),
+            // пересборка трека субтитров (дубли перемотанного диапазона).
             renderer.borrow_mut().video_pass_mut().on_seek();
+            renderer.borrow_mut().video_pass_mut().on_sub_seek();
             ui.set_position_sec(sec.max(0.0));
             ui.set_position_text(fmt_time(us).into());
             ui.window().request_redraw();
@@ -697,6 +896,223 @@ fn main() -> anyhow::Result<()> {
             let muted = !ui.get_muted();
             player.borrow().set_muted(muted);
             ui.set_muted(muted);
+        });
+    }
+
+    // ---- Настройки (панель + горячие клавиши) ----
+    {
+        let video_prefs = Rc::clone(&video_prefs);
+        let weak = ui.as_weak();
+        ui.on_settings_toggle(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if !ui.get_settings_open() {
+                refresh_settings_panel(&ui, &video_prefs.borrow());
+            }
+            ui.set_settings_open(!ui.get_settings_open());
+            ui.window().request_redraw();
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_settings_quality_changed(move |i| {
+            let Some(ui) = weak.upgrade() else { return };
+            settings::global().set_quality(settings::Quality::from_u8(i.clamp(0, 2) as u8));
+            ui.window().request_redraw();
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_settings_deband_changed(move |v| {
+            settings::global().set_deband(v);
+            if let Some(ui) = weak.upgrade() {
+                ui.window().request_redraw();
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_settings_dither_changed(move |v| {
+            settings::global().set_dither(v);
+            if let Some(ui) = weak.upgrade() {
+                ui.window().request_redraw();
+            }
+        });
+    }
+    {
+        ui.on_settings_hwaccel_changed(move |v| {
+            // Применяется при следующем открытии/переоткрытии видео.
+            settings::global().set_hwaccel(v);
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_settings_sub_mode_changed(move |i| {
+            let Some(ui) = weak.upgrade() else { return };
+            settings::global().set_sub_mode(settings::SubMode::from_u8(i.clamp(0, 3) as u8));
+            ui.set_sub_mode_index(i.clamp(0, 3));
+            ui.window().request_redraw();
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_cycle_sub_mode(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let mode = settings::global().cycle_sub_mode();
+            ui.set_sub_mode_index(mode as u8 as i32);
+            ui.window().request_redraw();
+        });
+    }
+    {
+        let video_prefs = Rc::clone(&video_prefs);
+        let reopen = Rc::clone(&reopen_video);
+        let weak = ui.as_weak();
+        ui.on_settings_audio_track_changed(move |i| {
+            let Some(ui) = weak.upgrade() else { return };
+            let idx = if i <= 0 {
+                None
+            } else {
+                video_prefs
+                    .borrow()
+                    .audio_streams
+                    .get((i - 1) as usize)
+                    .map(|s| s.index)
+            };
+            video_prefs.borrow_mut().audio = idx;
+            ui.set_audio_track_index(i.clamp(0, 1000));
+            reopen();
+        });
+    }
+    {
+        let video_prefs = Rc::clone(&video_prefs);
+        let reopen = Rc::clone(&reopen_video);
+        let weak = ui.as_weak();
+        ui.on_settings_sub_track_changed(move |i| {
+            let Some(ui) = weak.upgrade() else { return };
+            let sel = {
+                let prefs = video_prefs.borrow();
+                if i <= 0 {
+                    SubSelection::Auto
+                } else if i == 1 {
+                    SubSelection::Off
+                } else {
+                    let n = prefs.sub_streams.len() as i32;
+                    if i - 2 < n {
+                        prefs
+                            .sub_streams
+                            .get((i - 2) as usize)
+                            .map(|s| SubSelection::Container(s.index))
+                            .unwrap_or(SubSelection::Auto)
+                    } else if prefs.has_external {
+                        SubSelection::External
+                    } else {
+                        SubSelection::Auto
+                    }
+                }
+            };
+            video_prefs.borrow_mut().sub = sel;
+            ui.set_sub_track_index(i.clamp(0, 10_000));
+            ui.set_subtitle_text(String::new().into());
+            reopen();
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_settings_load_shaders(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let paths = rfd::FileDialog::new()
+                .set_title("Пользовательские шейдеры libplacebo")
+                .add_filter("Шейдеры (Anime4K, FSRCNNX и др.)", &["glsl", "hook", "ash"])
+                .pick_files();
+            let Some(paths) = paths else {
+                tracing::info!(target: "app", "выбор шейдеров отменён");
+                return;
+            };
+            let picked = paths.len();
+            let g = settings::global();
+            let base = g.shader_paths().len();
+            ui.set_shader_count((base + picked) as i32);
+            // Чтение файлов в рабочем потоке (UI-поток не читает диск).
+            // `settings::global()` — &'static, живёт весь процесс.
+            std::thread::spawn(move || {
+                let mut loaded = 0;
+                for p in paths {
+                    match std::fs::read(&p) {
+                        Ok(data) => {
+                            let name = p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("shader")
+                                .to_string();
+                            g.push_shader(p, Some(settings::ShaderSource { name, data }));
+                            loaded += 1;
+                        }
+                        Err(err) => {
+                            tracing::warn!(target: "app", error = %err, path = %p.display(), "шейдер не читается");
+                        }
+                    }
+                }
+                g.mark_shaders_dirty();
+                tracing::info!(target: "app", loaded, "шейдеры прочитаны (будут разобраны на ближайшем кадре)");
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_settings_clear_shaders(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            settings::global().clear_shaders();
+            ui.set_shader_count(0);
+            tracing::info!(target: "app", "шейдеры сброшены");
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_settings_load_icc(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(path) = rfd::FileDialog::new()
+                .set_title("ICC-профиль монитора")
+                .add_filter("ICC-профиль", &["icc", "icm"])
+                .pick_file()
+            else {
+                tracing::info!(target: "app", "выбор ICC-профиля отменён");
+                return;
+            };
+            ui.set_icc_path(path.display().to_string().into());
+            // Чтение профиля в рабочем потоке.
+            std::thread::spawn(move || match std::fs::read(&path) {
+                Ok(bytes) => {
+                    settings::global().set_icc(Some(path), Some(bytes));
+                    tracing::info!(target: "app", "ICC-профиль прочитан (применится на ближайшем кадре)");
+                }
+                Err(err) => {
+                    tracing::warn!(target: "app", error = %err, "ICC-профиль не читается");
+                }
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_settings_remove_icc(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            settings::global().set_icc(None, None);
+            ui.set_icc_path(String::new().into());
+        });
+    }
+    {
+        let fullscreen = Rc::clone(&fullscreen);
+        let weak = ui.as_weak();
+        ui.on_toggle_fullscreen(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let on = !fullscreen.get();
+            fullscreen.set(on);
+            tracing::info!(target: "app", fullscreen = on, "полноэкранный режим");
+            ui.window().with_winit_window(|w| {
+                w.set_fullscreen(if on {
+                    Some(winit::window::Fullscreen::Borderless(None))
+                } else {
+                    None
+                });
+            });
         });
     }
 
@@ -739,6 +1155,48 @@ fn main() -> anyhow::Result<()> {
         }
         EventResult::Propagate
     });
+
+    // ---- Диагностические env-хуки (Этап 4) ----
+    // KOMA_SUB_MODE=0..3 — стартовый режим субтитров (full/simplified/text/off);
+    // KOMA_SHADERS="a.hook:b.glsl" — пользовательские шейдеры libplacebo
+    // (читаются в рабочем потоке; UI-поток не читает диск).
+    if let Ok(mode) = std::env::var("KOMA_SUB_MODE")
+        && let Ok(v) = mode.trim().parse::<u8>()
+    {
+        settings::global().set_sub_mode(settings::SubMode::from_u8(v.clamp(0, 3)));
+        tracing::info!(target: "app", mode = v, "KOMA_SUB_MODE");
+    }
+    if let Ok(list) = std::env::var("KOMA_SHADERS") {
+        let paths: Vec<PathBuf> = list
+            .split(':')
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .collect();
+        let count = paths.len();
+        if count > 0 {
+            ui.set_shader_count(count as i32);
+            let g = settings::global();
+            std::thread::spawn(move || {
+                for p in paths {
+                    match std::fs::read(&p) {
+                        Ok(data) => {
+                            let name = p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("shader")
+                                .to_string();
+                            g.push_shader(p, Some(settings::ShaderSource { name, data }));
+                        }
+                        Err(err) => {
+                            tracing::warn!(target: "app", error = %err, "KOMA_SHADERS: файл не читается");
+                        }
+                    }
+                }
+                g.mark_shaders_dirty();
+            });
+            tracing::info!(target: "app", count, "KOMA_SHADERS");
+        }
+    }
 
     // ---- CLI-аргумент: путь к медиафайлу ----
     if let Some(arg) = std::env::args().nth(1) {

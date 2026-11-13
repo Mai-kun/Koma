@@ -15,7 +15,7 @@
 
 import { TitleBar } from "titlebar.slint";
 import { Hud } from "hud.slint";
-import { SettingsPanel } from "settings.slint";
+import { SettingsOverlay } from "settings.slint";
 
 export component MainWindow inherits Window {
     background: transparent;
@@ -26,6 +26,8 @@ export component MainWindow inherits Window {
 
     in property <bool> has-image: false;
     in property <bool> has-audio: false;
+    // Видео активно (для горячих клавиш и слоя субтитров).
+    in property <bool> has-video: false;
     in property <string> file-title: "";
     in property <string> status-text: "";
     in-out property <bool> overlay-hud: true;
@@ -39,10 +41,26 @@ export component MainWindow inherits Window {
     in property <string> track-title: "";
     in property <float> volume: 1.0;
     in property <bool> muted: false;
+    // Чистый текст субтитров (режим Plain Text).
+    in property <string> subtitle-text: "";
     // Автоскрытие HUD: true — панель управления видна.
     in-out property <bool> hud-visible: true;
     // Курсор над панелью управления (не скрывать HUD, пока true).
     in property <bool> hud-hover: hud.hud-hover;
+    // Панель настроек открыта.
+    in-out property <bool> settings-open: false;
+    // Свойства панели настроек (проксирование в SettingsOverlay).
+    in property <[string]> audio-tracks: [];
+    in-out property <int> audio-track-index: 0;
+    in property <[string]> sub-tracks: [];
+    in-out property <int> sub-track-index: 0;
+    in-out property <int> sub-mode-index: 0;
+    in-out property <int> quality-index: 1;
+    in-out property <bool> deband: true;
+    in-out property <bool> dither: true;
+    in-out property <bool> hwaccel: true;
+    in-out property <int> shader-count: 0;
+    in-out property <string> icc-path: "";
 
     callback open-file();
     callback minimize-requested();
@@ -61,9 +79,25 @@ export component MainWindow inherits Window {
     callback seek-to(float); // секунды
     callback set-volume(float); // 0..1
     callback toggle-mute();
+    // Этап 4: полный экран, цикл режимов субтитров, панель настроек.
+    callback toggle-fullscreen();
+    callback cycle-sub-mode();
+    callback settings-toggle();
+    // Коллбэки панели настроек (обрабатываются в Rust).
+    callback settings-quality-changed(int);
+    callback settings-deband-changed(bool);
+    callback settings-dither-changed(bool);
+    callback settings-hwaccel-changed(bool);
+    callback settings-sub-mode-changed(int);
+    callback settings-audio-track-changed(int);
+    callback settings-sub-track-changed(int);
+    callback settings-load-shaders();
+    callback settings-clear-shaders();
+    callback settings-load-icc();
+    callback settings-remove-icc();
 
     // Есть ли вообще контент (картинка или аудио): для заглушки HUD.
-    property <bool> has-media: root.has-image || root.has-audio;
+    property <bool> has-media: root.has-image || root.has-audio || root.has-video;
 
     // Панель видна всегда в fixed-режиме и в overlay при пустом HUD; поверх
     // загруженного изображения — после наведения на верхнюю кромку, до клика
@@ -110,6 +144,8 @@ export component MainWindow inherits Window {
         double-clicked => {
             if root.has-image {
                 root.reset-view();
+            } else if root.has-video || root.has-audio {
+                root.toggle-fullscreen();
             }
         }
     }
@@ -142,9 +178,28 @@ export component MainWindow inherits Window {
             seek-to(sec) => root.seek-to(sec);
             set-volume(v) => root.set-volume(v);
             toggle-mute => root.toggle-mute();
+            settings-requested => { root.settings-open = true; }
         }
-        SettingsPanel {
-            height: 28px;
+    }
+
+    // Чистый текст субтитров (Plain Text): снизу по центру, над HUD.
+    if root.has-video && root.subtitle-text != "" && !root.settings-open: Rectangle {
+        x: (parent.width - sub-text.width) / 2;
+        y: parent.height - self.height - 84px;
+        width: min(parent.width - 48px, sub-text.preferred-width + 28px);
+        height: sub-text.preferred-height + 16px;
+        border-radius: 8px;
+        background: #aa000000;
+
+        sub-text := Text {
+            x: 14px;
+            y: 8px;
+            width: parent.width - 28px;
+            text: root.subtitle-text;
+            font-size: 20px;
+            color: #ffffff;
+            horizontal-alignment: center;
+            wrap: word-wrap;
         }
     }
 
@@ -182,26 +237,69 @@ export component MainWindow inherits Window {
         start-drag => root.start-drag();
     }
 
+    // Панель настроек (оверлей поверх всего).
+    SettingsOverlay {
+        visible: root.settings-open;
+        frameless <=> root.frameless;
+        overlay-hud <=> root.overlay-hud;
+        audio-tracks <=> root.audio-tracks;
+        audio-track-index <=> root.audio-track-index;
+        sub-tracks <=> root.sub-tracks;
+        sub-track-index <=> root.sub-track-index;
+        sub-mode-index <=> root.sub-mode-index;
+        quality-index <=> root.quality-index;
+        deband <=> root.deband;
+        dither <=> root.dither;
+        hwaccel <=> root.hwaccel;
+        shader-count <=> root.shader-count;
+        icc-path <=> root.icc-path;
+
+        close => { root.settings-open = false; }
+        frameless-changed(v) => {
+            root.frameless = v;
+            root.no-frame-changed(v);
+        }
+        hud-mode-changed(v) => { root.overlay-hud = v; }
+        quality-changed(i) => { root.settings-quality-changed(i); }
+        deband-changed(v) => { root.settings-deband-changed(v); }
+        dither-changed(v) => { root.settings-dither-changed(v); }
+        hwaccel-changed(v) => { root.settings-hwaccel-changed(v); }
+        sub-mode-changed(i) => { root.settings-sub-mode-changed(i); }
+        audio-track-changed(i) => { root.settings-audio-track-changed(i); }
+        sub-track-changed(i) => { root.settings-sub-track-changed(i); }
+        load-shaders => { root.settings-load-shaders(); }
+        clear-shaders => { root.settings-clear-shaders(); }
+        load-icc => { root.settings-load-icc(); }
+        remove-icc => { root.settings-remove-icc(); }
+    }
+
     // Горячие клавиши: O — открыть, Space — play/pause, Left/Right — ±5 c,
-    // Up/Down — громкость.
+    // Shift+Left/Right — ±30 c, Up/Down — громкость, F — полный экран,
+    // M — mute, S — режим субтитров, PgUp/PgDn — трек, C — настройки.
     FocusScope {
         key-pressed(e) => {
             if e.text == "o" || e.text == "O" || e.text == "о" || e.text == "О" {
                 root.open-file();
                 return accept;
             }
+            if e.text == "c" || e.text == "C" || e.text == "с" || e.text == "С" {
+                root.settings-toggle();
+                return accept;
+            }
             if e.text == " " {
-                if root.has-audio {
+                if root.has-audio || root.has-video {
                     root.toggle-play();
                 }
                 return accept;
             }
-            if e.text == Key.LeftArrow && root.has-audio {
-                root.seek-to(Math.max(root.position-sec - 5.0, 0.0));
+            if e.text == Key.LeftArrow && (root.has-audio || root.has-video) {
+                let step = e.modifiers.shift ? 30.0 : 5.0;
+                root.seek-to(Math.max(root.position-sec - step, 0.0));
                 return accept;
             }
-            if e.text == Key.RightArrow && root.has-audio {
-                root.seek-to(Math.min(root.position-sec + 5.0, root.duration-sec));
+            if e.text == Key.RightArrow && (root.has-audio || root.has-video) {
+                let step = e.modifiers.shift ? 30.0 : 5.0;
+                root.seek-to(Math.min(root.position-sec + step, root.duration-sec));
                 return accept;
             }
             if e.text == Key.UpArrow {
@@ -210,6 +308,26 @@ export component MainWindow inherits Window {
             }
             if e.text == Key.DownArrow {
                 root.set-volume(Math.max(root.volume - 0.1, 0.0));
+                return accept;
+            }
+            if e.text == "f" || e.text == "F" || e.text == "а" || e.text == "А" {
+                root.toggle-fullscreen();
+                return accept;
+            }
+            if e.text == "m" || e.text == "M" || e.text == "ь" || e.text == "Ь" {
+                root.toggle-mute();
+                return accept;
+            }
+            if e.text == "s" || e.text == "S" || e.text == "ы" || e.text == "Ы" {
+                root.cycle-sub-mode();
+                return accept;
+            }
+            if e.text == Key.PageUp {
+                root.prev-track();
+                return accept;
+            }
+            if e.text == Key.PageDown {
+                root.next-track();
                 return accept;
             }
             return reject;

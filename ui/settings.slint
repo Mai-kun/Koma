@@ -1,14 +1,331 @@
-// Панель настроек (Этап 1): минимальная строка состояния внизу окна.
+// Панель настроек (Этап 4): оверлей поверх видео.
+//
+// Разделы:
+// - окно: рамка (обычная/безрамочная) и режим титлбара (overlay/fixed);
+// - качество libplacebo: пресет Fast/Default/High + Debanding/Dithering/HWAccel;
+// - дорожки: аудио и субтитры из контейнера + режим субтитров;
+// - шейдеры: пользовательские .glsl/.hook (Anime4K, FSRCNNX) через
+//   pl_mpv_user_shader_parse; ICC-профиль монитора (pl_icc_open).
+//
+// Значения приходят из Rust (глобальные настройки), изменения уходят
+// коллбэками обратно.
 
-export component SettingsPanel inherits Rectangle {
-    HorizontalLayout {
-        padding: 8px;
-        padding-left: 10px;
-        Text {
-            text: "settings";
-            vertical-alignment: center;
-            color: #8a8a98;
-            font-size: 11px;
+import { ComboBox, CheckBox } from "std-widgets.slint";
+
+
+// Заголовок раздела.
+component SectionTitle inherits Text {
+    color: #7aa2ff;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+// Строка настроек: подпись слева, элемент справа.
+component Row inherits HorizontalLayout {
+    in property <string> label;
+    @children
+    Text {
+        width: 190px;
+        text: root.label;
+        font-size: 12px;
+        color: #c8c8d4;
+        vertical-alignment: center;
+    }
+}
+
+export component SettingsOverlay inherits Rectangle {
+    background: #d8050510;
+
+    // Состояние панелей (Rust).
+    in property <[string]> audio-tracks: [];
+    in-out property <int> audio-track-index: 0;
+    in property <[string]> sub-tracks: [];
+    in-out property <int> sub-track-index: 0;
+    in property <[string]> sub-modes: ["Полный ASS", "Упрощённый ASS", "Текст", "Выключены"];
+    in-out property <int> sub-mode-index: 0;
+    in property <[string]> quality-names: ["Быстрый", "Стандартный", "Высокое"];
+    in-out property <int> quality-index: 1;
+    in-out property <bool> deband: true;
+    in-out property <bool> dither: true;
+    in-out property <bool> hwaccel: true;
+    in-out property <bool> frameless: false;
+    in-out property <bool> overlay-hud: true;
+    in property <int> shader-count: 0;
+    in property <string> icc-path: "";
+
+    callback quality-changed(int);
+    callback deband-changed(bool);
+    callback dither-changed(bool);
+    callback hwaccel-changed(bool);
+    callback sub-mode-changed(int);
+    callback audio-track-changed(int);
+    callback sub-track-changed(int);
+    callback load-shaders();
+    callback clear-shaders();
+    callback load-icc();
+    callback remove-icc();
+    callback frameless-changed(bool);
+    callback hud-mode-changed(bool);
+    callback close();
+
+    // Клик по фону закрывает панель.
+    TouchArea {
+        clicked => { root.close(); }
+    }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 560px;
+        height: 470px;
+        border-radius: 14px;
+        background: #ee101018;
+        border-width: 1px;
+        border-color: #3a3a50;
+
+        // Поглощает клики внутри панели.
+        TouchArea {}
+
+        VerticalLayout {
+            padding: 18px;
+            padding-left: 22px;
+            padding-right: 22px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Настройки";
+                    font-size: 16px;
+                    font-weight: 700;
+                    color: #e8e8f0;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Rectangle {
+                    width: 30px;
+                    height: 26px;
+                    border-radius: 6px;
+                    background: close-ta.has-hover ? #e0555555 : transparent;
+                    close-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.close(); }
+                    }
+                    Text {
+                        text: "×";
+                        color: #d8d8e4;
+                        font-size: 15px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            SectionTitle { text: "Окно"; }
+            Row {
+                label: "Рамка окна:";
+                ComboBox {
+                    width: 260px;
+                    model: ["Обычная", "Без рамки"];
+                    current-index: root.frameless ? 1 : 0;
+                    changed current-index => {
+                        root.frameless-changed(self.current-index == 1);
+                    }
+                }
+            }
+            Row {
+                label: "Титлбар:";
+                ComboBox {
+                    width: 260px;
+                    model: ["Поверх кадра (overlay)", "Закреплён (fixed)"];
+                    current-index: root.overlay-hud ? 0 : 1;
+                    changed current-index => {
+                        root.hud-mode-changed(self.current-index == 0);
+                    }
+                }
+            }
+
+            SectionTitle { text: "Качество картинки (libplacebo)"; }
+            Row {
+                label: "Пресет:";
+                ComboBox {
+                    width: 260px;
+                    model: root.quality-names;
+                    current-index: root.quality-index;
+                    changed current-index => {
+                        root.quality-changed(self.current-index);
+                    }
+                }
+            }
+            Row {
+                label: "";
+                HorizontalLayout {
+                    width: 260px;
+                    spacing: 14px;
+                    CheckBox {
+                        text: "Debanding";
+                        checked <=> root.deband;
+                        toggled => { root.deband-changed(root.deband); }
+                    }
+                    CheckBox {
+                        text: "Dithering";
+                        checked <=> root.dither;
+                        toggled => { root.dither-changed(root.dither); }
+                    }
+                }
+            }
+            Row {
+                label: "";
+                CheckBox {
+                    text: "Аппаратное декодирование (VAAPI/D3D11VA)";
+                    checked <=> root.hwaccel;
+                    toggled => { root.hwaccel-changed(root.hwaccel); }
+                }
+            }
+
+            SectionTitle { text: "Дорожки"; }
+            Row {
+                label: "Аудиодорожка:";
+                ComboBox {
+                    width: 260px;
+                    model: root.audio-tracks;
+                    current-index: root.audio-track-index;
+                    enabled: root.audio-tracks.length > 0;
+                    changed current-index => {
+                        root.audio-track-changed(self.current-index);
+                    }
+                }
+            }
+            Row {
+                label: "Субтитры:";
+                ComboBox {
+                    width: 260px;
+                    model: root.sub-tracks;
+                    current-index: root.sub-track-index;
+                    enabled: root.sub-tracks.length > 0;
+                    changed current-index => {
+                        root.sub-track-changed(self.current-index);
+                    }
+                }
+            }
+            Row {
+                label: "Режим:";
+                ComboBox {
+                    width: 260px;
+                    model: root.sub-modes;
+                    current-index: root.sub-mode-index;
+                    changed current-index => {
+                        root.sub-mode-changed(self.current-index);
+                    }
+                }
+            }
+
+            SectionTitle { text: "Шейдеры и цветопередача"; }
+            Row {
+                label: "Пользовательские (.glsl/.hook):";
+                HorizontalLayout {
+                    width: 260px;
+                    spacing: 8px;
+                    Rectangle {
+                        height: 26px;
+                        border-radius: 6px;
+                        background: shader-ta.has-hover ? #2a2a42 : #1a1a26;
+                        border-width: 1px;
+                        border-color: #3a3a50;
+                        shader-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.load-shaders(); }
+                        }
+                        Text {
+                            text: "Загрузить…";
+                            font-size: 11px;
+                            color: #e8e8f0;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Rectangle {
+                        width: 110px;
+                        height: 26px;
+                        border-radius: 6px;
+                        background: clear-ta.has-hover && root.shader-count > 0 ? #2a2a42 : #1a1a26;
+                        border-width: 1px;
+                        border-color: clear-ta.has-hover ? #e05555 : #3a3a50;
+                        clear-ta := TouchArea {
+                            enabled: root.shader-count > 0;
+                            mouse-cursor: root.shader-count > 0 ? pointer : default;
+                            clicked => { root.clear-shaders(); }
+                        }
+                        Text {
+                            text: root.shader-count > 0
+                                ? "Сбросить (" + root.shader-count + ")"
+                                : "нет шейдеров";
+                            font-size: 11px;
+                            color: root.shader-count > 0 ? #e8e8f0 : #6a6a78;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+            Row {
+                label: "ICC-профиль монитора:";
+                HorizontalLayout {
+                    width: 260px;
+                    spacing: 8px;
+                    Rectangle {
+                        height: 26px;
+                        border-radius: 6px;
+                        background: icc-ta.has-hover ? #2a2a42 : #1a1a26;
+                        border-width: 1px;
+                        border-color: #3a3a50;
+                        icc-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.load-icc(); }
+                        }
+                        Text {
+                            text: root.icc-path == "" ? "Загрузить…" : "Заменить…";
+                            font-size: 11px;
+                            color: #e8e8f0;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Rectangle {
+                        width: 110px;
+                        height: 26px;
+                        border-radius: 6px;
+                        background: icc-off-ta.has-hover && root.icc-path != "" ? #2a2a42 : #1a1a26;
+                        border-width: 1px;
+                        border-color: icc-off-ta.has-hover ? #e05555 : #3a3a50;
+                        icc-off-ta := TouchArea {
+                            enabled: root.icc-path != "";
+                            mouse-cursor: root.icc-path != "" ? pointer : default;
+                            clicked => { root.remove-icc(); }
+                        }
+                        Text {
+                            text: "Убрать";
+                            font-size: 11px;
+                            color: root.icc-path != "" ? #e8e8f0 : #6a6a78;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            Text {
+                text: root.icc-path;
+                font-size: 10px;
+                color: #8a8a98;
+                overflow: elide;
+            }
+            Text {
+                text: "Горячие клавиши: Space — пауза · ←/→ — ±5 с · Shift+←/→ — ±30 с · ↑/↓ — громкость · F — полный экран · M — звук · S — субтитры · PgUp/PgDn — трек · C — настройки";
+                font-size: 10px;
+                color: #6a6a78;
+                wrap: word-wrap;
+            }
         }
     }
 }

@@ -168,11 +168,15 @@ impl Player {
     /// Открыть видео: единый demux-поток открывает файл, аудиопоток (если
     /// есть) декодируется существующим потоком декодирования в общий
     /// `AudioOutput`/`AudioClock` (audio-master). Возвращает метаданные.
-    pub fn play_video(&mut self, path: &Path) -> anyhow::Result<crate::media::video_dec::VideoInfo> {
+    pub fn play_video(
+        &mut self,
+        path: &Path,
+        opts: crate::media::video_dec::VideoOpenOptions,
+    ) -> anyhow::Result<crate::media::video_dec::VideoInfo> {
         self.stop_video();
         self.ensure_output()?;
         let output_rate = self.output.as_ref().map_or(48_000, |o| o.sample_rate);
-        let mut session = VideoSession::open(path, output_rate)?;
+        let mut session = VideoSession::open(path, output_rate, opts)?;
         let info = session.info.clone();
 
         // Общий сброс состояния часов/кольца (как в play()).
@@ -460,7 +464,9 @@ fn decode_worker(
                             let mut idx = 0;
                             while idx < pcm.len() {
                                 match producer.push(pcm[idx]) {
-                                    Ok(()) => idx += 1,
+                                    Ok(()) => {
+                                        idx += 1;
+                                            }
                                     Err(rtrb::PushError::Full(_)) => break,
                                 }
                             }

@@ -5,13 +5,22 @@
 //! декодирует):
 //!
 //! - **demux-поток** открывает файл через `libavformat` (строго после
-//!   [`FfmpegRuntime::get`]), находит лучшие видео/аудио-потоки, создаёт
-//!   декодеры и распределяет пакеты в две ограниченные очереди
-//!   (`video_pkt_tx` / `audio_pkt_tx`) — файл открывается один раз;
+//!   [`FfmpegRuntime::get`]), находит лучшие видео/аудио-потоки (или
+//!   выбранные в настройках дорожки), создаёт декодеры и распределяет пакеты
+//!   в две ограниченные очереди (`video_pkt_tx` / `audio_pkt_tx`) — файл
+//!   открывается один раз. Здесь же (эпизодический лёгкий труд) декодируются
+//!   субтитры выбранной дорожки (`avcodec_decode_subtitle2` -> строки
+//!   `Dialogue:` в канал [`SubEvent`] для libass), извлекаются вшитые шрифты
+//!   (attachments `AV_CODEC_ID_TTF/OTF`) и загружаются внешние субтитры
+//!   (`.ass`/`.ssa`/`.srt` рядом с видеофайлом);
 //! - **видео-поток** декодирует пакеты (`libavcodec`) и кладёт готовые
 //!   `AVFrame` (PTS в микросекундах) в очередь capacity 4 (`frame_tx`), с
 //!   `serial` — номер поколения после seek (кадры устаревших поколений
-//!   отбрасываются потребителем);
+//!   отбрасываются потребителем). Аппаратные кадры (VAAPI/D3D11VA) переносятся
+//!   `av_hwframe_transfer_data` в системную NV12/P010 через пул переиспользуе-
+//!   мых буферов ([`hwaccel::HwFramePool`]); устойчивые сбои hw-декодера
+//!   вызывают бесшовный откат на программное декодирование (переоткрытие из
+//!   копии параметров потока);
 //! - **аудио-пакеты** декодируются в уже существующем потоке декодирования
 //!   [`crate::player`] через [`ChannelAudioDecoder`] (тот же `AudioOutput` /
 //!   `AudioClock` — audio-master синхронизация);
@@ -22,8 +31,10 @@
 //! Seek: демультиплексор инкрементирует `serial` и перематывает контейнер;
 //! декодеры сбрасываются по факту прихода пакета нового поколения (serial
 //! монотонно растёт — гонок нет), потребители отбрасывают кадры старых
-//! поколений.
+//! поколений. Субтитры перематывать не нужно: события подаются в libass с
+//! абсолютными временами и выбираются рендером по текущему времени.
 
+use core::ffi::CStr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -35,6 +46,8 @@ use ffmpeg_sys_next as av;
 
 use crate::media::audio_dec::{AudioDecoder, AudioError, DecodeStatus};
 use crate::media::ffmpeg_lazy::{self, ffi, AVERROR_EAGAIN, AVERROR_EOF, AV_NOPTS_VALUE};
+use crate::media::hwaccel;
+use crate::media::subtitles::{self, srt_to_ass_dialogue};
 
 /// Ёмкость очереди готовых видеокадров (кадры, ждущие показа).
 const FRAME_QUEUE: usize = 4;
@@ -42,6 +55,8 @@ const FRAME_QUEUE: usize = 4;
 const VIDEO_PKT_QUEUE: usize = 8;
 /// Ёмкость очереди аудиопакетов (больше: пакеты аудио мельче).
 const AUDIO_PKT_QUEUE: usize = 64;
+/// Ёмкость очереди субтитровых событий (переполнение = дроп событий).
+const SUB_EVENT_QUEUE: usize = 256;
 /// Таймаут ожидания init-результата demux-потока (UI-поток ждёт синхронно).
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Таймаут опроса очереди аудиопакетов в [`ChannelAudioDecoder`].
@@ -62,6 +77,52 @@ pub struct VideoInfo {
     pub rotation_deg: f64,
     /// Sample Aspect Ratio (0 = квадратный пиксель).
     pub sar: f32,
+    /// Активно ли аппаратное декодирование.
+    pub hw_active: bool,
+}
+
+/// Дорожка контейнера для выбора в панели настроек.
+#[derive(Debug, Clone)]
+pub struct StreamInfo {
+    /// Индекс потока в контейнере (для выбора дорожки).
+    pub index: usize,
+    /// Заголовок (`title` из метаданных) или имя файла.
+    pub title: String,
+    /// Код языка (rus, eng, …).
+    pub language: String,
+    /// Короткое имя кодека (aac, ass, subrip, …).
+    pub codec: String,
+}
+
+/// Списки дорожек контейнера (аудио и субтитры).
+#[derive(Debug, Clone, Default)]
+pub struct StreamLists {
+    pub audio: Vec<StreamInfo>,
+    pub subs: Vec<StreamInfo>,
+}
+
+/// Декодированное субтитровое событие (строка `Dialogue: ...` с абсолютными
+/// временами в тексте; демультиплексор готовит её из пакета контейнера).
+pub struct SubEvent {
+    pub line: String,
+}
+
+/// Внешний файл субтитров (читается демультиплексором при открытии).
+pub struct ExternalSub {
+    pub name: String,
+    /// Готовый ASS-текст (SRT конвертируется, .ass/.ssa — как есть).
+    pub bytes: Vec<u8>,
+}
+
+/// Опции открытия видео (настройки HWAccel и выбранные дорожки).
+#[derive(Debug, Clone, Default)]
+pub struct VideoOpenOptions {
+    /// Пробовать аппаратный декодер (автономный откат на софт).
+    pub hwaccel: bool,
+    /// Предпочтительный аудиопоток (None — лучший).
+    pub audio_pref: Option<usize>,
+    /// Предпочтительная дорожка субтитров (None — лучшая; NoSubs — без субтитров).
+    pub sub_pref: Option<Option<usize>>,
 }
 
 /// Пакет с номером поколения: декодеры отбрасывают пакеты устаревших
@@ -90,6 +151,11 @@ pub struct VideoFrame {
     /// PTS кадра относительно начала потока, мкс (audio-master время).
     pub pts_us: u64,
     pub serial: u64,
+    /// Талон слота пула аппаратного переноса: умирает вместе с кадром и
+    /// возвращает буфер NV12/P010 пулу (None — программный кадр). Содержимое
+    /// не читается — важен сам `Drop`.
+    #[allow(dead_code)]
+    pub pool_slot: Option<hwaccel::PoolSlot>,
 }
 
 /// Сообщения очереди кадров: кадр или конец потока.
@@ -123,6 +189,16 @@ struct SessionInit {
     video_join: JoinHandle<()>,
     info: VideoInfo,
     audio: Option<AudioStreamInit>,
+    /// Дорожки контейнера (для панели настроек).
+    streams: StreamLists,
+    /// Вшитые шрифты (имя файла -> байты TTF/OTF).
+    fonts: Vec<(String, Vec<u8>)>,
+    /// Внешний файл субтитров рядом с видео (если найден).
+    external: Option<ExternalSub>,
+    /// Заголовок выбранной ASS-дорожки ([Script Info]/[V4+ Styles]).
+    sub_extradata: Option<Vec<u8>>,
+    /// Канал декодированных субтитров контейнера.
+    sub_rx: Receiver<SubEvent>,
 }
 
 /// Аудио-декодер из видео-контейнера: пакеты приходят из единого demux-потока
@@ -137,6 +213,8 @@ pub struct ChannelAudioDecoder {
     channels: u16,
     duration_us: Option<u64>,
     target_rate: u32,
+    /// Общий счётчик поколений (поле-владелец; активная копия — `my_serial`).
+    #[allow(dead_code)]
     serial: Arc<AtomicU64>,
     my_serial: u64,
     /// Конец демультиплексированного потока (получен маркер EOF).
@@ -335,6 +413,16 @@ pub struct VideoSession {
     /// буфере (иначе Drop с join повис бы на заблокированной отправке).
     quit: Arc<AtomicBool>,
     pub info: VideoInfo,
+    /// Дорожки контейнера (для панели настроек).
+    pub streams: StreamLists,
+    /// Вшитые шрифты (имя файла -> байты TTF/OTF).
+    pub fonts: Vec<(String, Vec<u8>)>,
+    /// Внешний файл субтитров рядом с видео (если найден).
+    pub external_sub: Option<ExternalSub>,
+    /// Заголовок выбранной ASS-дорожки ([Script Info]/[V4+ Styles]).
+    pub sub_extradata: Option<Vec<u8>>,
+    /// Канал декодированных субтитров контейнера.
+    pub sub_rx: Receiver<SubEvent>,
     /// Аудио-декодер (None — видео без звуковой дорожки).
     pub audio_decoder: Option<ChannelAudioDecoder>,
     threads: Vec<JoinHandle<()>>,
@@ -343,7 +431,7 @@ pub struct VideoSession {
 impl VideoSession {
     /// Открыть файл и запустить конвейер (demux + видео-потоки). Блокирует
     /// UI-поток до готовности demux (локальные файлы — десятки мс).
-    pub fn open(path: &Path, output_rate: u32) -> anyhow::Result<Self> {
+    pub fn open(path: &Path, output_rate: u32, opts: VideoOpenOptions) -> anyhow::Result<Self> {
         // Инвариант №2: инициализация FFmpeg строго здесь.
         ffmpeg_lazy::FfmpegRuntime::get().map_err(|e| anyhow::anyhow!("ffmpeg: {e}"))?;
 
@@ -352,6 +440,7 @@ impl VideoSession {
         let (frame_tx, frame_rx) = bounded::<FrameMsg>(FRAME_QUEUE);
         let (video_pkt_tx, video_pkt_rx) = bounded::<Option<OwnedPacket>>(VIDEO_PKT_QUEUE);
         let (audio_pkt_tx, audio_pkt_rx) = bounded::<Option<OwnedPacket>>(AUDIO_PKT_QUEUE);
+        let (sub_tx, sub_rx) = bounded::<SubEvent>(SUB_EVENT_QUEUE);
         let serial = Arc::new(AtomicU64::new(0));
         let eof = Arc::new(AtomicBool::new(false));
         let quit = Arc::new(AtomicBool::new(false));
@@ -374,9 +463,12 @@ impl VideoSession {
                         video_pkt_rx,
                         audio_pkt_tx,
                         audio_pkt_rx,
+                        sub_tx,
+                        sub_rx,
                         serial,
                         eof,
                         quit,
+                        opts,
                     )
                 })?
         };
@@ -401,7 +493,10 @@ impl VideoSession {
             height = init.info.height,
             fps = format!("{:.3}", init.info.fps),
             has_audio = init.info.has_audio,
+            hw = init.info.hw_active,
             rotation = format!("{:.1}", init.info.rotation_deg),
+            fonts = init.fonts.len(),
+            subs = init.streams.subs.len(),
             "видео-конвейер запущен"
         );
 
@@ -412,6 +507,11 @@ impl VideoSession {
             eof,
             quit,
             info: init.info,
+            streams: init.streams,
+            fonts: init.fonts,
+            external_sub: init.external,
+            sub_extradata: init.sub_extradata,
+            sub_rx: init.sub_rx,
             audio_decoder,
             threads,
         })
@@ -439,11 +539,33 @@ impl Drop for VideoSession {
     }
 }
 
+/// PTS кадра в микросекундах относительно старта потока (best_effort_
+/// timestamp с фолбэком на pts, pkt_timebase = time_base потока).
+unsafe fn frame_pts_us(frame: *const av::AVFrame, time_base: av::AVRational, base_us: i64) -> u64 {
+    unsafe {
+        let f = &*frame;
+        let p = if f.best_effort_timestamp != AV_NOPTS_VALUE && f.best_effort_timestamp >= 0 {
+            f.best_effort_timestamp
+        } else if f.pts > 0 {
+            f.pts
+        } else {
+            0
+        };
+        let us = av::av_rescale_q(p, time_base, av::AVRational { num: 1, den: 1_000_000 });
+        (us - base_us).max(0) as u64
+    }
+}
+
 /// Видеопоток: декодирование пакетов в кадры и публикация в очередь
-/// (capacity 4 — обратное давление на demux-поток).
+/// (capacity 4 — обратное давление на demux-поток). Аппаратные кадры
+/// переносятся в системную память через пул; устойчивый сбой hw-декодера
+/// (ошибки переноса/декодирования) переоткрывает программный декодер из
+/// копии параметров потока.
 #[allow(clippy::too_many_arguments)]
 fn video_thread(
     mut codec: ffi::AvCodecCtx,
+    mut codec_params: ffi::AvCodecParams,
+    mut hw: bool,
     pkt_rx: Receiver<Option<OwnedPacket>>,
     frame_tx: Sender<FrameMsg>,
     serial: Arc<AtomicU64>,
@@ -453,8 +575,33 @@ fn video_thread(
     base_us: i64,
 ) {
     let mut frame = ffi::AvFrame::new();
+    let mut pool = hwaccel::HwFramePool::new();
     let mut my_serial = serial.load(Ordering::Relaxed);
     let mut eof_sent = false;
+    let mut decode_errors: u32 = 0;
+    /// Порог подряд идущих ошибок декодирования до отката на софт.
+    const HW_ERROR_LIMIT: u32 = 60;
+
+    // Откат на программный декодер: пересоздать контекст из копии параметров.
+    macro_rules! fallback_to_sw {
+        ($reason:expr) => {{
+            hw = false;
+            decode_errors = 0;
+            // SAFETY: codec_params — валидная копия параметров потока.
+            match ffi::AvCodecCtx::open_decoder_par(codec_params.as_mut_ptr(), None) {
+                Ok(mut new_codec) => {
+                    // SAFETY: эксклюзивный доступ; pkt_timebase в units потока.
+                    unsafe { (*new_codec.as_mut_ptr()).pkt_timebase = time_base };
+                    codec = new_codec;
+                    tracing::info!(target: "video", reason = $reason, "hwaccel: откат на программный декодер");
+                }
+                Err(err) => {
+                    tracing::error!(target: "video", error = %err, "откат на программный декодер не удался");
+                    return;
+                }
+            }
+        }};
+    }
 
     loop {
         match pkt_rx.recv() {
@@ -464,6 +611,7 @@ fn video_thread(
                 if s > my_serial {
                     // Новое поколение: сброс декодера (после seek).
                     my_serial = s;
+                    decode_errors = 0;
                     // SAFETY: эксклюзивный доступ к контексту.
                     unsafe { av::avcodec_flush_buffers(codec.as_mut_ptr()) };
                 } else if s < my_serial {
@@ -474,51 +622,72 @@ fn video_thread(
                     av::avcodec_send_packet(codec.as_mut_ptr(), owned.as_mut_ptr())
                 };
                 if code < 0 && code != AVERROR_EAGAIN {
+                    decode_errors += 1;
                     tracing::warn!(target: "video", code, "ffmpeg: видеопакет пропущен (send_packet)");
                 }
                 // Выгребаем все готовые кадры.
                 loop {
                     match ffi::receive_frame(codec.as_mut_ptr(), frame.as_mut_ptr()) {
                         ffi::Receive::Frame => {
+                            decode_errors = 0;
                             // SAFETY: перемещение заполненного кадра.
                             let owned_frame =
                                 unsafe { ffi::AvFrame::take_from(frame.as_mut_ptr()) };
-                            // PTS: best_effort_timestamp (фолбэк pts) в
-                            // pkt_timebase, нормализация на старт потока.
-                            // SAFETY: чтение полей валидного кадра.
-                            let pts_us = unsafe {
-                                let f = &*owned_frame.as_ptr();
-                                let p = if f.best_effort_timestamp != AV_NOPTS_VALUE
-                                    && f.best_effort_timestamp >= 0
-                                {
-                                    f.best_effort_timestamp
-                                } else if f.pts > 0 {
-                                    f.pts
-                                } else {
-                                    0
-                                };
-                                let us = av::av_rescale_q(
-                                    p,
-                                    time_base,
-                                    av::AVRational { num: 1, den: 1_000_000 },
-                                );
-                                (us - base_us).max(0) as u64
+                            let msg = if hw && {
+                                // SAFETY: чтение формата валидного кадра.
+                                unsafe { hwaccel::is_hw_format((*owned_frame.as_ptr()).format) }
+                            } {
+                                // Аппаратный кадр: перенос в системную память
+                                // (NV12/P010) через пул переиспользуемых буферов.
+                                match pool.transfer(owned_frame.as_ptr()) {
+                                    Ok((sw_frame, slot)) => {
+                                        // PTS читаем из hw-кадра (свойства
+                                        // скопируются в sw-кадр props'ами).
+                                        // SAFETY: оба кадра валидны.
+                                        let pts_us = unsafe {
+                                            frame_pts_us(owned_frame.as_ptr(), time_base, base_us)
+                                        };
+                                        drop(owned_frame);
+                                        FrameMsg::Frame(VideoFrame {
+                                            frame: sw_frame,
+                                            pts_us,
+                                            serial: my_serial,
+                                            pool_slot: Some(slot),
+                                        })
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(target: "video", error = %err, "перенос hw-кадра не удался");
+                                        drop(owned_frame);
+                                        fallback_to_sw!("ошибка av_hwframe_transfer_data");
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                // SAFETY: чтение полей валидного кадра.
+                                let pts_us =
+                                    unsafe { frame_pts_us(owned_frame.as_ptr(), time_base, base_us) };
+                                FrameMsg::Frame(VideoFrame {
+                                    frame: owned_frame,
+                                    pts_us,
+                                    serial: my_serial,
+                                    pool_slot: None,
+                                })
                             };
-                            let msg = FrameMsg::Frame(VideoFrame {
-                                frame: owned_frame,
-                                pts_us,
-                                serial: my_serial,
-                            });
                             if !send_frame(&frame_tx, msg, &quit) {
                                 return; // потребитель ушёл или сессия остановлена
                             }
                         }
                         ffi::Receive::NeedInput | ffi::Receive::Eof => break,
                         ffi::Receive::Err(code) => {
+                            decode_errors += 1;
                             tracing::warn!(target: "video", code, "ffmpeg: видеокадр пропущен (receive_frame)");
                             break;
                         }
                     }
+                }
+                if hw && decode_errors >= HW_ERROR_LIMIT {
+                    // Устойчивый сбой аппаратного декодера (профиль/битрейт).
+                    fallback_to_sw!("устойчивые ошибки декодирования");
                 }
             }
             Ok(None) => {
@@ -534,26 +703,42 @@ fn video_thread(
                     while let ffi::Receive::Frame = ffi::receive_frame(codec.as_mut_ptr(), frame.as_mut_ptr()) {
                         // SAFETY: перемещение заполненного кадра.
                         let owned_frame = unsafe { ffi::AvFrame::take_from(frame.as_mut_ptr()) };
-                        // SAFETY: чтение полей валидного кадра.
-                        let pts_us = unsafe {
-                            let f = &*owned_frame.as_ptr();
-                            let p = if f.best_effort_timestamp > 0 {
-                                f.best_effort_timestamp
-                            } else {
-                                f.pts.max(0)
-                            };
-                            let us = av::av_rescale_q(
-                                p,
-                                time_base,
-                                av::AVRational { num: 1, den: 1_000_000 },
-                            );
-                            (us - base_us).max(0) as u64
+                        let msg = if hw && {
+                            // SAFETY: чтение формата валидного кадра.
+                            unsafe { hwaccel::is_hw_format((*owned_frame.as_ptr()).format) }
+                        } {
+                            match pool.transfer(owned_frame.as_ptr()) {
+                                Ok((sw_frame, slot)) => {
+                                    // SAFETY: hw-кадр валиден.
+                                    let pts_us = unsafe {
+                                        frame_pts_us(owned_frame.as_ptr(), time_base, base_us)
+                                    };
+                                    drop(owned_frame);
+                                    FrameMsg::Frame(VideoFrame {
+                                        frame: sw_frame,
+                                        pts_us,
+                                        serial: my_serial,
+                                        pool_slot: Some(slot),
+                                    })
+                                }
+                                Err(err) => {
+                                    tracing::warn!(target: "video", error = %err, "перенос hw-кадра не удался (дренаж)");
+                                    drop(owned_frame);
+                                    fallback_to_sw!("ошибка av_hwframe_transfer_data");
+                                    break;
+                                }
+                            }
+                        } else {
+                            // SAFETY: чтение полей валидного кадра.
+                            let pts_us =
+                                unsafe { frame_pts_us(owned_frame.as_ptr(), time_base, base_us) };
+                            FrameMsg::Frame(VideoFrame {
+                                frame: owned_frame,
+                                pts_us,
+                                serial: my_serial,
+                                pool_slot: None,
+                            })
                         };
-                        let msg = FrameMsg::Frame(VideoFrame {
-                            frame: owned_frame,
-                            pts_us,
-                            serial: my_serial,
-                        });
                         if !send_frame(&frame_tx, msg, &quit) {
                             return;
                         }
@@ -604,9 +789,12 @@ fn demux_thread(
     video_pkt_rx: Receiver<Option<OwnedPacket>>,
     audio_pkt_tx: Sender<Option<OwnedPacket>>,
     audio_pkt_rx: Receiver<Option<OwnedPacket>>,
+    sub_tx: Sender<SubEvent>,
+    sub_rx: Receiver<SubEvent>,
     serial: Arc<AtomicU64>,
     eof: Arc<AtomicBool>,
     quit: Arc<AtomicBool>,
+    opts: VideoOpenOptions,
 ) {
     // ---- Открытие: строго в этом потоке (UI-поток не читает диск) ----
     let opened = (|| -> Result<(ffi::AvFormat, ffi::AvCodecCtx, SessionParts), String> {
@@ -614,9 +802,32 @@ fn demux_thread(
         let video_index = fmt
             .best_stream(av::AVMediaType::AVMEDIA_TYPE_VIDEO)
             .map_err(|e| e.to_string())?;
-        let audio_index = fmt
-            .best_stream(av::AVMediaType::AVMEDIA_TYPE_AUDIO)
-            .ok();
+
+        // Аудио: предпочтительная дорожка или лучшая.
+        let audio_index = match opts.audio_pref {
+            Some(i) if i < fmt.nb_streams() && stream_is_audio(&fmt, i) => Some(i),
+            _ => fmt
+                .best_stream(av::AVMediaType::AVMEDIA_TYPE_AUDIO)
+                .ok(),
+        };
+
+        // Списки дорожек и вшитые шрифты (attachments).
+        let streams = enumerate_streams(&fmt);
+        let fonts = extract_attachments(&mut fmt);
+
+        // Внешние субтитры рядом с видео (читаются здесь — рабочем потоке).
+        let external = load_external_sub(path);
+
+        // Дорожка субтитров: явный выбор / лучшая (pref ASS/SSA) / нет.
+        let sub_index = match opts.sub_pref {
+            Some(None) => None,
+            Some(Some(i)) => streams
+                .subs
+                .iter()
+                .find(|s| s.index == i)
+                .map(|s| s.index),
+            None => best_sub_stream(&streams).map(|s| s.index),
+        };
 
         // SAFETY: индексы получены av_find_best_stream (валидны).
         let video_stream = unsafe { fmt.stream(video_index) };
@@ -645,10 +856,72 @@ fn demux_thread(
             (tb, st, fr, sar, rotation)
         };
 
-        let mut video_codec = ffi::AvCodecCtx::open_decoder(video_stream).map_err(|e| e.to_string())?;
+        // Видео-декодер: аппаратный с бесшовным откатом или программный.
+        let (mut video_codec, video_params, hw_active) = if opts.hwaccel {
+            // SAFETY: копия параметров валидного потока.
+            let mut params = unsafe {
+                ffi::AvCodecParams::copy_from_stream((*video_stream).codecpar)
+            }
+            .map_err(|e| e.to_string())?;
+            match hwaccel::open_decoder(params.as_mut_ptr()) {
+                Ok((codec, setup)) => {
+                    if setup.is_some() {
+                        tracing::info!(
+                            target: "video",
+                            backend = hwaccel::backend_name(),
+                            "hwaccel: аппаратный декодер активен"
+                        );
+                    }
+                    (codec, params, setup.is_some())
+                }
+                Err(e) => {
+                    tracing::info!(target: "video", error = %e, "hwaccel: откат на программный декодер");
+                    // SAFETY: параметры валидного потока.
+                    let codec = ffi::AvCodecCtx::open_decoder(video_stream)
+                        .map_err(|e| e.to_string())?;
+                    (codec, params, false)
+                }
+            }
+        } else {
+            // SAFETY: параметры валидного потока.
+            let params = unsafe {
+                ffi::AvCodecParams::copy_from_stream((*video_stream).codecpar)
+            }
+            .map_err(|e| e.to_string())?;
+            let codec = ffi::AvCodecCtx::open_decoder(video_stream)
+                .map_err(|e| e.to_string())?;
+            (codec, params, false)
+        };
         // PTS кадров считаем в time_base потока (pkt_timebase).
         // SAFETY: эксклюзивный доступ к контексту.
         unsafe { (*video_codec.as_mut_ptr()).pkt_timebase = time_base };
+
+        // Декодер субтитров выбранный текстовой дорожки (PGS/DVB — битмапные,
+        // libass их не отображает — пропускаем).
+        let sub_codec = sub_index
+            .filter(|i| {
+                // SAFETY: индекс валиден.
+                let codec_id = unsafe { (*(*fmt.stream(*i)).codecpar).codec_id };
+                matches!(
+                    codec_id,
+                    av::AVCodecID::AV_CODEC_ID_ASS
+                        | av::AVCodecID::AV_CODEC_ID_SSA
+                        | av::AVCodecID::AV_CODEC_ID_SUBRIP
+                        | av::AVCodecID::AV_CODEC_ID_TEXT
+                        | av::AVCodecID::AV_CODEC_ID_MOV_TEXT
+                )
+            })
+            .map(|i| -> Result<(ffi::AvCodecCtx, av::AVRational), String> {
+                // SAFETY: индекс валиден.
+                let stream = unsafe { fmt.stream(i) };
+                let tb = unsafe { (*stream).time_base };
+                let mut codec = ffi::AvCodecCtx::open_decoder(stream)
+                    .map_err(|e| e.to_string())?;
+                // SAFETY: эксклюзивный доступ к контексту.
+                unsafe { (*codec.as_mut_ptr()).pkt_timebase = tb };
+                Ok((codec, tb))
+            })
+            .transpose()?;
 
         // Аудиодекодер + swr -> stereo f32 на частоте устройства.
         let audio: Option<AudioStreamInit> = match audio_index {
@@ -707,6 +980,7 @@ fn demux_thread(
             } else {
                 0.0
             },
+            hw_active,
         };
         // Нормализация PTS: вычитаем время старта видеопотока.
         let base_us = if start_time > 0 {
@@ -721,7 +995,21 @@ fn demux_thread(
         Ok((
             fmt,
             video_codec,
-            SessionParts { video_index, audio_index, time_base, base_us, info, audio },
+            SessionParts {
+                video_index,
+                audio_index,
+                sub_index,
+                sub_codec,
+                video_params,
+                hw_active,
+                streams,
+                fonts,
+                external,
+                time_base,
+                base_us,
+                info,
+                audio,
+            },
         ))
     })();
 
@@ -733,7 +1021,7 @@ fn demux_thread(
         }
     };
 
-    // Видео-поток декодирования.
+    // Видео-поток декодирования (с аппаратным переносом/откатом).
     let video_join = match std::thread::Builder::new()
         .name("video-decode".into())
         .spawn({
@@ -744,6 +1032,8 @@ fn demux_thread(
             move || {
                 video_thread(
                     video_codec,
+                    parts.video_params,
+                    parts.hw_active,
                     video_pkt_rx,
                     frame_tx,
                     serial,
@@ -764,10 +1054,47 @@ fn demux_thread(
     // Ответ UI-потоку: метаданные + аудио-части (pkt_rx уже внутри).
     let audio = parts.audio;
     let info = parts.info.clone();
-    let _ = ready_tx.send(Ok(SessionInit { video_join, info, audio }));
+    let streams = parts.streams.clone();
+    let fonts = parts.fonts.clone();
+    let external = parts.external;
+    // Заголовок ASS-дорожки (CodecPrivate) — из параметров кодека потока.
+    let sub_extradata = parts.sub_index.and_then(|i| {
+        // SAFETY: индекс валиден; чтение extradata валидного потока.
+        unsafe {
+            let par = (*fmt.stream(i)).codecpar;
+            let (size, data) = ((*par).extradata_size, (*par).extradata);
+            (size > 0 && !data.is_null()).then(|| {
+                std::slice::from_raw_parts(data, size as usize).to_vec()
+            })
+        }
+    });
+    let _ = ready_tx.send(Ok(SessionInit {
+        video_join,
+        info,
+        audio,
+        streams,
+        fonts,
+        external,
+        sub_extradata,
+        sub_rx,
+    }));
+
+    // Декодер субтитров (текстовых) выбранный дорожки: пакеты обрабатываются
+    // здесь же — лёгкое декодирование текста допустимо в demux-потоке.
+    let mut sub_codec = parts.sub_codec;
+    // Незавершённое текстовое событие (конец определится стартом следующего).
+    let mut pending: Option<(i64, PendingKind)> = None;
 
     // ---- Цикл демультиплексирования ----
     let mut pkt = ffi::AvPacket::new();
+    let mut sub = av::AVSubtitle {
+        format: 0,
+        start_display_time: 0,
+        end_display_time: 0,
+        num_rects: 0,
+        rects: core::ptr::null_mut(),
+        pts: 0,
+    };
     let mut fmt_eof = false; // маркер EOF уже отправлен декодерам
     let mut quit = false;
 
@@ -838,19 +1165,68 @@ fn demux_thread(
             // рендером, который может быть приостановлен композитором).
             send_eof_marker(&video_pkt_tx, &ctrl_rx);
             send_eof_marker(&audio_pkt_tx, &ctrl_rx);
+            // Последнее текстовое событие: показать ещё 4 с.
+            if let Some((prev_start, kind)) = pending.take() {
+                flush_pending(prev_start, kind, prev_start + 4_000_000, &sub_tx);
+            }
             eof.store(true, Ordering::Relaxed);
             fmt_eof = true;
             continue;
         }
 
-        // Маршрутизация пакета выбранным потокам (прочие — субтитры,
-        // обложки — сбрасываются).
+        // Маршрутизация пакета выбранным потокам (прочие — сбрасываются).
         // SAFETY: чтение индекса валидного пакета.
         let idx = unsafe { (*pkt.as_mut_ptr()).stream_index } as usize;
         if idx == parts.video_index {
             route_packet(&video_pkt_tx, serial.load(Ordering::Relaxed), &mut pkt, &ctrl_rx);
         } else if Some(idx) == parts.audio_index {
             route_packet(&audio_pkt_tx, serial.load(Ordering::Relaxed), &mut pkt, &ctrl_rx);
+        } else if Some(idx) == parts.sub_index && let Some(sub_ctx) = sub_codec.as_mut() {
+            // Субтитры декодируются здесь (текстовые кодеки — дёшево);
+            // режим Off гейтит только рендер: события продолжают поступать,
+            // чтобы включение субтитров «на лету» не давало пропусков.
+            // SAFETY: пакет/декодер/переменная sub валидны.
+            let got = unsafe {
+                let mut got: core::ffi::c_int = 0;
+                let code = av::avcodec_decode_subtitle2(
+                    sub_ctx.0.as_mut_ptr(),
+                    &mut sub,
+                    &mut got,
+                    pkt.as_mut_ptr(),
+                );
+                if code >= 0 && got > 0 { 1 } else { 0 }
+            };
+            if got == 1 {
+                // Длительность показа: BlockDuration -> мкс (0 = «до
+                // следующего события», отложенный pending).
+                let pkt_dur_us = {
+                    let (dur, tb) = unsafe {
+                        let p = &*pkt.as_ptr();
+                        (p.duration, sub_codec.as_ref().expect("проверено выше").1)
+                    };
+                    if dur > 0 {
+                        // SAFETY: чистая арифметика libavutil.
+                        unsafe {
+                            av::av_rescale_q(
+                                dur,
+                                tb,
+                                av::AVRational { num: 1, den: 1_000_000 },
+                            )
+                        }
+                    } else {
+                        0
+                    }
+                };
+                decode_subtitle(
+                    &sub,
+                    pkt_dur_us,
+                    parts.base_us,
+                    &sub_tx,
+                    &mut pending,
+                );
+                // SAFETY: sub освобождается после обработки.
+                unsafe { av::avsubtitle_free(&mut sub) };
+            }
         }
         // SAFETY: пакет больше никому не передан (take) либо не нужен.
         unsafe { av::av_packet_unref(pkt.as_mut_ptr()) };
@@ -906,8 +1282,384 @@ fn route_packet(
 struct SessionParts {
     video_index: usize,
     audio_index: Option<usize>,
+    sub_index: Option<usize>,
+    /// Декодер текстовой дорожки субтитров + её time_base.
+    sub_codec: Option<(ffi::AvCodecCtx, av::AVRational)>,
+    /// Копия параметров видеопотока (переоткрытие декодера при откате hw).
+    video_params: ffi::AvCodecParams,
+    hw_active: bool,
+    streams: StreamLists,
+    fonts: Vec<(String, Vec<u8>)>,
+    external: Option<ExternalSub>,
     time_base: av::AVRational,
     base_us: i64,
     info: VideoInfo,
     audio: Option<AudioStreamInit>,
+}
+
+/// Является ли поток с данным индексом аудио.
+fn stream_is_audio(fmt: &ffi::AvFormat, index: usize) -> bool {
+    // SAFETY: index проверен вызывающим (< nb_streams).
+    let codec_type = unsafe { (*(*fmt.stream(index)).codecpar).codec_type };
+    codec_type == av::AVMediaType::AVMEDIA_TYPE_AUDIO
+}
+
+/// Строка из словаря метаданных FFmpeg (None — записи нет).
+unsafe fn dict_str(dict: *const av::AVDictionary, key: &[u8]) -> Option<String> {
+    unsafe {
+        let entry = av::av_dict_get(dict, key.as_ptr().cast(), core::ptr::null(), 0);
+        (!entry.is_null())
+            .then(|| CStr::from_ptr((*entry).value).to_string_lossy().into_owned())
+    }
+}
+
+/// Метаданные потока: заголовок/язык/кодек.
+unsafe fn stream_meta(fmt: &ffi::AvFormat, index: usize) -> StreamInfo {
+    unsafe {
+        let stream = fmt.stream(index);
+        let par = (*stream).codecpar;
+        let title = dict_str((*stream).metadata, b"title\0").unwrap_or_default();
+        let language = dict_str((*stream).metadata, b"language\0").unwrap_or_default();
+        let codec_name = av::avcodec_get_name((*par).codec_id);
+        let codec = if codec_name.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(codec_name).to_string_lossy().into_owned()
+        };
+        StreamInfo { index, title, language, codec }
+    }
+}
+
+/// Перечень аудио- и субтитровых дорожек контейнера.
+fn enumerate_streams(fmt: &ffi::AvFormat) -> StreamLists {
+    let mut lists = StreamLists::default();
+    for i in 0..fmt.nb_streams() {
+        // SAFETY: индексы < nb_streams.
+        let t = unsafe { (*(*fmt.stream(i)).codecpar).codec_type };
+        if t == av::AVMediaType::AVMEDIA_TYPE_AUDIO {
+            // SAFETY: чтение метаданных валидного потока.
+            lists.audio.push(unsafe { stream_meta(fmt, i) });
+        } else if t == av::AVMediaType::AVMEDIA_TYPE_SUBTITLE {
+            // SAFETY: чтение метаданных валидного потока.
+            lists.subs.push(unsafe { stream_meta(fmt, i) });
+        }
+    }
+    lists
+}
+
+/// Лучшая субтитровая дорожка: ASS/SSA предпочтительнее текстовых.
+fn best_sub_stream(lists: &StreamLists) -> Option<&StreamInfo> {
+    lists
+        .subs
+        .iter()
+        .find(|s| matches!(s.codec.as_str(), "ass" | "ssa"))
+        .or_else(|| lists.subs.first())
+}
+
+/// Вшитые шрифты контейнера: attachments `TTF`/`OTF` читаются пакетами.
+/// После сборки пакеты демультиплексора «отматываются» в начало файла.
+fn extract_attachments(fmt: &mut ffi::AvFormat) -> Vec<(String, Vec<u8>)> {
+    // Имя файла attachment'а из метаданных потока.
+    let attachment_name = |fmt: &ffi::AvFormat, index: usize| -> Option<String> {
+        // SAFETY: чтение метаданных валидного потока.
+        unsafe { dict_str((*fmt.stream(index)).metadata, b"filename\0") }
+    };
+    // Шрифт ли это: FFmpeg не всегда выставляет codec_id у attachments
+    // (mkv-демультиплексор современных версий оставляет AV_CODEC_ID_NONE),
+    // поэтому опираемся на mimetype/filename.
+    let is_font = |fmt: &ffi::AvFormat, index: usize| -> bool {
+        // SAFETY: чтение полей валидного потока.
+        unsafe {
+            let stream = fmt.stream(index);
+            let id = (*(*stream).codecpar).codec_id;
+            if matches!(id, av::AVCodecID::AV_CODEC_ID_TTF | av::AVCodecID::AV_CODEC_ID_OTF) {
+                return true;
+            }
+            let mime = dict_str((*stream).metadata, b"mimetype\0").unwrap_or_default();
+            let mime = mime.to_ascii_lowercase();
+            if mime.starts_with("font/")
+                || mime.contains("truetype")
+                || mime.contains("opentype")
+                || mime.contains("font-sfnt")
+            {
+                return true;
+            }
+            attachment_name(fmt, index).is_some_and(|n| {
+                let lower = n.to_ascii_lowercase();
+                lower.ends_with(".ttf") || lower.ends_with(".otf")
+            })
+        }
+    };
+    let font_streams: Vec<(usize, String)> = {
+        let mut v = Vec::new();
+        for i in 0..fmt.nb_streams() {
+            // SAFETY: индексы < nb_streams.
+            let t = unsafe { (*(*fmt.stream(i)).codecpar).codec_type };
+            if t == av::AVMediaType::AVMEDIA_TYPE_ATTACHMENT && is_font(fmt, i) {
+                v.push((i, attachment_name(fmt, i).unwrap_or_else(|| format!("font{i}"))));
+            }
+        }
+        v
+    };
+    if font_streams.is_empty() {
+        return Vec::new();
+    }
+
+    // Основной путь (FFmpeg >= 6): данные attachment'а лежат в
+    // codecpar->extradata. Фолбэк для старых версий — чтение пакетов вперёд.
+    let mut results: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut packet_needed: Vec<(usize, String)> = Vec::new();
+    for (i, name) in font_streams {
+        // SAFETY: чтение extradata валидного потока.
+        let extra = unsafe {
+            let par = (*fmt.stream(i)).codecpar;
+            let (size, data) = ((*par).extradata_size, (*par).extradata);
+            (size > 0 && !data.is_null()).then(|| {
+                std::slice::from_raw_parts(data, size as usize).to_vec()
+            })
+        };
+        match extra {
+            Some(bytes) => results.push((name, bytes)),
+            None => packet_needed.push((i, name)),
+        }
+    }
+
+    if !packet_needed.is_empty() {
+        let mut bufs: Vec<(usize, Vec<u8>)> = packet_needed
+            .iter()
+            .map(|(i, _)| (*i, Vec::new()))
+            .collect();
+        let mut pkt = ffi::AvPacket::new();
+        let mut missing = packet_needed.len();
+        let mut scanned = 0u32;
+        // Читаем вперёд, пока не соберём все шрифты (обычно в начале MKV);
+        // ограничение — страховка от контейнеров с шрифтами в конце.
+        while missing > 0 && scanned < 4096 {
+            scanned += 1;
+            // SAFETY: чтение в пустой пакет.
+            let code = unsafe { av::av_read_frame(fmt.as_mut_ptr(), pkt.as_mut_ptr()) };
+            if code < 0 {
+                break;
+            }
+            // SAFETY: чтение индекса валидного пакета.
+            let idx = unsafe { (*pkt.as_mut_ptr()).stream_index } as usize;
+            if let Some(buf) = bufs.iter_mut().find(|(i, _)| *i == idx) {
+                // SAFETY: чтение данных валидного пакета.
+                let (size, data) = unsafe {
+                    let p = &*pkt.as_ptr();
+                    (p.size, p.data)
+                };
+                if size > 0 && !data.is_null() {
+                    // SAFETY: data указывает на size байт (контракт libavformat).
+                    unsafe {
+                        buf.1.extend_from_slice(std::slice::from_raw_parts(data, size as usize))
+                    };
+                    missing -= 1;
+                }
+            }
+            // SAFETY: пакет больше никому не передан.
+            unsafe { av::av_packet_unref(pkt.as_mut_ptr()) };
+        }
+        for (i, name) in packet_needed {
+            if let Some((_, bytes)) = bufs.iter().find(|(bi, _)| bi == &i)
+                && !bytes.is_empty()
+            {
+                results.push((name, bytes.clone()));
+            }
+        }
+        // Часть кластеров могла быть прочитана вперёд — вернуться в начало.
+        // SAFETY: контекст валиден.
+        unsafe {
+            av::av_seek_frame(fmt.as_mut_ptr(), -1, 0, av::AVSEEK_FLAG_BACKWARD);
+        }
+    }
+    results
+}
+
+/// Внешние субтитры рядом с видео: `name.ass`/`.ssa`/`.srt`.
+fn load_external_sub(video_path: &Path) -> Option<ExternalSub> {
+    let stem = video_path.file_stem()?.to_str()?.to_string();
+    let dir = video_path.parent()?;
+    let candidates = [
+        ("ass", ExternalKind::Ass),
+        ("ssa", ExternalKind::Ass),
+        ("srt", ExternalKind::Srt),
+    ];
+    for (ext, kind) in candidates {
+        let candidate = dir.join(format!("{stem}.{ext}"));
+        if !candidate.is_file() {
+            continue;
+        }
+        let bytes = match std::fs::read(&candidate) {
+            Ok(b) => b,
+            Err(err) => {
+                tracing::warn!(target: "video", error = %err, path = %candidate.display(), "внешние субтитры не читаются");
+                continue;
+            }
+        };
+        let name = candidate
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("внешние субтитры")
+            .to_string();
+        let bytes = match kind {
+            ExternalKind::Ass => bytes,
+            ExternalKind::Srt => {
+                // Конверсия SRT -> ASS (единый путь подачи в libass).
+                let text = String::from_utf8_lossy(&bytes);
+                let events = subtitles::parse_srt(&text);
+                subtitles::build_ass_from_events(&events).into_bytes()
+            }
+        };
+        tracing::info!(target: "video", path = %candidate.display(), bytes = bytes.len(), "внешние субтитры найдены");
+        return Some(ExternalSub { name, bytes });
+    }
+    None
+}
+
+enum ExternalKind {
+    Ass,
+    Srt,
+}
+
+/// Разбор AVSubtitle в события libass.
+///
+/// Matroska-блоки ASS не содержат префикса `Dialogue:` и времён (поля
+/// `Layer,Style,Name,Margins,Effect,Text`); конец показа в Matroska —
+/// старт следующего события. Оба вида прямоугольников (ASS и текстовые)
+/// проходят через отложенный pending: конец = старт следующего события.
+/// Если демультиплексор отдал уже готовую строку `Dialogue:` (иные
+/// контейнеры) — она уходит в libass как есть.
+fn decode_subtitle(
+    sub: &av::AVSubtitle,
+    pkt_dur_us: i64,
+    base_us: i64,
+    sub_tx: &Sender<SubEvent>,
+    pending: &mut Option<(i64, PendingKind)>,
+) {
+    let start_us = if sub.pts != AV_NOPTS_VALUE && sub.pts >= 0 {
+        sub.pts - base_us
+    } else {
+        return;
+    };
+    if start_us < 0 {
+        return;
+    }
+
+    // Предыдущее событие завершается стартом следующего.
+    if let Some((prev_start, kind)) = pending.take() {
+        flush_pending(prev_start, kind, start_us, sub_tx);
+    }
+
+    let mut ass_parts: Vec<String> = Vec::new();
+    let mut text_parts: Vec<String> = Vec::new();
+    // SAFETY: обход валидного массива прямоугольников AVSubtitle.
+    unsafe {
+        for i in 0..sub.num_rects {
+            let rect = &*(*sub.rects.add(i as usize));
+            match rect.type_ {
+                av::AVSubtitleType::SUBTITLE_ASS if !rect.ass.is_null() => {
+                    ass_parts.push(CStr::from_ptr(rect.ass).to_string_lossy().into_owned());
+                }
+                av::AVSubtitleType::SUBTITLE_TEXT if !rect.text.is_null() => {
+                    text_parts.push(CStr::from_ptr(rect.text).to_string_lossy().into_owned());
+                }
+                _ => {} // SUBTITLE_BITMAP (PGS/DVB) не поддерживается libass
+            }
+        }
+    }
+
+    // Готовые строки `Dialogue: ...` (с временами) — сразу.
+    let mut direct = Vec::new();
+    ass_parts.retain(|line| {
+        if line.trim_start().starts_with("Dialogue:") {
+            direct.push(line.clone());
+            false
+        } else {
+            true
+        }
+    });
+    for line in direct {
+        let _ = sub_tx.try_send(SubEvent { line });
+    }
+
+    // Длительность известна (BlockDuration) — отправка немедленно.
+    if pkt_dur_us > 0 {
+        let end_us = start_us + pkt_dur_us;
+        if !ass_parts.is_empty() {
+            send_ass_parts(start_us, end_us, &ass_parts, sub_tx);
+        } else if !text_parts.is_empty() {
+            let line =
+                srt_to_ass_dialogue(start_us as u64, end_us as u64, &text_parts.join("\n"));
+            let _ = sub_tx.try_send(SubEvent { line });
+        }
+        return;
+    }
+
+    // Без длительности: конец определится стартом следующего события (EOF
+    // закрывает с запасом в 4 с) — отложенный pending.
+    if !ass_parts.is_empty() {
+        *pending = Some((start_us, PendingKind::Ass(ass_parts)));
+    } else if !text_parts.is_empty() {
+        *pending = Some((start_us, PendingKind::Text(text_parts)));
+    }
+}
+
+/// Отложенное событие: конец показа определится стартом следующего.
+enum PendingKind {
+    /// Поля ASS-блока без времён (Matroska).
+    Ass(Vec<String>),
+    /// Простой текст (SRT/MOV_TEXT).
+    Text(Vec<String>),
+}
+
+/// Отправка завершённого события с реконструкцией `Dialogue:`-строки.
+fn flush_pending(
+    start_us: i64,
+    kind: PendingKind,
+    end_us: i64,
+    sub_tx: &Sender<SubEvent>,
+) {
+    let end_us = end_us.max(start_us + 500_000); // минимум 0.5 с показа
+    match kind {
+        PendingKind::Ass(parts) => send_ass_parts(start_us, end_us, &parts, sub_tx),
+        PendingKind::Text(lines) => {
+            let line = srt_to_ass_dialogue(start_us as u64, end_us as u64, &lines.join("\n"));
+            let _ = sub_tx.try_send(SubEvent { line });
+        }
+    }
+}
+
+/// Реконструкция `Dialogue:` из полей блока AVSubtitleRect.ass.
+///
+/// Dialogue: <Layer>,<Start>,<End>,<Style>,<Name>,<margins>,<Effect>,<Text>.
+/// FFmpeg кладёт в rect.ass поля блока с ReadOrder первым полем
+/// («Ro,Layer,Style,…»); если второе поле — число (Layer), ReadOrder
+/// отбрасывается.
+fn send_ass_parts(
+    start_us: i64,
+    end_us: i64,
+    parts: &[String],
+    sub_tx: &Sender<SubEvent>,
+) {
+    let ts_start = subtitles::ass_timestamp(start_us as u64);
+    let ts_end = subtitles::ass_timestamp(end_us as u64);
+    for part in parts {
+        let mut split = part.splitn(2, ',');
+        let first = split.next().unwrap_or("0").to_string();
+        let rest = split.next().unwrap_or("").to_string();
+        let rest_first_numeric = rest
+            .split(',')
+            .next()
+            .is_some_and(|f| !f.is_empty() && f.chars().all(|c| c.is_ascii_digit()));
+        let (layer, fields) = if rest_first_numeric {
+            let mut s = rest.splitn(2, ',');
+            let l = s.next().unwrap_or("0").to_string();
+            (l, s.next().unwrap_or("").to_string())
+        } else {
+            (first, rest)
+        };
+        let line = format!("Dialogue: {layer},{ts_start},{ts_end},{fields}");
+        let _ = sub_tx.try_send(SubEvent { line });
+    }
 }

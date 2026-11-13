@@ -64,14 +64,14 @@ impl Renderer {
         &mut self.video_pass
     }
 
+    /// Пасс видео (только чтение: текст субтитров для UI).
+    pub fn video_pass(&self) -> &video_pass::VideoPass {
+        &self.video_pass
+    }
+
     /// Есть ли изображение для рендера (UI: курсор grab, HUD).
     pub fn has_image(&self) -> bool {
         self.image_pass.has_image()
-    }
-
-    /// Есть ли активное видео (UI: таймеры перерисовки).
-    pub fn has_video(&self) -> bool {
-        self.video_pass.has_video()
     }
 
     /// Очистить изображение (например, обложку аудиотрека).
