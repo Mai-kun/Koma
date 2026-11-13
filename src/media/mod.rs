@@ -1,0 +1,7 @@
+//! Медиа-подсистема: декодеры FFmpeg (лениво), symphonia-аудио, субтитры libass.
+
+pub mod audio_dec;
+pub mod ffmpeg_lazy;
+pub mod hwaccel;
+pub mod subtitles;
+pub mod video_dec;

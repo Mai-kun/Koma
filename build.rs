@@ -1,0 +1,179 @@
+//! Сборка media-player:
+//!
+//! 1. Компиляция Slint UI (`ui/main.slint`).
+//! 2. Единый bindgen: биндинги libplacebo (`placebo_bindings.rs`) и libass
+//!    (`libass_bindings.rs`) в `OUT_DIR`.
+//! 3. Линковка с C-библиотеками: Linux — pkg-config; Windows — пути из
+//!    `FFMPEG_DIR`, `LIBPLACEBO_DIR`, `LIBASS_DIR` (с поддержкой статической
+//!    линковки через `LIBPLACEBO_STATIC=1` / `LIBASS_STATIC=1`).
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+
+const PLACEBO_HEADERS: &[&str] = &[
+    "libplacebo/opengl.h",
+    "libplacebo/renderer.h",
+    "libplacebo/utils/libav.h",
+    "libplacebo/shaders/custom.h",
+];
+
+const ASS_HEADERS: &[&str] = &["ass/ass.h"];
+
+fn main() -> Result<()> {
+    slint_build::compile("ui/main.slint").context("не удалось скомпилировать ui/main.slint")?;
+
+    println!("cargo:rerun-if-changed=build.rs");
+    for var in [
+        "FFMPEG_DIR",
+        "LIBPLACEBO_DIR",
+        "LIBASS_DIR",
+        "LIBPLACEBO_STATIC",
+        "LIBASS_STATIC",
+    ] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+
+    let include_dirs = if std::env::var("TARGET")?.contains("windows") {
+        setup_windows()?
+    } else {
+        setup_pkgconfig()?
+    };
+
+    generate_bindings(&include_dirs)?;
+    Ok(())
+}
+
+/// Linux и прочие Unix-платформы: поиск библиотек через pkg-config.
+fn setup_pkgconfig() -> Result<Vec<String>> {
+    let mut include_dirs = Vec::new();
+    for lib in ["libplacebo", "libass"] {
+        let dep = pkg_config::Config::new()
+            .atleast_version("0")
+            .probe(lib)
+            .with_context(|| format!("pkg-config: библиотека `{lib}` не найдена"))?;
+        include_dirs.extend(
+            dep.include_paths
+                .iter()
+                .map(|p| p.display().to_string()),
+        );
+        for path in &dep.link_paths {
+            println!("cargo:rustc-link-search=native={}", path.display());
+        }
+    }
+    println!("cargo:rustc-link-lib=dylib=placebo");
+    println!("cargo:rustc-link-lib=dylib=ass");
+    Ok(include_dirs)
+}
+
+/// Windows: пути берутся из переменных окружения, поддержка статической линковки.
+/// FFmpeg (`ffmpeg-sys-next`) сам читает `FFMPEG_DIR`/vcpkg; здесь мы только
+/// пробрасываем include-пути в bindgen.
+fn setup_windows() -> Result<Vec<String>> {
+    let mut include_dirs = Vec::new();
+
+    if let Some(dir) = env_dir("FFMPEG_DIR") {
+        include_dirs.push(include_dir_of(&dir));
+    } else {
+        tracing_build_note("FFMPEG_DIR не задана — ffmpeg-sys-next будет искать FFmpeg через vcpkg");
+    }
+
+    for (dir_var, static_var, lib, link_lib) in [
+        ("LIBPLACEBO_DIR", "LIBPLACEBO_STATIC", "placebo", "placebo"),
+        ("LIBASS_DIR", "LIBASS_STATIC", "libass", "ass"),
+    ] {
+        let dir = env_dir(dir_var)
+            .with_context(|| format!("{dir_var} не задана: укажите путь к сборке {lib}"))?;
+        include_dirs.push(include_dir_of(&dir));
+        println!("cargo:rustc-link-search=native={}", dir.join("lib").display());
+        let static_link = std::env::var(static_var).is_ok_and(|v| v == "1");
+        let kind = if static_link { "static" } else { "dylib" };
+        println!("cargo:rustc-link-lib={kind}={link_lib}");
+    }
+
+    Ok(include_dirs)
+}
+
+fn env_dir(var: &str) -> Option<PathBuf> {
+    std::env::var(var).ok().map(PathBuf::from)
+}
+
+fn include_dir_of(dir: &std::path::Path) -> String {
+    dir.join("include").display().to_string()
+}
+
+fn tracing_build_note(msg: &str) {
+    println!("cargo:warning=build.rs: {msg}");
+}
+
+/// Единый bindgen: две библиотеки, два файла биндингов в `OUT_DIR`.
+///
+/// Allowlist ограничивает генерацию публичным API (`pl_*` / `ass_*`), поэтому
+/// типы FFmpeg, затянутые через `<libplacebo/utils/libav.h>`, в биндинги не
+/// попадают — для них существует `ffmpeg-sys-next`.
+fn generate_bindings(include_dirs: &[String]) -> Result<()> {
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR")?);
+    let clang_args: Vec<String> = include_dirs.iter().map(|d| format!("-I{d}")).collect();
+
+    // bindgen проверяет существование top-level заголовков относительно CWD,
+    // поэтому в header() подставляем полные пути: резолвим по include-каталогам
+    // pkg-config/env, с фолбэком на системный /usr/include.
+    let mut candidate_dirs: Vec<PathBuf> =
+        include_dirs.iter().map(PathBuf::from).collect();
+    candidate_dirs.push(PathBuf::from("/usr/include"));
+
+    let resolve = |headers: &[&str]| -> Result<Vec<String>> {
+        headers
+            .iter()
+            .map(|h| {
+                candidate_dirs
+                    .iter()
+                    .map(|dir| dir.join(h))
+                    .find(|p| p.exists())
+                    .map(|p| p.display().to_string())
+                    .with_context(|| {
+                        format!(
+                            "заголовок `{h}` не найден ни в одном из каталогов: {}",
+                            candidate_dirs
+                                .iter()
+                                .map(|d| d.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    })
+            })
+            .collect()
+    };
+
+    let base = bindgen::Builder::default()
+        .clang_args(&clang_args)
+        .default_enum_style(bindgen::EnumVariation::Consts)
+        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
+        .generate_comments(false);
+
+    let placebo_headers = resolve(PLACEBO_HEADERS)?;
+    let placebo = base
+        .clone()
+        .headers(placebo_headers.iter().map(String::as_str))
+        .allowlist_function("pl_.*")
+        .allowlist_type("pl_.*")
+        .allowlist_var("PL_.*")
+        .generate()
+        .context("bindgen: не удалось сгенерировать биндинги libplacebo")?;
+    placebo
+        .write_to_file(out_dir.join("placebo_bindings.rs"))
+        .context("запись placebo_bindings.rs")?;
+
+    let ass_headers = resolve(ASS_HEADERS)?;
+    let ass = base
+        .headers(ass_headers.iter().map(String::as_str))
+        .allowlist_function("ass_.*")
+        .allowlist_type("ass_.*")
+        .allowlist_var("ASS_.*")
+        .generate()
+        .context("bindgen: не удалось сгенерировать биндинги libass")?;
+    ass.write_to_file(out_dir.join("libass_bindings.rs"))
+        .context("запись libass_bindings.rs")?;
+
+    Ok(())
+}

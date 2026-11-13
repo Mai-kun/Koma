@@ -1,0 +1,13 @@
+// Заглушка титульной панели: кнопки окна, заголовок файла.
+// Прозрачный фон — титульная панель лежит поверх кадра.
+
+export component TitleBar inherits Rectangle {
+    HorizontalLayout {
+        padding: 8px;
+        spacing: 8px;
+        Text {
+            text: "media-player";
+            vertical-alignment: center;
+        }
+    }
+}

@@ -1,0 +1,25 @@
+// Корневое окно приложения.
+//
+// Инвариант (AGENT.md №1): `background: transparent` обязателен — иначе Slint
+// затрёт кадр libplacebo, отрисованный в RenderingState::BeforeRendering.
+
+import { TitleBar } from "titlebar.slint";
+import { Hud } from "hud.slint";
+import { SettingsPanel } from "settings.slint";
+
+export component MainWindow inherits Window {
+    background: transparent;
+    title: "media-player";
+
+    VerticalLayout {
+        TitleBar {
+            height: 32px;
+        }
+        Hud {
+            vertical-stretch: 1;
+        }
+        SettingsPanel {
+            height: 48px;
+        }
+    }
+}

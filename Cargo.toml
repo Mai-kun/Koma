@@ -1,0 +1,24 @@
+[package]
+name = "media-player"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.104"
+cpal = "0.18.2"
+crossbeam-channel = "0.5.17"
+ffmpeg-sys-next = "9.0.0"
+glow = "0.18.0"
+rtrb = "0.4.1"
+slint = { version = "1.18.1", features = ["backend-winit", "renderer-femtovg", "unstable-winit-030"] }
+symphonia = { version = "0.6.1", features = ["flac", "mp3", "ogg", "vorbis", "wav", "aac", "alac", "isomp4"] }
+thiserror = "2.0.21"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+zune-image = "0.5.0"
+
+[build-dependencies]
+anyhow = "1.0.104"
+bindgen = "0.72.1"
+pkg-config = "0.3.34"
+slint-build = "1.18.1"
