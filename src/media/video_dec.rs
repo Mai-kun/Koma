@@ -34,7 +34,7 @@
 //! поколений. Субтитры перематывать не нужно: события подаются в libass с
 //! абсолютными временами и выбираются рендером по текущему времени.
 
-use core::ffi::CStr;
+use core::ffi::{c_char, c_int, CStr};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -91,8 +91,19 @@ pub struct VideoInfo {
     pub rotation_deg: f64,
     /// Sample Aspect Ratio (0 = квадратный пиксель).
     pub sar: f32,
-    /// Активно ли аппаратное декодирование.
+    /// Активно ли аппаратное декодирование (на момент открытия; актуальное
+    /// состояние — [`VideoSession::hw_flag`], откат HW->SW сбрасывает его).
     pub hw_active: bool,
+    /// Имя контейнера (AVInputFormat.name, «mov,mp4,m4a,…»).
+    pub container: String,
+    /// Имя видеокодека (avcodec_get_name).
+    pub vcodec: String,
+    /// Имя пиксельного формата потока (av_get_pix_fmt_name).
+    pub pix_fmt: String,
+    /// Общий битрейт контейнера, бит/с (если указан).
+    pub bitrate_bps: Option<u64>,
+    /// Описание цветового пространства («SDR · BT.709 · sRGB», «HDR10», …).
+    pub color: String,
 }
 
 /// Дорожка контейнера для выбора в панели настроек.
@@ -106,6 +117,10 @@ pub struct StreamInfo {
     pub language: String,
     /// Короткое имя кодека (aac, ass, subrip, …).
     pub codec: String,
+    /// Частота дискретизации (аудио; 0 — не аудио).
+    pub sample_rate: u32,
+    /// Число каналов (аудио; 0 — не аудио).
+    pub channels: u16,
 }
 
 /// Списки дорожек контейнера (аудио и субтитры).
@@ -196,6 +211,9 @@ pub struct AudioStreamInit {
     pub sample_rate: u32,
     pub channels: u16,
     pub duration_us: Option<u64>,
+    /// Имя кодека и теги потока (панель «ⓘ»).
+    pub codec_name: String,
+    pub tags: Vec<(String, String)>,
 }
 
 /// Результат открытия сессии (передаётся demux-потоком в UI-поток).
@@ -227,6 +245,8 @@ pub struct ChannelAudioDecoder {
     channels: u16,
     duration_us: Option<u64>,
     target_rate: u32,
+    /// Характеристики дорожки (панель «ⓘ») — снимаются при открытии сессии.
+    info: crate::media::audio_dec::TrackInfo,
     /// Общий счётчик поколений (свежее значение после seek — для отброса
     /// устаревшего backlog пакетов).
     serial: Arc<AtomicU64>,
@@ -251,6 +271,15 @@ impl ChannelAudioDecoder {
             channels: init.channels,
             duration_us: init.duration_us,
             target_rate,
+            info: crate::media::audio_dec::TrackInfo {
+                codec: init.codec_name,
+                sample_rate: init.sample_rate,
+                channels: init.channels,
+                duration_us: init.duration_us,
+                bitrate_bps: None,
+                file_size: 0,
+                tags: init.tags,
+            },
             serial,
             my_serial,
             src_eof: false,
@@ -332,6 +361,10 @@ impl AudioDecoder for ChannelAudioDecoder {
 
     fn duration_us(&self) -> Option<u64> {
         self.duration_us
+    }
+
+    fn track_info(&self) -> crate::media::audio_dec::TrackInfo {
+        self.info.clone()
     }
 
     fn decode_next_packet(&mut self, out_pcm: &mut Vec<f32>) -> Result<DecodeStatus, AudioError> {
@@ -446,6 +479,9 @@ pub struct VideoSession {
     pub sub_rx: Receiver<SubEvent>,
     /// Аудио-декодер (None — видео без звуковой дорожки).
     pub audio_decoder: Option<ChannelAudioDecoder>,
+    /// Факт активного аппаратного декодирования (откат HW->SW сбрасывает).
+    /// Панель «ⓘ» показывает актуальное состояние по этому флагу.
+    pub hw_flag: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -465,12 +501,14 @@ impl VideoSession {
         let serial = Arc::new(AtomicU64::new(0));
         let eof = Arc::new(AtomicBool::new(false));
         let quit = Arc::new(AtomicBool::new(false));
+        let hw_flag = Arc::new(AtomicBool::new(false));
 
         let demux_path = path.to_path_buf();
         let demux_join = {
             let serial = Arc::clone(&serial);
             let eof = Arc::clone(&eof);
             let quit = Arc::clone(&quit);
+            let hw_flag = Arc::clone(&hw_flag);
             std::thread::Builder::new()
                 .name("video-demux".into())
                 .spawn(move || {
@@ -489,6 +527,7 @@ impl VideoSession {
                         serial,
                         eof,
                         quit,
+                        hw_flag,
                         opts,
                     )
                 })?
@@ -534,6 +573,7 @@ impl VideoSession {
             sub_extradata: init.sub_extradata,
             sub_rx: init.sub_rx,
             audio_decoder,
+            hw_flag,
             threads,
         })
     }
@@ -613,6 +653,7 @@ fn video_thread(
     serial: Arc<AtomicU64>,
     eof: Arc<AtomicBool>,
     quit: Arc<AtomicBool>,
+    hw_flag: Arc<AtomicBool>,
     time_base: av::AVRational,
     base_us: i64,
 ) {
@@ -668,6 +709,8 @@ fn video_thread(
     macro_rules! fallback_to_sw {
         ($reason:expr) => {{
             hw = false;
+            // Факт активного режима для панели «ⓘ»: софт с этого момента.
+            hw_flag.store(false, Ordering::Relaxed);
             decode_errors = 0;
             gen_pkts = 0;
             gen_errors = 0;
@@ -992,6 +1035,7 @@ fn demux_thread(
     serial: Arc<AtomicU64>,
     eof: Arc<AtomicBool>,
     quit: Arc<AtomicBool>,
+    hw_flag: Arc<AtomicBool>,
     opts: VideoOpenOptions,
 ) {
     // ---- Открытие: строго в этом потоке (UI-поток не читает диск) ----
@@ -1144,6 +1188,30 @@ fn demux_thread(
                     output_rate as i32,
                 )
                 .map_err(|e| e.to_string())?;
+                // Имя кодека и теги дорожки (панель «ⓘ»).
+                // SAFETY: валидные контекст и метаданные потока.
+                let (codec_name, tags) = unsafe {
+                    let stream = fmt.stream(ai);
+                    let c = &*codec.as_ptr();
+                    let name = av::avcodec_get_name(c.codec_id);
+                    let codec_name = if name.is_null() {
+                        String::new()
+                    } else {
+                        CStr::from_ptr(name).to_string_lossy().into_owned()
+                    };
+                    let meta = (*stream).metadata;
+                    let mut tags = Vec::new();
+                    for (key, label) in [
+                        (b"title\0".as_slice(), "Название"),
+                        (b"artist\0", "Исполнитель"),
+                        (b"language\0", "Язык"),
+                    ] {
+                        if let Some(v) = dict_str(meta, key) {
+                            tags.push((label.to_string(), v));
+                        }
+                    }
+                    (codec_name, tags)
+                };
                 AudioStreamInit {
                     pkt_rx: audio_pkt_rx,
                     codec,
@@ -1151,6 +1219,8 @@ fn demux_thread(
                     sample_rate: u32::try_from(sample_rate).unwrap_or(output_rate),
                     channels: u16::try_from(channels).unwrap_or(2),
                     duration_us: fmt.duration_us(),
+                    codec_name,
+                    tags,
                 }
             }),
             None => None,
@@ -1158,9 +1228,16 @@ fn demux_thread(
 
         // Метаданные для UI/рендера.
         // SAFETY: video_index валиден.
-        let (width, height) = unsafe {
+        let (width, height, par_pix_fmt, par_primaries, par_trc, par_space) = unsafe {
             let par = (*fmt.stream(video_index)).codecpar;
-            ((*par).width, (*par).height)
+            (
+                (*par).width,
+                (*par).height,
+                (*par).format,
+                (*par).color_primaries,
+                (*par).color_trc,
+                (*par).color_space,
+            )
         };
         let info = VideoInfo {
             width: u32::try_from(width).unwrap_or(0),
@@ -1179,6 +1256,19 @@ fn demux_thread(
                 0.0
             },
             hw_active,
+            container: container_name(&fmt),
+            vcodec: {
+                // SAFETY: валидный контекст декодера.
+                let id = unsafe { (*video_codec.as_ptr()).codec_id };
+                codec_id_name(id)
+            },
+            pix_fmt: pix_fmt_name(par_pix_fmt),
+            bitrate_bps: {
+                // SAFETY: чтение поля валидного контейнера.
+                let rate = unsafe { (*fmt.as_ptr()).bit_rate };
+                (rate > 0).then(|| u64::try_from(rate).unwrap_or(0))
+            },
+            color: color_description(par_primaries, par_trc, par_space),
         };
         // Нормализация PTS: вычитаем время старта видеопотока.
         let base_us = if start_time > 0 {
@@ -1220,6 +1310,9 @@ fn demux_thread(
     };
 
     // Видео-поток декодирования (с аппаратным переносом/откатом).
+    // Факт активного режима: ставится по факту открытия hw-декодера,
+    // откат HW->SW в потоке декодирования сбрасывает (панель «ⓘ»).
+    hw_flag.store(parts.hw_active, Ordering::Relaxed);
     let video_join = match std::thread::Builder::new()
         .name("video-decode".into())
         .spawn({
@@ -1227,6 +1320,7 @@ fn demux_thread(
             let serial = Arc::clone(&serial);
             let eof = Arc::clone(&eof);
             let quit = Arc::clone(&quit);
+            let hw_flag = Arc::clone(&hw_flag);
             move || {
                 video_thread(
                     video_codec,
@@ -1237,6 +1331,7 @@ fn demux_thread(
                     serial,
                     eof,
                     quit,
+                    hw_flag,
                     parts.time_base,
                     parts.base_us,
                 )
@@ -1624,7 +1719,95 @@ unsafe fn dict_str(dict: *const av::AVDictionary, key: &[u8]) -> Option<String> 
     }
 }
 
-/// Метаданные потока: заголовок/язык/кодек.
+/// Имя контейнера (AVInputFormat.name — может быть списком «mov,mp4,…»).
+fn container_name(fmt: &ffi::AvFormat) -> String {
+    // SAFETY: чтение поля валидного контекста demux.
+    let name = unsafe {
+        let ifmt = (*fmt.as_ptr()).iformat;
+        if ifmt.is_null() {
+            core::ptr::null()
+        } else {
+            (*ifmt).name
+        }
+    };
+    if name.is_null() {
+        String::new()
+    } else {
+        // SAFETY: name — NUL-терминированная статическая строка FFmpeg.
+        unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned()
+    }
+}
+
+/// Имя кодека по AVCodecID (пустая строка, если FFmpeg не знает).
+fn codec_id_name(id: av::AVCodecID) -> String {
+    // SAFETY: avcodec_get_name возвращает статическую строку или null.
+    let name = unsafe { av::avcodec_get_name(id) };
+    if name.is_null() {
+        String::new()
+    } else {
+        // SAFETY: NUL-терминированная статическая строка FFmpeg.
+        unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned()
+    }
+}
+
+/// Имя пиксельного формата по числовому значению (панель «ⓘ»).
+/// Конверсия без transmute: перебор поддержанных рендером значений
+/// (`render::video_pass::pixfmt_from_int`); неизвестное — пустая строка.
+pub fn pix_fmt_name(fmt: c_int) -> String {
+    let Some(pf) = crate::render::video_pass::pixfmt_from_int(fmt) else {
+        return String::new();
+    };
+    // SAFETY: валидный вариант enum; имя — статическая строка FFmpeg.
+    let name = unsafe { av::av_get_pix_fmt_name(pf) };
+    if name.is_null() {
+        String::new()
+    } else {
+        // SAFETY: NUL-терминированная статическая строка FFmpeg.
+        unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned()
+    }
+}
+
+/// Описание цветового пространства для панели «ⓘ»:
+/// «SDR · BT.709», «HDR10 · PQ · BT.2020», «HLG», «SDR» и т.п.
+fn color_description(
+    primaries: av::AVColorPrimaries,
+    trc: av::AVColorTransferCharacteristic,
+    space: av::AVColorSpace,
+) -> String {
+    // SAFETY: имена — статические строки FFmpeg (null — неизвестное значение).
+    let name_of = |s: *const c_char| -> String {
+        if s.is_null() {
+            String::new()
+        } else {
+            // SAFETY: NUL-терминированная статическая строка FFmpeg.
+            unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned()
+        }
+    };
+    let trc_s = name_of(unsafe { av::av_color_transfer_name(trc) });
+    let prim_s = name_of(unsafe { av::av_color_primaries_name(primaries) });
+    let hdr = match trc {
+        av::AVColorTransferCharacteristic::AVCOL_TRC_SMPTE2084 => "HDR10",
+        av::AVColorTransferCharacteristic::AVCOL_TRC_ARIB_STD_B67 => "HLG",
+        // sRGB и прочие SDR-кривые (bt.709/gamma).
+        _ => "SDR",
+    };
+    let mut parts = vec![hdr.to_string()];
+    if !prim_s.is_empty() && primaries != av::AVColorPrimaries::AVCOL_PRI_UNSPECIFIED {
+        parts.push(prim_s);
+    }
+    if !trc_s.is_empty()
+        && trc != av::AVColorTransferCharacteristic::AVCOL_TRC_UNSPECIFIED
+        && trc != av::AVColorTransferCharacteristic::AVCOL_TRC_IEC61966_2_1
+    {
+        parts.push(trc_s);
+    }
+    if space != av::AVColorSpace::AVCOL_SPC_UNSPECIFIED {
+        parts.push(name_of(unsafe { av::av_color_space_name(space) }));
+    }
+    parts.join(" · ")
+}
+
+/// Метаданные потока: заголовок/язык/кодек + аудио-параметры.
 unsafe fn stream_meta(fmt: &ffi::AvFormat, index: usize) -> StreamInfo {
     unsafe {
         let stream = fmt.stream(index);
@@ -1637,7 +1820,15 @@ unsafe fn stream_meta(fmt: &ffi::AvFormat, index: usize) -> StreamInfo {
         } else {
             CStr::from_ptr(codec_name).to_string_lossy().into_owned()
         };
-        StreamInfo { index, title, language, codec }
+        // Аудио-параметры (для панели «ⓘ»): частота и число каналов.
+        let is_audio = (*par).codec_type == av::AVMediaType::AVMEDIA_TYPE_AUDIO;
+        let sample_rate = if is_audio { u32::try_from((*par).sample_rate).unwrap_or(0) } else { 0 };
+        let channels = if is_audio {
+            u16::try_from((*par).ch_layout.nb_channels).unwrap_or(0)
+        } else {
+            0
+        };
+        StreamInfo { index, title, language, codec, sample_rate, channels }
     }
 }
 

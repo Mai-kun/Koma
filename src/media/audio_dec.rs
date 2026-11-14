@@ -53,6 +53,36 @@ impl From<SymphError> for AudioError {
     }
 }
 
+/// Характеристики аудиодорожки (для панели «ⓘ»): собираются декодером в
+/// рабочем потоке при открытии трека.
+#[derive(Debug, Clone, Default)]
+pub struct TrackInfo {
+    /// Человекочитаемое имя кодека («FLAC», «AAC», «PCM S16LE», …).
+    pub codec: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub duration_us: Option<u64>,
+    /// Битрейт из контейнера/декодера, бит/с (None — оценивается по файлу).
+    pub bitrate_bps: Option<u64>,
+    /// Размер файла, байт (0 — поток из видео-контейнера).
+    pub file_size: u64,
+    /// Теги (Название, Исполнитель, Альбом, Год, Трек, Жанр).
+    pub tags: Vec<(String, String)>,
+}
+
+impl TrackInfo {
+    /// Примерный битрейт, бит/с: явный из контейнера или оценка
+    /// «размер файла / длительность».
+    pub fn bitrate(&self) -> Option<u64> {
+        if self.bitrate_bps.is_some_and(|b| b > 0) {
+            return self.bitrate_bps;
+        }
+        let dur = self.duration_us?;
+        (dur > 0 && self.file_size > 0)
+            .then(|| self.file_size.saturating_mul(8).saturating_mul(1_000_000) / dur)
+    }
+}
+
 /// Общий интерфейс аудиодекодера. Все реализаторы обязаны быть Send (живут в
 /// выделенном потоке декодирования, инвариант AGENT.md №3).
 pub trait AudioDecoder: Send {
@@ -62,6 +92,8 @@ pub trait AudioDecoder: Send {
     fn channels(&self) -> u16;
     /// Длительность потока, мкс (если известна контейнеру).
     fn duration_us(&self) -> Option<u64>;
+    /// Характеристики дорожки (кодек/теги/файл) — снимаются при открытии.
+    fn track_info(&self) -> TrackInfo;
     /// Декодирует следующий пакет в `out_pcm` — interleaved stereo f32 на
     /// целевой частоте устройства (буфер очищается перед заполнением).
     fn decode_next_packet(&mut self, out_pcm: &mut Vec<f32>) -> Result<DecodeStatus, AudioError>;
@@ -184,6 +216,59 @@ fn downmix_to_stereo(interleaved: &[f32], channels: usize, out: &mut Vec<f32>) {
     }
 }
 
+/// Человекочитаемое имя кодека symphonia (по коду FourCC AudioCodecId).
+fn codec_name(codec: symphonia::core::codecs::audio::AudioCodecId) -> &'static str {
+    use symphonia::core::codecs::audio::well_known as W;
+    match codec {
+        W::CODEC_ID_FLAC => "FLAC",
+        W::CODEC_ID_MP3 => "MP3",
+        W::CODEC_ID_VORBIS => "Vorbis",
+        W::CODEC_ID_OPUS => "Opus",
+        W::CODEC_ID_AAC => "AAC",
+        W::CODEC_ID_ALAC => "ALAC",
+        W::CODEC_ID_PCM_S16LE => "PCM S16LE",
+        W::CODEC_ID_PCM_S16BE => "PCM S16BE",
+        W::CODEC_ID_PCM_S24LE => "PCM S24LE",
+        W::CODEC_ID_PCM_S32LE => "PCM S32LE",
+        W::CODEC_ID_PCM_S8 => "PCM S8",
+        W::CODEC_ID_PCM_F32LE => "PCM F32LE",
+        W::CODEC_ID_PCM_F64LE => "PCM F64LE",
+        _ => "неизвестный кодек",
+    }
+}
+
+/// Отобрать стандартные теги symphonia (Название/Исполнитель/Альбом/…).
+fn collect_std_tags(tags: &[symphonia::core::meta::Tag]) -> Vec<(String, String)> {
+    use symphonia::core::meta::StandardTag as St;
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut push = |label: &str, value: String| {
+        let value = value.trim().to_string();
+        if !value.is_empty() && !out.iter().any(|(l, _)| l == label) {
+            out.push((label.to_string(), value));
+        }
+    };
+    for tag in tags {
+        let Some(std) = &tag.std else { continue };
+        match std {
+            St::TrackTitle(v) => push("Название", v.to_string()),
+            St::Artist(v) => push("Исполнитель", v.to_string()),
+            St::AlbumArtist(v) => push("Исполнитель", v.to_string()),
+            St::Album(v) => push("Альбом", v.to_string()),
+            St::Genre(v) => push("Жанр", v.to_string()),
+            St::TrackNumber(n) => push("Трек", n.to_string()),
+            St::DiscNumber(n) => push("Диск", n.to_string()),
+            St::ReleaseDate(v) | St::RecordingDate(v) | St::OriginalReleaseDate(v) => {
+                push("Год", v.to_string())
+            }
+            St::ReleaseYear(v) | St::RecordingYear(v) | St::OriginalRecordingYear(v) => {
+                push("Год", v.to_string())
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Декодер symphonia: формат-ридер + аудиодекодер + даунмикс/ресемплинг до
 /// целевой частоты устройства.
 pub struct SymphoniaDecoder {
@@ -199,6 +284,8 @@ pub struct SymphoniaDecoder {
     duration_us: Option<u64>,
     /// Целевая частота устройства.
     target_rate: u32,
+    /// Характеристики дорожки (панель «ⓘ») — снимаются при открытии.
+    info: TrackInfo,
     /// Достигнут конец потока: isomp4-ридер symphonia 0.6 после этого не
     /// ресинхронизируется — seek выполняется через переоткрытие файла.
     eof: bool,
@@ -215,6 +302,9 @@ pub struct SymphoniaDecoder {
 impl SymphoniaDecoder {
     pub fn open(path: &Path, target_rate: u32) -> Result<Self, AudioError> {
         let src = std::fs::File::open(path).map_err(SymphError::IoError)?;
+        // Размер файла — для оценки битрейта (панель «ⓘ»); диск читает
+        // рабочий поток декодирования (инвариант №3), UI-поток не трогает.
+        let file_size = src.metadata().map(|m| m.len()).unwrap_or(0);
 
         let mut hint = Hint::new();
         if let Some(ext) = path.extension() {
@@ -222,7 +312,7 @@ impl SymphoniaDecoder {
         }
 
         let mss = MediaSourceStream::new(Box::new(src), MediaSourceStreamOptions::default());
-        let reader = symphonia::default::get_probe().probe(
+        let mut reader = symphonia::default::get_probe().probe(
             &hint,
             mss,
             FormatOptions::default(),
@@ -258,10 +348,37 @@ impl SymphoniaDecoder {
                     .map(|n| n.saturating_mul(1_000_000) / u64::from(sample_rate))
             });
 
+        // Теги (медиа-уровень, затем дорожка-уровень) — для панели «ⓘ».
+        let tags = reader
+            .metadata()
+            .skip_to_latest()
+            .map(|rev| {
+                let mut tags = collect_std_tags(&rev.media.tags);
+                for per_track in &rev.per_track {
+                    for (label, value) in collect_std_tags(&per_track.metadata.tags) {
+                        if !tags.iter().any(|(l, _)| *l == label) {
+                            tags.push((label, value));
+                        }
+                    }
+                }
+                tags
+            })
+            .unwrap_or_default();
+
         let decoder = symphonia::default::get_codecs().make_audio_decoder(
             &codec_params,
             &AudioDecoderOptions::default(),
         )?;
+
+        let info = TrackInfo {
+            codec: codec_name(codec_params.codec).to_string(),
+            sample_rate,
+            channels: codec_params.channels.as_ref().map_or(0, |c| c.count() as u16),
+            duration_us,
+            bitrate_bps: None,
+            file_size,
+            tags,
+        };
 
         tracing::info!(
             target: "audio",
@@ -283,6 +400,7 @@ impl SymphoniaDecoder {
             channels: 0,
             duration_us,
             target_rate,
+            info,
             eof: false,
             resampler: LinearResampler::new(sample_rate, target_rate),
             inter_buf: Vec::new(),
@@ -342,6 +460,10 @@ impl AudioDecoder for SymphoniaDecoder {
 
     fn duration_us(&self) -> Option<u64> {
         self.duration_us
+    }
+
+    fn track_info(&self) -> TrackInfo {
+        self.info.clone()
     }
 
     fn decode_next_packet(&mut self, out_pcm: &mut Vec<f32>) -> Result<DecodeStatus, AudioError> {
@@ -459,6 +581,8 @@ pub struct FfmpegAudioDecoder {
     channels: u16,
     duration_us: Option<u64>,
     target_rate: u32,
+    /// Характеристики дорожки (панель «ⓘ») — снимаются при открытии.
+    info: TrackInfo,
     /// Конец демультиплексированного потока (далее — сброс декодера).
     src_eof: bool,
     /// Декодер сброшен (null-пакет отправлен) — после этого только Eof.
@@ -501,6 +625,47 @@ impl FfmpegAudioDecoder {
             target_rate as i32,
         )?;
 
+        // Теги контейнера + имя кодека + битрейт декодера (панель «ⓘ»).
+        // SAFETY: чтение полей валидного контекста/контейнера.
+        let (codec_name, bit_rate) = unsafe {
+            let c = &*codec.as_ptr();
+            let name = av::avcodec_get_name(c.codec_id);
+            (
+                if !name.is_null() { std::ffi::CStr::from_ptr(name).to_string_lossy().into_owned() } else { "неизвестный кодек".into() },
+                (c.bit_rate > 0).then(|| u64::try_from(c.bit_rate).unwrap_or(0)),
+            )
+        };
+        let meta = unsafe { (*fmt.as_ptr()).metadata };
+        let dict = |key: &[u8]| -> String {
+            unsafe {
+                let entry = av::av_dict_get(meta, key.as_ptr().cast(), core::ptr::null(), 0);
+                if !entry.is_null() { std::ffi::CStr::from_ptr((*entry).value).to_string_lossy().into_owned() } else { Default::default() }
+            }
+        };
+        let mut tags = Vec::new();
+        for (key, label) in [
+            (b"title\0".as_slice(), "Название"),
+            (b"artist\0", "Исполнитель"),
+            (b"album\0", "Альбом"),
+            (b"date\0", "Год"),
+            (b"track\0", "Трек"),
+            (b"genre\0", "Жанр"),
+        ] {
+            let value = dict(key);
+            if !value.is_empty() {
+                tags.push((label.to_string(), value));
+            }
+        }
+        let info = TrackInfo {
+            codec: codec_name,
+            sample_rate: u32::try_from(sample_rate).unwrap_or(target_rate),
+            channels: u16::try_from(channels).unwrap_or(2),
+            duration_us,
+            bitrate_bps: bit_rate,
+            file_size: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+            tags,
+        };
+
         tracing::info!(
             target: "audio",
             path = %path.display(),
@@ -523,6 +688,7 @@ impl FfmpegAudioDecoder {
             channels: u16::try_from(channels).unwrap_or(2),
             duration_us,
             target_rate,
+            info,
             src_eof: false,
             eof_flushed: false,
             scratch: Vec::new(),
@@ -574,6 +740,10 @@ impl AudioDecoder for FfmpegAudioDecoder {
 
     fn duration_us(&self) -> Option<u64> {
         self.duration_us
+    }
+
+    fn track_info(&self) -> TrackInfo {
+        self.info.clone()
     }
 
     fn decode_next_packet(&mut self, out_pcm: &mut Vec<f32>) -> Result<DecodeStatus, AudioError> {

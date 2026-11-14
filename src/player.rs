@@ -62,6 +62,8 @@ pub enum AudioEvent {
         channels: u16,
         duration_us: Option<u64>,
         cover: Option<Vec<u8>>,
+        /// Характеристики дорожки (кодек/теги/файл) — панель «ⓘ».
+        info: audio_dec::TrackInfo,
     },
     /// Трек дослушан до конца (кольцо осушено).
     Ended,
@@ -397,7 +399,7 @@ fn decode_worker(
                         clear.store(true, Ordering::Relaxed);
                         clock.set_position_us(0);
                         wait_cleared(&clear);
-                        match audio_dec::open_decoder(&path, output_rate) {
+                            match audio_dec::open_decoder(&path, output_rate) {
                             Ok(mut dec) => {
                                 crate::prof::mark_once("audio: декодер открыт (symphonia / FFmpeg-фолбэк)");
                                 let cover = dec.extract_cover_art();
@@ -407,6 +409,7 @@ fn decode_worker(
                                         channels: dec.channels(),
                                         duration_us: dec.duration_us(),
                                         cover,
+                                        info: dec.track_info(),
                                     })
                                     .ok();
                                 current = Some(dec);
@@ -435,6 +438,7 @@ fn decode_worker(
                                 channels: dec.channels(),
                                 duration_us: dec.duration_us(),
                                 cover: dec.extract_cover_art(),
+                                info: dec.track_info(),
                             })
                             .ok();
                         current = Some(dec);
