@@ -1,0 +1,627 @@
+// Инструменты редактора изображений: компактный тулбар (виден только для
+// изображений — не захламляет видео/аудио), интерактивный кроп с рамкой и
+// угловыми ручками поверх затемнения, панель ресайза и панель сохранения.
+//
+// Геометрия crop-оверлея приходит из Rust (image_editor.rs): координаты
+// отображаемой области изображения и рамки кропа — в логических пикселях
+// окна. Перетаскивание рамки/ручек идёт в Rust (единая математика + тесты),
+// применённый кроп рендерится GPU (image_pass.rs) — пиксели не пересчитываются.
+
+import { Slider, ComboBox, CheckBox, LineEdit } from "std-widgets.slint";
+
+// Кнопка тулбара (иконка/короткая подпись), с подсветкой активного режима.
+component ToolButton inherits Rectangle {
+    in property <string> glyph;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 36px;
+    width: max(glyph-text.preferred-width + 20px, 36px);
+    border-radius: 9px;
+    background: !root.enabled ? transparent
+        : root.active ? #7aa2ff2e
+        : btn-ta.has-hover ? #ffffff1c : transparent;
+    border-width: root.active ? 1px : 0px;
+    border-color: #7aa2ff66;
+
+    btn-ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => root.clicked();
+    }
+    glyph-text := Text {
+        text: root.glyph;
+        font-size: 13px;
+        color: !root.enabled ? #6a6a78
+            : root.active ? #a8c4ff : btn-ta.pressed ? #ffffff : #d8d8e4;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Разделитель секций тулбара.
+component Sep inherits Rectangle {
+    width: 1px;
+    height: 22px;
+    y: 7px;
+    background: #ffffff24;
+}
+
+// Строка слайдера цветокоррекции.
+component ColorRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <float> value;      // позиция слайдера 0..1
+    in property <string> value-text;
+    callback changed(float);
+
+    spacing: 10px;
+    Text {
+        width: 104px;
+        text: root.label;
+        font-size: 12px;
+        color: #9a9aa8;
+        vertical-alignment: center;
+    }
+    Slider {
+        width: 180px;
+        minimum: 0;
+        maximum: 1;
+        value: root.value;
+        changed(v) => root.changed(v);
+    }
+    Text {
+        width: 64px;
+        text: root.value-text;
+        font-size: 11px;
+        color: #e8e8f0;
+        vertical-alignment: center;
+        horizontal-alignment: right;
+    }
+}
+
+// Чип пресета пропорций кропа / процента ресайза.
+component PresetChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 26px;
+    width: chip-text.preferred-width + 18px;
+    border-radius: 13px;
+    background: root.active ? #7aa2ff2e : chip-ta.has-hover ? #ffffff1c : #ffffff0d;
+    border-width: 1px;
+    border-color: root.active ? #7aa2ff : #ffffff2c;
+
+    chip-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => root.clicked();
+    }
+    chip-text := Text {
+        text: root.label;
+        font-size: 11px;
+        color: root.active ? #a8c4ff : #c0c0d0;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Кнопка действия панели (Применить/Отмена/Сохранить).
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 30px;
+    width: action-text.preferred-width + 24px;
+    border-radius: 7px;
+    background: !root.enabled ? #1e1e2c
+        : root.primary
+            ? (action-ta.has-hover ? #4c74e8 : #3a5fd0)
+            : (action-ta.has-hover ? #2a2a42 : #1e1e2c);
+    border-width: 1px;
+    border-color: root.primary ? #7aa2ff : (action-ta.has-hover ? #7aa2ff : #2f364a);
+
+    action-ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => root.clicked();
+    }
+    action-text := Text {
+        text: root.label;
+        font-size: 12px;
+        color: !root.enabled ? #6a6a78 : root.primary ? #ffffff : #e8e8f0;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Тулбар изображений: плавающая панель снизу по центру + раскрывающаяся
+// панель цветокоррекции над ней.
+export component ImageToolbar inherits Rectangle {
+    in property <int> fit-state: 0;
+    in property <bool> can-undo: false;
+    in property <bool> edited: false;
+    in property <bool> busy: false;
+    in property <bool> color-open: false;
+    // Позиции слайдеров (0..1) и числовые подписи.
+    in property <float> brightness-slider: 0.5;
+    in property <float> contrast-slider: 0.5;
+    in property <float> saturation-slider: 1.0 / 3.0;
+    in property <float> gamma-slider: 0.5;
+    in property <string> brightness-text;
+    in property <string> contrast-text;
+    in property <string> saturation-text;
+    in property <string> gamma-text;
+
+    callback rotate-cw();
+    callback rotate-ccw();
+    callback flip-h();
+    callback flip-v();
+    callback fit-selected(int);
+    callback crop-requested();
+    callback resize-requested();
+    callback color-toggle();
+    callback undo-requested();
+    callback reset-requested();
+    callback save-requested();
+    callback color-changed(int, float); // 0=яркость 1=контраст 2=насыщенность 3=гамма
+    callback color-reset();
+
+    VerticalLayout {
+        spacing: 8px;
+        alignment: end;
+
+        // Цветокоррекция: раскрывающаяся панель над тулбаром.
+        if root.color-open: Rectangle {
+            height: 152px;
+            border-radius: 12px;
+            background: #b3000000;
+            border-width: 1px;
+            border-color: #ffffff14;
+
+            // Поглощает клики (не ронять на кадр).
+            TouchArea {}
+
+            VerticalLayout {
+                padding: 12px;
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 6px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "Цветокоррекция";
+                        font-size: 12px;
+                        font-weight: 700;
+                        color: #7aa2ff;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    ToolButton {
+                        glyph: "Сбросить";
+                        clicked => root.color-reset();
+                    }
+                }
+                ColorRow {
+                    label: "Яркость";
+                    value: root.brightness-slider;
+                    value-text: root.brightness-text;
+                    changed(v) => root.color-changed(0, v);
+                }
+                ColorRow {
+                    label: "Контраст";
+                    value: root.contrast-slider;
+                    value-text: root.contrast-text;
+                    changed(v) => root.color-changed(1, v);
+                }
+                ColorRow {
+                    label: "Насыщенность";
+                    value: root.saturation-slider;
+                    value-text: root.saturation-text;
+                    changed(v) => root.color-changed(2, v);
+                }
+                ColorRow {
+                    label: "Гамма";
+                    value: root.gamma-slider;
+                    value-text: root.gamma-text;
+                    changed(v) => root.color-changed(3, v);
+                }
+            }
+        }
+
+        // Основная панель инструментов.
+        Rectangle {
+            height: 52px;
+            border-radius: 12px;
+            background: #b3000000;
+            border-width: 1px;
+            border-color: #ffffff14;
+
+            // Поглощает клики по фону панели (не панорамировать кадр под ней).
+            TouchArea {}
+
+            HorizontalLayout {
+                padding: 8px;
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 4px;
+                alignment: center;
+
+                ToolButton { glyph: "⟲ 90"; clicked => root.rotate-cw(); }
+                ToolButton { glyph: "⟳ 90"; clicked => root.rotate-ccw(); }
+                ToolButton { glyph: "180°"; clicked => { root.rotate-cw(); root.rotate-cw(); } }
+                ToolButton { glyph: "⇋"; clicked => root.flip-h(); }
+                ToolButton { glyph: "⇵"; clicked => root.flip-v(); }
+                Sep {}
+                ToolButton { glyph: "Fit"; active: root.fit-state == 0; clicked => root.fit-selected(0); }
+                ToolButton { glyph: "Fill"; active: root.fit-state == 1; clicked => root.fit-selected(1); }
+                ToolButton { glyph: "1:1"; active: root.fit-state == 2; clicked => root.fit-selected(2); }
+                Sep {}
+                ToolButton { glyph: "✂ Кроп"; enabled: !root.busy; clicked => root.crop-requested(); }
+                ToolButton { glyph: "⤢ Ресайз"; enabled: !root.busy; clicked => root.resize-requested(); }
+                ToolButton { glyph: "◐"; active: root.color-open; clicked => root.color-toggle(); }
+                Sep {}
+                ToolButton {
+                    glyph: "↶";
+                    enabled: root.can-undo && !root.busy;
+                    clicked => root.undo-requested();
+                }
+                ToolButton {
+                    glyph: "Сброс";
+                    enabled: root.edited && !root.busy;
+                    clicked => root.reset-requested();
+                }
+                Sep {}
+                ToolButton {
+                    glyph: "Сохранить как…";
+                    enabled: !root.busy;
+                    clicked => root.save-requested();
+                }
+            }
+        }
+    }
+}
+
+// Оверлей режима кропа: затемнение вне рамки, рамка с угловыми ручками,
+// пресеты пропорций, итоговый размер, Применить/Отмена.
+export component CropOverlay inherits Rectangle {
+    in property <float> img-x;
+    in property <float> img-y;
+    in property <float> img-w;
+    in property <float> img-h;
+    in property <float> rect-x;
+    in property <float> rect-y;
+    in property <float> rect-w;
+    in property <float> rect-h;
+    in property <string> size-text;
+    in property <int> ratio-index: 0;
+    in property <bool> busy: false;
+
+    callback drag-start(float, float);
+    callback drag-move(float, float);
+    callback drag-end();
+    callback apply();
+    callback cancel();
+    callback preset(int);
+
+    background: transparent;
+
+    // Рамка (сокращения для читаемости).
+    property <length> rx: root.rect-x * 1px;
+    property <length> ry: root.rect-y * 1px;
+    property <length> rw: root.rect-w * 1px;
+    property <length> rh: root.rect-h * 1px;
+
+    // Перетаскивание: вся область оверлея поглощает ввод (пан/зум кадра
+    // отключены в режиме кропа).
+    crop-ta := TouchArea {
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down {
+                root.drag-start(self.mouse-x / 1px, self.mouse-y / 1px);
+            }
+            if ev.kind == PointerEventKind.up {
+                root.drag-end();
+            }
+        }
+        moved => {
+            root.drag-move(self.mouse-x / 1px, self.mouse-y / 1px);
+        }
+    }
+
+    // Затемнение вне рамки: 4 полосы.
+    Rectangle { // сверху
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: ry;
+        background: #96000000;
+    }
+    Rectangle { // снизу
+        x: 0;
+        y: ry + rh;
+        width: root.width;
+        height: root.height - ry - rh;
+        background: #96000000;
+    }
+    Rectangle { // слева
+        x: 0;
+        y: ry;
+        width: rx;
+        height: rh;
+        background: #96000000;
+    }
+    Rectangle { // справа
+        x: rx + rw;
+        y: ry;
+        width: root.width - rx - rw;
+        height: rh;
+        background: #96000000;
+    }
+
+    // Граница рамки.
+    Rectangle {
+        x: rx;
+        y: ry;
+        width: rw;
+        height: rh;
+        border-width: 1.5px;
+        border-color: #7aa2ff;
+        background: transparent;
+    }
+
+    // Угловые ручки (хит-тест — в Rust по тем же координатам).
+    for c in [
+        {x: 0, y: 0}, {x: 1, y: 0}, {x: 0, y: 1}, {x: 1, y: 1},
+    ]: Rectangle {
+        x: rx + c.x * rw - 6px;
+        y: ry + c.y * rh - 6px;
+        width: 12px;
+        height: 12px;
+        border-radius: 3px;
+        background: #ffffff;
+        border-width: 1.5px;
+        border-color: #7aa2ff;
+    }
+
+    // Панель режима кропа: пресеты + размер + действия (внизу по центру).
+    Rectangle {
+        x: (root.width - self.width) / 2;
+        y: root.height - self.height - 12px;
+        width: crop-controls.preferred-width + 20px;
+        height: 44px;
+        border-radius: 12px;
+        background: #b3000000;
+        border-width: 1px;
+        border-color: #ffffff14;
+
+        TouchArea {}
+
+        crop-controls := HorizontalLayout {
+            padding: 8px;
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 6px;
+            alignment: center;
+
+            PresetChip { label: "Свободно"; active: root.ratio-index == 0; clicked => root.preset(0); }
+            PresetChip { label: "1:1"; active: root.ratio-index == 1; clicked => root.preset(1); }
+            PresetChip { label: "16:9"; active: root.ratio-index == 2; clicked => root.preset(2); }
+            PresetChip { label: "4:3"; active: root.ratio-index == 3; clicked => root.preset(3); }
+            PresetChip { label: "3:2"; active: root.ratio-index == 4; clicked => root.preset(4); }
+            Rectangle { width: 6px; }
+            Text {
+                text: root.size-text;
+                font-size: 12px;
+                color: #e8e8f0;
+                vertical-alignment: center;
+            }
+            Rectangle { width: 6px; }
+            ActionButton { label: "Применить"; primary: true; enabled: !root.busy; clicked => root.apply(); }
+            ActionButton { label: "Отмена"; clicked => root.cancel(); }
+        }
+    }
+}
+
+// Модальная панель ресайза.
+export component ResizePanel inherits Rectangle {
+    in-out property <string> w-text <=> w-field.text;
+    in-out property <string> h-text <=> h-field.text;
+    in-out property <int> method-index: 2;
+    in-out property <bool> lock: true;
+    in property <string> current-size;
+    callback apply(string, string, int);
+    callback cancel();
+    callback width-edited();
+    callback height-edited();
+    callback percent(int);
+    callback lock-changed(bool);
+
+    background: #c0000000;
+
+    TouchArea {
+        clicked => root.cancel();
+    }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(380px, parent.width - 48px);
+        height: 296px;
+        border-radius: 14px;
+        background: #12141cf5;
+        border-width: 1px;
+        border-color: #2f364a;
+
+        TouchArea {}
+
+        VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Изменить размер";
+                    font-size: 16px;
+                    font-weight: 700;
+                    color: #e8e8f0;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: root.current-size;
+                    font-size: 11px;
+                    color: #6a6a78;
+                    vertical-alignment: center;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    spacing: 4px;
+                    Text { text: "Ширина, px"; font-size: 11px; color: #9a9aa8; }
+                    w-field := LineEdit {
+                        height: 32px;
+                        edited => root.width-edited();
+                    }
+                }
+                VerticalLayout {
+                    spacing: 4px;
+                    Text { text: "Высота, px"; font-size: 11px; color: #9a9aa8; }
+                    h-field := LineEdit {
+                        height: 32px;
+                        edited => root.height-edited();
+                    }
+                }
+            }
+
+            CheckBox {
+                text: "Сохранять пропорции";
+                checked <=> root.lock;
+                toggled => { root.lock-changed(self.checked); }
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                for p in [25, 50, 75, 150, 200]: PresetChip {
+                    label: "\{p}%";
+                    clicked => root.percent(p);
+                }
+            }
+
+            VerticalLayout {
+                spacing: 4px;
+                Text { text: "Метод интерполяции"; font-size: 11px; color: #9a9aa8; }
+                ComboBox {
+                    model: ["Bilinear (быстрый)", "Bicubic", "Lanczos3 (лучший)"];
+                    current-index <=> root.method-index;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+                Rectangle { horizontal-stretch: 1; }
+                ActionButton {
+                    label: "Применить";
+                    primary: true;
+                    clicked => root.apply(root.w-text, root.h-text, root.method-index);
+                }
+                ActionButton { label: "Отмена"; clicked => root.cancel(); }
+            }
+        }
+    }
+}
+
+// Модальная панель сохранения: формат + качество JPEG.
+export component SavePanel inherits Rectangle {
+    in-out property <int> format-index: 0;
+    in-out property <int> quality: 90;
+    in property <string> file-name;
+    callback apply(int, int);
+    callback cancel();
+    callback format-changed(int);
+
+    background: #c0000000;
+
+    TouchArea {
+        clicked => root.cancel();
+    }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(380px, parent.width - 48px);
+        // Строка качества (JPEG) требует больше места.
+        height: root.format-index == 1 ? 264px : 220px;
+        border-radius: 14px;
+        background: #12141cf5;
+        border-width: 1px;
+        border-color: #2f364a;
+
+        TouchArea {}
+
+        VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+
+            Text {
+                text: "Сохранить как…";
+                font-size: 16px;
+                font-weight: 700;
+                color: #e8e8f0;
+            }
+            Text {
+                text: root.file-name;
+                font-size: 11px;
+                color: #6a6a78;
+                overflow: elide;
+            }
+
+            VerticalLayout {
+                spacing: 4px;
+                Text { text: "Формат"; font-size: 11px; color: #9a9aa8; }
+                ComboBox {
+                    model: ["PNG (без потерь)", "JPEG", "WebP (lossless)", "BMP"];
+                    current-index <=> root.format-index;
+                    changed current-index => root.format-changed(self.current-index);
+                }
+            }
+
+            // Качество — только для JPEG.
+            if root.format-index == 1: HorizontalLayout {
+                spacing: 10px;
+                Text {
+                    width: 110px;
+                    text: "Качество: \{root.quality}";
+                    font-size: 12px;
+                    color: #9a9aa8;
+                    vertical-alignment: center;
+                }
+                Slider {
+                    minimum: 1;
+                    maximum: 100;
+                    value: root.quality;
+                    changed(v) => { root.quality = Math.round(v); }
+                    horizontal-stretch: 1;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+                Rectangle { horizontal-stretch: 1; }
+                ActionButton {
+                    label: "Сохранить";
+                    primary: true;
+                    clicked => root.apply(root.format-index, root.quality);
+                }
+                ActionButton { label: "Отмена"; clicked => root.cancel(); }
+            }
+        }
+    }
+}

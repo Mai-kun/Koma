@@ -16,6 +16,8 @@
 import { TitleBar } from "titlebar.slint";
 import { Hud } from "hud.slint";
 import { SettingsOverlay } from "settings.slint";
+import { InfoPanel, InfoRow } from "info.slint";
+import { ImageToolbar, CropOverlay, ResizePanel, SavePanel } from "image_tools.slint";
 
 export component MainWindow inherits Window {
     background: transparent;
@@ -49,6 +51,10 @@ export component MainWindow inherits Window {
     in property <bool> hud-hover: hud.hud-hover;
     // Панель настроек открыта.
     in-out property <bool> settings-open: false;
+    // Панель «Характеристики медиа» открыта (клавиша I / ⓘ в HUD).
+    in-out property <bool> info-open: false;
+    // Строки характеристик текущего медиафайла (секции + пары).
+    in property <[InfoRow]> info-rows: [];
     // Свойства панели настроек (проксирование в SettingsOverlay).
     in property <[string]> audio-tracks: [];
     in-out property <int> audio-track-index: 0;
@@ -61,6 +67,47 @@ export component MainWindow inherits Window {
     in-out property <bool> hwaccel: true;
     in-out property <int> shader-count: 0;
     in-out property <string> icc-path: "";
+
+    // ---- Редактор изображений (image_editor.rs) ----
+    // Тулбар виден только при загруженном изображении.
+    in property <bool> can-undo: false;
+    in property <bool> edited: false;
+    in-out property <bool> edit-busy: false;
+    in-out property <int> fit-state: 0;
+    // Кроп-оверлей: геометрия в логических пикселях окна.
+    in-out property <bool> crop-open: false;
+    in property <float> crop-img-x: 0.0;
+    in property <float> crop-img-y: 0.0;
+    in property <float> crop-img-w: 0.0;
+    in property <float> crop-img-h: 0.0;
+    in property <float> crop-rect-x: 0.0;
+    in property <float> crop-rect-y: 0.0;
+    in property <float> crop-rect-w: 0.0;
+    in property <float> crop-rect-h: 0.0;
+    in property <string> crop-size-text: "";
+    in-out property <int> crop-ratio-index: 0;
+    // Цветокоррекция: позиции слайдеров 0..1 + числовые подписи.
+    in-out property <bool> color-open: false;
+    in property <float> color-brightness-slider: 0.5;
+    in property <float> color-contrast-slider: 0.5;
+    in property <float> color-saturation-slider: 0.333333;
+    in property <float> color-gamma-slider: 0.5;
+    in property <string> color-brightness-text: "0";
+    in property <string> color-contrast-text: "1.00";
+    in property <string> color-saturation-text: "1.00";
+    in property <string> color-gamma-text: "1.00";
+    // Ресайз.
+    in-out property <bool> resize-open: false;
+    in property <string> resize-w-text: "";
+    in property <string> resize-h-text: "";
+    in-out property <int> resize-method-index: 2;
+    in-out property <bool> resize-lock: true;
+    in property <string> resize-current-size: "";
+    // Сохранение.
+    in-out property <bool> save-open: false;
+    in-out property <int> save-format-index: 0;
+    in-out property <int> save-quality: 90;
+    in property <string> save-file-name: "";
 
     callback open-file();
     // Ctrl+V: открыть медиафайл, путь которого лежит в буфере обмена
@@ -86,6 +133,9 @@ export component MainWindow inherits Window {
     callback toggle-fullscreen();
     callback cycle-sub-mode();
     callback settings-toggle();
+    // Панель «Характеристики медиа»: открытие/копирование в буфер обмена.
+    callback info-toggle();
+    callback info-copy();
     // Коллбэки панели настроек (обрабатываются в Rust).
     callback settings-quality-changed(int);
     callback settings-deband-changed(bool);
@@ -98,6 +148,33 @@ export component MainWindow inherits Window {
     callback settings-clear-shaders();
     callback settings-load-icc();
     callback settings-remove-icc();
+
+    // ---- Коллбэки редактора изображений ----
+    callback rotate-image(bool);       // true — по часовой (R), false — против
+    callback flip-image(bool);         // true — по горизонтали (H), false — по вертикали
+    callback fit-selected(int);        // 0 Fit, 1 Fill, 2 1:1
+    callback crop-toggle();
+    callback crop-apply();
+    callback crop-cancel();
+    callback crop-preset(int);
+    callback crop-drag-start(float, float);
+    callback crop-drag-move(float, float);
+    callback crop-drag-end();
+    callback undo-edit();
+    callback reset-edits();
+    callback resize-requested();
+    callback resize-apply(string, string, int);
+    callback resize-cancel();
+    callback resize-field-changed(bool); // true — редактировалась ширина
+    callback resize-percent(int);
+    callback resize-lock-changed(bool);
+    callback save-requested();
+    callback save-apply(int, int);
+    callback save-cancel();
+    callback save-format-changed(int);
+    callback color-toggle();
+    callback color-changed(int, float);
+    callback color-reset();
 
     // Есть ли вообще контент (картинка или аудио): для заглушки HUD.
     property <bool> has-media: root.has-image || root.has-audio || root.has-video;
@@ -120,7 +197,8 @@ export component MainWindow inherits Window {
             if ev.kind == PointerEventKind.down {
                 self.last-x = self.mouse-x;
                 self.last-y = self.mouse-y;
-                self.panning = root.has-image;
+                // В режиме кропа ввод поглощает оверлей — пан неактивен.
+                self.panning = root.has-image && !root.crop-open;
                 root.titlebar-latched = false;
             }
             if ev.kind == PointerEventKind.up {
@@ -135,7 +213,7 @@ export component MainWindow inherits Window {
             }
         }
         scroll-event(ev) => {
-            if root.has-image {
+            if root.has-image && !root.crop-open {
                 // Плавный зум: линейный отклик на дельту колеса/тачпада
                 // (delta — length, приводим к безразмерной через 1px).
                 root.zoom-at(1.0 + (ev.delta-y / 1px) * 0.0015, self.mouse-x, self.mouse-y);
@@ -182,11 +260,12 @@ export component MainWindow inherits Window {
             set-volume(v) => root.set-volume(v);
             toggle-mute => root.toggle-mute();
             settings-requested => { root.settings-open = true; }
+            info-requested => { root.info-toggle(); }
         }
     }
 
     // Чистый текст субтитров (Plain Text): снизу по центру, над HUD.
-    if root.has-video && root.subtitle-text != "" && !root.settings-open: Rectangle {
+    if root.has-video && root.subtitle-text != "" && !root.settings-open && !root.info-open: Rectangle {
         x: (parent.width - sub-text.width) / 2;
         y: parent.height - self.height - 84px;
         width: min(parent.width - 48px, sub-text.preferred-width + 28px);
@@ -276,11 +355,133 @@ export component MainWindow inherits Window {
         remove-icc => { root.settings-remove-icc(); }
     }
 
+    // Панель «Характеристики медиа» (оверлей поверх всего; клавиша I / ⓘ).
+    InfoPanel {
+        visible: root.info-open;
+        rows: root.info-rows;
+
+        close => { root.info-open = false; }
+        copy-requested => { root.info-copy(); }
+    }
+
+    // ---- Редактор изображений: тулбар (только для изображений) ----
+    if root.has-image && !root.crop-open && !root.resize-open && !root.save-open
+        && root.hud-visible && !root.settings-open && !root.info-open: ImageToolbar {
+        x: 0;
+        y: parent.height - self.height - 12px;
+        width: 100%;
+
+        fit-state: root.fit-state;
+        can-undo: root.can-undo;
+        edited: root.edited;
+        busy: root.edit-busy;
+        color-open: root.color-open;
+        brightness-slider: root.color-brightness-slider;
+        contrast-slider: root.color-contrast-slider;
+        saturation-slider: root.color-saturation-slider;
+        gamma-slider: root.color-gamma-slider;
+        brightness-text: root.color-brightness-text;
+        contrast-text: root.color-contrast-text;
+        saturation-text: root.color-saturation-text;
+        gamma-text: root.color-gamma-text;
+
+        rotate-cw => root.rotate-image(true);
+        rotate-ccw => root.rotate-image(false);
+        flip-h => root.flip-image(true);
+        flip-v => root.flip-image(false);
+        fit-selected(i) => root.fit-selected(i);
+        crop-requested => root.crop-toggle();
+        resize-requested => root.resize-requested();
+        color-toggle => root.color-toggle();
+        undo-requested => root.undo-edit();
+        reset-requested => root.reset-edits();
+        save-requested => root.save-requested();
+        color-changed(i, v) => root.color-changed(i, v);
+        color-reset => root.color-reset();
+    }
+
+    // Режим кропа: оверлей затемнения + рамка (поверх тулбара — он скрыт).
+    if root.crop-open: CropOverlay {
+        width: 100%;
+        height: 100%;
+
+        img-x: root.crop-img-x;
+        img-y: root.crop-img-y;
+        img-w: root.crop-img-w;
+        img-h: root.crop-img-h;
+        rect-x: root.crop-rect-x;
+        rect-y: root.crop-rect-y;
+        rect-w: root.crop-rect-w;
+        rect-h: root.crop-rect-h;
+        size-text: root.crop-size-text;
+        ratio-index: root.crop-ratio-index;
+        busy: root.edit-busy;
+
+        drag-start(x, y) => root.crop-drag-start(x, y);
+        drag-move(x, y) => root.crop-drag-move(x, y);
+        drag-end => root.crop-drag-end();
+        apply => root.crop-apply();
+        cancel => root.crop-cancel();
+        preset(i) => root.crop-preset(i);
+    }
+
+    // Панель ресайза (модальная).
+    if root.resize-open: ResizePanel {
+        width: 100%;
+        height: 100%;
+
+        w-text: root.resize-w-text;
+        h-text: root.resize-h-text;
+        method-index: root.resize-method-index;
+        lock: root.resize-lock;
+        current-size: root.resize-current-size;
+
+        apply(w, h, m) => root.resize-apply(w, h, m);
+        cancel => root.resize-cancel();
+        width-edited => root.resize-field-changed(true);
+        height-edited => root.resize-field-changed(false);
+        percent(p) => root.resize-percent(p);
+        lock-changed(v) => { root.resize-lock = v; root.resize-lock-changed(v); }
+    }
+
+    // Панель сохранения (модальная).
+    if root.save-open: SavePanel {
+        width: 100%;
+        height: 100%;
+
+        format-index: root.save-format-index;
+        quality: root.save-quality;
+        file-name: root.save-file-name;
+
+        apply(fmt, q) => root.save-apply(fmt, q);
+        cancel => root.save-cancel();
+        format-changed(i) => root.save-format-changed(i);
+    }
+
     // Горячие клавиши: O — открыть, Ctrl+V — файл из буфера, Space — play/pause, Left/Right — ±5 c,
     // Shift+Left/Right — ±30 c, Up/Down — громкость, F — полный экран,
-    // M — mute, S — режим субтитров, PgUp/PgDn — трек, C — настройки.
+    // M — mute, S — режим субтитров, PgUp/PgDn — трек, C — настройки, I — характеристики,
+    // Esc — закрыть открытую панель.
     FocusScope {
         key-pressed(e) => {
+            // Esc: закрыть открытую панель/режим (кроп, ресайз, сохранение,
+            // настройки, характеристики).
+            if e.text == Key.Escape {
+                if root.crop-open {
+                    root.crop-cancel();
+                } else if root.resize-open {
+                    root.resize-cancel();
+                } else if root.save-open {
+                    root.save-cancel();
+                } else if root.color-open {
+                    root.color-open = false;
+                } else if root.settings-open {
+                    root.settings-open = false;
+                } else if root.info-open {
+                    root.info-open = false;
+                }
+                return accept;
+            }
             // Ctrl+V: вставка файла/пути из буфера обмена. Slint с Ctrl
             // отдаёт и букву, и control-символ — матчим оба варианта
             // (в т.ч. русскую раскладку: V — это «м»).
@@ -290,12 +491,57 @@ export component MainWindow inherits Window {
                 root.paste-file();
                 return accept;
             }
+            // Ctrl+S: сохранить изображение (\"\\u{13}\" — control-символ).
+            if root.has-image
+                && (e.modifiers.control || e.modifiers.meta)
+                && (e.text == "s" || e.text == "S" || e.text == "ы" || e.text == "Ы"
+                    || e.text == "\u{13}") {
+                root.save-requested();
+                return accept;
+            }
+            // Ctrl+Z: undo правок изображения.
+            if root.has-image
+                && (e.modifiers.control || e.modifiers.meta)
+                && (e.text == "z" || e.text == "Z" || e.text == "я" || e.text == "Я"
+                    || e.text == "\u{1a}") {
+                root.undo-edit();
+                return accept;
+            }
+            // ---- Редактор изображений: R/Shift+R, H, V, 1, X ----
+            if root.has-image {
+                if (e.text == "r" || e.text == "R" || e.text == "к" || e.text == "К") {
+                    // Shift+R — против часовой стрелки.
+                    root.rotate-image(!e.modifiers.shift);
+                    return accept;
+                }
+                if (e.text == "h" || e.text == "H" || e.text == "р" || e.text == "Р") {
+                    root.flip-image(true);
+                    return accept;
+                }
+                if (e.text == "v" || e.text == "V" || e.text == "м" || e.text == "М") {
+                    root.flip-image(false);
+                    return accept;
+                }
+                if e.text == "1" {
+                    root.fit-selected(2);
+                    return accept;
+                }
+                if (e.text == "x" || e.text == "X" || e.text == "ч" || e.text == "Ч") {
+                    root.crop-toggle();
+                    return accept;
+                }
+            }
             if e.text == "o" || e.text == "O" || e.text == "о" || e.text == "О" {
                 root.open-file();
                 return accept;
             }
             if e.text == "c" || e.text == "C" || e.text == "с" || e.text == "С" {
                 root.settings-toggle();
+                return accept;
+            }
+            // I: панель «Характеристики медиа» (и русская раскладка: I — «ш»).
+            if e.text == "i" || e.text == "I" || e.text == "ш" || e.text == "Ш" {
+                root.info-toggle();
                 return accept;
             }
             if e.text == " " {
