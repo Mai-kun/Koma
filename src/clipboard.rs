@@ -19,6 +19,58 @@ pub fn paste_path() -> Option<PathBuf> {
     crate::paths::first_existing_file(&text)
 }
 
+/// Положить текст в буфер обмена (панель «ⓘ»: «Копировать характеристики»).
+/// Wayland — `wl-copy`, X11/XWayland — `xclip -selection clipboard`;
+/// возвращает `true`, если хотя бы один инструмент сработал.
+pub fn copy_text(text: &str) -> bool {
+    let mut sent = false;
+    if crate::paths::which("wl-copy") {
+        sent = spawn_copy(&["wl-copy"], text) || sent;
+    }
+    if !sent && crate::paths::which("xclip") {
+        // xclip: данные подаются через stdin, процесс сам уходит в фон
+        // (демонизируется) и держит содержимое до вставки.
+        sent = spawn_copy(&["xclip", "-selection", "clipboard"], text);
+    }
+    if sent {
+        tracing::info!(target: "app", bytes = text.len(), "текст скопирован в буфер обмена");
+    }
+    sent
+}
+
+/// Запустить инструмент копирования, записать текст в stdin; процесс
+/// дожидается в фоновом потоке (wl-copy/xclip уходит в фон сами — wait
+/// не блокирует UI, а зомби не остаётся).
+fn spawn_copy(args: &[&str], text: &str) -> bool {
+    use std::io::Write;
+    match Command::new(args[0])
+        .args(&args[1..])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            let ok = child
+                .stdin
+                .take()
+                .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+            // stdin закрыт (drop) — инструмент получил EOF; переапим в фоне.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            if !ok {
+                tracing::warn!(target: "app", tool = args[0], "запись в stdin не удалась");
+            }
+            ok
+        }
+        Err(err) => {
+            tracing::warn!(target: "app", tool = args[0], error = %err, "инструмент копирования не запущен");
+            false
+        }
+    }
+}
+
 /// Текст буфера обмена: uri-list / plain text через wl-paste или xclip.
 fn read_text() -> Option<String> {
     if crate::paths::which("wl-paste") {
@@ -63,6 +115,22 @@ mod tests {
         // None; реальный файл в буфере — Some. Детерминированно проверяем
         // только отсутствие паники и корректный тип.
         let _ = paste_path();
+    }
+
+    /// Живой тест копирования текста (панель «ⓘ»): wl-copy/wl-paste.
+    /// Запуск: `cargo test -- --ignored` (нужна Wayland-сессия и wl-clipboard).
+    #[test]
+    #[ignore]
+    fn copy_text_roundtrip() {
+        use std::process::Command;
+        let text = "koma: проверка копирования характеристик";
+        assert!(super::copy_text(text));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let out = Command::new("wl-paste")
+            .output()
+            .expect("wl-paste доступен");
+        // wl-copy завершает строку переводом строки — сравниваем по trim.
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), text);
     }
 
     /// Живой тест в стиле Dolphin: копируем «файл» через wl-copy с MIME
