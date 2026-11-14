@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 mod audio;
 mod clipboard;
 mod dialog;
+mod image_editor;
 mod media;
 mod paths;
 mod player;
@@ -145,6 +146,326 @@ impl VideoPrefs {
     }
 }
 
+/// Текущий медиафайл (путь + вид) — источник характеристик для панели «ⓘ».
+type CurrentMedia = Rc<RefCell<Option<(PathBuf, router::MediaKind)>>>;
+
+/// Характеристики аудиодорожки из события `Started` (аудио-файлы и аудио
+/// из видео-контейнера).
+type AudioInfoSlot = Rc<RefCell<Option<media::audio_dec::TrackInfo>>>;
+
+/// Размер файла в человекочитаемом виде (Б / КБ / МБ / ГБ).
+fn fmt_size(bytes: u64) -> String {
+    if bytes >= 1 << 30 {
+        format!("{:.2} ГБ", bytes as f64 / (1 << 30) as f64)
+    } else if bytes >= 1 << 20 {
+        format!("{:.2} МБ", bytes as f64 / (1 << 20) as f64)
+    } else if bytes >= 1024 {
+        format!("{:.1} КБ", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} Б")
+    }
+}
+
+/// Битрейт в человекочитаемом виде (None — «неизвестно»).
+fn fmt_bitrate(bps: Option<u64>) -> String {
+    match bps {
+        Some(b) if b > 0 => {
+            if b >= 1_000_000 {
+                format!("{:.2} Мбит/с", b as f64 / 1.0e6)
+            } else if b >= 1000 {
+                format!("{:.0} кбит/с", b as f64 / 1.0e3)
+            } else {
+                format!("{b} бит/с")
+            }
+        }
+        _ => "неизвестно".to_string(),
+    }
+}
+
+/// Описание каналов аудио (1 — моно, 2 — стерео, N — «N кан.»).
+fn fmt_channels(ch: u16) -> String {
+    match ch {
+        0 => "неизвестно".to_string(),
+        1 => "моно".to_string(),
+        2 => "стерео".to_string(),
+        n => format!("{n} кан."),
+    }
+}
+
+/// Строка строки панели «ⓘ» (пара «подпись — значение»).
+fn info_row(label: impl Into<SharedString>, value: impl Into<SharedString>) -> InfoRow {
+    InfoRow {
+        label: label.into(),
+        value: value.into(),
+        header: false,
+    }
+}
+
+/// Заголовок секции панели «ⓘ».
+fn info_header(label: &str) -> InfoRow {
+    InfoRow {
+        label: label.into(),
+        value: "".into(),
+        header: true,
+    }
+}
+
+/// Статус аппаратного декодирования — ФАКТ активного режима: флаг сессии
+/// сбрасывается при бесшовном откате HW->SW, поэтому панель всегда честна.
+fn hw_status(hw_flag: bool) -> String {
+    if hw_flag {
+        let backend = match media::hwaccel::backend_name() {
+            "vaapi" => "VA-API",
+            "d3d11va" => "D3D11VA",
+            other => other,
+        };
+        format!("активен ({backend})")
+    } else {
+        "Software (программный)".to_string()
+    }
+}
+
+/// Собрать строки панели «Характеристики медиа» по типу открытого файла.
+/// Все данные уже прочитаны рабочими потоками (инвариант №3): UI-поток
+/// диска не касается.
+#[allow(clippy::too_many_arguments)]
+fn build_info_rows(
+    path: &Path,
+    kind: router::MediaKind,
+    image: Option<render::image_pass::ImageInfoSnapshot>,
+    video: Option<media::video_dec::VideoInfo>,
+    video_streams: Option<media::video_dec::StreamLists>,
+    video_hw: Option<bool>,
+    shown_pix_fmt: Option<String>,
+    audio: Option<&media::audio_dec::TrackInfo>,
+) -> Vec<InfoRow> {
+    let mut rows = Vec::new();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_else(|| path.to_str().unwrap_or("—"));
+
+    match kind {
+        router::MediaKind::Image => {
+            rows.push(info_header("Изображение"));
+            rows.push(info_row("Файл", file_name));
+            rows.push(info_row("Путь", path.display().to_string()));
+            if let Some(img) = image {
+                if img.file_size > 0 {
+                    rows.push(info_row("Размер файла", fmt_size(img.file_size)));
+                }
+                rows.push(info_row(
+                    "Разрешение",
+                    format!("{} × {} px", img.width, img.height),
+                ));
+                if !img.format.is_empty() {
+                    rows.push(info_row("Формат", img.format.clone()));
+                }
+                let depth = if img.hdr {
+                    format!("{} бит (HDR, линейный свет)", img.bit_depth)
+                } else {
+                    format!("{} бит", img.bit_depth)
+                };
+                rows.push(info_row("Глубина цвета", depth));
+                rows.push(info_row(
+                    "Тайлов на GPU",
+                    img.tiles.to_string(),
+                ));
+                if !img.exif.is_empty() {
+                    rows.push(info_header("EXIF"));
+                    for (label, value) in &img.exif {
+                        rows.push(info_row(label, value.clone()));
+                    }
+                }
+            }
+        }
+        router::MediaKind::Audio => {
+            rows.push(info_header("Аудио"));
+            rows.push(info_row("Файл", file_name));
+            rows.push(info_row("Путь", path.display().to_string()));
+            if let Some(a) = audio {
+                rows.push(info_row("Формат / кодек", a.codec.clone()));
+                if let Some(dur) = a.duration_us {
+                    rows.push(info_row("Длительность", fmt_time(dur)));
+                }
+                rows.push(info_row("Частота дискретизации", format!("{} Гц", a.sample_rate)));
+                rows.push(info_row("Каналы", fmt_channels(a.channels)));
+                rows.push(info_row("Битрейт (примерно)", fmt_bitrate(a.bitrate())));
+                if a.file_size > 0 {
+                    rows.push(info_row("Размер файла", fmt_size(a.file_size)));
+                }
+                for (label, value) in &a.tags {
+                    rows.push(info_row(label, value.clone()));
+                }
+            }
+        }
+        router::MediaKind::Video => {
+            rows.push(info_header("Видео"));
+            rows.push(info_row("Файл", file_name));
+            rows.push(info_row("Путь", path.display().to_string()));
+            if let Some(v) = video {
+                if !v.container.is_empty() {
+                    rows.push(info_row("Контейнер", v.container.clone()));
+                }
+                if !v.vcodec.is_empty() {
+                    rows.push(info_row("Видеокодек", v.vcodec.clone()));
+                }
+                rows.push(info_row("Разрешение", format!("{} × {} px", v.width, v.height)));
+                if v.fps > 0.0 {
+                    rows.push(info_row("Частота кадров", format!("{:.3} FPS", v.fps)));
+                }
+                let pix = shown_pix_fmt.unwrap_or(v.pix_fmt.clone());
+                if !pix.is_empty() {
+                    rows.push(info_row("Пиксельный формат", pix.clone()));
+                }
+                if !v.color.is_empty() {
+                    rows.push(info_row("Цвет / HDR", v.color.clone()));
+                }
+                if let Some(hw) = video_hw {
+                    rows.push(info_row("HWAccel", hw_status(hw)));
+                }
+                if v.rotation_deg.abs() > 0.5 {
+                    rows.push(info_row("Поворот", format!("{}°", v.rotation_deg)));
+                }
+                if let Some(dur) = v.duration_us {
+                    rows.push(info_row("Длительность", fmt_time(dur)));
+                }
+                rows.push(info_row("Битрейт", fmt_bitrate(v.bitrate_bps)));
+
+                if let Some(streams) = video_streams {
+                    if !streams.audio.is_empty() {
+                        rows.push(info_header("Аудиодорожки"));
+                        for s in &streams.audio {
+                            rows.push(info_row(
+                                format!("Дорожка {}", s.index),
+                                audio_track_desc(s),
+                            ));
+                        }
+                    }
+                    if !streams.subs.is_empty() {
+                        rows.push(info_header("Субтитры"));
+                        for s in &streams.subs {
+                            rows.push(info_row(
+                                format!("Дорожка {}", s.index),
+                                sub_track_desc(s),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// Описание аудиодорожки контейнера (кодек, язык, каналы, частота).
+fn audio_track_desc(s: &media::video_dec::StreamInfo) -> String {
+    let mut parts = Vec::new();
+    if !s.title.is_empty() {
+        parts.push(s.title.clone());
+    }
+    if !s.language.is_empty() {
+        parts.push(format!("[{}]", s.language));
+    }
+    if !s.codec.is_empty() {
+        parts.push(s.codec.clone());
+    }
+    if s.sample_rate > 0 {
+        parts.push(format!("{} Гц", s.sample_rate));
+    }
+    if s.channels > 0 {
+        parts.push(fmt_channels(s.channels));
+    }
+    if parts.is_empty() {
+        format!("поток {}", s.index)
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// Описание субтитровой дорожки (кодек, язык).
+fn sub_track_desc(s: &media::video_dec::StreamInfo) -> String {
+    let mut parts = Vec::new();
+    if !s.language.is_empty() {
+        parts.push(format!("[{}]", s.language));
+    }
+    if !s.codec.is_empty() {
+        parts.push(s.codec.clone());
+    }
+    if !s.title.is_empty() {
+        parts.push(s.title.clone());
+    }
+    if parts.is_empty() {
+        format!("поток {}", s.index)
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// Панель «ⓘ» -> плоский текст для буфера обмена («подпись: значение»,
+/// секции отдельными строками, перед секцией пустая строка).
+fn info_rows_to_text(rows: &[InfoRow]) -> String {
+    let mut out = String::new();
+    for row in rows {
+        if row.header {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&row.label);
+            out.push(':');
+        } else {
+            out.push_str(&row.label);
+            out.push_str(": ");
+            out.push_str(&row.value);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Обновить строки панели «Характеристики медиа» из текущего состояния
+/// рендера/плеера. Все данные уже прочитаны рабочими потоками (инвариант
+/// №3) — UI-поток диска не касается.
+fn refresh_info_panel(
+    ui: &MainWindow,
+    renderer: &Rc<RefCell<render::Renderer>>,
+    player: &Rc<RefCell<player::Player>>,
+    current_media: &CurrentMedia,
+    audio_info: &AudioInfoSlot,
+) {
+    let Some((path, kind)) = current_media.borrow().clone() else { return };
+    let image = renderer.borrow().image_pass().info_snapshot();
+    let (video, streams, hw) = player
+        .borrow()
+        .video_session()
+        .map_or((None, None, None), |s| {
+            (
+                Some(s.info.clone()),
+                Some(media::video_dec::StreamLists {
+                    audio: s.streams.audio.clone(),
+                    subs: s.streams.subs.clone(),
+                }),
+                Some(s.hw_flag.load(std::sync::atomic::Ordering::Relaxed)),
+            )
+        });
+    let shown_pix = renderer
+        .borrow()
+        .video_pass()
+        .shown_pix_fmt()
+        .map(str::to_string);
+    let rows = build_info_rows(
+        &path,
+        kind,
+        image,
+        video,
+        streams,
+        hw,
+        shown_pix,
+        audio_info.borrow().as_ref(),
+    );
+    ui.set_info_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+}
+
 /// Заполнить модели дорожек панели настроек и синхронизировать значения
 /// пресетов из глобальных настроек.
 fn refresh_settings_panel(ui: &MainWindow, prefs: &VideoPrefs) {
@@ -213,8 +534,15 @@ fn arm_hud_hide(timer: &Rc<slint::Timer>, weak: &slint::Weak<MainWindow>) {
         Duration::from_millis(2500),
         move || {
             let Some(ui) = cb_weak.upgrade() else { return };
-            if ui.get_hud_hover() {
-                // Курсор на панели управления — отложить скрытие.
+            // Открытая панель редактора (кроп/цвет/ресайз/сохранение) удерживает
+            // HUD: панель нельзя скрыть из-под взаимодействующего пользователя.
+            if ui.get_hud_hover()
+                || ui.get_crop_open()
+                || ui.get_color_open()
+                || ui.get_resize_open()
+                || ui.get_save_open()
+            {
+                // Курсор на панели управления или активная панель — отложить скрытие.
                 arm_hud_hide(&cb_timer, &cb_weak);
             } else {
                 ui.set_hud_visible(false);
@@ -318,6 +646,8 @@ fn main() -> anyhow::Result<()> {
 
     // ---- Рендер-пайплайн (libplacebo underlay) ----
     let renderer = Rc::new(RefCell::new(render::Renderer::new()));
+    // Редактор изображений: undo/воркеры/оркестрация (см. image_editor.rs).
+    let editor = image_editor::ImageEditor::new(Rc::clone(&renderer), ui.as_weak());
     // Плейлист объявлен до poll-цикла: готовые сканы из фонового потока
     // применяются в poll/audio_poll (см. spawn_playlist_scan).
     let playlist: Rc<RefCell<router::Playlist>> = Rc::new(RefCell::new(router::Playlist::default()));
@@ -332,6 +662,15 @@ fn main() -> anyhow::Result<()> {
     // останавливает его, когда результаты забраны и задач больше нет.
     let decode_pending = Rc::new(Cell::new(0usize));
     let poll_timer = Rc::new(slint::Timer::default());
+
+    // ---- Плеер (объявлен до poll-цикла — там снимок для панели «ⓘ») ----
+    let player = Rc::new(RefCell::new(player::Player::new()));
+    // Текущий медиафайл + характеристики аудио: источники панели
+    // «Характеристики медиа» (клавиша I / ⓘ).
+    let current_media: CurrentMedia = Rc::new(RefCell::new(None));
+    let audio_info: AudioInfoSlot = Rc::new(RefCell::new(None));
+    // Диагностика KOMA_PANEL=info для CLI-изображения (открывается в poll).
+    let diag_info_pending = Rc::new(Cell::new(false));
 
     // ---- Скан плейлиста в фоновом потоке ----
     // Сканирование родительской папки (read_dir + классификация каждого
@@ -363,9 +702,20 @@ fn main() -> anyhow::Result<()> {
     let poll_playlist = Rc::clone(&playlist);
     let poll_playlist_rx = playlist_rx.clone();
     let poll_cursor = Rc::new(Cell::new(false));
+    // Редактор изображений: диагностические env-хуки (KOMA_EDIT/KOMA_EXPORT).
+    let poll_editor = Rc::clone(&editor);
+    // Диагностика KOMA_EDIT="rot90;crop=...;...": цепочка правок после декода.
+    let diag_edit_spec: Option<String> = std::env::var("KOMA_EDIT").ok().filter(|s| !s.is_empty());
+    // Источники панели «ⓘ» + флаг диагностики KOMA_PANEL=info: изображение
+    // декодируется ПОСЛЕ старта — панель открывается из poll-цикла один раз.
+    let poll_player = Rc::clone(&player);
+    let poll_current_media = Rc::clone(&current_media);
+    let poll_audio_info = Rc::clone(&audio_info);
+    let poll_diag = Rc::clone(&diag_info_pending);
     let poll = {
         let pending = Rc::clone(&decode_pending);
         let timer = Rc::clone(&poll_timer);
+        let diag = Rc::clone(&poll_diag);
         move || {
             let Some(ui) = poll_ui.upgrade() else { return };
 
@@ -378,13 +728,31 @@ fn main() -> anyhow::Result<()> {
                 pending.set(pending.get().saturating_sub(1));
                 match result {
                     Ok(img) => {
+                        let is_cover = img.path == "cover-art";
                         ui.set_has_image(true);
                         // Обложка аудиотрека не перебивает заголовок файла.
-                        if img.path != "cover-art" {
+                        if !is_cover {
                             ui.set_file_title(img.path.clone().into());
                         }
                         ui.set_status_text(String::new().into());
                         poll_renderer.borrow_mut().image_pass_mut().set_decoded(img);
+                        // Геометрия оверлеев редактора под новый кадр.
+                        if !is_cover {
+                            poll_editor.borrow_mut().on_image_loaded();
+                        }
+                        // KOMA_EDIT (диагностика): цепочка правок после декода.
+                        if !is_cover
+                            && let Some(spec) = diag_edit_spec.as_deref()
+                        {
+                            poll_editor.borrow_mut().apply_diag_edits(spec);
+                        }
+                        // KOMA_PANEL=info (CLI-изображение): характеристики
+                        // готовы — открыть панель один раз.
+                        if diag.get() && !is_cover {
+                            diag.set(false);
+                            refresh_info_panel(&ui, &poll_renderer, &poll_player, &poll_current_media, &poll_audio_info);
+                            ui.set_info_open(true);
+                        }
                         ui.window().request_redraw();
                     }
                     Err(err) => {
@@ -470,7 +838,6 @@ fn main() -> anyhow::Result<()> {
     };
 
     // ---- Плеер, плейлист, таймеры ----
-    let player = Rc::new(RefCell::new(player::Player::new()));
     let audio_timer = Rc::new(slint::Timer::default());
     let hud_hide_timer = Rc::new(slint::Timer::default());
     // Таймер перерисовки видео: живёт только пока видео играет (энергия —
@@ -537,6 +904,9 @@ fn main() -> anyhow::Result<()> {
         let video_timer = Rc::clone(&video_timer);
         let spawn_playlist_scan = Rc::clone(&spawn_playlist_scan);
         let wake_hud = Rc::clone(&wake_hud);
+        let current_media = Rc::clone(&current_media);
+        let audio_info = Rc::clone(&audio_info);
+        let editor = Rc::clone(&editor);
         Rc::new(move |path: &Path| {
             let Some(ui) = ui.upgrade() else { return };
             player.borrow_mut().stop();
@@ -547,6 +917,11 @@ fn main() -> anyhow::Result<()> {
             ui.set_subtitle_text(String::new().into());
             ui.set_playing(false);
             ui.set_track_title(String::new().into());
+            // Редактор: новый файл — сброс undo/режимов.
+            editor.borrow_mut().reset_for_new_file();
+            // Панель «ⓘ»: источник — изображение, аудио-характеристик нет.
+            *current_media.borrow_mut() = Some((path.to_path_buf(), router::MediaKind::Image));
+            *audio_info.borrow_mut() = None;
             spawn_playlist_scan(path.to_path_buf());
             wake_hud();
         })
@@ -566,6 +941,8 @@ fn main() -> anyhow::Result<()> {
         let start_video_timer = Rc::clone(&start_video_timer);
         let video_prefs = Rc::clone(&video_prefs);
         let spawn_playlist_scan = Rc::clone(&spawn_playlist_scan);
+        let current_media = Rc::clone(&current_media);
+        let audio_info = Rc::clone(&audio_info);
         Rc::new(move |path: PathBuf| {
             let Some(ui) = ui.upgrade() else { return };
             tracing::info!(target: "app", path = %path.display(), "открытие медиафайла");
@@ -581,6 +958,9 @@ fn main() -> anyhow::Result<()> {
                     ui.set_subtitle_text(String::new().into());
                     video_timer.stop();
                     renderer.borrow_mut().clear_image();
+                    // Панель «ⓘ»: характеристики придут с событием Started.
+                    *current_media.borrow_mut() = Some((path.clone(), router::MediaKind::Audio));
+                    *audio_info.borrow_mut() = None;
                     spawn_playlist_scan(path.clone());
 
                     let title = path
@@ -618,6 +998,9 @@ fn main() -> anyhow::Result<()> {
                     ui.set_has_video(false);
                     ui.set_subtitle_text(String::new().into());
                     renderer.borrow_mut().clear_image();
+                    // Панель «ⓘ»: источник — видео (характеристики из сессии).
+                    *current_media.borrow_mut() = Some((path.clone(), router::MediaKind::Video));
+                    *audio_info.borrow_mut() = None;
                     // Смешанный плейлист (как для картинок/аудио): Next/Prev
                     // и авто-переключение по концу трека. Скан папки — в
                     // фоновом потоке (первый кадр не ждёт read_dir).
@@ -705,6 +1088,8 @@ fn main() -> anyhow::Result<()> {
                 }
                 None => {
                     ui.set_status_text("Неподдерживаемый формат файла".into());
+                    *current_media.borrow_mut() = None;
+                    *audio_info.borrow_mut() = None;
                 }
             }
         })
@@ -785,6 +1170,7 @@ fn main() -> anyhow::Result<()> {
         let spawn_cover = Rc::clone(&spawn_cover_decode);
         let playlist = Rc::clone(&playlist);
         let underruns_last = Rc::clone(&audio_underruns_last);
+        let audio_info = Rc::clone(&audio_info);
         move || {
             let Some(ui) = ui.upgrade() else { return };
 
@@ -792,16 +1178,26 @@ fn main() -> anyhow::Result<()> {
             while let Ok(pl) = playlist_rx.try_recv() {
                 *playlist.borrow_mut() = pl;
             }
-            // Видео без аудиопотока: конец по кадровому EOF (с аудио конец
-            // приходит через AudioEvent::Ended из потока декодирования).
+            // Видео без аудиопотока: конец по EOF + близости позиции к концу
+            // (с аудио конец приходит через AudioEvent::Ended). EOF demux
+            // означает «файл прочитан»: короткий файл целиком влезает в
+            // очереди пакетов, и флаг взводится за секунды до конца показа —
+            // авто-переключение только когда часы почти дошли до конца
+            // (приостановленный рендер не переключает трек).
             {
                 let p = player.borrow();
                 if p.has_video() && !p.video_has_audio() && p.video_ended() {
-                    drop(p);
-                    timer.stop();
-                    ui.set_playing(false);
-                    track_ended();
-                    return;
+                    let dur_us = (ui.get_duration_sec() * 1.0e6) as u64;
+                    let pos_us = p.position_us().unwrap_or(0);
+                    let near_end =
+                        dur_us == 0 || pos_us.saturating_add(1_000_000) >= dur_us;
+                    if near_end {
+                        drop(p);
+                        timer.stop();
+                        ui.set_playing(false);
+                        track_ended();
+                        return;
+                    }
                 }
             }
 
@@ -812,10 +1208,13 @@ fn main() -> anyhow::Result<()> {
                 player.borrow().events().try_iter().collect();
             for ev in events {
                 match ev {
-                    player::AudioEvent::Started { sample_rate, channels, duration_us, cover } => {
+                    player::AudioEvent::Started { sample_rate, channels, duration_us, cover, info } => {
                         let dur = duration_us.unwrap_or(0);
                         ui.set_duration_sec(dur as f32 / 1.0e6);
                         ui.set_duration_text(fmt_time(dur).into());
+                        // Характеристики дорожки — панель «ⓘ» (аудио и
+                        // аудиодорожка видео-контейнера).
+                        *audio_info.borrow_mut() = Some(info);
                         tracing::debug!(
                             target: "app",
                             sample_rate,
@@ -954,11 +1353,14 @@ fn main() -> anyhow::Result<()> {
     // поэтому умножаем на scale_factor окна. Каждый ввод — один request_redraw.
     {
         let renderer = Rc::clone(&renderer);
+        let editor = Rc::clone(&editor);
         let weak = ui.as_weak();
         ui.on_zoom_at(move |factor, x, y| {
             let Some(ui) = weak.upgrade() else { return };
             let scale = ui.window().scale_factor();
             renderer.borrow_mut().zoom_at(factor, x * scale, y * scale);
+            // Ручной зум сбивает подсветку режима вписывания в тулбаре.
+            editor.borrow_mut().note_manual_zoom();
             ui.window().request_redraw();
         });
     }
@@ -980,6 +1382,153 @@ fn main() -> anyhow::Result<()> {
             renderer.borrow_mut().reset_view();
             ui.window().request_redraw();
         });
+    }
+
+    // ---- Редактор изображений: коллбэки тулбара/панелей ----
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_rotate_image(move |cw| {
+            let mut ed = editor.borrow_mut();
+            if cw {
+                ed.transform(render::image_edit::Orientation::rotated_cw);
+            } else {
+                ed.transform(render::image_edit::Orientation::rotated_ccw);
+            }
+        });
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_flip_image(move |horizontal| {
+            let mut ed = editor.borrow_mut();
+            if horizontal {
+                ed.transform(render::image_edit::Orientation::flipped_horizontally);
+            } else {
+                ed.transform(render::image_edit::Orientation::flipped_vertically);
+            }
+        });
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_fit_selected(move |mode| {
+            let mode = match mode.clamp(0, 2) {
+                0 => render::image_pass::FitMode::Fit,
+                1 => render::image_pass::FitMode::Fill,
+                _ => render::image_pass::FitMode::Percent,
+            };
+            editor.borrow_mut().set_fit_mode(mode);
+        });
+    }
+    {
+        let editor = Rc::clone(&editor);
+        let weak = ui.as_weak();
+        ui.on_crop_toggle(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_crop_open() {
+                editor.borrow_mut().crop_cancel();
+            } else {
+                editor.borrow_mut().crop_begin();
+            }
+        });
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_crop_apply(move || editor.borrow_mut().crop_apply());
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_crop_cancel(move || editor.borrow_mut().crop_cancel());
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_crop_preset(move |i| editor.borrow_mut().crop_preset(i));
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_crop_drag_start(move |x, y| editor.borrow_mut().crop_drag_start(x, y));
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_crop_drag_move(move |x, y| editor.borrow_mut().crop_drag_move(x, y));
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_crop_drag_end(move || editor.borrow_mut().crop_drag_end());
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_undo_edit(move || editor.borrow_mut().undo());
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_reset_edits(move || editor.borrow_mut().reset_all());
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_resize_requested(move || editor.borrow_mut().resize_begin());
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_resize_apply(move |_w, _h, _m| {
+            // Поля читаются из UI-свойств (двусторонние) — аргументы игнорируются.
+            editor.borrow_mut().resize_apply();
+        });
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_resize_cancel(move || editor.borrow_mut().resize_cancel());
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_resize_field_changed(move |is_width| {
+            editor.borrow_mut().resize_field_changed(is_width);
+        });
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_resize_percent(move |p| editor.borrow_mut().resize_percent(p));
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_save_requested(move || editor.borrow_mut().save_begin());
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_save_apply(move |fmt, q| editor.borrow_mut().save_apply(fmt, q));
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_save_cancel(move || editor.borrow_mut().save_cancel());
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_save_format_changed(move |i| editor.borrow_mut().save_format_changed(i));
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_color_toggle(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_color_open(!ui.get_color_open());
+            if ui.get_color_open() {
+                ui.set_resize_open(false);
+                ui.set_save_open(false);
+            }
+        });
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_color_changed(move |field, v| {
+            let mut ed = editor.borrow_mut();
+            match field.clamp(0, 3) {
+                0 => ed.set_color_brightness(v.clamp(0.0, 1.0)),
+                1 => ed.set_color_contrast(v.clamp(0.0, 1.0)),
+                2 => ed.set_color_saturation(v.clamp(0.0, 1.0)),
+                _ => ed.set_color_gamma(v.clamp(0.0, 1.0)),
+            }
+        });
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_color_reset(move || editor.borrow_mut().reset_color());
     }
 
     // ---- Управление плеером ----
@@ -1279,6 +1828,43 @@ fn main() -> anyhow::Result<()> {
             ui.set_icc_path(String::new().into());
         });
     }
+
+    // ---- Панель «Характеристики медиа» (клавиша I / ⓘ в HUD) ----
+    {
+        let renderer = Rc::clone(&renderer);
+        let player = Rc::clone(&player);
+        let current_media = Rc::clone(&current_media);
+        let audio_info = Rc::clone(&audio_info);
+        let weak = ui.as_weak();
+        ui.on_info_toggle(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if !ui.get_info_open() {
+                refresh_info_panel(&ui, &renderer, &player, &current_media, &audio_info);
+            }
+            ui.set_info_open(!ui.get_info_open());
+            ui.window().request_redraw();
+        });
+    }
+    {
+        // «Копировать характеристики»: собрать актуальные строки и положить
+        // их в буфер обмена текстом (wl-copy / xclip).
+        let renderer = Rc::clone(&renderer);
+        let player = Rc::clone(&player);
+        let current_media = Rc::clone(&current_media);
+        let audio_info = Rc::clone(&audio_info);
+        let weak = ui.as_weak();
+        ui.on_info_copy(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            refresh_info_panel(&ui, &renderer, &player, &current_media, &audio_info);
+            let model = ui.get_info_rows();
+            let rows: Vec<InfoRow> = slint::Model::iter(&model).collect();
+            let text = info_rows_to_text(&rows);
+            if !clipboard::copy_text(&text) {
+                tracing::warn!(target: "app", "копирование не удалось: нет wl-copy/xclip");
+                ui.set_status_text("Не удалось скопировать: нет wl-copy/xclip".into());
+            }
+        });
+    }
     {
         let fullscreen = Rc::clone(&fullscreen);
         let weak = ui.as_weak();
@@ -1392,6 +1978,97 @@ fn main() -> anyhow::Result<()> {
         } else {
             open_path(path);
         }
+    }
+
+    // ---- Диагностический env-хук: KOMA_PANEL=settings|info ----
+    // (как KOMA_SUB_MODE/KOMA_SHADERS выше). Открывает указанную панель на
+    // старте (проверка вёрстки поверх живого кадра; закрытие — Esc или клик
+    // по занавесу). Для CLI-изображения панель «ⓘ» откроется в poll-цикле,
+    // когда декод завершится (`diag_info_pending`).
+    match std::env::var("KOMA_PANEL").as_deref() {
+        // Панели редактора изображений (проверка вёрстки поверх живого кадра).
+        Ok("crop") => {
+            editor.borrow_mut().crop_begin();
+            tracing::info!(target: "app", "KOMA_PANEL=crop: режим кропа на старте");
+        }
+        Ok("color") => {
+            ui.set_color_open(true);
+            tracing::info!(target: "app", "KOMA_PANEL=color: панель цвета на старте");
+        }
+        Ok("resize") => {
+            editor.borrow_mut().resize_begin();
+            tracing::info!(target: "app", "KOMA_PANEL=resize: панель ресайза на старте");
+        }
+        Ok("save") => {
+            editor.borrow_mut().save_begin();
+            tracing::info!(target: "app", "KOMA_PANEL=save: панель сохранения на старте");
+        }
+        Ok("settings") => {
+            refresh_settings_panel(&ui, &video_prefs.borrow());
+            ui.set_settings_open(true);
+            tracing::info!(target: "app", "KOMA_PANEL=settings: панель открыта на старте");
+        }
+        Ok("info") => {
+            if early_decode {
+                diag_info_pending.set(true);
+            } else {
+                // Аудио/видео: характеристики приходят асинхронно (событие
+                // Started / первый кадр) — открыть с задержкой, имитируя
+                // реальное нажатие I после старта воспроизведения.
+                let weak = ui.as_weak();
+                let renderer = Rc::clone(&renderer);
+                let player = Rc::clone(&player);
+                let current_media = Rc::clone(&current_media);
+                let audio_info = Rc::clone(&audio_info);
+                // Таймер намеренно «утекает» (diagnostic-хук живёт весь
+                // процесс): сброшенный Timer остановился бы до срабатывания.
+                Box::leak(Box::new(slint::Timer::default())).start(
+                    slint::TimerMode::SingleShot,
+                    Duration::from_millis(1200),
+                    move || {
+                        let Some(ui) = weak.upgrade() else { return };
+                        refresh_info_panel(&ui, &renderer, &player, &current_media, &audio_info);
+                        ui.set_info_open(true);
+                    },
+                );
+            }
+            tracing::info!(target: "app", "KOMA_PANEL=info: панель характеристик на старте");
+        }
+        _ => {}
+    }
+
+    // ---- Диагностический env-хук: KOMA_EXPORT="путь:формат:качество" ----
+    // Автоматический экспорт открытого изображения (проверка конвейера
+    // сохранения без диалога: формат png|jpeg|webp|bmp, качество 1-100).
+    if let Some(spec) = std::env::var("KOMA_EXPORT").ok().filter(|s| !s.is_empty()) {
+        let parts: Vec<&str> = spec.split(':').collect();
+        let path = PathBuf::from(parts[0]);
+        let format = parts
+            .get(1)
+            .and_then(|f| render::image_edit::ExportFormat::from_extension(f))
+            .unwrap_or_default();
+        let quality = parts.get(2).and_then(|q| q.parse::<u8>().ok()).unwrap_or(90);
+        // Экспорт после декода и применения KOMA_EDIT: опрос готовности
+        // (снапшот есть, bake-воркеры завершились) вместо фиксированной
+        // задержки — декод/выпекание крупных изображений непредсказуемы
+        // (под strace первая загрузка заняла >1.2 c и SingleShot сработал
+        // на пустом редакторе).
+        let editor = Rc::clone(&editor);
+        let export_timer = Rc::new(slint::Timer::default());
+        let timer_cb = Rc::clone(&export_timer);
+        export_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(120),
+            move || {
+                let mut ed = editor.borrow_mut();
+                if ed.ready_for_export() {
+                    ed.export_diag(path.clone(), format, quality);
+                    drop(ed);
+                    timer_cb.stop();
+                }
+            },
+        );
+        tracing::info!(target: "app", spec, "KOMA_EXPORT: диагностический экспорт на старте");
     }
 
     ui.run()?;

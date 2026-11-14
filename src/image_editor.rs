@@ -1,0 +1,1303 @@
+//! Контроллер редактора изображений (UI-поток): повороты/отражения, кроп с
+//! рамкой и ручками, ресайз, цветокоррекция, undo/сброс и экспорт.
+//!
+//! Разделение труда (инвариант AGENT.md №3 — UI-поток не читает диск и не
+//! декодирует):
+//! - мгновенные GPU-операции (`render/image_pass.rs`): ориентация в одной
+//!   текстуре через `pl_frame.rotation` + `pl_plane.flipped`, кроп как
+//!   отображаемая область буфера, цветокоррекция через `pl_color_adjustment`;
+//! - пиксельные операции (ресайз, выпекание ориентации для изображений
+//!   больше текстуры, экспорт-кодирование) — в рабочих потоках, результаты
+//!   возвращаются каналом и применяются в poll-таймере (живёт только пока
+//!   есть задачи);
+//! - чистая математика трансформаций — `render/image_edit.rs` (юнит-тесты).
+
+use std::cell::{RefCell, RefMut};
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+
+use slint::ComponentHandle;
+
+use crate::render::image_edit::{
+    crop_pixels, export_pixels, resize_pixels, ColorAdjustment, ExportFormat, Orientation, Rect,
+    ResizeMethod,
+};
+use crate::render::image_pass::{DecodedImage, EditSnapshot, FitMode, Pixels};
+use crate::render::Renderer;
+
+/// Максимальная глубина undo-истории (буферы — Arc, память растёт только
+/// при операциях, меняющих буфер: ресайз/выпекание).
+const MAX_UNDO: usize = 12;
+
+/// Радиус захвата угловой ручки рамки кропа (логические пиксели UI).
+const HANDLE_RADIUS_LOG: f32 = 16.0;
+
+/// Задача рабочего потока (тип определяет применение результата).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditTask {
+    /// Ресайз отображаемой области (кроп выпекается в буфер).
+    Resize,
+    /// Выпекание ориентации в буфер (изображение больше текстуры).
+    BakeOrientation(Orientation),
+    /// Экспорт в файл (буфер не меняется).
+    Export,
+}
+
+struct EditResult {
+    task: EditTask,
+    img: anyhow::Result<DecodedImage>,
+    /// Кроп, преобразованный вместе с выпеканием ориентации.
+    crop: Option<Rect>,
+}
+
+/// Фаза перетаскивания рамки кропа.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CropDrag {
+    /// Рамка не тянется.
+    None,
+    /// Перемещение рамки целиком (смещение захвата в пикселях изображения).
+    Move(f32, f32),
+    /// Тянется угловая ручка: фиксированный угол (противоположный якорь).
+    Resize(f32, f32),
+}
+
+/// Состояние UI-контроллера редактора. Живёт в `Rc<RefCell<_>>` UI-потока.
+pub struct ImageEditor {
+    renderer: Rc<RefCell<Renderer>>,
+    ui: slint::Weak<crate::MainWindow>,
+    weak_self: Weak<RefCell<ImageEditor>>,
+    /// Состояния ПЕРЕД каждой операцией (undo[0] — исходное изображение).
+    undo: Vec<EditSnapshot>,
+    /// Состояние на момент входа в режим кропа (откат «Отменой»).
+    crop_undo: Option<EditSnapshot>,
+    /// Накопленная целевая ориентация (коалесцированные быстрые нажатия).
+    pending_orient: Option<Orientation>,
+    /// Ориентация, уже выпеченная в текущий буфер пасса.
+    buffer_orient: Orientation,
+    /// Целевая ориентация выпекания, которое сейчас в полёте.
+    in_flight_target: Option<Orientation>,
+    /// Повторяющийся тайлер синхронизации оверлеев до появления первого
+    /// кадра (display_mapping требует viewport); останавливается сам.
+    sync_timer: Rc<slint::Timer>,
+    /// Активные воркеры (busy-состояние UI).
+    tasks: usize,
+    result_tx: crossbeam_channel::Sender<EditResult>,
+    result_rx: crossbeam_channel::Receiver<EditResult>,
+    poll_timer: Rc<slint::Timer>,
+    /// Текущее перетаскивание рамки кропа.
+    drag: CropDrag,
+    /// Заблокированная пропорция кропа (отношение сторон, None = свободно).
+    crop_ratio: Option<f32>,
+    /// Рамка кропа в процессе перетаскивания (ориентированное пространство,
+    /// float-координаты пикселей: x0,y0 — левый верх, x1,y1 — правый низ).
+    drag_rect: Option<(f32, f32, f32, f32)>,
+    /// Пользователь выбирал формат вручную: авто-дефолт (по исходнику)
+    /// больше не перетирается при позднем появлении снапшота.
+    save_format_touched: bool,
+}
+
+impl ImageEditor {
+    pub fn new(renderer: Rc<RefCell<Renderer>>, ui: slint::Weak<crate::MainWindow>) -> Rc<RefCell<Self>> {
+        let (tx, rx) = crossbeam_channel::bounded::<EditResult>(8);
+        let editor = Rc::new(RefCell::new(Self {
+            renderer,
+            ui,
+            weak_self: Weak::new(),
+            undo: Vec::new(),
+            crop_undo: None,
+            pending_orient: None,
+            buffer_orient: Orientation::default(),
+            in_flight_target: None,
+            sync_timer: Rc::new(slint::Timer::default()),
+            tasks: 0,
+            result_tx: tx,
+            result_rx: rx,
+            poll_timer: Rc::new(slint::Timer::default()),
+            drag: CropDrag::None,
+            crop_ratio: None,
+            drag_rect: None,
+            save_format_touched: false,
+        }));
+        // Poll-таймер запускается в start_task() и останавливается в
+        // poll_results(), когда задачи кончились (энергосбережение).
+        let weak = Rc::downgrade(&editor);
+        editor.borrow_mut().weak_self = weak;
+        editor
+    }
+
+    /// Новый файл: редактор обнуляется (undo-история, режим кропа).
+    pub fn reset_for_new_file(&mut self) {
+        self.undo.clear();
+        self.crop_undo = None;
+        self.pending_orient = None;
+        self.buffer_orient = Orientation::default();
+        self.in_flight_target = None;
+        self.drag = CropDrag::None;
+        self.crop_ratio = None;
+        self.drag_rect = None;
+        if let Some(ui) = self.ui() {
+            ui.set_crop_open(false);
+            ui.set_color_open(false);
+            ui.set_resize_open(false);
+            ui.set_save_open(false);
+            ui.set_can_undo(false);
+            ui.set_edited(false);
+            ui.set_edit_busy(false);
+            ui.set_fit_state(FitMode::Fit as u8 as i32);
+        }
+    }
+
+    fn pass(&self) -> RefMut<'_, crate::render::image_pass::ImagePass> {
+        // Проецируем borrow Renderer на его поле-пасс (RefMut::map —
+        // один заём на всё время жизни).
+        RefMut::map(self.renderer.borrow_mut(), |r| r.image_pass_mut())
+    }
+
+    fn ui(&self) -> Option<crate::MainWindow> {
+        self.ui.upgrade()
+    }
+
+    fn request_redraw(&self) {
+        if let Some(ui) = self.ui() {
+            ui.window().request_redraw();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Undo / сброс
+    // ------------------------------------------------------------------
+
+    /// Положить снапшот в undo-историю (состояние ДО операции).
+    fn push_snapshot(&mut self, snap: EditSnapshot) {
+        self.undo.push(snap);
+        if self.undo.len() > MAX_UNDO {
+            self.undo.remove(0);
+        }
+        if let Some(ui) = self.ui() {
+            ui.set_can_undo(true);
+            ui.set_edited(true);
+        }
+    }
+
+    fn push_undo(&mut self) {
+        // Отдельная переменная: временный RefMut не должен жить до вызова
+        // push_snapshot (borrow_mut внутри него).
+        let snap = self.pass().edit_snapshot();
+        if let Some(snap) = snap {
+            self.push_snapshot(snap);
+        }
+    }
+
+    /// Undo последней операции (буферы — Arc: без копирования пикселей).
+    pub fn undo(&mut self) {
+        let Some(snap) = self.undo.pop() else { return };
+        self.buffer_orient = snap.buffer_orient;
+        self.pass().restore_edit(snap);
+        self.after_state_change();
+    }
+
+    /// Изображение загружено: обновить геометрию оверлеев (кроп-панель может
+    /// быть открыта — диагностический KOMA_PANEL=crop).
+    pub fn on_image_loaded(&mut self) {
+        self.ensure_overlay_synced();
+        self.sync_color_sliders();
+    }
+
+    /// Полный сброс к исходному изображению.
+    pub fn reset_all(&mut self) {
+        let Some(first) = self.undo.first().cloned() else { return };
+        self.undo.clear();
+        self.buffer_orient = first.buffer_orient;
+        self.pass().restore_edit(first);
+        self.after_state_change();
+        if let Some(ui) = self.ui() {
+            ui.set_can_undo(false);
+            ui.set_edited(false);
+        }
+    }
+
+    /// Общая хвостовая синхронизация UI после смены состояния.
+    fn after_state_change(&mut self) {
+        if let Some(ui) = self.ui() {
+            ui.set_fit_state(self.pass().fit_mode() as u8 as i32);
+            ui.window().request_redraw();
+        }
+        self.sync_color_sliders();
+        self.sync_crop_ui();
+    }
+
+    // ------------------------------------------------------------------
+    // Ориентация: повороты и отражения
+    // ------------------------------------------------------------------
+
+    /// Поворот/отражение: выпекание в буфер рабочим потоком (точная
+    /// перестановка пикселей — предпросмотр совпадает с экспортом).
+    /// Быстрые нажатия коалесцируются: пока воркер занят, копится целевая
+    /// ориентация, выпекается только итог.
+    pub fn transform(&mut self, op: fn(Orientation) -> Orientation) {
+        // «Текущая» ориентация: накопленная, либо летящая в воркере, либо
+        // уже выпеченная в буфере (в этом порядке свежести).
+        let cur = self
+            .pending_orient
+            .or(self.in_flight_target)
+            .unwrap_or(self.buffer_orient);
+        let target = op(cur);
+        if target == cur {
+            return;
+        }
+        self.pending_orient = Some(target);
+        if self.tasks == 0 && self.in_flight_target.is_none() {
+            self.flush_pending_orient();
+        }
+    }
+
+    /// Запуск отложенного выпекания: дельта от текущего состояния буфера
+    /// до накопленной целевой ориентации.
+    fn flush_pending_orient(&mut self) {
+        let Some(target) = self.pending_orient.take() else { return };
+        // Дельта от текущего буфера до накопленной цели.
+        let delta = target.compose(self.buffer_orient.inverse());
+        if delta.is_neutral() {
+            self.buffer_orient = target;
+            return;
+        }
+        self.push_undo();
+        self.in_flight_target = Some(target);
+        self.spawn_bake(delta);
+    }
+
+    // ------------------------------------------------------------------
+    // Режимы вписывания
+    // ------------------------------------------------------------------
+
+    pub fn set_fit_mode(&mut self, mode: FitMode) {
+        self.pass().set_fit_mode(mode);
+        if let Some(ui) = self.ui() {
+            ui.set_fit_state(mode as u8 as i32);
+            ui.window().request_redraw();
+        }
+    }
+
+    /// Зум колесом сбивает подсветку режима вписывания.
+    pub fn note_manual_zoom(&mut self) {
+        if let Some(ui) = self.ui() {
+            ui.set_fit_state(FitMode::Percent as u8 as i32);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Цветокоррекция (значение слайдера — 0..1, маппинг в диапазон)
+    // ------------------------------------------------------------------
+
+    /// Яркость: слайдер 0..1 → −1..1 (нейтраль 0.5).
+    pub fn set_color_brightness(&mut self, v: f32) {
+        let mut c = self.pass().color();
+        c.brightness = v * 2.0 - 1.0;
+        self.pass().set_color(c);
+        self.sync_color_sliders();
+        self.request_redraw();
+    }
+
+    /// Контраст: слайдер 0..1 → 0.25..4 (лог-шкала, нейтраль 0.5).
+    pub fn set_color_contrast(&mut self, v: f32) {
+        let mut c = self.pass().color();
+        c.contrast = 4.0f32.powf(v * 2.0 - 1.0);
+        self.pass().set_color(c);
+        self.sync_color_sliders();
+        self.request_redraw();
+    }
+
+    /// Насыщенность: слайдер 0..1 → 0..3 (нейтраль 1/3).
+    pub fn set_color_saturation(&mut self, v: f32) {
+        let mut c = self.pass().color();
+        c.saturation = v * 3.0;
+        self.pass().set_color(c);
+        self.sync_color_sliders();
+        self.request_redraw();
+    }
+
+    /// Гамма: слайдер 0..1 → 0.25..4 (лог-шкала, нейтраль 0.5).
+    pub fn set_color_gamma(&mut self, v: f32) {
+        let mut c = self.pass().color();
+        c.gamma = 4.0f32.powf(v * 2.0 - 1.0);
+        self.pass().set_color(c);
+        self.sync_color_sliders();
+        self.request_redraw();
+    }
+
+    /// Кнопка «Сбросить» цветокоррекции.
+    pub fn reset_color(&mut self) {
+        self.pass().set_color(ColorAdjustment::default());
+        self.sync_color_sliders();
+        self.request_redraw();
+    }
+
+    /// Синхронизировать слайдеры UI с текущим состоянием (undo/reset).
+    fn sync_color_sliders(&mut self) {
+        let Some(ui) = self.ui() else { return };
+        let c = self.pass().color();
+        // Логарифмическая шкала t = ln(v/lo) / ln(hi/lo): t=0.5 даёт
+        // v = sqrt(lo·hi) — для контраста/гаммы (lo·hi = 1) нейтраль в центре.
+        let log_pos = |v: f32, lo: f32, hi: f32| -> f32 {
+            (v.clamp(lo, hi) / lo).ln() / (hi / lo).ln()
+        };
+        ui.set_color_brightness_slider((c.brightness + 1.0) / 2.0);
+        ui.set_color_contrast_slider(log_pos(c.contrast, 0.25, 4.0));
+        ui.set_color_saturation_slider(c.saturation / 3.0);
+        ui.set_color_gamma_slider(log_pos(c.gamma, 0.25, 4.0));
+        // Числовые подписи значений.
+        ui.set_color_brightness_text(format!("{:+.2}", c.brightness).into());
+        ui.set_color_contrast_text(format!("{:.2}", c.contrast).into());
+        ui.set_color_saturation_text(format!("{:.2}", c.saturation).into());
+        ui.set_color_gamma_text(format!("{:.2}", c.gamma).into());
+    }
+
+    // ------------------------------------------------------------------
+    // Кроп: режим рамки, пресеты, перетаскивание
+    // ------------------------------------------------------------------
+
+    /// Войти в режим кропа: рамка на всё изображение (или применённая).
+    pub fn crop_begin(&mut self) {
+        let Some(ui) = self.ui() else { return };
+        if ui.get_crop_open() {
+            return;
+        }
+        ui.set_color_open(false);
+        ui.set_resize_open(false);
+        ui.set_save_open(false);
+        ui.set_crop_open(true);
+        ui.set_crop_ratio_index(0);
+        self.crop_ratio = None;
+        // Снапшот для «Отмена»: вернуть кроп как до входа в режим.
+        let snap = self.pass().edit_snapshot();
+        self.crop_undo = snap;
+        self.drag = CropDrag::None;
+        self.drag_rect = None;
+        self.sync_crop_ui();
+        // Геометрия оверлея требует хотя бы одного отрисованного кадра
+        // (display_mapping по последнему viewport): повторяем до успеха.
+        self.ensure_overlay_synced();
+    }
+
+    /// Гарантировать синхронизацию оверлея кропа: если кадр ещё не
+    /// отрисовывался — тикать таймером, пока display_mapping не появится.
+    fn ensure_overlay_synced(&mut self) {
+        if self.disp_rect_logical().is_some() {
+            return;
+        }
+        let weak = self.weak_self.clone();
+        // Два клона: start заимствует первый, замыкание владеет вторым.
+        let timer_call = Rc::clone(&self.sync_timer);
+        let timer_cb = Rc::clone(&self.sync_timer);
+        timer_call.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(120),
+            move || {
+                let Some(ed) = weak.upgrade() else { return };
+                let ready = ed.borrow().disp_rect_logical().is_some();
+                if ready {
+                    timer_cb.stop();
+                }
+                let mut ed = ed.borrow_mut();
+                ed.sync_crop_ui();
+                // Панель ресайза могла открыться до первого кадра: дополняем
+                // поля, предзаполненные нулями, реальными размерами.
+                ed.sync_resize_fields();
+                // Панель сохранения — дефолт формата/имени по снапшоту.
+                ed.sync_save_defaults();
+            },
+        );
+    }
+
+    /// Выйти из режима кропа без изменений.
+    pub fn crop_cancel(&mut self) {
+        let Some(ui) = self.ui() else { return };
+        ui.set_crop_open(false);
+        self.drag = CropDrag::None;
+        self.drag_rect = None;
+        if let Some(snap) = self.crop_undo.take() {
+            self.pass().set_crop(snap.crop);
+        }
+        self.sync_crop_ui();
+        self.request_redraw();
+    }
+
+    /// Применить кроп (GPU: рамка становится отображаемой областью буфера).
+    pub fn crop_apply(&mut self) {
+        let Some(ui) = self.ui() else { return };
+        ui.set_crop_open(false);
+        self.drag = CropDrag::None;
+        self.drag_rect = None;
+        // Рамка на всё изображение — кропа нет.
+        let (dw, dh) = self.pass().display_dims();
+        let applied = self.pass().crop();
+        let effective = match applied {
+            Some(rect) if rect.w == dw && rect.h == dh => None,
+            other => other,
+        };
+        let changed = effective != self.crop_undo.as_ref().and_then(|s| s.crop);
+        self.pass().set_crop(effective);
+        if changed && let Some(snap) = self.crop_undo.take() {
+            self.push_snapshot(snap);
+        }
+        self.crop_undo = None;
+        self.sync_crop_ui();
+        self.request_redraw();
+    }
+
+    /// Пресет пропорций: 0 — свободно, 1 — 1:1, 2 — 16:9, 3 — 4:3, 4 — 3:2.
+    pub fn crop_preset(&mut self, index: i32) {
+        let ratio = match index {
+            1 => Some(1.0),
+            2 => Some(16.0 / 9.0),
+            3 => Some(4.0 / 3.0),
+            4 => Some(3.0 / 2.0),
+            _ => None,
+        };
+        self.crop_ratio = ratio;
+        if let Some(ui) = self.ui() {
+            ui.set_crop_ratio_index(index);
+        }
+        if let Some(ratio) = ratio {
+            // Подогнать текущую рамку под пропорцию: максимальный прямоугольник
+            // с этим отношением, вписанный в изображение, по центру рамки.
+            let (dw, dh) = self.pass().display_dims();
+            let (w, h) = ratio_rect(dw, dh, ratio);
+            let cur = self.current_drag_rect(dw, dh);
+            let cx = (cur.0 + cur.2) / 2.0;
+            let cy = (cur.1 + cur.3) / 2.0;
+            let rect = clamp_rect(
+                cx - w as f32 / 2.0,
+                cy - h as f32 / 2.0,
+                cx + w as f32 / 2.0,
+                cy + h as f32 / 2.0,
+                dw as f32,
+                dh as f32,
+            );
+            self.drag_rect = Some(rect);
+            self.apply_drag_rect();
+        }
+        self.sync_crop_ui();
+    }
+
+    /// Начало перетаскивания (`x`,`y` — логические пиксели окна).
+    pub fn crop_drag_start(&mut self, x: f32, y: f32) {
+        let Some((ix, iy)) = self.image_pt(x, y) else { return };
+        let (dw, dh) = self.pass().display_dims();
+        let rect = self.current_drag_rect(dw, dh);
+        let scale = self.image_scale().max(f32::EPSILON);
+        let sf = self.ui().map_or(1.0, |u| u.window().scale_factor());
+        let handle_img = HANDLE_RADIUS_LOG * sf / scale;
+
+        // Угловые ручки (приоритет над перемещением).
+        let corners = [
+            (rect.0, rect.1, (rect.2, rect.3)), // TL → фикс BR
+            (rect.2, rect.1, (rect.0, rect.3)), // TR → фикс BL
+            (rect.0, rect.3, (rect.2, rect.1)), // BL → фикс TR
+            (rect.2, rect.3, (rect.0, rect.1)), // BR → фикс TL
+        ];
+        for (hx, hy, anchor) in corners {
+            let dx = ix - hx;
+            let dy = iy - hy;
+            if dx * dx + dy * dy <= handle_img * handle_img {
+                self.drag = CropDrag::Resize(anchor.0, anchor.1);
+                return;
+            }
+        }
+
+        // Внутри рамки — перемещение; снаружи — ничего (новая рамка не
+        // рисуется: проще перетащить существующую или изменить ручкой).
+        self.drag = if ix >= rect.0 && ix <= rect.2 && iy >= rect.1 && iy <= rect.3 {
+            CropDrag::Move(ix - rect.0, iy - rect.1)
+        } else {
+            CropDrag::None
+        };
+    }
+
+    /// Перемещение при перетаскивании (`x`,`y` — логические пиксели окна).
+    pub fn crop_drag_move(&mut self, x: f32, y: f32) {
+        if self.drag == CropDrag::None {
+            return;
+        }
+        let Some((ix, iy)) = self.image_pt(x, y) else { return };
+        let (dw, dh) = self.pass().display_dims();
+        let (max_w, max_h) = (dw as f32, dh as f32);
+        let rect = self.current_drag_rect(dw, dh);
+
+        match self.drag {
+            CropDrag::Move(gx, gy) => {
+                let (w, h) = (rect.2 - rect.0, rect.3 - rect.1);
+                let x0 = (ix - gx).clamp(0.0, (max_w - w).max(0.0));
+                let y0 = (iy - gy).clamp(0.0, (max_h - h).max(0.0));
+                self.drag_rect = Some((x0, y0, x0 + w, y0 + h));
+            }
+            CropDrag::Resize(ax, ay) => {
+                self.drag_rect =
+                    Some(enforce_ratio(ix, iy, ax, ay, self.crop_ratio, max_w, max_h));
+            }
+            CropDrag::None => {}
+        }
+        self.apply_drag_rect();
+        self.sync_crop_ui();
+    }
+
+    /// Конец перетаскивания.
+    pub fn crop_drag_end(&mut self) {
+        self.drag = CropDrag::None;
+        self.apply_drag_rect();
+    }
+
+    /// Рамка кропа (float, ориентированное пространство): тянется — drag_rect,
+    /// иначе применённый кроп, иначе всё изображение.
+    fn current_drag_rect(&self, dw: u32, dh: u32) -> (f32, f32, f32, f32) {
+        self.drag_rect.or_else(|| {
+            self.pass().crop().map(|r| {
+                (
+                    r.x as f32,
+                    r.y as f32,
+                    (r.x + r.w) as f32,
+                    (r.y + r.h) as f32,
+                )
+            })
+        })
+        .unwrap_or((0.0, 0.0, dw as f32, dh as f32))
+    }
+
+    /// Применить float-рамку к GPU-кропу (округление до пикселей, кламп).
+    fn apply_drag_rect(&mut self) {
+        let Some(rect) = self.drag_rect else { return };
+        let (dw, dh) = self.pass().display_dims();
+        let r = clamp_rect(rect.0, rect.1, rect.2, rect.3, dw as f32, dh as f32);
+        let mut rect_u = Rect {
+            x: r.0.round() as u32,
+            y: r.1.round() as u32,
+            w: ((r.2 - r.0).round() as u32).max(1),
+            h: ((r.3 - r.1).round() as u32).max(1),
+        };
+        rect_u.w = rect_u.w.min(dw.saturating_sub(rect_u.x)).max(1);
+        rect_u.h = rect_u.h.min(dh.saturating_sub(rect_u.y)).max(1);
+        self.pass().set_crop(Some(rect_u));
+    }
+
+    /// Прямоугольник отображаемой области в логических пикселях окна
+    /// (x, y, w, h, масштаб физ./пиксель изображения).
+    fn disp_rect_logical(&self) -> Option<(f32, f32, f32, f32, f32)> {
+        let ui = self.ui()?;
+        let (dx, dy, scale) = self.pass().display_mapping()?;
+        let sf = ui.window().scale_factor();
+        let (dw, dh) = self.pass().display_dims();
+        Some((dx / sf, dy / sf, dw as f32 * scale / sf, dh as f32 * scale / sf, scale / sf))
+    }
+
+    /// Точка изображения (float-пиксели отображаемой области) по логическим
+    /// координатам окна.
+    fn image_pt(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let ui = self.ui()?;
+        let (dx, dy, scale) = self.pass().display_mapping()?;
+        let sf = ui.window().scale_factor();
+        let (cx, cy) = self.pass().crop_origin();
+        Some(((x * sf - dx) / scale + cx, (y * sf - dy) / scale + cy))
+    }
+
+    /// Масштаб отображения: физических пикселей окна на пиксель изображения.
+    fn image_scale(&self) -> f32 {
+        self.pass().display_mapping().map_or(1.0, |(_, _, s)| s)
+    }
+
+    /// Обновить геометрию crop-оверлея в UI (логические пиксели окна).
+    fn sync_crop_ui(&mut self) {
+        let Some(ui) = self.ui() else { return };
+        let Some((x, y, w, h, _)) = self.disp_rect_logical() else {
+            ui.set_crop_size_text(String::new().into());
+            return;
+        };
+        ui.set_crop_img_x(x);
+        ui.set_crop_img_y(y);
+        ui.set_crop_img_w(w);
+        ui.set_crop_img_h(h);
+
+        let crop = self.pass().crop();
+        if let Some(r) = crop {
+            let (dx, dy, _, _, _) = self.disp_rect_logical().unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0));
+            let sf = ui.window().scale_factor();
+            let scale = self.image_scale();
+            let (cx, cy) = self.pass().crop_origin();
+            ui.set_crop_rect_x((dx + (r.x as f32 - cx) * scale) / sf);
+            ui.set_crop_rect_y((dy + (r.y as f32 - cy) * scale) / sf);
+            ui.set_crop_rect_w(r.w as f32 * scale / sf);
+            ui.set_crop_rect_h(r.h as f32 * scale / sf);
+        } else {
+            ui.set_crop_rect_x(x);
+            ui.set_crop_rect_y(y);
+            ui.set_crop_rect_w(w);
+            ui.set_crop_rect_h(h);
+        }
+
+        let (dw, dh) = self.pass().display_dims();
+        ui.set_crop_size_text(format!("{} × {}", dw, dh).into());
+    }
+
+    // ------------------------------------------------------------------
+    // Ресайз
+    // ------------------------------------------------------------------
+
+    /// Открыть панель ресайза: поля предзаполнены текущими размерами.
+    pub fn resize_begin(&mut self) {
+        let Some(ui) = self.ui() else { return };
+        if ui.get_resize_open() {
+            return;
+        }
+        ui.set_crop_open(false);
+        ui.set_save_open(false);
+        let (dw, dh) = self.pass().display_dims();
+        ui.set_resize_w_text(dw.to_string().into());
+        ui.set_resize_h_text(dh.to_string().into());
+        ui.set_resize_method_index(ResizeMethod::default() as u8 as i32);
+        ui.set_resize_lock(true);
+        ui.set_resize_open(true);
+        // Панель могла открыться до первого кадра (dims == 0): повторяем
+        // заполнение полей до появления viewport.
+        self.ensure_overlay_synced();
+    }
+
+    /// Дозаполнить поля ресайза, оставшиеся нулями из-за отсутствия кадра
+    /// на момент открытия панели (пользовательский ввод не перетирается:
+    /// заменяются только пустые и нулевые значения).
+    fn sync_resize_fields(&mut self) {
+        let Some(ui) = self.ui() else { return };
+        if !ui.get_resize_open() {
+            return;
+        }
+        let (dw, dh) = self.pass().display_dims();
+        if dw == 0 || dh == 0 {
+            return;
+        }
+        let empty_or_zero = |s: &str| s.trim().is_empty() || s.trim().parse::<u32>() == Ok(0);
+        if empty_or_zero(&ui.get_resize_w_text()) {
+            ui.set_resize_w_text(dw.to_string().into());
+        }
+        if empty_or_zero(&ui.get_resize_h_text()) {
+            ui.set_resize_h_text(dh.to_string().into());
+        }
+    }
+
+    /// Ресайз с сохранением пропорций при изменении одного из полей.
+    pub fn resize_field_changed(&mut self, is_width: bool) {
+        let Some(ui) = self.ui() else { return };
+        if !ui.get_resize_lock() {
+            return;
+        }
+        let (dw, dh) = self.pass().display_dims();
+        if dw == 0 || dh == 0 {
+            return;
+        }
+        let w_text = ui.get_resize_w_text().to_string();
+        let h_text = ui.get_resize_h_text().to_string();
+        if is_width {
+            if let Ok(w) = w_text.trim().parse::<u32>() {
+                let h = ((w as f64 / dw as f64) * dh as f64).round() as u32;
+                ui.set_resize_h_text(h.to_string().into());
+            }
+        } else if let Ok(h) = h_text.trim().parse::<u32>() {
+            let w = ((h as f64 / dh as f64) * dw as f64).round() as u32;
+            ui.set_resize_w_text(w.to_string().into());
+        }
+    }
+
+    /// Кнопка процента: пересчитать размеры и заполнить поля.
+    pub fn resize_percent(&mut self, percent: i32) {
+        let Some(ui) = self.ui() else { return };
+        let (dw, dh) = self.pass().display_dims();
+        let w = ((dw as f64 * percent as f64 / 100.0).round() as u32).max(1);
+        let h = ((dh as f64 * percent as f64 / 100.0).round() as u32).max(1);
+        ui.set_resize_w_text(w.to_string().into());
+        ui.set_resize_h_text(h.to_string().into());
+    }
+
+    /// Применить ресайз: кроп выпекается в буфер, пиксели масштабируются
+    /// выбранным методом в рабочем потоке.
+    pub fn resize_apply(&mut self) {
+        let Some(ui) = self.ui() else { return };
+        ui.set_resize_open(false);
+        let Ok(dst_w) = ui.get_resize_w_text().trim().parse::<u32>() else {
+            ui.set_status_text("Ресайз: некорректная ширина".into());
+            return;
+        };
+        let Ok(dst_h) = ui.get_resize_h_text().trim().parse::<u32>() else {
+            ui.set_status_text("Ресайз: некорректная высота".into());
+            return;
+        };
+        let method = match ui.get_resize_method_index().clamp(0, 2) {
+            0 => ResizeMethod::Bilinear,
+            1 => ResizeMethod::Bicubic,
+            _ => ResizeMethod::Lanczos3,
+        };
+        self.push_undo();
+        self.spawn_resize(dst_w, dst_h, method);
+    }
+
+    pub fn resize_cancel(&mut self) {
+        if let Some(ui) = self.ui() {
+            ui.set_resize_open(false);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Сохранение (экспорт)
+    // ------------------------------------------------------------------
+
+    /// Открыть панель сохранения (Ctrl+S): формат по умолчанию — исходный.
+    pub fn save_begin(&mut self) {
+        let Some(ui) = self.ui() else { return };
+        if ui.get_save_open() {
+            return;
+        }
+        ui.set_crop_open(false);
+        ui.set_resize_open(false);
+        ui.set_save_quality(90);
+        ui.set_save_open(true);
+        self.save_format_touched = false;
+        self.sync_save_defaults();
+        // Панель могла открыться до первого кадра (снапшот пуст): дефолт
+        // формата доустанавливается retry-тиком.
+        self.ensure_overlay_synced();
+    }
+
+    /// Пользователь выбрал формат вручную: запоминаем и синхронизируем
+    /// расширение имени файла по умолчанию.
+    pub fn save_format_changed(&mut self, index: i32) {
+        self.save_format_touched = true;
+        let format = match index.clamp(0, 3) {
+            0 => ExportFormat::Png,
+            1 => ExportFormat::Jpeg,
+            2 => ExportFormat::Webp,
+            _ => ExportFormat::Bmp,
+        };
+        if let Some(ui) = self.ui() {
+            ui.set_save_file_name(self.default_save_name(format).into());
+        }
+    }
+
+    /// Дефолт формата сохранения по формату исходного файла (если он ещё
+    /// известен и пользователь не выбирал формат сам).
+    fn sync_save_defaults(&mut self) {
+        let Some(ui) = self.ui() else { return };
+        if !ui.get_save_open() || self.save_format_touched {
+            return;
+        }
+        let Some(info) = self.pass().info_snapshot() else { return };
+        let fmt = ExportFormat::from_extension(&info.format.to_lowercase()).unwrap_or_default();
+        ui.set_save_format_index(match fmt {
+            ExportFormat::Png => 0,
+            ExportFormat::Jpeg => 1,
+            ExportFormat::Webp => 2,
+            ExportFormat::Bmp => 3,
+        });
+        ui.set_save_file_name(self.default_save_name(fmt).into());
+    }
+
+    /// Имя файла по умолчанию: стем пути текущего буфера + расширение формата.
+    fn default_save_name(&self, format: ExportFormat) -> String {
+        let base = self
+            .pass()
+            .edit_snapshot()
+            .and_then(|s| {
+                std::path::Path::new(&s.img.path)
+                    .file_stem()
+                    .and_then(|n| n.to_str().map(str::to_string))
+            })
+            .unwrap_or_else(|| "image".into());
+        format!("{base}.{}", format.extension())
+    }
+
+    pub fn save_cancel(&mut self) {
+        if let Some(ui) = self.ui() {
+            ui.set_save_open(false);
+        }
+    }
+
+    /// «Сохранить как…»: системный диалог (ленивый, как для открытия) и
+    /// экспорт в рабочем потоке.
+    pub fn save_apply(&mut self, format_index: i32, quality: i32) {
+        let Some(ui) = self.ui() else { return };
+        ui.set_save_open(false);
+        let format = match format_index.clamp(0, 3) {
+            0 => ExportFormat::Png,
+            1 => ExportFormat::Jpeg,
+            2 => ExportFormat::Webp,
+            _ => ExportFormat::Bmp,
+        };
+        let quality = quality.clamp(1, 100) as u8;
+
+        if self.pass().edit_snapshot().is_none() {
+            return;
+        }
+        // Стартовое имя: имя файла + расширение выбранного формата.
+        let default_name = self.default_save_name(format);
+        let Some(path) = crate::dialog::save_file(
+            "Сохранить изображение как…",
+            &[
+                ("PNG", &["png"]),
+                ("JPEG", &["jpg", "jpeg"]),
+                ("WebP", &["webp"]),
+                ("BMP", &["bmp"]),
+            ],
+            &default_name,
+        ) else {
+            tracing::info!(target: "app", "диалог сохранения отменён");
+            return;
+        };
+        // Выбранный формат важнее расширения в имени файла.
+        let path = with_extension(path, format.extension());
+        self.export_to(path, format, quality);
+    }
+
+    /// Экспорт в указанный путь (общий путь save_apply и диагностики).
+    fn export_to(&mut self, path: std::path::PathBuf, format: ExportFormat, quality: u8) {
+        let Some(snap) = self.pass().edit_snapshot() else { return };
+        tracing::info!(target: "app", path = %path.display(), format = ?format, quality, "экспорт изображения");
+
+        let (pixels, w, h) = (Arc::clone(&snap.img.pixels), snap.img.width, snap.img.height);
+        let (crop, color) = (snap.crop, snap.color);
+        let tx = self.result_tx.clone();
+        self.start_task();
+        std::thread::spawn(move || {
+            let img = export_pixels(&pixels, w, h, Orientation::default(), crop, color, format, quality)
+                .and_then(|data| {
+                    std::fs::write(&path, &data)?;
+                    tracing::info!(target: "app", path = %path.display(), bytes = data.len(), "изображение сохранено");
+                    Ok(DecodedImage {
+                        path: path.display().to_string(),
+                        width: 0,
+                        height: 0,
+                        pixels: Arc::new(Pixels::U8(Vec::new())),
+                        hdr: false,
+                        file_size: 0,
+                        format: String::new(),
+                        bit_depth: 0,
+                        exif: Vec::new(),
+                    })
+                });
+            let _ = tx.send(EditResult { task: EditTask::Export, img, crop: None });
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Диагностика (env-хуки, как KOMA_PANEL/KOMA_SUB_MODE)
+    // ------------------------------------------------------------------
+
+    /// Применить цепочку правок по спецификации KOMA_EDIT:
+    /// `rot90|rot180|rot270|fliph|flipv|crop=x,y,w,h|color=b,c,s,g`,
+    /// разделитель `;`. Для автоматической проверки трансформаций.
+    /// Кроп/цвет применяются ДО поворотов: результат bake несёт кроп из
+    /// снапшота на момент запуска воркера — иначе он перезапишет поздний кроп.
+    pub fn apply_diag_edits(&mut self, spec: &str) {
+        let tokens: Vec<&str> = spec.split(';').collect();
+        let is_transform = |t: &&str| t.starts_with("rot") || t.starts_with("flip");
+        for token in tokens.iter().filter(|t| !is_transform(t)) {
+            self.apply_diag_token(token.trim());
+        }
+        for token in tokens.iter().filter(|t| is_transform(t)) {
+            self.apply_diag_token(token.trim());
+        }
+    }
+
+    fn apply_diag_token(&mut self, token: &str) {
+        let token = token.trim();
+        if token.is_empty() {
+            return;
+        }
+        match token {
+            "rot90" => self.transform(Orientation::rotated_cw),
+            "rot180" => self.transform(Orientation::rotated_180),
+            "rot270" => self.transform(Orientation::rotated_ccw),
+            "fliph" => self.transform(Orientation::flipped_horizontally),
+            "flipv" => self.transform(Orientation::flipped_vertically),
+            _ => {
+                if let Some(rest) = token.strip_prefix("crop=") {
+                    let nums: Vec<u32> =
+                        rest.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                    if nums.len() == 4 && nums[2] > 0 && nums[3] > 0 {
+                        self.pass().set_crop(Some(Rect::new(nums[0], nums[1], nums[2], nums[3])));
+                        self.sync_crop_ui();
+                        self.request_redraw();
+                    }
+                } else if let Some(rest) = token.strip_prefix("color=") {
+                    let nums: Vec<f32> =
+                        rest.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                    if nums.len() == 4 {
+                        self.pass().set_color(ColorAdjustment {
+                            brightness: nums[0],
+                            contrast: nums[1],
+                            saturation: nums[2],
+                            gamma: nums[3],
+                        });
+                        self.sync_color_sliders();
+                        self.request_redraw();
+                    }
+                } else {
+                    tracing::warn!(target: "app", token, "KOMA_EDIT: неизвестный токен");
+                }
+            }
+        }
+    }
+
+    /// Диагностический экспорт без диалога (KOMA_EXPORT=путь:png:90).
+    /// Готовность: снапшот есть и все воркеры (bake-повороты) завершились —
+    /// иначе экспорт снял бы не запечённый буфер.
+    pub fn ready_for_export(&self) -> bool {
+        self.tasks == 0
+            && self.pending_orient.is_none()
+            && self.in_flight_target.is_none()
+            && self.pass().edit_snapshot().is_some()
+    }
+
+    pub fn export_diag(&mut self, path: std::path::PathBuf, format: ExportFormat, quality: u8) {
+        self.export_to(path, format, quality);
+    }
+
+    // ------------------------------------------------------------------
+    // Воркеры и результаты
+    // ------------------------------------------------------------------
+
+    fn start_task(&mut self) {
+        self.tasks += 1;
+        if let Some(ui) = self.ui() {
+            ui.set_edit_busy(true);
+        }
+        // Poll-таймер результатов воркеров: Repeating 60 мс, останавливается
+        // в poll_results() при отсутствии задач.
+        let weak = self.weak_self.clone();
+        // Два клона: start заимствует первый, замыкание владеет вторым.
+        let timer_call = Rc::clone(&self.poll_timer);
+        let timer_cb = Rc::clone(&self.poll_timer);
+        timer_call.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(60),
+            move || {
+                if let Some(ed) = weak.upgrade() {
+                    ed.borrow_mut().poll_results(&timer_cb);
+                }
+            },
+        );
+    }
+
+    /// Ресайз в рабочем потоке: кроп (в буферное пространство) + масштаб.
+    fn spawn_resize(&mut self, dst_w: u32, dst_h: u32, method: ResizeMethod) {
+        let Some(snap) = self.pass().edit_snapshot() else { return };
+        let (pixels, w, h) = (Arc::clone(&snap.img.pixels), snap.img.width, snap.img.height);
+        let crop = snap.crop;
+        let (hdr, path, format, bit_depth) =
+            (snap.img.hdr, snap.img.path.clone(), snap.img.format.clone(), snap.img.bit_depth);
+        // Буфер всегда хранится в отображаемом пространстве (ориентация
+        // выпекается при каждом повороте) — целевые размеры 1:1.
+        let (bw, bh) = (dst_w, dst_h);
+        let tx = self.result_tx.clone();
+        self.start_task();
+        std::thread::spawn(move || {
+            let img = make_decoded(|| {
+                let resized = match crop {
+                    Some(rect) => {
+                        let cropped = crop_pixels(&pixels, w, rect);
+                        resize_pixels(&cropped, rect.w, rect.h, bw, bh, method)?
+                    }
+                    None => resize_pixels(&pixels, w, h, bw, bh, method)?,
+                };
+                Ok((resized, bw, bh))
+            }, path, hdr, 0, format, bit_depth, Vec::new());
+            let _ = tx.send(EditResult { task: EditTask::Resize, img, crop: None });
+        });
+    }
+
+    /// Выпекание ориентации в буфер в рабочем потоке (точная перестановка).
+    /// Кроп преобразуется вместе с буфером — видимая область не меняется.
+    fn spawn_bake(&mut self, target: Orientation) {
+        let Some(snap) = self.pass().edit_snapshot() else { return };
+        let (pixels, w, h) = (Arc::clone(&snap.img.pixels), snap.img.width, snap.img.height);
+        let crop = snap.crop;
+        let (hdr, path, format, bit_depth, file_size, exif) = (
+            snap.img.hdr,
+            snap.img.path.clone(),
+            snap.img.format.clone(),
+            snap.img.bit_depth,
+            snap.img.file_size,
+            snap.img.exif.clone(),
+        );
+        let tx = self.result_tx.clone();
+        self.start_task();
+        std::thread::spawn(move || {
+            let crop_new = crop.map(|r| target.map_rect(r, w, h));
+            let img = make_decoded(|| {
+                let baked = target.bake_pixels(&pixels, w, h);
+                let (bw, bh) = target.dims(w, h);
+                Ok((baked, bw, bh))
+            }, path, hdr, file_size, format, bit_depth, exif);
+            let _ = tx.send(EditResult { task: EditTask::BakeOrientation(target), img, crop: crop_new });
+        });
+    }
+
+    /// Применение результатов воркеров (UI-поток, poll-таймер).
+    fn poll_results(&mut self, timer: &Rc<slint::Timer>) {
+        let mut results = Vec::new();
+        while let Ok(res) = self.result_rx.try_recv() {
+            results.push(res);
+        }
+        if results.is_empty() {
+            if self.tasks == 0 {
+                timer.stop();
+            }
+            return;
+        }
+        let mut any_redraw = false;
+        for res in results {
+            self.tasks = self.tasks.saturating_sub(1);
+            let redraw = match res.task {
+                EditTask::Resize => match res.img {
+                    Ok(img) => {
+                        self.pass().set_crop(None);
+                        self.pass().set_edited(img);
+                        self.pass().set_fit_mode(FitMode::Fit);
+                        true
+                    }
+                    Err(err) => {
+                        tracing::error!(target: "app", error = %err, "ресайз не удался");
+                        self.report_error("Ресайз", err);
+                        false
+                    }
+                },
+                EditTask::BakeOrientation(_) => match res.img {
+                    Ok(img) => {
+                        // Буфер теперь содержит выпеченную цель.
+                        if let Some(target) = self.in_flight_target.take() {
+                            self.buffer_orient = target;
+                        }
+                        self.pass().set_crop(res.crop);
+                        self.pass().set_edited(img);
+                        self.pass().set_fit_mode(FitMode::Fit);
+                        true
+                    }
+                    Err(err) => {
+                        tracing::error!(target: "app", error = %err, "выпекание ориентации не удалось");
+                        self.report_error("Поворот", err);
+                        false
+                    }
+                },
+                EditTask::Export => match res.img {
+                    Ok(img) => {
+                        if let Some(ui) = self.ui() {
+                            ui.set_status_text(format!("Сохранено: {}", img.path).into());
+                        }
+                        false
+                    }
+                    Err(err) => {
+                        tracing::error!(target: "app", error = %err, "экспорт не удался");
+                        self.report_error("Сохранение", err);
+                        false
+                    }
+                },
+            };
+            if redraw {
+                any_redraw = true;
+                if let Some(ui) = self.ui() {
+                    ui.set_fit_state(FitMode::Fit as u8 as i32);
+                }
+            }
+        }
+        // Коалесцированные повороты: очередь пуста — запустить накопленное.
+        if self.tasks == 0 {
+            self.flush_pending_orient();
+        }
+        if let Some(ui) = self.ui() {
+            ui.set_edit_busy(self.tasks > 0);
+            if self.tasks == 0 {
+                timer.stop();
+            }
+            if any_redraw {
+                ui.window().request_redraw();
+            }
+        }
+        self.sync_crop_ui();
+    }
+
+    fn report_error(&self, what: &str, err: anyhow::Error) {
+        if let Some(ui) = self.ui() {
+            ui.set_status_text(format!("{what}: {err}").into());
+        }
+    }
+}
+
+/// Максимальный прямоугольник пропорции `ratio`, вписанный в `w × h`.
+fn ratio_rect(w: u32, h: u32, ratio: f32) -> (u32, u32) {
+    let (wf, hf) = (w as f32, h as f32);
+    if wf / hf > ratio {
+        ((hf * ratio).round() as u32, h)
+    } else {
+        (w, (wf / ratio).round() as u32)
+    }
+}
+
+/// Кламп прямоугольника (x0,y0,x1,y1) в границы [0,0,max_w,max_h]
+/// с минимальным размером 1×1.
+fn clamp_rect(x0: f32, y0: f32, x1: f32, y1: f32, max_w: f32, max_h: f32) -> (f32, f32, f32, f32) {
+    let (mut x0, mut x1) = (x0.clamp(0.0, max_w), x1.clamp(0.0, max_w));
+    let (mut y0, mut y1) = (y0.clamp(0.0, max_h), y1.clamp(0.0, max_h));
+    if x1 - x0 < 1.0 {
+        x1 = (x0 + 1.0).min(max_w);
+        x0 = x1 - 1.0;
+    }
+    if y1 - y0 < 1.0 {
+        y1 = (y0 + 1.0).min(max_h);
+        y0 = y1 - 1.0;
+    }
+    (x0, y0, x1, y1)
+}
+
+/// Наложение пропорции на прямоугольник при перетаскивании угловой ручки:
+/// курсор (`cx`,`cy`) задаёт направление от якоря (`ax`,`ay`), сторона по
+/// доминирующей оси ведёт, вторая восстанавливается по `ratio`, затем кламп
+/// в границы изображения.
+fn enforce_ratio(
+    cx: f32,
+    cy: f32,
+    ax: f32,
+    ay: f32,
+    ratio: Option<f32>,
+    max_w: f32,
+    max_h: f32,
+) -> (f32, f32, f32, f32) {
+    let (x0, y0, x1, y1) = clamp_rect(
+        ax.min(cx),
+        ay.min(cy),
+        ax.max(cx),
+        ay.max(cy),
+        max_w,
+        max_h,
+    );
+    let Some(ratio) = ratio else {
+        return (x0, y0, x1, y1);
+    };
+    let sx = if cx >= ax { 1.0 } else { -1.0 };
+    let sy = if cy >= ay { 1.0 } else { -1.0 };
+    let avail_x = if sx > 0.0 { max_w - ax } else { ax };
+    let avail_y = if sy > 0.0 { max_h - ay } else { ay };
+    let dx = (cx - ax).abs().max(1.0);
+    let dy = (cy - ay).abs().max(1.0);
+    let (mut w, mut h) = if dx / dy > ratio { (dx, dx / ratio) } else { (dy * ratio, dy) };
+    if w > avail_x.max(1.0) {
+        w = avail_x.max(1.0);
+        h = w / ratio;
+    }
+    if h > avail_y.max(1.0) {
+        h = avail_y.max(1.0);
+        w = h * ratio;
+    }
+    let (x1c, y1c) = (ax + w * sx, ay + h * sy);
+    (ax.min(x1c), ay.min(y1c), ax.max(x1c), ay.max(y1c))
+}
+
+/// Приведение пути к расширению выбранного формата экспорта.
+fn with_extension(path: std::path::PathBuf, ext: &str) -> std::path::PathBuf {
+    let matches = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext));
+    if matches {
+        path
+    } else {
+        path.with_extension(ext)
+    }
+}
+
+/// Результат воркера: пиксельная операция (`make`) + метаданные исходника.
+fn make_decoded(
+    make: impl FnOnce() -> anyhow::Result<(Pixels, u32, u32)>,
+    path: String,
+    hdr: bool,
+    file_size: u64,
+    format: String,
+    bit_depth: u32,
+    exif: Vec<(String, String)>,
+) -> anyhow::Result<DecodedImage> {
+    let (pixels, width, height) = make()?;
+    Ok(DecodedImage {
+        path,
+        width,
+        height,
+        pixels: Arc::new(pixels),
+        hdr,
+        file_size,
+        format,
+        bit_depth,
+        exif,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ratio_rect_fits() {
+        // 16:9 в 1920×1080 → 1920×1080; 1:1 в 1920×1080 → 1080×1080.
+        assert_eq!(ratio_rect(1920, 1080, 16.0 / 9.0), (1920, 1080));
+        assert_eq!(ratio_rect(1920, 1080, 1.0), (1080, 1080));
+        assert_eq!(ratio_rect(800, 600, 3.0 / 2.0), (800, 533));
+    }
+
+    #[test]
+    fn clamp_rect_bounds_and_min_size() {
+        // Рамка за границами клампится, минимальный размер 1×1.
+        assert_eq!(clamp_rect(-10.0, -5.0, 3.0, 2.0, 100.0, 100.0), (0.0, 0.0, 3.0, 2.0));
+        let r = clamp_rect(50.0, 50.0, 50.0, 50.0, 100.0, 100.0);
+        assert!((r.2 - r.0) >= 1.0 && (r.3 - r.1) >= 1.0);
+        // Кламп у правого нижнего угла не выходит за границы.
+        let r = clamp_rect(99.0, 99.0, 110.0, 110.0, 100.0, 100.0);
+        assert!(r.2 <= 100.0 && r.3 <= 100.0 && r.0 >= 0.0 && r.1 >= 0.0);
+    }
+
+    #[test]
+    fn enforce_ratio_free_mode_is_clamp() {
+        let r = enforce_ratio(80.0, 40.0, 10.0, 10.0, None, 100.0, 100.0);
+        assert_eq!(r, (10.0, 10.0, 80.0, 40.0));
+    }
+
+    #[test]
+    fn enforce_ratio_square() {
+        // Тянем BR-ручку: якорь TL (10,10), курсор (60,40) → доминирует
+        // ширина → высота = 50 → (10,10,60,60).
+        let r = enforce_ratio(60.0, 40.0, 10.0, 10.0, Some(1.0), 100.0, 100.0);
+        assert_eq!(r, (10.0, 10.0, 60.0, 60.0));
+    }
+
+    #[test]
+    fn enforce_ratio_clamps_to_bounds() {
+        // Пропорция не выпускает рамку за границы изображения.
+        let r = enforce_ratio(200.0, 200.0, 10.0, 10.0, Some(1.0), 100.0, 100.0);
+        assert_eq!(r, (10.0, 10.0, 100.0, 100.0));
+    }
+
+    #[test]
+    fn enforce_ratio_reverse_direction() {
+        // Тянем TL-ручку влево-вверх: якорь BR (60,60), курсор (20,50) →
+        // ширина 40 ведёт, высота 40 → (20,20,60,60).
+        let r = enforce_ratio(20.0, 50.0, 60.0, 60.0, Some(1.0), 100.0, 100.0);
+        assert_eq!(r, (20.0, 20.0, 60.0, 60.0));
+    }
+
+    #[test]
+    fn with_extension_appends_and_keeps() {
+        use std::path::PathBuf;
+        assert_eq!(
+            with_extension(PathBuf::from("/tmp/photo"), "png"),
+            PathBuf::from("/tmp/photo.png")
+        );
+        assert_eq!(
+            with_extension(PathBuf::from("/tmp/photo.jpg"), "png"),
+            PathBuf::from("/tmp/photo.png")
+        );
+        assert_eq!(
+            with_extension(PathBuf::from("/tmp/photo.PNG"), "png"),
+            PathBuf::from("/tmp/photo.PNG")
+        );
+    }
+}
