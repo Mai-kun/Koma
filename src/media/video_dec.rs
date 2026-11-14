@@ -35,6 +35,7 @@
 //! абсолютными временами и выбираются рендером по текущему времени.
 
 use core::ffi::CStr;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -49,14 +50,21 @@ use crate::media::ffmpeg_lazy::{self, ffi, AVERROR_EAGAIN, AVERROR_EOF, AV_NOPTS
 use crate::media::hwaccel;
 use crate::media::subtitles::{self, srt_to_ass_dialogue};
 
-/// Ёмкость очереди готовых видеокадров (кадры, ждущие показа).
-const FRAME_QUEUE: usize = 4;
-/// Ёмкость очереди видеопакетов (демультиплексирование вперёд). Запас ~2 с
-/// при 30 fps: крупные интерлив-пачки одного типа в MP4/MKV не должны
-/// блокировать demux-поток и замораживать чтение пакетов второго потока
-/// (иначе аудио иссякает, часы замирают — «буферизация» на экране).
-/// Худший случай по памяти: 4K HEVC (~200 КБ/пакет) ≈ 13 МБ.
-const VIDEO_PKT_QUEUE: usize = 64;
+/// Ёмкость очереди готовых видеокадров (кадры, ждущие показа). 8 кадров
+/// (~133 мс @60 fps) сглаживают короткие задержки декодирования без роста
+/// пула системных кадров (тот растёт лениво под максимум живых кадров).
+const FRAME_QUEUE: usize = 8;
+/// Ёмкость очереди видеопакетов (демультиплексирование вперёд). Запас
+/// ~4-8 с потока: крупные интерлив-пачки одного типа в MP4/MKV и короткие
+/// задержки чтения с диска (холодный page cache) не должны блокировать
+/// demux-поток и осушать показ. Худший случай по памяти: 4K HEVC
+/// (~200 КБ/пакет) ≈ 51 МБ.
+const VIDEO_PKT_QUEUE: usize = 256;
+/// Ёмкость staging-буфера demux для видеопакетов при полном канале. Развязка
+/// двух каналов: полная видеоочередь не блокирует чтение файла (и подачу
+/// аудио — иначе часы замирают, видео «фризит»); ожидание видео начинается
+/// только когда полны И канал, И staging (суммарно ~512 пакетов ≈ 8 с).
+const VIDEO_STAGING_QUEUE: usize = 256;
 /// Ёмкость очереди аудиопакетов: AAC ≈ 21 мс/пакет → запас ~5 с; пакеты
 /// мелкие, память несущественна. Пока demux заблокирован на полной
 /// видео-очереди, звук обязан продолжать поступать в декодер.
@@ -219,8 +227,8 @@ pub struct ChannelAudioDecoder {
     channels: u16,
     duration_us: Option<u64>,
     target_rate: u32,
-    /// Общий счётчик поколений (поле-владелец; активная копия — `my_serial`).
-    #[allow(dead_code)]
+    /// Общий счётчик поколений (свежее значение после seek — для отброса
+    /// устаревшего backlog пакетов).
     serial: Arc<AtomicU64>,
     my_serial: u64,
     /// Конец демультиплексированного потока (получен маркер EOF).
@@ -350,15 +358,19 @@ impl AudioDecoder for ChannelAudioDecoder {
                     }
                     match self.pkt_rx.recv_timeout(AUDIO_POLL) {
                         Ok(Some(mut owned)) => {
-                            // Поколение: новый serial -> сброс декодера; старый
-                            // -> пакет устарел (после seek).
+                            // Устаревший пакет (backlog до seek): сверка с
+                            // ТЕКУЩИМ serial отбрасывает его сразу — иначе
+                            // после перемотки в кольцо попадает до ~5 с
+                            // старого звука (слышно повторное содержимое).
+                            if owned.serial < self.serial.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            // Поколение: новый serial -> сброс декодера.
                             let s = owned.serial;
                             if s > self.my_serial {
                                 self.my_serial = s;
                                 // SAFETY: эксклюзивный доступ к контексту.
                                 unsafe { av::avcodec_flush_buffers(self.codec.as_mut_ptr()) };
-                            } else if s < self.my_serial {
-                                continue;
                             }
                             // SAFETY: контекст и пакет валидны.
                             let code = unsafe {
@@ -557,8 +569,14 @@ impl Drop for VideoSession {
     }
 }
 
-/// PTS кадра в микросекундах относительно старта потока (best_effort_
-/// timestamp с фолбэком на pts, pkt_timebase = time_base потока).
+/// PTS кадра в микросекундах относительно старта потока.
+///
+/// Порядок источников строго: `best_effort_timestamp` (FFmpeg сам
+/// восстанавливает показное время из pts/контейнера), затем `frame.pts`.
+/// `pkt_dts` НЕ используется: в потоках с B-кадрами DTS идёт в порядке
+/// декодирования и прыгает назад относительно показа — синхронизация по
+/// нему «отматывала» бы видео. `pkt_timebase` контекста = time_base потока
+/// (выставляется при открытии и после отката HW->SW).
 unsafe fn frame_pts_us(frame: *const av::AVFrame, time_base: av::AVRational, base_us: i64) -> u64 {
     unsafe {
         let f = &*frame;
@@ -578,8 +596,14 @@ unsafe fn frame_pts_us(frame: *const av::AVFrame, time_base: av::AVRational, bas
 /// (capacity 4 — обратное давление на demux-поток). Аппаратные кадры
 /// переносятся в системную память через пул; устойчивый сбой hw-декодера
 /// (ошибки переноса/декодирования) переоткрывает программный декодер из
-/// копии параметров потока.
+/// копии параметров потока, и до ближайшего ключевого кадра пакеты
+/// пропускаются — новый декодер без DPB не может декодировать середину GOP
+/// (каскад «Could not find ref with POC» до ключевого кадра).
 #[allow(clippy::too_many_arguments)]
+// unused_assignments: сбросы счётчиков внутри macro_rules! (drain/fallback)
+// на ветках, где линт не видит последующее чтение (следующий кадр сбрасывает
+// снова) — поток данных через макрос корректен, ложное срабатывание.
+#[allow(unused_assignments)]
 fn video_thread(
     mut codec: ffi::AvCodecCtx,
     mut codec_params: ffi::AvCodecParams,
@@ -599,12 +623,60 @@ fn video_thread(
     let mut decode_errors: u32 = 0;
     /// Порог подряд идущих ошибок декодирования до отката на софт.
     const HW_ERROR_LIMIT: u32 = 60;
+    /// Окно хронических ошибок: минимум пакетов до оценки доли ошибок.
+    const HW_ERROR_RATE_WINDOW: u32 = 120;
+    /// Порог доли ошибок в окне (%): хроническая несовместимость потока с
+    /// hw-декодером (например, NVDEC VA-API на записях с длинными ссылками)
+    /// даёт перемежающиеся ошибки — «60 подряд» не срабатывает, а поток
+    /// разваливается (пропуски кадров, регрессии PTS). Откат на софт.
+    const HW_ERROR_RATE_PERCENT: u32 = 25;
+    /// Серия пакетов без единого кадра на выходе: декодер МОЛЧА пропускает
+    /// недекодируемые кадры (RPS-отказы не возвращают код ошибки) — счётчики
+    /// ошибок API пусты. Для потоков с B-кадрами задержка выхода ≤ ~16
+    /// пакетов, порог 45 безопасен.
+    const HW_SILENT_PKT_LIMIT: u32 = 45;
+    /// Регрессия PTS выхода hw-декодера, трактуемая как фатальная (мкс):
+    /// выход декодера обязан быть монотонным в порядке показа.
+    const HW_PTS_REGRESSION_LIMIT: u64 = 50_000;
+    /// Порог подряд идущих ошибок переноса hw->sw до отката на софт.
+    /// Единичный транзиентный сбой VA-API — это потеря одного кадра
+    /// (ссылки декодера целы, POC-каскада не будет); постоянная деградация
+    /// (формат/драйвер) даёт подряд идущие отказы.
+    const TRANSFER_ERROR_LIMIT: u32 = 10;
+    /// Повторные попытки переноса одного кадра (транзиентные сбои VA-API).
+    const TRANSFER_RETRIES: u32 = 2;
+
+    let mut transfer_errors: u32 = 0;
+    // Накопительные счётчики поколения (пакеты/ошибки) для оценки доли
+    // ошибок hw-декодера; сбрасываются на seek и при откате на софт.
+    let mut gen_pkts: u32 = 0;
+    let mut gen_errors: u32 = 0;
+    // Пакеты подряд без единого кадра на выходе (молчаливые пропуски).
+    let mut pkts_since_frame: u32 = 0;
+    // Диагностика: pts первого пакета после отката на софт.
+    let mut first_after_fallback = false;
+    // Пропуск пакетов до ближайшего ключевого кадра после отката HW->SW
+    // посреди потока (новый декодер открывается без DPB).
+    let mut await_keyframe = false;
+    let mut skipped_pkts: u64 = 0;
+    // Последний выданный PTS (в порядке показа): декодер обязан отдавать
+    // кадры в монотонном PTS-порядке; регрессия без нового поколения (seek)
+    // — аномалия контейнера/декодера, источник «отмоток» и дёрганого темпа.
+    let mut last_pts_us: Option<u64> = None;
 
     // Откат на программный декодер: пересоздать контекст из копии параметров.
     macro_rules! fallback_to_sw {
         ($reason:expr) => {{
             hw = false;
             decode_errors = 0;
+            gen_pkts = 0;
+            gen_errors = 0;
+            pkts_since_frame = 0;
+            first_after_fallback = true;
+            // Новый декодер не имеет DPB: пакеты с середины GOP декодировать
+            // нельзя — пропуск до ближайшего ключевого кадра.
+            await_keyframe = true;
+            skipped_pkts = 0;
             // SAFETY: codec_params — валидная копия параметров потока.
             match ffi::AvCodecCtx::open_decoder_par(codec_params.as_mut_ptr(), None) {
                 Ok(mut new_codec) => {
@@ -621,113 +693,49 @@ fn video_thread(
         }};
     }
 
-    loop {
-        match pkt_rx.recv() {
-            Ok(Some(mut owned)) => {
-                eof_sent = false;
-                let s = owned.serial;
-                if s > my_serial {
-                    // Новое поколение: сброс декодера (после seek).
-                    my_serial = s;
-                    decode_errors = 0;
-                    // SAFETY: эксклюзивный доступ к контексту.
-                    unsafe { av::avcodec_flush_buffers(codec.as_mut_ptr()) };
-                } else if s < my_serial {
-                    continue; // устаревший пакет
-                }
-                // SAFETY: контекст и пакет валидны.
-                let code = unsafe {
-                    av::avcodec_send_packet(codec.as_mut_ptr(), owned.as_mut_ptr())
-                };
-                if code < 0 && code != AVERROR_EAGAIN {
-                    decode_errors += 1;
-                    tracing::warn!(target: "video", code, "ffmpeg: видеопакет пропущен (send_packet)");
-                }
-                // Выгребаем все готовые кадры.
-                loop {
-                    match ffi::receive_frame(codec.as_mut_ptr(), frame.as_mut_ptr()) {
-                        ffi::Receive::Frame => {
-                            decode_errors = 0;
-                            // SAFETY: перемещение заполненного кадра.
-                            let owned_frame =
-                                unsafe { ffi::AvFrame::take_from(frame.as_mut_ptr()) };
-                            let msg = if hw && {
-                                // SAFETY: чтение формата валидного кадра.
-                                unsafe { hwaccel::is_hw_format((*owned_frame.as_ptr()).format) }
-                            } {
-                                // Аппаратный кадр: перенос в системную память
-                                // (NV12/P010) через пул переиспользуемых буферов.
-                                match pool.transfer(owned_frame.as_ptr()) {
-                                    Ok((sw_frame, slot)) => {
-                                        // PTS читаем из hw-кадра (свойства
-                                        // скопируются в sw-кадр props'ами).
-                                        // SAFETY: оба кадра валидны.
-                                        let pts_us = unsafe {
-                                            frame_pts_us(owned_frame.as_ptr(), time_base, base_us)
-                                        };
-                                        drop(owned_frame);
-                                        FrameMsg::Frame(VideoFrame {
-                                            frame: sw_frame,
-                                            pts_us,
-                                            serial: my_serial,
-                                            pool_slot: Some(slot),
-                                        })
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!(target: "video", error = %err, "перенос hw-кадра не удался");
-                                        drop(owned_frame);
-                                        fallback_to_sw!("ошибка av_hwframe_transfer_data");
-                                        continue;
-                                    }
-                                }
-                            } else {
-                                // SAFETY: чтение полей валидного кадра.
-                                let pts_us =
-                                    unsafe { frame_pts_us(owned_frame.as_ptr(), time_base, base_us) };
-                                FrameMsg::Frame(VideoFrame {
-                                    frame: owned_frame,
-                                    pts_us,
-                                    serial: my_serial,
-                                    pool_slot: None,
-                                })
-                            };
-                            if !send_frame(&frame_tx, msg, &quit) {
-                                return; // потребитель ушёл или сессия остановлена
-                            }
-                        }
-                        ffi::Receive::NeedInput | ffi::Receive::Eof => break,
-                        ffi::Receive::Err(code) => {
-                            decode_errors += 1;
-                            tracing::warn!(target: "video", code, "ffmpeg: видеокадр пропущен (receive_frame)");
-                            break;
-                        }
-                    }
-                }
-                if hw && decode_errors >= HW_ERROR_LIMIT {
-                    // Устойчивый сбой аппаратного декодера (профиль/битрейт).
-                    fallback_to_sw!("устойчивые ошибки декодирования");
-                }
-            }
-            Ok(None) => {
-                // Маркер конца потока: сброс декодера и дренаж кадров.
-                if !eof_sent {
-                    eof_sent = true;
-                    // SAFETY: null-пакет = сброс декодера.
-                    let code =
-                        unsafe { av::avcodec_send_packet(codec.as_mut_ptr(), core::ptr::null()) };
-                    if code < 0 && code != AVERROR_EOF {
-                        tracing::warn!(target: "video", code, "ffmpeg: сброс видеодекодера (EOF)");
-                    }
-                    while let ffi::Receive::Frame = ffi::receive_frame(codec.as_mut_ptr(), frame.as_mut_ptr()) {
+    // Дренаж готовых кадров декодера (до EAGAIN/EOF). Повторный вход
+    // безопасен: после NeedInput декодер пуст. `$on_transfer_err` — действие
+    // после отката из-за отказа переноса (continue — в потоке пакетов,
+    // break — в дренаже EOF). Перенос одного кадра повторяется
+    // TRANSFER_RETRIES раз: транзиентный сбой VA-API не должен ронять кадр.
+    macro_rules! drain_frames {
+        ($on_transfer_err:stmt) => {
+            loop {
+                match ffi::receive_frame(codec.as_mut_ptr(), frame.as_mut_ptr()) {
+                    ffi::Receive::Frame => {
+                        decode_errors = 0;
+                        transfer_errors = 0;
+                        pkts_since_frame = 0;
                         // SAFETY: перемещение заполненного кадра.
                         let owned_frame = unsafe { ffi::AvFrame::take_from(frame.as_mut_ptr()) };
                         let msg = if hw && {
                             // SAFETY: чтение формата валидного кадра.
                             unsafe { hwaccel::is_hw_format((*owned_frame.as_ptr()).format) }
                         } {
-                            match pool.transfer(owned_frame.as_ptr()) {
-                                Ok((sw_frame, slot)) => {
-                                    // SAFETY: hw-кадр валиден.
+                            // Аппаратный кадр: перенос в системную память
+                            // (NV12/P010) через пул переиспользуемых буферов.
+                            let mut transferred = None;
+                            for attempt in 0..=TRANSFER_RETRIES {
+                                match pool.transfer(owned_frame.as_ptr()) {
+                                    Ok(pair) => {
+                                        transferred = Some(pair);
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            target: "video",
+                                            error = %err,
+                                            attempt = attempt + 1,
+                                            "перенос hw-кадра не удался (повтор)"
+                                        );
+                                    }
+                                }
+                            }
+                            match transferred {
+                                Some((sw_frame, slot)) => {
+                                    // PTS читаем из hw-кадра (свойства
+                                    // скопируются в sw-кадр props'ами).
+                                    // SAFETY: оба кадра валидны.
                                     let pts_us = unsafe {
                                         frame_pts_us(owned_frame.as_ptr(), time_base, base_us)
                                     };
@@ -739,11 +747,16 @@ fn video_thread(
                                         pool_slot: Some(slot),
                                     })
                                 }
-                                Err(err) => {
-                                    tracing::warn!(target: "video", error = %err, "перенос hw-кадра не удался (дренаж)");
+                                None => {
                                     drop(owned_frame);
-                                    fallback_to_sw!("ошибка av_hwframe_transfer_data");
-                                    break;
+                                    transfer_errors += 1;
+                                    if transfer_errors >= TRANSFER_ERROR_LIMIT {
+                                        fallback_to_sw!("устойчивые ошибки переноса hw-кадров");
+                                        $on_transfer_err
+                                    }
+                                    // Кадр потерян (короткий пропуск при
+                                    // показе), но ссылки декодера целы.
+                                    continue;
                                 }
                             }
                         } else {
@@ -757,10 +770,165 @@ fn video_thread(
                                 pool_slot: None,
                             })
                         };
+                        // Монотонность PTS выхода (порядок показа): pkt_dts
+                        // не используется (с B-кадрами DTS прыгает назад),
+                        // pkt_timebase = time_base потока — регрессия здесь
+                        // значит аномалию штампов.
+                        if let FrameMsg::Frame(vf) = &msg {
+                            if let Some(prev) = last_pts_us
+                                && vf.pts_us < prev
+                            {
+                                let delta = prev - vf.pts_us;
+                                tracing::warn!(
+                                    target: "video",
+                                    prev_us = prev,
+                                    pts_us = vf.pts_us,
+                                    delta_us = delta,
+                                    gen = my_serial,
+                                    hw,
+                                    decode_errors,
+                                    "видео: PTS выхода декодера откатился назад без seek"
+                                );
+                                // Регрессия PTS от hw-декодера — кадры
+                                // теряются/выдаются вне порядка показа
+                                // (молчаливые RPS-отказы): поток несовместим
+                                // с hw, дальше только хуже — откат на софт.
+                                if hw && delta >= HW_PTS_REGRESSION_LIMIT {
+                                    fallback_to_sw!("регрессия PTS выхода hw-декодера");
+                                }
+                            }
+                            last_pts_us = Some(vf.pts_us);
+                        }
                         if !send_frame(&frame_tx, msg, &quit) {
-                            return;
+                            return; // потребитель ушёл или сессия остановлена
                         }
                     }
+                    ffi::Receive::NeedInput | ffi::Receive::Eof => break,
+                    ffi::Receive::Err(code) => {
+                        decode_errors += 1;
+                        gen_errors += 1;
+                        tracing::warn!(target: "video", code, "ffmpeg: видеокадр пропущен (receive_frame)");
+                        break;
+                    }
+                }
+            }
+        };
+    }
+
+    loop {
+        match pkt_rx.recv() {
+            Ok(Some(mut owned)) => {
+                eof_sent = false;
+                // Устаревший пакет: seek уже сдвинул serial, а очередь пакетов
+                // ещё полна пакетов прежнего поколения (FIFO, до ~256 штук).
+                // Сверка с ТЕКУЩИМ serial (а не с защёлкнутым my_serial)
+                // отбрасывает backlog сразу — иначе после seek декодируется
+                // до ~4 с мусора (лаг seek), а кадры рассинхронизированы.
+                if owned.serial < serial.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let s = owned.serial;
+                if s > my_serial {
+                    // Новое поколение: сброс декодера (после seek; пакеты
+                    // начинаются с ключевого кадра). Монотонность PTS
+                    // контролируется заново — позиция после seek может быть
+                    // ниже прежней.
+                    my_serial = s;
+                    decode_errors = 0;
+                    gen_pkts = 0;
+                    gen_errors = 0;
+                    pkts_since_frame = 0;
+                    await_keyframe = false;
+                    last_pts_us = None;
+                    // SAFETY: эксклюзивный доступ к контексту.
+                    unsafe { av::avcodec_flush_buffers(codec.as_mut_ptr()) };
+                }
+                // Пропуск до ближайшего ключевого кадра после отката HW->SW
+                // посреди GOP: декодирование mid-GOP пакетов новым декодером
+                // даёт каскад «Could not find ref with POC» и фриз до
+                // ключевого кадра (а без декодирования — те же позиции
+                // показа, но без спама ошибок и порчи состояния декодера).
+                if await_keyframe {
+                    // SAFETY: чтение флагов валидного пакета.
+                    let is_key = unsafe { (*owned.as_mut_ptr()).flags } & av::AV_PKT_FLAG_KEY != 0;
+                    if !is_key {
+                        skipped_pkts += 1;
+                        continue;
+                    }
+                    await_keyframe = false;
+                    tracing::info!(
+                        target: "video",
+                        skipped = skipped_pkts,
+                        "ключевой кадр после отката — декодирование возобновлено"
+                    );
+                    skipped_pkts = 0;
+                }
+                // Отправка с защитой от EAGAIN: EAGAIN означает «сначала
+                // выгреби вывод» — после Err-брейка дренаж мог не дойти до
+                // конца. Молча выкинуть пакет здесь нельзя: потеря одного
+                // опорного кадра = каскад «Could not find ref with POC»
+                // до следующего ключевого.
+                gen_pkts = gen_pkts.saturating_add(1);
+                if first_after_fallback {
+                    first_after_fallback = false;
+                    // SAFETY: чтение штампов валидного пакета.
+                    let pts = unsafe { (*owned.as_mut_ptr()).pts };
+                    tracing::debug!(target: "video", pts, "первый пакет после отката");
+                }
+                let mut code = unsafe {
+                    av::avcodec_send_packet(codec.as_mut_ptr(), owned.as_mut_ptr())
+                };
+                if code == AVERROR_EAGAIN {
+                    drain_frames!(continue);
+                    if await_keyframe {
+                        // В дренаже сработал откат HW->SW: mid-GOP пакет
+                        // свежему декодеру не даём (см. await_keyframe выше).
+                        continue;
+                    }
+                    // SAFETY: контекст и пакет валидны (повтор после дренажа).
+                    code = unsafe {
+                        av::avcodec_send_packet(codec.as_mut_ptr(), owned.as_mut_ptr())
+                    };
+                }
+                if code < 0 && code != AVERROR_EAGAIN {
+                    decode_errors += 1;
+                    gen_errors += 1;
+                    tracing::warn!(target: "video", code, "ffmpeg: видеопакет пропущен (send_packet)");
+                }
+                // Выгребаем все готовые кадры.
+                drain_frames!(continue);
+                if hw && decode_errors >= HW_ERROR_LIMIT {
+                    // Устойчивый сбой аппаратного декодера (профиль/битрейт).
+                    fallback_to_sw!("устойчивые ошибки декодирования");
+                }
+                if hw {
+                    pkts_since_frame += 1;
+                    if pkts_since_frame >= HW_SILENT_PKT_LIMIT {
+                        // Декодер молча пропускает кадры (RPS-отказы без
+                        // кода ошибки) — поток несовместим с hw.
+                        fallback_to_sw!("декодер молча пропускает кадры");
+                    }
+                }
+                if hw
+                    && gen_pkts >= HW_ERROR_RATE_WINDOW
+                    && gen_errors * 100 > gen_pkts * HW_ERROR_RATE_PERCENT
+                {
+                    // Хроническая несовместимость hw-декодера с потоком
+                    // (перемежающиеся ошибки при живом декодировании).
+                    fallback_to_sw!("хронические ошибки hw-декодирования");
+                }
+            }
+            Ok(None) => {
+                // Маркер конца потока: сброс декодера и дренаж кадров.
+                if !eof_sent {
+                    eof_sent = true;
+                    // SAFETY: null-пакет = сброс декодера.
+                    let code =
+                        unsafe { av::avcodec_send_packet(codec.as_mut_ptr(), core::ptr::null()) };
+                    if code < 0 && code != AVERROR_EOF {
+                        tracing::warn!(target: "video", code, "ffmpeg: сброс видеодекодера (EOF)");
+                    }
+                    drain_frames!(break);
                     eof.store(true, Ordering::Relaxed);
                     let _ = frame_tx.send(FrameMsg::Eof);
                 }
@@ -1126,6 +1294,10 @@ fn demux_thread(
         pts: 0,
     };
     let mut fmt_eof = false; // маркер EOF уже отправлен декодерам
+    // Диагностика: pts первого видеопакета после перемотки.
+    let mut just_seeked = false;
+    // Staging видеопакетов при полном канале (развязка с аудио — см. ниже).
+    let mut video_staging: VecDeque<OwnedPacket> = VecDeque::new();
     let mut stop = false; // локальный флаг остановки (имя не `quit`: Arc-флаг
                           // сессии с тем же смыслом передан в route-функции)
 
@@ -1139,6 +1311,7 @@ fn demux_thread(
                     fmt_eof = false;
                     // Seek по видеопотоку (BACKWARD — до ключевого кадра).
                     // SAFETY: контекст/индексы валидны.
+                    let mut seek_code: core::ffi::c_int;
                     unsafe {
                         let stream = fmt.stream(parts.video_index);
                         let ts = av::av_rescale_q(
@@ -1146,15 +1319,15 @@ fn demux_thread(
                             av::AVRational { num: 1, den: 1_000_000 },
                             (*stream).time_base,
                         );
-                        let code = av::av_seek_frame(
+                        seek_code = av::av_seek_frame(
                             fmt.as_mut_ptr(),
                             parts.video_index as i32,
                             ts,
                             av::AVSEEK_FLAG_BACKWARD,
                         );
-                        if code < 0 {
+                        if seek_code < 0 {
                             // Фолбэк: seek в единицах AV_TIME_BASE (мкс).
-                            let _ = av::av_seek_frame(
+                            seek_code = av::av_seek_frame(
                                 fmt.as_mut_ptr(),
                                 -1,
                                 us as i64,
@@ -1162,7 +1335,8 @@ fn demux_thread(
                             );
                         }
                     }
-                    tracing::debug!(target: "video", pos_us = us, "demux: перемотка");
+                    just_seeked = true;
+                    tracing::debug!(target: "video", pos_us = us, code = seek_code, "demux: перемотка");
                 }
                 Ok(DemuxCommand::Stop) => {
                     stop = true;
@@ -1191,9 +1365,13 @@ fn demux_thread(
             if code != AVERROR_EOF {
                 tracing::warn!(target: "video", code, "demux: av_read_frame (остановка потока)");
             }
-            // Конец файла: маркер EOF декодерам и флаг конца видео (ставит
+            // Конец файла: сначала дренаж staging видео (порядок пакетов),
+            // затем маркер EOF декодерам и флаг конца видео (ставит
             // demux-поток — не зависит от дренирования кадровой очереди
             // рендером, который может быть приостановлен композитором).
+            while let Some(owned) = video_staging.pop_front() {
+                route_owned(&video_pkt_tx, owned, &quit);
+            }
             send_eof_marker(&video_pkt_tx, &quit);
             send_eof_marker(&audio_pkt_tx, &quit);
             // Последнее текстовое событие: показать ещё 4 с.
@@ -1206,10 +1384,31 @@ fn demux_thread(
         }
 
         // Маршрутизация пакета выбранным потокам (прочие — сбрасываются).
+        // ВАЖНО (раз couple двух каналов): полная очередь ВИДЕО не должна
+        // блокировать чтение/подачу АУДИО-пакетов (и наоборот) — иначе
+        // аудио-декодер осушает кольцо, часы замирают, видео «фризит».
+        // Видео при полном канале уходит в staging (чтение продолжается);
+        // блокировка — только когда полон и канал, и staging.
         // SAFETY: чтение индекса валидного пакета.
         let idx = unsafe { (*pkt.as_mut_ptr()).stream_index } as usize;
         if idx == parts.video_index {
-            route_packet(&video_pkt_tx, serial.load(Ordering::Relaxed), &mut pkt, &quit);
+            if just_seeked {
+                just_seeked = false;
+                // SAFETY: чтение штампов валидного пакета.
+                let (pts, dts, flags) = unsafe {
+                    let p = &*pkt.as_ptr();
+                    (p.pts, p.dts, p.flags)
+                };
+                tracing::debug!(
+                    target: "video",
+                    pts,
+                    dts,
+                    key = flags & av::AV_PKT_FLAG_KEY != 0,
+                    "demux: первый видеопакет после перемотки"
+                );
+            }
+            let owned = OwnedPacket::from_pkt(serial.load(Ordering::Relaxed), &mut pkt);
+            route_video(&video_pkt_tx, owned, &mut video_staging, &quit);
         } else if Some(idx) == parts.audio_index {
             route_packet(&audio_pkt_tx, serial.load(Ordering::Relaxed), &mut pkt, &quit);
         } else if Some(idx) == parts.sub_index && let Some(sub_ctx) = sub_codec.as_mut() {
@@ -1284,12 +1483,76 @@ fn send_eof_marker(tx: &Sender<Option<OwnedPacket>>, quit: &AtomicBool) {
     }
 }
 
+/// Flush staging в канал (столько, сколько помещается; строго FIFO).
+fn flush_staging(
+    tx: &Sender<Option<OwnedPacket>>,
+    staging: &mut VecDeque<OwnedPacket>,
+) {
+    while let Some(owned) = staging.pop_front() {
+        match tx.try_send(Some(owned)) {
+            Ok(()) => {}
+            Err(crossbeam_channel::TrySendError::Full(Some(owned))) => {
+                staging.push_front(owned);
+                return;
+            }
+            Err(crossbeam_channel::TrySendError::Full(None))
+            | Err(crossbeam_channel::TrySendError::Disconnected(_)) => return,
+        }
+    }
+}
+
+/// Маршрутизация видеопакета с сохранением строгого FIFO.
+///
+/// Развязка с аудио: полный канал НЕ блокирует чтение файла (пакет уходит
+/// в staging, чтение и подача аудио продолжаются). Критично: пока staging
+/// непуст, новые пакеты тоже идут в staging — иначе новый пакет
+/// проскальзывает в канал мимо staged (слот освобождается декодером
+/// АСИНХРОННО между flush и try_send) и декодер получает пакеты не в
+/// порядке потока — кадры вне порядка показа («отмотки»).
+fn route_video(
+    tx: &Sender<Option<OwnedPacket>>,
+    owned: OwnedPacket,
+    staging: &mut VecDeque<OwnedPacket>,
+    quit: &AtomicBool,
+) {
+    loop {
+        if staging.is_empty() {
+            match tx.try_send(Some(owned)) {
+                Ok(()) => return,
+                Err(crossbeam_channel::TrySendError::Full(Some(o))) => {
+                    staging.push_back(o);
+                    return;
+                }
+                Err(crossbeam_channel::TrySendError::Full(None))
+                | Err(crossbeam_channel::TrySendError::Disconnected(_)) => return,
+            }
+        }
+        if staging.len() >= VIDEO_STAGING_QUEUE {
+            // Staging полон: ждать освобождения, по ходу — flush.
+            flush_staging(tx, staging);
+            if staging.len() < VIDEO_STAGING_QUEUE {
+                continue;
+            }
+            if quit.load(Ordering::Relaxed) {
+                return; // пакет теряется — конвейер останавливается
+            }
+            std::thread::park_timeout(Duration::from_millis(2));
+            continue;
+        }
+        staging.push_back(owned);
+        return;
+    }
+}
+
 /// Отправка пакета в очередь с ожиданием места без вечной блокировки:
 /// `try_send` + короткий сон; остановка сессии — по флагу `quit` (не по
 /// вычитыванию команд: см. [`send_eof_marker`]). Телеметрия: длительное
 /// ожидание места = обратное давление очереди (диагностика фризов).
-fn route_packet(tx: &Sender<Option<OwnedPacket>>, serial: u64, pkt: &mut ffi::AvPacket, quit: &AtomicBool) {
-    let mut owned = OwnedPacket::from_pkt(serial, pkt);
+fn route_owned(
+    tx: &Sender<Option<OwnedPacket>>,
+    mut owned: OwnedPacket,
+    quit: &AtomicBool,
+) {
     let t0 = Instant::now();
     loop {
         match tx.try_send(Some(owned)) {
@@ -1317,6 +1580,13 @@ fn route_packet(tx: &Sender<Option<OwnedPacket>>, serial: u64, pkt: &mut ffi::Av
             Err(crossbeam_channel::TrySendError::Disconnected(_)) => return,
         }
     }
+}
+
+/// Отправка пакета из demux-цикла: обёртка [`route_owned`] с захватом
+/// поколения на момент чтения пакета.
+fn route_packet(tx: &Sender<Option<OwnedPacket>>, serial: u64, pkt: &mut ffi::AvPacket, quit: &AtomicBool) {
+    let owned = OwnedPacket::from_pkt(serial, pkt);
+    route_owned(tx, owned, quit);
 }
 
 /// Части, вычисленные при открытии (внутренние).
@@ -1704,5 +1974,185 @@ fn send_ass_parts(
         };
         let line = format!("Dialogue: {layer},{ts_start},{ts_end},{fields}");
         let _ = sub_tx.try_send(SubEvent { line });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Минимальный тест декодера: открыть hw (или sw) декодер, подать все
+    /// пакеты без pacing'а, проверить монотонность выхода. Изолирует пайп-
+    /// лайн от декодера (`KOMA_DECODER_SW=1` — программный декодер).
+    #[test]
+    #[ignore]
+    fn koma_decoder_monotonic() {
+        use crate::media::ffmpeg_lazy::FfmpegRuntime;
+        FfmpegRuntime::get().expect("ffmpeg");
+        let path = std::env::var("KOMA_REPRO_FILE")
+            .unwrap_or_else(|_| "/tmp/koma_hevc_test.mp4".into());
+        let mut fmt = ffi::AvFormat::open(Path::new(&path)).expect("open");
+        let vidx = fmt.best_stream(av::AVMediaType::AVMEDIA_TYPE_VIDEO).expect("vstream");
+        // SAFETY: индекс валиден.
+        let stream = unsafe { fmt.stream(vidx) };
+        let tb = unsafe { (*stream).time_base };
+        let sw = std::env::var("KOMA_DECODER_SW").is_ok();
+        let (mut codec, hw_active) = if sw {
+            let c = ffi::AvCodecCtx::open_decoder(stream).expect("sw decoder");
+            (c, false)
+        } else {
+            // SAFETY: параметры валидного потока.
+            let mut params = unsafe { ffi::AvCodecParams::copy_from_stream(
+                unsafe { (*stream).codecpar }) }.expect("params");
+            let (c, setup) = hwaccel::open_decoder(params.as_mut_ptr()).expect("hw decoder");
+            (c, setup.is_some())
+        };
+        unsafe { (*codec.as_mut_ptr()).pkt_timebase = tb };
+        let mut frame = ffi::AvFrame::new();
+        let mut pkt = ffi::AvPacket::new();
+        let mut out: Vec<i64> = Vec::new();
+        let mut regressions = 0;
+        loop {
+            // SAFETY: чтение в пустой пакет.
+            let code = unsafe { av::av_read_frame(fmt.as_mut_ptr(), pkt.as_mut_ptr()) };
+            if code < 0 {
+                // EOF: дренаж.
+                unsafe { av::avcodec_send_packet(codec.as_mut_ptr(), core::ptr::null()) };
+                while let ffi::Receive::Frame = ffi::receive_frame(codec.as_mut_ptr(), frame.as_mut_ptr()) {
+                    // SAFETY: чтение полей кадра.
+                    let be = unsafe { (*frame.as_ptr()).best_effort_timestamp };
+                    out.push(be);
+                }
+                break;
+            }
+            // SAFETY: чтение индекса пакета.
+            let idx = unsafe { (*pkt.as_mut_ptr()).stream_index } as usize;
+            if idx != vidx {
+                // SAFETY: пакет не выбранному потоку.
+                unsafe { av::av_packet_unref(pkt.as_mut_ptr()) };
+                continue;
+            }
+            // SAFETY: контекст и пакет валидны.
+            unsafe { av::avcodec_send_packet(codec.as_mut_ptr(), pkt.as_mut_ptr()) };
+            loop {
+                match ffi::receive_frame(codec.as_mut_ptr(), frame.as_mut_ptr()) {
+                    ffi::Receive::Frame => {
+                        // SAFETY: чтение полей кадра.
+                        let be = unsafe { (*frame.as_ptr()).best_effort_timestamp };
+                        if let Some(&prev) = out.last()
+                            && be != av::AV_NOPTS_VALUE
+                            && be < prev
+                        {
+                            regressions += 1;
+                        }
+                        out.push(be);
+                    }
+                    _ => break,
+                }
+            }
+            // SAFETY: пакет выбранному потоку больше не нужен.
+            unsafe { av::av_packet_unref(pkt.as_mut_ptr()) };
+        }
+        tracing::info!(target: "video", frames = out.len(), regressions, hw_active, "koma_decoder_monotonic: завершён");
+        assert!(regressions == 0, "regressions: {regressions}");
+    }
+
+    /// Диагностический прогон конвейера без GUI (`cargo test -- --ignored
+    /// koma_repro -- --nocapture --test-threads=1`): имитирует VideoPass —
+    /// буфер показа на 12 кадров, дренаж аудио-декодера. Ошибки libav
+    /// ([hevc] ...) идут в stderr напрямую (av_log), телеметрия — в tracing.
+    #[test]
+    #[ignore]
+    fn koma_repro_pipeline() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_test_writer()
+            .try_init();
+        let path = std::env::var("KOMA_REPRO_FILE")
+            .unwrap_or_else(|_| "/tmp/koma_hevc_test.mp4".into());
+        let opts = VideoOpenOptions { hwaccel: true, ..Default::default() };
+        let mut session = VideoSession::open(Path::new(&path), 48_000, opts)
+            .expect("видео-сессия");
+        let mut audio = session.audio_decoder.take();
+        let mut queue: std::collections::VecDeque<VideoFrame> = Default::default();
+        let mut pcm = Vec::new();
+        let mut shown = 0u64;
+        let mut last_shown_pts = Option::<u64>::None;
+        let mut max_gap_us: u64 = 0;
+        let mut gaps_over_100ms: u64 = 0;
+        let t0 = Instant::now();
+        // Реальное время показа: кадры отпускаются по PTS против wall-clock
+        // (обратное давление как в реальном воспроизведении, audio-master).
+        let mut wall = Instant::now();
+        // Перемотка в середину GOP через ~2 с (как клик по таймлайну).
+        let mut seeked = false;
+        while t0.elapsed() < Duration::from_secs(25) {
+            let noseek = std::env::var("KOMA_REPRO_NOSEEK").is_ok();
+            if !seeked && !noseek && t0.elapsed() > Duration::from_secs(2) {
+                seeked = true;
+                session.seek(7_000_000);
+                // Часы перезапускаются с позиции seek'а (как player.seek).
+                wall = Instant::now()
+                    .checked_sub(Duration::from_secs_f64(7.0))
+                    .expect("wall clock");
+                // Сброс монотонности показа (как VideoPass.on_seek).
+                last_shown_pts = None;
+                tracing::info!(target: "video", "koma_repro: seek на 7 с");
+            }
+            let clock_us = wall.elapsed().as_micros() as u64;
+            while queue.front().is_some_and(|f| f.pts_us <= clock_us) {
+                let f = queue.pop_front().expect("проверено выше");
+                shown += 1;
+                if let Some(prev) = last_shown_pts {
+                    let gap = f.pts_us.saturating_sub(prev);
+                    if gap > max_gap_us {
+                        max_gap_us = gap;
+                    }
+                    if gap > 100_000 {
+                        gaps_over_100ms += 1;
+                    }
+                    if f.pts_us < prev {
+                        tracing::warn!(target: "video", prev_us = prev, pts_us = f.pts_us, "koma_repro: регрессия pts показанных кадров");
+                    }
+                }
+                last_shown_pts = Some(f.pts_us);
+                tracing::debug!(target: "repro", n = shown, pts_us = f.pts_us, "pop");
+            }
+            // Pull: очередь сессии -> буфер показа (LOOKAHEAD, как VideoPass).
+            let cur_serial = session.serial.load(Ordering::Relaxed);
+            loop {
+                if queue.len() >= 12 {
+                    break;
+                }
+                if queue.back().is_some_and(|f| f.pts_us >= clock_us + 250_000) {
+                    break;
+                }
+                match session.frame_rx.try_recv() {
+                    Ok(FrameMsg::Frame(f)) => {
+                        if f.serial == cur_serial {
+                            queue.push_back(f);
+                        }
+                    }
+                    Ok(FrameMsg::Eof) | Err(_) => break,
+                }
+            }
+            // Дренаж аудио (иначе audio-очередь забьёт demux).
+            if let Some(a) = audio.as_mut() {
+                let _ = a.decode_next_packet(&mut pcm);
+            }
+            if session.eof.load(Ordering::Relaxed) && queue.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        tracing::info!(
+            target: "video",
+            shown,
+            max_gap_ms = max_gap_us / 1000,
+            gaps_over_100ms,
+            elapsed = ?t0.elapsed(),
+            "koma_repro: прогон завершён (интервалы показа по pts)"
+        );
+        drop(queue);
     }
 }
