@@ -21,13 +21,13 @@ pub enum MediaKind {
     Video,
 }
 
-const IMAGE_EXTS: &[&str] = &[
+pub(crate) const IMAGE_EXTS: &[&str] = &[
     "jpg", "jpeg", "png", "bmp", "webp", "qoi", "ppm", "pgm", "pbm", "pam", "tga", "hdr", "ff",
 ];
-const AUDIO_EXTS: &[&str] = &[
+pub(crate) const AUDIO_EXTS: &[&str] = &[
     "flac", "mp3", "ogg", "oga", "opus", "wav", "m4a", "aac", "aif", "aiff", "alac", "caf",
 ];
-const VIDEO_EXTS: &[&str] = &[
+pub(crate) const VIDEO_EXTS: &[&str] = &[
     "mp4", "mkv", "webm", "avi", "mov", "ts", "m2ts", "flv", "wmv", "mpg", "mpeg", "m4v", "ogv",
     "3gp", "vob",
 ];

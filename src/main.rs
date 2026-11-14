@@ -16,11 +16,13 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod audio;
+mod clipboard;
 mod dialog;
 mod media;
+mod paths;
 mod player;
 mod prof;
 mod render;
@@ -818,6 +820,25 @@ fn main() -> anyhow::Result<()> {
             if let Some(path) = pick_file() {
                 tracing::info!(target: "app", path = %path.display(), "выбран файл в диалоге");
                 open_path(path);
+            }
+        });
+    }
+    {
+        // Ctrl+V: путь/файл из буфера обмена (резерв открытия наравне с
+        // drag-and-drop — см. модуль `clipboard`).
+        let open_path = Rc::clone(&open_path);
+        let weak = ui.as_weak();
+        ui.on_paste_file(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            match clipboard::paste_path() {
+                Some(path) => {
+                    tracing::info!(target: "app", path = %path.display(), "Ctrl+V: файл из буфера обмена");
+                    open_path(path);
+                }
+                None => {
+                    tracing::info!(target: "app", "Ctrl+V: в буфере обмена нет пути к файлу");
+                    ui.set_status_text("В буфере обмена нет пути к медиафайлу".into());
+                }
             }
         });
     }

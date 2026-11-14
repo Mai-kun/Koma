@@ -76,36 +76,42 @@ export component Hud inherits Rectangle {
             }
 
             Text {
-                text: "Перетащите изображение или аудиофайл в окно\nили передайте путь аргументом CLI";
+                text: "Перетащите изображение, аудио или видеофайл в окно\nCtrl+V — файл/путь из буфера обмена, O — диалог открытия\nили передайте путь аргументом CLI";
                 font-size: 14px;
                 color: #9a9aa8;
                 horizontal-alignment: center;
                 wrap: word-wrap;
             }
 
-            Rectangle {
-                width: 180px;
-                height: 38px;
-                border-radius: 7px;
-                background: open-ta.has-hover ? #2a2a42 : #1a1a26;
-                border-width: 1px;
-                border-color: open-ta.has-hover ? #7aa2ff : #3a3a50;
+            // Кнопка ровно по центру: без HorizontalLayout fixed-ширина
+            // элемента раскладывается в ячейке layout'а не по центру.
+            HorizontalLayout {
+                alignment: center;
 
-                open-ta := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => root.open-requested();
-                }
-                Text {
-                    text: "Открыть файл";
-                    font-size: 14px;
-                    color: #e8e8f0;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                Rectangle {
+                    width: 180px;
+                    height: 38px;
+                    border-radius: 7px;
+                    background: open-ta.has-hover ? #2a2a42 : #1a1a26;
+                    border-width: 1px;
+                    border-color: open-ta.has-hover ? #7aa2ff : #3a3a50;
+
+                    open-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => root.open-requested();
+                    }
+                    Text {
+                        text: "Открыть файл";
+                        font-size: 14px;
+                        color: #e8e8f0;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
                 }
             }
 
             Text {
-                text: "или нажмите клавишу O";
+                text: "или нажмите клавишу O · Ctrl+V — вставить файл из буфера обмена";
                 font-size: 11px;
                 color: #6a6a78;
                 horizontal-alignment: center;
@@ -178,7 +184,9 @@ export component Hud inherits Rectangle {
                 vertical-alignment: center;
             }
 
-            // Таймлайн: клик — перемотка на позицию.
+            // Таймлайн: клик/отпускание в любом месте — перемотка на позицию.
+            // Доля клика строго в [0, 1]: без clamp'а mouse-x у краёв даёт
+            // seek за границы потока (ошибки ffmpeg/symphonia в консоли).
             timeline := Rectangle {
                 height: 36px;
                 horizontal-stretch: 6;
@@ -187,7 +195,8 @@ export component Hud inherits Rectangle {
                     mouse-cursor: pointer;
                     clicked => {
                         if root.duration-sec > 0.0 {
-                            root.seek-to(root.duration-sec * (self.mouse-x / self.width));
+                            root.seek-to(root.duration-sec
+                                * Math.clamp(self.mouse-x / Math.max(self.width, 1px), 0, 1));
                         }
                     }
                 }
@@ -199,9 +208,13 @@ export component Hud inherits Rectangle {
                     border-radius: 2px;
                     background: #ffffff2c;
 
+                    // x: 0px обязателен: без него Slint центрирует ребёнка и
+                    // заливка растёт из середины трека.
                     Rectangle {
+                        x: 0px;
+                        y: 0px;
                         width: root.duration-sec > 0.0
-                            ? timeline.width * (root.position-sec / root.duration-sec)
+                            ? timeline.width * Math.clamp(root.position-sec / root.duration-sec, 0, 1)
                             : 0px;
                         height: 100%;
                         border-radius: 2px;
@@ -236,7 +249,9 @@ export component Hud inherits Rectangle {
 
                 vol-ta := TouchArea {
                     mouse-cursor: pointer;
-                    clicked => root.set-volume(self.mouse-x / self.width);
+                    // Доля клика строго в [0, 1] (как у таймлайна).
+                    clicked => root.set-volume(
+                        Math.clamp(self.mouse-x / Math.max(self.width, 1px), 0, 1));
                 }
 
                 Rectangle {
@@ -246,8 +261,11 @@ export component Hud inherits Rectangle {
                     border-radius: 2px;
                     background: #ffffff2c;
 
+                    // x: 0px — заливка громкости растёт слева направо.
                     Rectangle {
-                        width: (root.muted ? 0.0 : root.volume) * vol-bar.width;
+                        x: 0px;
+                        y: 0px;
+                        width: Math.clamp(root.muted ? 0.0 : root.volume, 0, 1) * vol-bar.width;
                         height: 100%;
                         border-radius: 2px;
                         background: #7aa2ff;

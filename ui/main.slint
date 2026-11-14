@@ -63,6 +63,9 @@ export component MainWindow inherits Window {
     in-out property <string> icc-path: "";
 
     callback open-file();
+    // Ctrl+V: открыть медиафайл, путь которого лежит в буфере обмена
+    // (резерв наравне с нативным Drag & Drop патченного winit).
+    callback paste-file();
     callback minimize-requested();
     callback maximize-requested();
     callback close-requested();
@@ -273,11 +276,20 @@ export component MainWindow inherits Window {
         remove-icc => { root.settings-remove-icc(); }
     }
 
-    // Горячие клавиши: O — открыть, Space — play/pause, Left/Right — ±5 c,
+    // Горячие клавиши: O — открыть, Ctrl+V — файл из буфера, Space — play/pause, Left/Right — ±5 c,
     // Shift+Left/Right — ±30 c, Up/Down — громкость, F — полный экран,
     // M — mute, S — режим субтитров, PgUp/PgDn — трек, C — настройки.
     FocusScope {
         key-pressed(e) => {
+            // Ctrl+V: вставка файла/пути из буфера обмена. Slint с Ctrl
+            // отдаёт и букву, и control-символ — матчим оба варианта
+            // (в т.ч. русскую раскладку: V — это «м»).
+            if (e.modifiers.control || e.modifiers.meta)
+                && (e.text == "v" || e.text == "V" || e.text == "м" || e.text == "М"
+                    || e.text == "\u{16}") {
+                root.paste-file();
+                return accept;
+            }
             if e.text == "o" || e.text == "O" || e.text == "о" || e.text == "О" {
                 root.open-file();
                 return accept;

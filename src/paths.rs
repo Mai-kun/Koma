@@ -1,0 +1,123 @@
+//! Небольшие утилиты путей и окружения (кроссплатформенные, без зависимостей).
+
+use std::path::PathBuf;
+
+/// Есть ли исполняемый файл с именем `bin` в PATH.
+pub fn which(bin: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file())
+    })
+}
+
+/// Percent-decoding (`%XX`) для путей из URI; `+` НЕ превращаем в пробел
+/// (это пути, не query-формы). Битые `%`-последовательности остаются как есть.
+pub fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+        {
+            out.push(b);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Строка вывода диалога/буфера обмена → локальный путь: `file://`-URL
+/// (с percent-encoding и пустым/`localhost`-хостом) или обычный путь.
+/// Пустые строки, комментарии uri-list (`#…`) и прочие URI-схемы — `None`.
+pub fn uri_or_plain_path(line: &str) -> Option<String> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    if let Some(rest) = line.strip_prefix("file://") {
+        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+        let decoded = percent_decode(rest);
+        (!decoded.is_empty()).then_some(decoded)
+    } else if line.starts_with('/') {
+        Some(line.to_string())
+    } else {
+        None
+    }
+}
+
+/// Первый существующий файл из набора строк (`uri-list`/plain paths).
+pub fn first_existing_file(text: &str) -> Option<PathBuf> {
+    text.lines()
+        .filter_map(uri_or_plain_path)
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_utf8_and_spaces() {
+        assert_eq!(percent_decode("/home/u/pic%20name.png"), "/home/u/pic name.png");
+        assert_eq!(
+            percent_decode("/%D0%9C%D1%83%D0%B7%D1%8B%D0%BA%D0%B0/a.flac"),
+            "/Музыка/a.flac"
+        );
+        // '+' — литерал для путей.
+        assert_eq!(percent_decode("/tmp/a+b.png"), "/tmp/a+b.png");
+        // Битая последовательность — как есть.
+        assert_eq!(percent_decode("/tmp/1%ZZ.png"), "/tmp/1%ZZ.png");
+    }
+
+    #[test]
+    fn uri_or_plain_path_variants() {
+        assert_eq!(
+            uri_or_plain_path("file:///home/u/a%2Bb.png").as_deref(),
+            Some("/home/u/a+b.png")
+        );
+        assert_eq!(
+            uri_or_plain_path("file://localhost/tmp/x.flac").as_deref(),
+            Some("/tmp/x.flac")
+        );
+        assert_eq!(
+            uri_or_plain_path("/tmp/plain.flac\r").as_deref(),
+            Some("/tmp/plain.flac")
+        );
+        assert_eq!(uri_or_plain_path("https://example.com/x"), None);
+        assert_eq!(uri_or_plain_path("   "), None);
+        // Комментарии запрещены спецификацией uri-list.
+        assert_eq!(uri_or_plain_path("# comment line"), None);
+    }
+
+    /// Ровно то, что кладёт в буфер Dolphin при копировании файла:
+    /// text/uri-list с CRLF и URL-кодированием пробелов (%20).
+    #[test]
+    fn dolphin_style_uri_list() {
+        let dir = std::env::temp_dir();
+        let name = "koma dolphin %test.png"; // пробелы Dolphin кодирует %20
+        let path = dir.join(name);
+        std::fs::write(&path, b"x").expect("tmp файл создаётся");
+        let encoded = path.display().to_string().replace('%', "%25");
+        let encoded = encoded.replace(' ', "%20");
+        let uri_list = format!("file://{encoded}\r\n");
+        let got = first_existing_file(&uri_list).expect("файл из uri-list найден");
+        assert_eq!(got, path);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn first_existing_file_picks_first_real() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("koma-paths-test-marker.png");
+        std::fs::write(&path, b"x").expect("tmp файл создаётся");
+        let text = format!("file:///nonexistent/nope.png\n{}\r\n", path.display());
+        let got = first_existing_file(&text).expect("файл найден");
+        assert_eq!(got, path);
+        std::fs::remove_file(&path).ok();
+    }
+}
