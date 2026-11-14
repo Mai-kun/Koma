@@ -43,6 +43,13 @@ const GL_RGBA8: c_int = 0x8058;
 const EARLY_SLACK_US: u64 = 1_000;
 /// Опоздание, при котором кадр отбрасывается при наличии следующего.
 const LATE_DROP_US: u64 = 20_000;
+/// Опоздание головы очереди, при котором пауза рендера считается сбоем
+/// (больше порога вмешиваются штатные паузы VFR-видео: голова ждёт своего
+/// PTS, часы идут — опоздание исчисляется миллисекундами).
+const LATE_WARN_US: u64 = 50_000;
+/// Отрисовка дольше этого порога — BeforeRendering съедает кадровые
+/// интервалы (тот же порог, что у лога «отрисовка затянулась»).
+const SLOW_RENDER_MS: u64 = 25;
 /// Период лога пропущенных кадров (сумма) — чтобы не заваливать журнал.
 const DROP_LOG_EVERY: u64 = 30;
 /// Лимит буфера показа на UI-стороне (страховка от потока кадров).
@@ -454,6 +461,9 @@ pub struct VideoPass {
     user_pause: bool,
     /// Телеметрия: момент предыдущего `render` (интервалы BeforeRendering).
     last_render: Option<Instant>,
+    /// Телеметрия: длительность предыдущей отрисовки (мс) — признак того,
+    /// что пауза между `render` объясняется тяжёлым предыдущим кадром.
+    last_render_ms: u64,
 }
 
 impl VideoPass {
@@ -482,6 +492,7 @@ impl VideoPass {
             gate: None,
             user_pause: false,
             last_render: None,
+            last_render_ms: 0,
         }
     }
 
@@ -662,6 +673,7 @@ impl VideoPass {
         self.gate = None;
         self.user_pause = false;
         self.last_render = None;
+        self.last_render_ms = 0;
     }
 
     /// Освободить текстуры кэша планов и атлас субтитров
@@ -786,12 +798,17 @@ impl VideoPass {
 
         // Телеметрия пауз рендера. Штатные паузы (VFR-кадры, тик таймера
         // 8 мс, ожидание раннего кадра) не логируются; предупреждение —
-        // только о реальном сбое:
+        // только о реальном отставании:
         // - часы не двинулись между отрисовками за >100 мс при играющем
         //   аудио — кольцо осушилось (демультиплексор/декодер не успевают)
         //   либо cpal-поток остановился;
-        // - кадр «на время» (ahead == 0) не был показан дольше 100 мс —
-        //   рендер/композитор пропустил очередь.
+        // - предыдущая отрисовка затянулась (>25 мс) — BeforeRendering
+        //   вытеснял кадровые интервалы;
+        // - голова очереди опоздала к часам >50 мс и всё ещё ждёт в очереди
+        //   (не показана и не отброшена — пропуск кадра не зафиксирован).
+        // Большой `gap` при нормальной синхронизации — естественная статичная
+        // пауза VFR-видео: голова ждёт своего PTS, опоздание — 2–9 мс, это
+        // не сбой (раньше `ahead_us == 0` ложно срабатывал именно здесь).
         if self.rendered > 0
             && let Some(last) = self.last_render
             && let gap = last.elapsed()
@@ -800,18 +817,20 @@ impl VideoPass {
         {
             let clock_us = clock.position_us();
             let head_pts_us = self.queue.front().map(|f| f.pts_us);
-            let ahead_us = head_pts_us.map_or(0, |p| p.saturating_sub(clock_us));
+            let head_late_us = head_pts_us.map_or(0, |p| clock_us.saturating_sub(p));
             let clock_stalled = self.last_clock_us == Some(clock_us);
-            if clock_stalled || ahead_us == 0 {
+            let head_stuck = head_pts_us.is_some() && head_late_us > LATE_WARN_US;
+            if clock_stalled || self.last_render_ms > SLOW_RENDER_MS || head_stuck {
                 tracing::warn!(
                     target: "video",
                     gap_ms = gap.as_millis() as u64,
+                    render_ms = self.last_render_ms,
                     queue = self.queue.len(),
                     clock_us,
                     head_pts_us = ?head_pts_us,
-                    ahead_us,
+                    head_late_us,
                     clock_stalled,
-                    "видео: сбой отрисовки (часы стоят или кадр не показан вовремя)"
+                    "видео: сбой отрисовки (часы стоят, отрисовка затянулась или кадр не показан вовремя)"
                 );
             }
         }
@@ -1034,9 +1053,11 @@ impl VideoPass {
             );
         }
         // Длительность самой отрисовки (перед render() -> здесь): >25 мс
-        // значит, что BeforeRendering съедает кадровые интервалы.
+        // значит, что BeforeRendering съедает кадровые интервалы. Значение
+        // запоминается: оно объясняет паузу до следующего `render` в логе
+        // «сбой отрисовки».
         let render_ms = t_render.elapsed().as_millis() as u64;
-        if render_ms > 25 {
+        if render_ms > SLOW_RENDER_MS {
             tracing::warn!(
                 target: "video",
                 render_ms,
@@ -1044,6 +1065,7 @@ impl VideoPass {
                 "видео: отрисовка затянулась"
             );
         }
+        self.last_render_ms = render_ms;
         self.last_render = Some(Instant::now());
 
         drop(guard);
