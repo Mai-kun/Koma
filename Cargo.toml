@@ -38,6 +38,9 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # Явная зависимость для ColorSpace/BitDepth (та же версия, что у zune-image).
 zune-core = "0.5.3"
+# Быстрый SIMD-ресайз (runtime-детект расширений CPU) для редактора
+# изображений: Bilinear/Bicubic/Lanczos3 без тяжёлых зависимостей (image).
+fast_image_resize = "6.1"
 
 [build-dependencies]
 anyhow = "1.0.104"
