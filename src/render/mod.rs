@@ -6,6 +6,7 @@
 
 pub mod context;
 pub mod gl_state;
+pub mod image_edit;
 pub mod image_pass;
 pub mod video_pass;
 
@@ -43,10 +44,26 @@ pub struct Renderer {
     first_underlay_logged: bool,
     /// Первый `AfterRendering` обработан (breakdown старта напечатан).
     first_frame_done: bool,
+    /// Диагностика KOMA_DUMP=путь.png: выгрузить underlay-кадр (без UI) в PNG.
+    /// Cell — maybe_dump не требует &mut self (gl/ctx заимствуют Renderer).
+    dump_path: std::cell::Cell<Option<std::path::PathBuf>>,
+    /// Сколько кадров ещё пропустить перед выгрузкой (устаканить рендер).
+    dump_frames: std::cell::Cell<u32>,
 }
 
 impl Renderer {
     pub fn new() -> Self {
+        // Диагностика: KOMA_DUMP=путь.png — glReadPixels underlay-кадра в PNG
+        // и завершение процесса (автоматическая проверка трансформаций).
+        // KOMA_DUMP_FRAME=N — пропуск N кадров перед выгрузкой (по умолчанию 2).
+        let dump_path = std::env::var("KOMA_DUMP").ok().map(std::path::PathBuf::from);
+        let dump_frames = std::env::var("KOMA_DUMP_FRAME")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(2);
+        if dump_path.is_some() {
+            tracing::info!(target: "render", frames = dump_frames, "KOMA_DUMP: выгрузка кадра включена");
+        }
         Self {
             image_pass: image_pass::ImagePass::new(),
             video_pass: video_pass::VideoPass::new(),
@@ -54,12 +71,19 @@ impl Renderer {
             gl: None,
             first_underlay_logged: false,
             first_frame_done: false,
+            dump_path: std::cell::Cell::new(dump_path),
+            dump_frames: std::cell::Cell::new(dump_frames),
         }
     }
 
     /// Пасс изображений: приём декодированных кадров и статус для UI.
     pub fn image_pass_mut(&mut self) -> &mut image_pass::ImagePass {
         &mut self.image_pass
+    }
+
+    /// Пасс изображений (только чтение: снимок характеристик для панели «ⓘ»).
+    pub fn image_pass(&self) -> &image_pass::ImagePass {
+        &self.image_pass
     }
 
     /// Пасс видео: подключение очереди кадров видеосессии и A/V-синхронизация.
@@ -208,6 +232,53 @@ impl Renderer {
                 tracing::error!(target: "render", error = %err, "ошибка рендера underlay");
             }
         }
+
+        // Диагностическая выгрузка — после рендера (заимствований self нет).
+        self.maybe_dump(gl);
+    }
+
+    /// Диагностическая выгрузка underlay-кадра (KOMA_DUMP): glReadPixels
+    /// backbuffer'а ДО отрисовки FemtoVG-UI (только слой libplacebo) → PNG →
+    /// завершение процесса. Диагностика трансформаций, на прод не влияет.
+    fn maybe_dump(&self, gl: &glow::Context) {
+        if self.dump_frames.get() > 0 {
+            self.dump_frames.set(self.dump_frames.get() - 1);
+            return;
+        }
+        let Some(path) = self.dump_path.take() else { return };
+
+        // SAFETY: контекст current в BeforeRendering; чтение backbuffer'а
+        // текущего FBO.
+        let (w, h, pixels) = unsafe {
+            let mut vp = [0i32; 4];
+            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut vp);
+            let (w, h) = (vp[2] as usize, vp[3] as usize);
+            let mut pixels = vec![0u8; w * h * 4];
+            gl.read_pixels(0, 0, vp[2], vp[3], glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(pixels.as_mut_slice())));
+            (w as u32, h as u32, pixels)
+        };
+        // GL читает снизу вверх — переворачиваем строки (верх-низ).
+        let stride = w as usize * 4;
+        let mut flipped = vec![0u8; pixels.len()];
+        for (i, row) in pixels.chunks_exact(stride).enumerate() {
+            let dst_row = (h as usize - 1 - i) * stride;
+            flipped[dst_row..dst_row + stride].copy_from_slice(row);
+        }
+        let img = zune_image::image::Image::from_u8(
+            &flipped,
+            w as usize,
+            h as usize,
+            zune_core::colorspace::ColorSpace::RGBA,
+        );
+        match img.save_to(&path, zune_image::codecs::ImageFormat::PNG) {
+            Ok(()) => {
+                tracing::info!(target: "render", path = %path.display(), w, h, "KOMA_DUMP: кадр выгружен");
+            }
+            Err(err) => {
+                tracing::error!(target: "render", error = %err, "KOMA_DUMP: не удалось записать PNG");
+            }
+        }
+        let _ = slint::quit_event_loop();
     }
 
     fn teardown(&mut self) {

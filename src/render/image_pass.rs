@@ -9,80 +9,45 @@
 //! (`GL_MAX_TEXTURE_SIZE` / `pl_gpu_limits.max_tex_2d_dim`), кадр нарезается
 //! на сетку тайлов и рендерится по кускам (по одному `pl_render_image` на
 //! тайл с обрезкой по видимой области).
+//!
+//! Редактирование (render/image_edit.rs): ориентация (повороты/отражения)
+//! выпекается в буфер рабочим потоком (`bake_pixels` — точная перестановка
+//! пикселей, предпросмотр совпадает с экспортом по построению). Эмпирически
+//! проверено (KOMA_DUMP): `pl_frame.rotation`/`pl_plane.flipped` во связке
+//! с кропнутым перевёрнутым GL-target дают неверную ориентацию — GPU для
+//! поворотов не используется. Кроп — GPU: рамка лишь меняет отображаемую
+//! область буфера (мгновенно и без потерь). Цветокоррекция —
+//! `pl_color_adjustment` в `pl_render_params`.
 
 use core::ffi::{c_int, c_uint, c_void};
 use std::path::Path;
+use std::sync::Arc;
 
 use glow::HasContext;
 
 use super::context::{CLEAR_COLOR, PlaceboContext};
 use super::gl_state::GlStateGuard;
+pub use super::image_edit::{ColorAdjustment, Orientation, Pixels, Rect};
 use super::placebo;
 
 /// `GL_RGBA8` — внутренний формат target-обёртки (см. `pl_opengl_wrap_params`).
 const GL_RGBA8: c_int = 0x8058;
 
-/// Границы зума относительно aspect-fit: от 1/50 до 64x.
+/// Границы зума относительно aspect-fit: от 1/50 до 256x (верх — чтобы
+/// режим 1:1 был достижим для гигантских панорам, где fit ≪ 1).
 const MIN_ZOOM: f32 = 0.02;
-const MAX_ZOOM: f32 = 64.0;
+const MAX_ZOOM: f32 = 256.0;
 
-/// Пиксели готового к загрузке в GPU изображения (строки сверху вниз).
-pub enum Pixels {
-    /// RGBA8 — стандартный путь.
-    U8(Vec<u8>),
-    /// RGBA16 (JPEG-XL 16-bit, PNG 16-bit).
-    U16(Vec<u16>),
-    /// RGBA32F — линейный свет (HDR: Radiance `.hdr`, EXR).
-    F32(Vec<f32>),
-}
-
-impl Pixels {
-    pub fn bytes_per_pixel(&self) -> usize {
-        match self {
-            Pixels::U8(_) => 4,
-            Pixels::U16(_) => 8,
-            Pixels::F32(_) => 16,
-        }
-    }
-
-    /// Число пикселей в буфере (width * height).
-    fn pixel_count(&self) -> usize {
-        match self {
-            Pixels::U8(v) => v.len() / 4,
-            Pixels::U16(v) => v.len() / 4,
-            Pixels::F32(v) => v.len() / 4,
-        }
-    }
-
-    fn as_ptr(&self) -> *const c_void {
-        match self {
-            Pixels::U8(v) => v.as_ptr() as *const c_void,
-            Pixels::U16(v) => v.as_ptr() as *const c_void,
-            Pixels::F32(v) => v.as_ptr() as *const c_void,
-        }
-    }
-
-    /// Даунгрейд в RGBA8 — фолбэк для GPU без фильтруемых 16/32-бит форматов.
-    fn to_rgba8(&self) -> Vec<u8> {
-        match self {
-            Pixels::U8(v) => v.clone(),
-            Pixels::U16(v) => v.iter().map(|&x| (x >> 8) as u8).collect(),
-            Pixels::F32(v) => v
-                .iter()
-                .map(|&x| (x.clamp(0.0, 1.0) * 255.0).round() as u8)
-                .collect(),
-        }
-    }
-}
-
-/// Готовое к загрузке в GPU изображение.
-pub struct DecodedImage {
-    pub path: String,
-    pub width: u32,
-    pub height: u32,
-    pub pixels: Pixels,
-    /// Линейный свет (HDR-источник) — влияет на выбор color transfer.
-    pub hdr: bool,
+/// Режим вписывания изображения в окно (для подсветки кнопок тулбара).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FitMode {
+    /// Вписать целиком (зум 1 относительно aspect-fit).
+    #[default]
+    Fit,
+    /// Заполнить окно (короткая сторона кадра обрезается).
+    Fill,
+    /// 1:1 — один пиксель изображения на физический пиксель окна.
+    Percent,
 }
 
 /// Zero-инициализация POD-структур bindgen; обязательные поля заполняются явно.
@@ -120,14 +85,79 @@ fn interleave_rgba<T: Copy>(planes: &[Vec<T>], fill: T) -> Vec<T> {
     out
 }
 
+/// Готовое к загрузке в GPU изображение (транспорт UI-поток ↔ воркер).
+/// Пиксели — `Arc`: снапшоты редактора и undo-стек клонируют их дёшево.
+pub struct DecodedImage {
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Arc<Pixels>,
+    /// Линейный свет (HDR-источник) — влияет на выбор color transfer.
+    pub hdr: bool,
+    /// Размер файла на диске, байт (0 — декод из памяти, обложка).
+    pub file_size: u64,
+    /// Имя формата («PNG», «JPEG», «JPEG XL», …).
+    pub format: String,
+    /// Исходная глубина цвета: 8 / 16 / 32 (float HDR).
+    pub bit_depth: u32,
+    /// EXIF-теги съёмки (камера/объектив/выдержка/…) — рабочий поток.
+    pub exif: Vec<(String, String)>,
+}
+
+impl Clone for DecodedImage {
+    fn clone(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            width: self.width,
+            height: self.height,
+            pixels: Arc::clone(&self.pixels),
+            hdr: self.hdr,
+            file_size: self.file_size,
+            format: self.format.clone(),
+            bit_depth: self.bit_depth,
+            exif: self.exif.clone(),
+        }
+    }
+}
+
+/// Снапшот состояния редактора (undo-стек в image_editor.rs). Пиксели —
+/// `Arc`: хранение истории не копирует буферы.
+#[derive(Clone)]
+pub struct EditSnapshot {
+    pub img: DecodedImage,
+    pub crop: Option<Rect>,
+    pub color: ColorAdjustment,
+    pub fit_mode: FitMode,
+    /// Ориентация, уже выпеченная в `img` относительно исходного файла
+    /// (заполняется редактором — пасс не хранит ориентацию).
+    pub buffer_orient: Orientation,
+}
+
 /// Декод файла в packed RGBA с сохранением родной разрядности:
 /// 8 бит -> RGBA8, 16 бит -> RGBA16, float (HDR) -> RGBA32F.
 /// Вызывается ТОЛЬКО из рабочего потока (инвариант №3: UI/рендер-поток
 /// не читает диск и не декодирует).
 pub fn decode_image_file(path: &Path) -> anyhow::Result<DecodedImage> {
+    // Файл читается целиком в рабочем потоке: размер и EXIF снимаются из
+    // уже прочитанных байт (без повторных обращений к диску), декод — из
+    // памяти. Исходная глубина фиксируется ДО конверсии (панель «ⓘ»).
+    let bytes = std::fs::read(path)?;
+    let file_size = bytes.len() as u64;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let exif = crate::media::exif::parse(&bytes, &ext);
     let options = decode_options();
-    let img = zune_image::image::Image::open_with_options(path, options)?;
-    image_to_decoded(img, &path.display().to_string())
+    let img = zune_image::image::Image::read(zune_core::bytestream::ZCursor::new(bytes), options)?;
+    let bit_depth = source_depth_bits(img.depth());
+    let mut decoded = image_to_decoded(img, &path.display().to_string())?;
+    decoded.file_size = file_size;
+    decoded.format = format_name(&ext);
+    decoded.bit_depth = bit_depth;
+    decoded.exif = exif;
+    Ok(decoded)
 }
 
 /// Декод изображения из памяти (обложка аудиофайла из метаданных).
@@ -135,7 +165,38 @@ pub fn decode_image_file(path: &Path) -> anyhow::Result<DecodedImage> {
 pub fn decode_image_bytes(bytes: &[u8]) -> anyhow::Result<DecodedImage> {
     let options = decode_options();
     let img = zune_image::image::Image::read(zune_core::bytestream::ZCursor::new(bytes), options)?;
-    image_to_decoded(img, "cover-art")
+    let bit_depth = source_depth_bits(img.depth());
+    let mut decoded = image_to_decoded(img, "cover-art")?;
+    decoded.bit_depth = bit_depth;
+    Ok(decoded)
+}
+
+/// Имя формата по расширению (для панели характеристик).
+fn format_name(ext: &str) -> String {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => "PNG",
+        "jpg" | "jpeg" => "JPEG",
+        "jxl" => "JPEG XL",
+        "webp" => "WebP",
+        "bmp" => "BMP",
+        "hdr" => "Radiance HDR",
+        "exr" => "OpenEXR",
+        "ppm" | "pgm" | "pam" => "Netpbm",
+        "qoi" => "QOI",
+        "ff" | "farbfeld" => "Farbfeld",
+        "" => "неизвестен",
+        other => other,
+    }
+    .to_string()
+}
+
+/// Глубина цвета исходного изображения (до конверсии), бит.
+fn source_depth_bits(depth: zune_core::bit_depth::BitDepth) -> u32 {
+    match depth {
+        zune_core::bit_depth::BitDepth::Eight => 8,
+        zune_core::bit_depth::BitDepth::Sixteen => 16,
+        _ => 32,
+    }
 }
 
 /// Общие опции декодера: снимаем дефолтные ограничения zune-png (16384 px) —
@@ -209,8 +270,12 @@ fn image_to_decoded(mut img: zune_image::image::Image, label: &str) -> anyhow::R
         path: label.to_string(),
         width,
         height,
-        pixels,
+        pixels: Arc::new(pixels),
         hdr,
+        file_size: 0,
+        format: String::new(),
+        bit_depth: 0,
+        exif: Vec::new(),
     })
 }
 
@@ -229,13 +294,21 @@ fn planes_as<T: Copy + Default + 'static>(
         .collect()
 }
 
-/// Прямоугольник изображения в пикселях (для тайлов).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rect {
-    pub x: u32,
-    pub y: u32,
-    pub w: u32,
-    pub h: u32,
+/// Снимок характеристик активного изображения (для панели «ⓘ», UI-поток).
+pub struct ImageInfoSnapshot {
+    pub width: u32,
+    pub height: u32,
+    pub hdr: bool,
+    /// Глубина цвета, бит (8 / 16 / 32 float).
+    pub bit_depth: u32,
+    /// Размер файла на диске, байт (0 — обложка из памяти).
+    pub file_size: u64,
+    /// Имя формата.
+    pub format: String,
+    /// Число тайлов на GPU (1 — изображение целиком в одной текстуре).
+    pub tiles: u32,
+    /// EXIF-теги съёмки.
+    pub exif: Vec<(String, String)>,
 }
 
 /// Нарезка изображения размера `width x height` на сетку тайлов со стороной
@@ -267,17 +340,9 @@ struct Tile {
     rect: Rect,
 }
 
-/// Активное изображение: принято в UI-потоке, рендерится каждый кадр.
-struct ActiveImage {
-    path: String,
-    width: u32,
-    height: u32,
-    pixels: Pixels,
-    hdr: bool,
-}
-
-/// Вид: зум относительно aspect-fit и смещение центра изображения от центра
-/// окна (физические пиксели). Пересчитывается в прямоугольник на каждом кадре.
+/// Вид: зум относительно aspect-fit (отображаемой области) и смещение центра
+/// изображения от центра окна (физические пиксели). Пересчитывается в
+/// прямоугольник на каждом кадре.
 #[derive(Debug, Clone, Copy)]
 struct View {
     zoom: f32,
@@ -323,7 +388,7 @@ pub struct ImagePass {
     /// Декодировано рабочим потоком, ждёт следующего `BeforeRendering`.
     pending: Option<DecodedImage>,
     /// Изображение, которое рендерится прямо сейчас.
-    active: Option<ActiveImage>,
+    active: Option<DecodedImage>,
     /// Тайлы активного изображения (один элемент, если лимит не превышен).
     tiles: Vec<Tile>,
     /// Ключ кэша загруженных тайлов: путь + размеры + байт на пиксель.
@@ -336,6 +401,17 @@ pub struct ImagePass {
     view: View,
     /// Физический размер окна с прошлого кадра — для зума к курсору до рендера.
     last_viewport: Option<(f32, f32)>,
+    // ---- Состояние редактора (управляется из UI-потока, image_editor.rs) ----
+    /// Кроп в пространстве буфера (None — всё изображение).
+    crop: Option<Rect>,
+    /// Цветокоррекция (передаётся в pl_render_params.color_adjustment).
+    color: ColorAdjustment,
+    /// POD-структура для libplacebo, обновляется в set_color.
+    color_pl: placebo::pl_color_adjustment,
+    /// Режим вписывания (для подсветки тулбара).
+    fit_mode: FitMode,
+    /// Отложенный режим вписывания: окно ещё не отрисовалось.
+    pending_fit: Option<FitMode>,
 }
 
 impl ImagePass {
@@ -349,6 +425,11 @@ impl ImagePass {
             max_tex_size: 0,
             view: View::default(),
             last_viewport: None,
+            crop: None,
+            color: ColorAdjustment::default(),
+            color_pl: unsafe { zeroed() },
+            fit_mode: FitMode::Fit,
+            pending_fit: None,
         }
     }
 
@@ -357,8 +438,8 @@ impl ImagePass {
         self.max_tex_size = size;
     }
 
-    /// Новый декодированный кадр (вызывается из UI-потока). Вид сбрасывается
-    /// на aspect-fit по центру.
+    /// Новый декодированный кадр (вызывается из UI-потока). Вид и состояние
+    /// редактора сбрасываются на нейтральные.
     pub fn set_decoded(&mut self, img: DecodedImage) {
         tracing::info!(
             target: "render",
@@ -369,7 +450,42 @@ impl ImagePass {
             "ImagePass: получено декодированное изображение"
         );
         self.pending = Some(img);
+        self.reset_edit_state();
+    }
+
+    /// Новый буфер после операции редактора (ресайз/выпекание ориентации):
+    /// вид сбрасывается, но состояние редактора НЕ трогается — его обновляет
+    /// вызывающая сторона (`image_editor.rs`) вокруг вызова.
+    pub fn set_edited(&mut self, img: DecodedImage) {
+        tracing::info!(
+            target: "render",
+            path = %img.path,
+            width = img.width,
+            height = img.height,
+            "ImagePass: обновлён буфер после правки"
+        );
+        self.pending = Some(img);
         self.view = View::default();
+        self.fit_mode = FitMode::Fit;
+        self.pending_fit = None;
+    }
+
+    /// Сброс состояния редактора (новый файл / полный сброс правок).
+    fn reset_edit_state(&mut self) {
+        self.view = View::default();
+        self.crop = None;
+        self.set_color(ColorAdjustment::default());
+        self.fit_mode = FitMode::Fit;
+        self.pending_fit = None;
+    }
+
+    /// Очистить пасс (переключение с обложки на трек без обложки): рендерится
+    /// только фоновая заливка.
+    pub fn clear(&mut self) {
+        self.pending = None;
+        self.active = None;
+        self.reset_edit_state();
+        self.destroy_tex();
     }
 
     /// Есть ли изображение для рендера (для UI: курсор, HUD).
@@ -377,19 +493,144 @@ impl ImagePass {
         self.pending.is_some() || self.active.is_some()
     }
 
-    /// Очистить пасс (например, при переключении с обложки на трек без
-    /// обложки): рендерится только фоновая заливка.
-    pub fn clear(&mut self) {
-        self.pending = None;
-        self.active = None;
-        self.view = View::default();
-        self.destroy_tex();
+    /// Снимок характеристик активного изображения (панель «ⓘ»; UI-поток,
+    /// без обращений к диску — всё уже прочитано рабочим потоком). Число
+    /// тайлов считается по той же сетке, что и в `render` (tile_rects).
+    /// Если кадр ещё не прошёл первый рендер, берётся pending: панель может
+    /// открыться между декодированием и первым AfterRendering, а метаданные
+    /// у active/pending совпадают.
+    pub fn info_snapshot(&self) -> Option<ImageInfoSnapshot> {
+        let a = self.active_or_pending()?;
+        let (width, height) = (a.width, a.height);
+        let tiles = self.tiles_count_grid(width, height);
+        Some(ImageInfoSnapshot {
+            width,
+            height,
+            hdr: a.hdr,
+            bit_depth: a.bit_depth,
+            file_size: a.file_size,
+            format: a.format.clone(),
+            tiles: tiles as u32,
+            exif: a.exif.clone(),
+        })
     }
+
+    /// Число тайлов сетки для изображения `width × height` (по лимиту GL;
+    /// pl-лимит учтён в ensure_uploaded — для UI-подсчёта достаточно).
+    fn tiles_count_grid(&self, width: u32, height: u32) -> usize {
+        let max = self.max_tex_size.max(1);
+        tile_rects(width, height, max).map_or(1, |t| t.len())
+    }
+
+    // ---- Состояние редактора: сеттеры/геттеры (UI-поток) ----
+
+    /// Кроп в пространстве буфера.
+    pub fn crop(&self) -> Option<Rect> {
+        self.crop
+    }
+
+    pub fn set_crop(&mut self, rect: Option<Rect>) {
+        self.crop = rect.filter(|r| !r.is_empty());
+    }
+
+    pub fn color(&self) -> ColorAdjustment {
+        self.color
+    }
+
+    pub fn set_color(&mut self, c: ColorAdjustment) {
+        self.color = c;
+        // Нейтральная коррекция передаётся как NULL — пайплайн не меняется.
+        self.color_pl = if c.is_neutral() {
+            unsafe { zeroed() }
+        } else {
+            placebo::pl_color_adjustment {
+                brightness: c.brightness,
+                contrast: c.contrast,
+                saturation: c.saturation,
+                hue: 0.0,
+                gamma: c.gamma,
+                temperature: 0.0,
+            }
+        };
+    }
+
+    pub fn fit_mode(&self) -> FitMode {
+        self.fit_mode
+    }
+
+    /// Размеры отображаемой области (кроп либо весь буфер).
+    pub fn display_dims(&self) -> (u32, u32) {
+        let Some(a) = self.active_or_pending() else {
+            return (0, 0);
+        };
+        if let Some(c) = self.crop {
+            (c.w, c.h)
+        } else {
+            (a.width, a.height)
+        }
+    }
+
+    /// Свежайший кадр: pending (ещё не отрисованный) приоритетнее active —
+    /// снапшоты редактора должны видеть буфер после последней правки.
+    fn active_or_pending(&self) -> Option<&DecodedImage> {
+        self.pending.as_ref().or(self.active.as_ref())
+    }
+
+    /// Сменить режим вписывания (Fit/Fill/1:1). Если окно ещё не отрисовалось,
+    /// применение откладывается до первого кадра (`pending_fit`).
+    pub fn set_fit_mode(&mut self, mode: FitMode) {
+        self.fit_mode = mode;
+        self.pending_fit = None;
+        let Some((win_w, win_h)) = self.last_viewport else {
+            if mode != FitMode::Fit {
+                self.pending_fit = Some(mode);
+            }
+            self.view = View::default();
+            return;
+        };
+        let (dw, dh) = self.display_dims();
+        let fit = fit_scale(dw, dh, win_w, win_h);
+        self.view = match mode {
+            FitMode::Fit => View::default(),
+            FitMode::Fill => {
+                let zoom = f32::max(win_w / dw.max(1) as f32, win_h / dh.max(1) as f32)
+                    / fit.max(f32::EPSILON);
+                View { zoom: zoom.clamp(MIN_ZOOM, MAX_ZOOM), pan_x: 0.0, pan_y: 0.0 }
+            }
+            FitMode::Percent => {
+                View { zoom: (1.0 / fit.max(f32::EPSILON)).clamp(MIN_ZOOM, MAX_ZOOM), pan_x: 0.0, pan_y: 0.0 }
+            }
+        };
+    }
+
+    /// Текущее состояние редактора одним снапшотом (для undo-стека).
+    /// Берётся active либо pending (кадр может быть ещё не отрисован).
+    pub fn edit_snapshot(&self) -> Option<EditSnapshot> {
+        let img = self.active_or_pending()?;
+        Some(EditSnapshot {
+            img: img.clone(),
+            crop: self.crop,
+            color: self.color,
+            fit_mode: self.fit_mode,
+            // Ориентация буфера известна редактору — он дозаполнит поле.
+            buffer_orient: Orientation::default(),
+        })
+    }
+
+    /// Восстановить состояние редактора из снапшота (undo / сброс правок).
+    pub fn restore_edit(&mut self, snap: EditSnapshot) {
+        self.set_edited(snap.img);
+        self.crop = snap.crop;
+        self.set_color(snap.color);
+        self.fit_mode = snap.fit_mode;
+    }
+
+    // ---- Ввод: зум / панорамирование ----
 
     /// Плавный зум колесом мыши: `factor` — множитель масштаба,
     /// (`cx`, `cy`) — курсор в физических пикселях окна (точка зума).
     pub fn zoom_at(&mut self, factor: f32, cx: f32, cy: f32) {
-        let Some(active) = self.active.as_ref() else {
+        let Some(_active) = self.active_or_pending() else {
             return;
         };
         let new_zoom = (self.view.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
@@ -401,18 +642,20 @@ impl ImagePass {
                 return;
             }
         };
-        let (dx, dy, scale) = self.view.dest_rect(active.width, active.height, win_w, win_h);
+        let (dw, dh) = self.display_dims();
+        let (dx, dy, scale) = self.view.dest_rect(dw, dh, win_w, win_h);
         // Пиксель изображения под курсором — остаётся под курсором после зума.
         let ix = (cx - dx) / scale;
         let iy = (cy - dy) / scale;
-        let new_scale = fit_scale(active.width, active.height, win_w, win_h) * new_zoom;
+        let new_scale = fit_scale(dw, dh, win_w, win_h) * new_zoom;
         let dx2 = cx - ix * new_scale;
         let dy2 = cy - iy * new_scale;
         self.view = View {
             zoom: new_zoom,
-            pan_x: dx2 + active.width as f32 * new_scale / 2.0 - win_w / 2.0,
-            pan_y: dy2 + active.height as f32 * new_scale / 2.0 - win_h / 2.0,
+            pan_x: dx2 + dw as f32 * new_scale / 2.0 - win_w / 2.0,
+            pan_y: dy2 + dh as f32 * new_scale / 2.0 - win_h / 2.0,
         };
+        self.fit_mode = FitMode::Percent;
     }
 
     /// Панорамирование перетаскиванием (`dx`, `dy` — физические пиксели).
@@ -426,6 +669,22 @@ impl ImagePass {
     /// Сброс вида: aspect-fit по центру (двойной клик).
     pub fn reset_view(&mut self) {
         self.view = View::default();
+        self.fit_mode = FitMode::Fit;
+        self.pending_fit = None;
+    }
+
+    /// Маппинг отображаемой области в окно (для crop-оверлея UI):
+    /// `(dx, dy, scale)` в физических пикселях — начало области и масштаб
+    /// (физ. пиксель окна на пиксель изображения). Точка отображаемой
+    /// области (px, py) → окно: (dx + (px − crop_x)·scale, dy + …).
+    pub fn display_mapping(&self) -> Option<(f32, f32, f32)> {
+        let (win_w, win_h) = self.last_viewport?;
+        if win_w <= 0.0 || win_h <= 0.0 {
+            return None;
+        }
+        let (dw, dh) = self.display_dims();
+        let (dx, dy, scale) = self.view.dest_rect(dw, dh, win_w, win_h);
+        Some((dx, dy, scale))
     }
 
     /// Освободить все текстуры изображения (teardown / пересоздание).
@@ -438,6 +697,11 @@ impl ImagePass {
             }
         }
         self.uploaded_key = None;
+    }
+
+    /// Смещение начала кропа в ориентированном пространстве (0,0 без кропа).
+    pub fn crop_origin(&self) -> (f32, f32) {
+        self.crop.map_or((0.0, 0.0), |c| (c.x as f32, c.y as f32))
     }
 
     /// Рендер текущего изображения через libplacebo. Возвращает `true`,
@@ -469,13 +733,7 @@ impl ImagePass {
         // Смена изображения: pending -> active, текстуры пересоздаются.
         if let Some(img) = self.pending.take() {
             self.destroy_tex();
-            self.active = Some(ActiveImage {
-                path: img.path,
-                width: img.width,
-                height: img.height,
-                pixels: img.pixels,
-                hdr: img.hdr,
-            });
+            self.active = Some(img);
             self.uploaded_key = None;
         }
         if self.active.is_none() {
@@ -497,9 +755,14 @@ impl ImagePass {
         let (win_w, win_h) = (vp_w as f32, vp_h as f32);
         self.last_viewport = Some((win_w, win_h));
 
+        // Отложенный режим вписывания (окно было не готово на момент клика).
+        if let Some(mode) = self.pending_fit.take() {
+            self.set_fit_mode(mode);
+        }
+
         self.ensure_uploaded(gpu)?;
 
-        let (img_w, img_h, hdr) = {
+        let (_img_w, _img_h, hdr) = {
             let a = self.active.as_ref().expect("проверено выше");
             (a.width, a.height, a.hdr)
         };
@@ -525,30 +788,65 @@ impl ImagePass {
             "pl_opengl_wrap(fbo={fbo}, {vp_w}x{vp_h}) вернул NULL"
         );
 
-        let (dx, dy, scale) = self.view.dest_rect(img_w, img_h, win_w, win_h);
+        let (dw, dh) = self.display_dims();
+        let (dx, dy, scale) = self.view.dest_rect(dw, dh, win_w, win_h);
+        let (cx_off, cy_off) = self.crop_origin();
 
+        // Отображаемая область в окне — для отсечения тайлов и diagnostics.
+        let disp_x0 = dx;
+        let disp_y0 = dy;
+        let disp_x1 = dx + dw as f32 * scale;
+        let disp_y1 = dy + dh as f32 * scale;
+
+        let color_ptr = if self.color.is_neutral() {
+            std::ptr::null()
+        } else {
+            &self.color_pl
+        };
+
+        // skip_target_clearing ОБЯЗАТЕЛЕН для многотайлового рендера:
+        // pl_render_image с border=PL_CLEAR_COLOR вызывает pl_tex_clear на
+        // ВСЁМ фреймбуфере перед каждым тайлом — оставался бы виден только
+        // последний. Фон (letterbox) уже залит нашим gl.clear выше.
         let params = placebo::pl_render_params {
             background: placebo::pl_clear_mode_PL_CLEAR_COLOR,
             border: placebo::pl_clear_mode_PL_CLEAR_COLOR,
             background_color: [CLEAR_COLOR[0], CLEAR_COLOR[1], CLEAR_COLOR[2]],
             background_transparency: 0.0, // непрозрачный letterbox
+            skip_target_clearing: true,
+            color_adjustment: color_ptr,
             ..unsafe { zeroed() }
         };
 
+        // Отображаемая область в пространстве буфера: кроп либо весь кадр.
+        let (buf_w, buf_h) = {
+            let a = self.active.as_ref().expect("проверено выше");
+            (a.width, a.height)
+        };
+        let view_rect = self.crop.unwrap_or(Rect { x: 0, y: 0, w: buf_w, h: buf_h });
+
         let mut rendered = 0usize;
         for tile in &self.tiles {
-            // Прямоугольник тайла в окне (физ. пиксели, y вниз).
-            let x0 = dx + tile.rect.x as f32 * scale;
-            let y0 = dy + tile.rect.y as f32 * scale;
-            let x1 = x0 + tile.rect.w as f32 * scale;
-            let y1 = y0 + tile.rect.h as f32 * scale;
-            // Обрезка по видимой области окна.
-            let tx0 = x0.max(0.0);
-            let ty0 = y0.max(0.0);
-            let tx1 = x1.min(win_w);
-            let ty1 = y1.min(win_h);
-            if tx1 - tx0 < 0.5 || ty1 - ty0 < 0.5 {
-                continue; // тайл целиком вне окна
+            // Часть тайла внутри отображаемой области (кроп отсекает источник).
+            let src_x0 = tile.rect.x.max(view_rect.x);
+            let src_y0 = tile.rect.y.max(view_rect.y);
+            let src_x1 = (tile.rect.x + tile.rect.w).min(view_rect.x + view_rect.w);
+            let src_y1 = (tile.rect.y + tile.rect.h).min(view_rect.y + view_rect.h);
+            if src_x1 <= src_x0 || src_y1 <= src_y0 {
+                continue; // тайл целиком вне кропа
+            }
+            // Прямоугольник этой части в окне (физ. пиксели, y вниз).
+            let x0 = dx + (src_x0 as f32 - cx_off) * scale;
+            let y0 = dy + (src_y0 as f32 - cy_off) * scale;
+            let x1 = dx + (src_x1 as f32 - cx_off) * scale;
+            let y1 = dy + (src_y1 as f32 - cy_off) * scale;
+            // Отсечение по видимой области окна — только для culling'а.
+            let vis_x0 = x0.max(0.0);
+            let vis_y0 = y0.max(0.0);
+            let vis_x1 = x1.min(win_w);
+            let vis_y1 = y1.min(win_h);
+            if vis_x1 - vis_x0 < 0.5 || vis_y1 - vis_y0 < 0.5 {
+                continue; // часть тайла целиком вне окна
             }
 
             let image = placebo::pl_frame {
@@ -556,7 +854,7 @@ impl ImagePass {
                 planes: [
                     placebo::pl_plane {
                         texture: tile.tex,
-                        flipped: false, // данные загружены строками сверху вниз
+                        flipped: false,
                         components: 4,
                         component_mapping: [0, 1, 2, 3],
                         address_mode: placebo::pl_tex_address_mode_PL_TEX_ADDRESS_CLAMP,
@@ -574,11 +872,15 @@ impl ImagePass {
                     ..unsafe { zeroed() }
                 },
                 color: frame_color_space(hdr),
+                // ВАЖНО: crop задаётся В КООРДИНАТАХ ТЕКСТУРЫ тайла (заголовок
+                // libplacebo: «relative to the reference plane's dimensions»),
+                // а не изображения — crop в пространстве кадра для тайлов с
+                // ненулевым x/y выходил за границы текстуры и давал мусор.
                 crop: placebo::pl_rect2df {
-                    x0: tile.rect.x as f32,
-                    y0: tile.rect.y as f32,
-                    x1: (tile.rect.x + tile.rect.w) as f32,
-                    y1: (tile.rect.y + tile.rect.h) as f32,
+                    x0: (src_x0 - tile.rect.x) as f32,
+                    y0: (src_y0 - tile.rect.y) as f32,
+                    x1: (src_x1 - tile.rect.x) as f32,
+                    y1: (src_y1 - tile.rect.y) as f32,
                 },
                 rotation: placebo::PL_ROTATION_0 as i32,
                 ..unsafe { zeroed() }
@@ -609,11 +911,15 @@ impl ImagePass {
                     ..unsafe { zeroed() }
                 },
                 color: frame_color_space(hdr),
+                // ВАЖНО: crop передаётся НЕобрезанным (в том числе за
+                // границами канваса) — libplacebo сам клампит к фреймбуферу
+                // и ретро-корректирует src-рект; ручная обрезка здесь давала
+                // растяжение всего тайла в видимую часть.
                 crop: placebo::pl_rect2df {
-                    x0: tx0,
-                    y0: ty0,
-                    x1: tx1,
-                    y1: ty1,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
                 },
                 rotation: placebo::PL_ROTATION_0 as i32,
                 ..unsafe { zeroed() }
@@ -638,7 +944,9 @@ impl ImagePass {
         // окна меняет FBO/размеры — на следующем кадре обёртка пересоздаётся).
         unsafe { placebo::pl_tex_destroy(gpu, &mut target_tex) };
 
-        if rendered == 0 && !self.tiles.is_empty() {
+        if rendered == 0 && !self.tiles.is_empty() && disp_x1 > 0.0 && disp_y1 > 0.0
+            && disp_x0 < win_w && disp_y0 < win_h
+        {
             anyhow::bail!("ни один тайл не отрисован (см. лог libplacebo выше)");
         }
 
@@ -682,7 +990,7 @@ impl ImagePass {
         'upload: loop {
             self.destroy_tex();
             let native = !matches!(
-                self.active.as_ref().expect("проверено выше").pixels,
+                self.active.as_ref().expect("проверено выше").pixels.as_ref(),
                 Pixels::U8(_)
             );
 
@@ -707,7 +1015,7 @@ impl ImagePass {
                         let fallback =
                             self.active.as_ref().expect("проверено выше").pixels.to_rgba8();
                         if let Some(a) = self.active.as_mut() {
-                            a.pixels = Pixels::U8(fallback);
+                            a.pixels = Arc::new(Pixels::U8(fallback));
                         }
                         continue 'upload;
                     }
@@ -725,8 +1033,10 @@ impl ImagePass {
     }
 
     /// Загрузка одного тайла (или всего кадра, если rect покрывает его целиком)
-    /// в `pl_tex` через `pl_upload_plane`. Строка данных — полная ширина кадра,
-    /// поэтому `row_stride` не совпадает с шириной тайла (pitch > width).
+    /// в `pl_tex` через `pl_upload_plane`. Данные тайла копируются в компактный
+    /// буфер (row_stride == width * bpp): заливка с pitch (row_stride полной
+    /// ширины кадра) на части GPU/драйверов давала искажённое содержимое тайлов
+    /// (проверено дампами KOMA_DUMP — см. тест generate_diag_patterns).
     fn upload_tile(
         gpu: placebo::pl_gpu,
         image_width: u32,
@@ -734,11 +1044,21 @@ impl ImagePass {
         rect: &Rect,
     ) -> anyhow::Result<placebo::pl_tex> {
         let bpp = pixels.bytes_per_pixel();
-        let row_stride = image_width as usize * bpp;
-        let offset = (image_width as usize * rect.y as usize + rect.x as usize) * bpp;
-        // SAFETY: offset + (rect.h-1) * row_stride + rect.w * bpp не выходит
-        // за пределы буфера пикселей (rect внутри кадра по построению).
-        let data_ptr = unsafe { (pixels.as_ptr() as *const u8).add(offset) as *const c_void };
+        // Компактная копия тайла: rect.h строк по rect.w пикселей.
+        let packed: Vec<u8> = match pixels {
+            Pixels::U8(v) => {
+                let mut out = Vec::with_capacity(rect.w as usize * rect.h as usize * 4);
+                for row in 0..rect.h {
+                    let start = ((rect.y + row) as usize * image_width as usize
+                        + rect.x as usize) * 4;
+                    out.extend_from_slice(&v[start..start + rect.w as usize * 4]);
+                }
+                out
+            }
+            _ => return Err(anyhow::anyhow!("тайл не-U8 не поддерживается (фолбэк в RGBA8 выше)")),
+        };
+        let data_ptr = packed.as_ptr() as *const c_void;
+        let row_stride = rect.w as usize * bpp;
 
         let (type_, component_size): (placebo::pl_fmt_type, [c_int; 4]) = match pixels {
             Pixels::U8(_) => (placebo::pl_fmt_type_PL_FMT_UNORM, [8, 8, 8, 8]),
@@ -760,6 +1080,8 @@ impl ImagePass {
             pixels: data_ptr,
             ..unsafe { zeroed() }
         };
+        // `packed` живёт до конца функции: pl_upload_plane копирует данные
+        // в текстуру синхронно (glTexSubImage2D), после возврата можно.
 
         let mut tex: placebo::pl_tex = core::ptr::null_mut();
         let mut plane = unsafe { zeroed::<placebo::pl_plane>() };
@@ -853,7 +1175,7 @@ mod tests {
         assert_eq!(area, 9000u64 * 6000);
         for (i, a) in rects.iter().enumerate() {
             for b in &rects[i + 1..] {
-                let overlap = a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+                let overlap = a.x < b.x + b.w && a.y < b.y + b.h && b.x < a.x + a.w && b.y < a.y + a.h;
                 assert!(!overlap, "тайлы пересекаются: {a:?} vs {b:?}");
             }
         }
@@ -947,7 +1269,7 @@ mod tests {
         let decoded = decode_image_file(&path).unwrap();
         assert_eq!((decoded.width, decoded.height), (w as u32, h as u32));
         assert!(!decoded.hdr);
-        let Pixels::U8(rgba) = &decoded.pixels else {
+        let Pixels::U8(rgba) = decoded.pixels.as_ref() else {
             panic!("ожидался RGBA8");
         };
         assert_eq!(rgba.len(), w * h * 4);
@@ -957,5 +1279,134 @@ mod tests {
         assert_eq!(rgba[2], rgb[2]);
         assert_eq!(rgba[3], 255);
         std::fs::remove_file(&path).ok();
+    }
+
+    // ----------------------- Состояние редактора -----------------------
+
+    /// ImagePass без GPU: set_decoded/restore_edit сбрасывают состояние,
+    /// undo-снапшоты восстанавливают ориентацию/кроп/цвет/вид.
+    #[test]
+    fn edit_state_snapshot_roundtrip() {
+        let mut pass = ImagePass::new();
+        let (w, h) = (10u32, 8u32);
+        let img = DecodedImage {
+            path: "test.png".into(),
+            width: w,
+            height: h,
+            pixels: Arc::new(Pixels::U8(vec![64; w as usize * h as usize * 4])),
+            hdr: false,
+            file_size: 123,
+            format: "PNG".into(),
+            bit_depth: 8,
+            exif: Vec::new(),
+        };
+        pass.set_decoded(img.clone());
+
+        // Снапшот нейтрального состояния.
+        let snap = pass.edit_snapshot().unwrap();
+        assert!(snap.crop.is_none());
+
+        // Меняем всё подряд.
+        pass.set_crop(Some(Rect::new(2, 2, 4, 4)));
+        pass.set_color(ColorAdjustment { brightness: 0.3, contrast: 1.4, saturation: 0.8, gamma: 1.2 });
+        pass.set_fit_mode(FitMode::Percent);
+
+        // Откат: снапшот вернул всё.
+        pass.restore_edit(snap);
+        assert_eq!(pass.crop(), None);
+        assert!(pass.color().is_neutral());
+        assert_eq!(pass.fit_mode(), FitMode::Fit);
+        assert_eq!((pass.display_dims().0, pass.display_dims().1), (10, 8));
+    }
+
+    #[test]
+    fn display_dims_crop_aware() {
+        let mut pass = ImagePass::new();
+        let (w, h) = (10u32, 8u32);
+        pass.set_decoded(DecodedImage {
+            path: "test.png".into(),
+            width: w,
+            height: h,
+            pixels: Arc::new(Pixels::U8(vec![0; w as usize * h as usize * 4])),
+            hdr: false,
+            file_size: 0,
+            format: String::new(),
+            bit_depth: 8,
+            exif: Vec::new(),
+        });
+        // Кроп отсекает отображаемую область в углу буфера.
+        pass.set_crop(Some(Rect::new(1, 2, 4, 4)));
+        assert_eq!(pass.display_dims(), (4, 4));
+        pass.set_crop(None);
+        assert_eq!(pass.display_dims(), (10, 8));
+    }
+
+    #[test]
+    fn tiles_count_grid_matches_tile_rects() {
+        let mut pass = ImagePass::new();
+        pass.set_max_tex_size(64);
+        assert_eq!(pass.tiles_count_grid(100, 70), 4);
+        assert_eq!(pass.tiles_count_grid(64, 64), 1);
+    }
+
+    /// Генерация диагностических паттернов для визуальной проверки GPU-
+    /// трансформаций (запуск приложения с KOMA_DUMP): маркеры по углам,
+    /// градиент и крестики в центрах четвертей — позволяют по выгрузке кадра
+    /// однозначно судить о повороте/отражении/кропе.
+    #[test]
+    fn generate_diag_patterns() {
+        let pattern = |w: u32, h: u32| -> Vec<u8> {
+            let mut v = Vec::with_capacity(w as usize * h as usize * 4);
+            for y in 0..h {
+                for x in 0..w {
+                    // Фон — градиент по X (заметен флип и поворот).
+                    let mut r = (x * 8 + 20).min(255) as u8;
+                    let mut g = 30u8;
+                    let mut b = 90u8;
+                    // Угловые маркеры 4×4: TL красный, TR зелёный,
+                    // BL синий, BR жёлтый.
+                    let marker = if x < 4 && y < 4 {
+                        Some((255u8, 20u8, 20u8))
+                    } else if x + 4 >= w && y < 4 {
+                        Some((20, 255, 20))
+                    } else if x < 4 && y + 4 >= h {
+                        Some((20, 20, 255))
+                    } else if x + 4 >= w && y + 4 >= h {
+                        Some((255, 255, 20))
+                    } else {
+                        None
+                    };
+                    if let Some((mr, mg, mb)) = marker {
+                        (r, g, b) = (mr, mg, mb);
+                    }
+                    // Белые крестики в центрах четвертей.
+                    let (qx, qy) = (w / 4, h / 4);
+                    for (px, py) in [(qx, qy), (3 * qx, qy), (qx, 3 * qy), (3 * qx, 3 * qy)] {
+                        let near_x = (x as i32 - px as i32).abs() <= 1;
+                        let near_y = (y as i32 - py as i32).abs() <= 1;
+                        if (near_x && near_y)
+                            || ((x as i32 - px as i32).abs() <= 1 && near_y)
+                            || ((y as i32 - py as i32).abs() <= 1 && near_x)
+                        {
+                            (r, g, b) = (240, 240, 240);
+                        }
+                    }
+                    v.extend_from_slice(&[r, g, b, 255]);
+                }
+            }
+            v
+        };
+        let dir = std::env::temp_dir().join("koma-orient");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, (w, h)) in [("small.png", (16u32, 12u32)), ("big.png", (96u32, 72u32))] {
+            let img = zune_image::image::Image::from_u8(
+                &pattern(w, h),
+                w as usize,
+                h as usize,
+                zune_core::colorspace::ColorSpace::RGBA,
+            );
+            let path = dir.join(name);
+            img.save_to(&path, zune_image::codecs::ImageFormat::PNG).unwrap();
+        }
     }
 }
