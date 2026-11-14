@@ -53,6 +53,8 @@ export component Hud inherits Rectangle {
     callback set-volume(float); // 0..1
     callback toggle-mute();
     callback settings-requested();
+    // Панель «Характеристики медиа» (клавиша I дублирует).
+    callback info-requested();
 
     // fixed-режим: панель занимает своё место с непрозрачным фоном;
     // overlay-режим: полностью прозрачный оверлей.
@@ -136,6 +138,31 @@ export component Hud inherits Rectangle {
             color: #b8b8c6;
             overflow: elide;
             width: root.width - 24px - 20px > 400px ? 400px : root.width - 44px;
+        }
+    }
+
+    // Кнопка «Характеристики» для изображений (у них нет панели управления):
+    // маленький маркер снизу справа, виден пока HUD не скрылся.
+    if root.has-image && root.hud-visible: Rectangle {
+        x: parent.width - self.width - 12px;
+        y: parent.height - self.height - 12px;
+        width: 36px;
+        height: 36px;
+        border-radius: 9px;
+        background: #b3000000;
+        border-width: 1px;
+        border-color: #ffffff14;
+
+        img-info-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => root.info-requested();
+        }
+        Text {
+            text: "ⓘ";
+            font-size: 15px;
+            color: img-info-ta.has-hover ? #ffffff : #d8d8e4;
+            horizontal-alignment: center;
+            vertical-alignment: center;
         }
     }
 
@@ -235,6 +262,12 @@ export component Hud inherits Rectangle {
             ControlButton {
                 glyph: root.muted ? "×" : "♪";
                 clicked => root.toggle-mute();
+            }
+
+            // Панель «Характеристики медиа» (или клавиша I).
+            ControlButton {
+                glyph: "ⓘ";
+                clicked => root.info-requested();
             }
 
             // Панель настроек (или клавиша C).

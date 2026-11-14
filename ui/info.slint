@@ -1,0 +1,172 @@
+// Панель «Характеристики медиа» (клавиша I / кнопка ⓘ в HUD).
+//
+// Единая карточка для изображений, аудио и видео: строки «подпись —
+// значение» приходят из Rust (ModelRc<InfoRow>), секции выделяются заголов-
+// ками. Тот же дизайн, что у настроек: занавес на весь экран + почти
+// непрозрачная карточка rgba(18, 20, 28, 0.96), прокручиваемое содержимое,
+// кнопка «Копировать характеристики» (текст в буфер обмена).
+
+import { ScrollView } from "std-widgets.slint";
+
+// Одна строка панели: либо заголовок секции (header: true), либо пара
+// «подпись — значение».
+export struct InfoRow {
+    label: string,
+    value: string,
+    header: bool,
+}
+
+// Заголовок секции.
+component SectionTitle inherits Text {
+    color: #7aa2ff;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+// Строка характеристик: подпись слева, значение справа (переносится).
+component InfoLine inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    spacing: 12px;
+
+    Text {
+        min-width: 150px;
+        text: root.label;
+        font-size: 12px;
+        color: #9a9aa8;
+        vertical-alignment: center;
+        horizontal-alignment: left;
+        wrap: word-wrap;
+    }
+    Text {
+        horizontal-stretch: 1;
+        text: root.value;
+        font-size: 12px;
+        color: #e8e8f0;
+        vertical-alignment: center;
+        horizontal-alignment: left;
+        wrap: word-wrap;
+        overflow: elide;
+    }
+}
+
+export component InfoPanel inherits Rectangle {
+    // Затемнённая полупрозрачная подложка-занавес на весь экран.
+    background: #c0000000;
+
+    in property <string> title: "Характеристики медиа";
+    in property <[InfoRow]> rows: [];
+    callback close();
+    callback copy-requested();
+
+    // Клик по занавесу закрывает панель (Esc обрабатывается в main.slint).
+    TouchArea {
+        clicked => { root.close(); }
+    }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(560px, parent.width - 48px);
+        height: min(640px, parent.height - 48px);
+        border-radius: 14px;
+        // rgba(18, 20, 28, 0.96): медиа под карточкой не просвечивает.
+        background: #12141cf5;
+        border-width: 1px;
+        border-color: #2f364a;
+
+        // Поглощает клики внутри панели.
+        TouchArea {}
+
+        VerticalLayout {
+            padding: 18px;
+            padding-left: 22px;
+            padding-right: 22px;
+            spacing: 10px;
+
+            // Шапка: заголовок + кнопка × (28x28) с фоном при наведении.
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.title;
+                    font-size: 16px;
+                    font-weight: 700;
+                    color: #e8e8f0;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 7px;
+                    background: close-ta.has-hover ? #e055554d : #ffffff12;
+                    border-width: 1px;
+                    border-color: close-ta.has-hover ? #e05555 : #2f364a;
+
+                    close-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.close(); }
+                    }
+                    Text {
+                        text: "×";
+                        color: #d8d8e4;
+                        font-size: 15px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Характеристики: прокручиваемый список строк.
+            ScrollView {
+                vertical-stretch: 1;
+
+                VerticalLayout {
+                    spacing: 6px;
+
+                    for row in root.rows: VerticalLayout {
+                        // Строки прижимаются к верху: остаток высоты уходит
+                        // в распорку ниже (stretch 0 + распорка со stretch 1).
+                        vertical-stretch: 0;
+                        spacing: 2px;
+                        if row.header: SectionTitle { text: row.label; }
+                        if !row.header && row.value != "": InfoLine {
+                            label: row.label;
+                            value: row.value;
+                        }
+                        // Пара без значения не отрисовывается (пустые поля
+                        // метаданных из Rust отфильтрованы — страховка UI).
+                    }
+
+                    // Распорка: забирает остаток высоты viewport — контент
+                    // не разъезжается по всей карточке.
+                    Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 0px;
+                    }
+                }
+            }
+
+            // Копирование характеристик в буфер обмена.
+            Rectangle {
+                height: 32px;
+                border-radius: 7px;
+                background: copy-ta.has-hover ? #2a2a42 : #1e1e2c;
+                border-width: 1px;
+                border-color: copy-ta.has-hover ? #7aa2ff : #2f364a;
+
+                copy-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.copy-requested(); }
+                }
+                Text {
+                    text: "Копировать характеристики";
+                    font-size: 12px;
+                    color: #e8e8f0;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
