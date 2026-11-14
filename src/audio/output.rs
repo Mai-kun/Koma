@@ -8,7 +8,7 @@
 //! прямо в колбэке (нулевые аллокации); производитель (поток декодирования)
 //! всегда пишет interleaved stereo f32 на частоте устройства.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -61,6 +61,12 @@ pub struct AudioOutput {
     /// Запрос осушения кольца (seek/стоп): RT-колбэк вычитывает и выбрасывает
     /// всё, что в нём осталось.
     clear_flag: Arc<AtomicBool>,
+    /// Счётчик пустых RT-колбэков при играющем (не на паузе) треке —
+    /// телеметрия недогрузов кольца; инкрементируется в RT-колбэке (атомик),
+    /// читается из UI-потока. Считает только при взведённом `armed` (трек
+    /// загружен): тишина до первого трека недогрузом не является.
+    underruns: Arc<AtomicU64>,
+    armed: Arc<AtomicBool>,
     pub sample_rate: u32,
     #[allow(dead_code)] // фактическая конфигурация устройства (для диагностики)
     pub channels: u16,
@@ -97,15 +103,22 @@ impl AudioOutput {
         let volume = Arc::new(VolumeState::default());
         volume.set_volume(1.0);
         let clear_flag = Arc::new(AtomicBool::new(false));
+        let underruns = Arc::new(AtomicU64::new(0));
+        let armed = Arc::new(AtomicBool::new(false));
 
         let cb_clock = Arc::clone(&clock);
         let cb_volume = Arc::clone(&volume);
         let cb_clear = Arc::clone(&clear_flag);
+        let cb_underruns = Arc::clone(&underruns);
+        let cb_armed = Arc::clone(&armed);
         let cb_rate = sample_rate;
         let cb_channels = channels as usize;
 
-        // Локальный (в колбэке) сглаженный гейн.
+        // Локальный (в колбэке) сглаженный гейн + признак «кольцо уже
+        // наполнялось»: тишина до первого PCM недогрузом не является
+        // (трек ещё загружается), тишина ПОСЛЕ начала звучания — является.
         let mut gain = 0.0_f32;
+        let mut saw_data = false;
         let data_callback = move |data: &mut [f32], _info: &cpal::OutputCallbackInfo| {
             let ch = cb_channels.max(1);
             let frames = data.len() / ch;
@@ -182,6 +195,15 @@ impl AudioOutput {
             let frames_written = u64::try_from(stereo_written / 2).unwrap_or(0);
             cb_clock.add_samples_played(frames_written, cb_rate);
 
+            // Телеметрия недогрузов (атомик — RT-безопасно): трек уже звучал,
+            // а кольцо опустело — производитель не успел. Тишина до первого
+            // PCM (загрузка трека) недогрузом не считается.
+            if stereo_written > 0 {
+                saw_data = true;
+            } else if saw_data && !paused && cb_armed.load(Ordering::Relaxed) {
+                cb_underruns.fetch_add(1, Ordering::Relaxed);
+            }
+
             // Оценочная задержка буфера: сколько стерео-кадров ещё в кольце.
             let buffered_frames = (consumer.slots() / 2) as u64;
             cb_clock.set_latency_us(buffered_frames.saturating_mul(1_000_000) / u64::from(cb_rate));
@@ -210,11 +232,23 @@ impl AudioOutput {
                 clock,
                 volume,
                 clear_flag,
+                underruns,
+                armed,
                 sample_rate,
                 channels,
             },
             producer,
         ))
+    }
+
+    /// Счётчик недогрузов кольца (для телеметрии из UI-потока).
+    pub fn underruns(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.underruns)
+    }
+
+    /// Взвести счётчик недогрузов (трек загружен — тишина теперь подозрительна).
+    pub fn arm_underruns(&self) {
+        self.armed.store(true, Ordering::Relaxed);
     }
 
     /// Выбор конфигурации: f32, ближе к стерео и 48 кГц. Фактическая

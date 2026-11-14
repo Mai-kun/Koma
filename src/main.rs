@@ -224,6 +224,66 @@ fn arm_hud_hide(timer: &Rc<slint::Timer>, weak: &slint::Weak<MainWindow>) {
     );
 }
 
+/// Один тик таймера видео: субтитры, HUD-таймлайн (~30 Гц) и планирование
+/// перерисовки под реальный момент показа кадра ([`render::video_pass::VideoPass::redraw_delay`]).
+///
+/// Таймер — SingleShot, перевзводится сам: задержка вычисляется как
+/// `next_pts - clock` (4–50 мс) вместо грубого фиксированного тика; на
+/// паузе/конце — `None`, таймер спит (перезапуск из toggle-play/открытия).
+fn video_tick(
+    timer: &Rc<slint::Timer>,
+    renderer: &Rc<RefCell<render::Renderer>>,
+    player: &Rc<RefCell<player::Player>>,
+    weak: &slint::Weak<MainWindow>,
+    hud_last: &Rc<Cell<Option<Instant>>>,
+) {
+    let Some(ui) = weak.upgrade() else { return };
+    // Чистый текст субтитров (Plain Text) — опрос в UI.
+    let text = renderer
+        .borrow()
+        .video_pass()
+        .subtitle_text()
+        .unwrap_or_default();
+    if ui.get_subtitle_text() != text {
+        ui.set_subtitle_text(text.into());
+    }
+    // HUD-таймлайн при активном видео: ~30 Гц (аудио-poll даёт лишь ~12 Гц —
+    // бегунок прогресса прыгал рывками).
+    if ui.get_hud_visible() && ui.get_playing() {
+        let now = Instant::now();
+        let due = hud_last
+            .get()
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(33));
+        if due
+            && let Some(us) = player.borrow().position_us()
+        {
+            ui.set_position_sec(us as f32 / 1.0e6);
+            ui.set_position_text(fmt_time(us).into());
+            hud_last.set(Some(now));
+        }
+    }
+    // Планирование перерисовки под момент показа следующего кадра.
+    let delay = renderer.borrow_mut().video_pass_mut().redraw_delay();
+    if let Some(delay) = delay {
+        if delay.is_zero() {
+            ui.window().request_redraw();
+        }
+        // Перевзвод: минимум против спина тиков, задержка — по кадрам.
+        // Отдельный Rc для замыкания: сам `timer` нужен для start().
+        let tick_timer = Rc::clone(timer);
+        let renderer = Rc::clone(renderer);
+        let player = Rc::clone(player);
+        let weak = weak.clone();
+        let hud_last = Rc::clone(hud_last);
+        let tick = move || video_tick(&tick_timer, &renderer, &player, &weak, &hud_last);
+        timer.start(
+            slint::TimerMode::SingleShot,
+            delay.max(Duration::from_millis(2)),
+            tick,
+        );
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     // Условный ноль времени старта: первая строка main(). Далее все фазы
     // старта фиксируются лёгкими метками prof::mark (breakdown печатается
@@ -427,8 +487,9 @@ fn main() -> anyhow::Result<()> {
     let audio_timer = Rc::new(slint::Timer::default());
     let hud_hide_timer = Rc::new(slint::Timer::default());
     // Таймер перерисовки видео: живёт только пока видео играет (энергия —
-    // AGENT.md, инвариант про постоянные таймеры). Тикает ~8 мс: проверяет
-    // `VideoPass::needs_redraw` и запрашивает перерисовку к моменту показа.
+    // AGENT.md, инвариант про постоянные таймеры). SingleShot-цепочка
+    // `video_tick`: перерисовка планируется к моменту показа кадра
+    // (`VideoPass::redraw_delay`), на паузе/конце — спит.
     let video_timer = Rc::new(slint::Timer::default());
     // Состояние видео: выбранные дорожки, текущий файл (переоткрытие при
     // смене дорожки), полноэкранный режим.
@@ -455,35 +516,26 @@ fn main() -> anyhow::Result<()> {
         }
     };
 
-    // Запуск таймера перерисовки видео: ~8 мс проверка `needs_redraw`
-    // (ранний кадр ждёт; кадр «на время» -> request_redraw к моменту
-    // показа). Пока видео на паузе/закончилось — запросов нет.
+    // Запуск таймера перерисовки видео: SingleShot-цепочка `video_tick` —
+    // перерисовка планируется под реальный момент показа кадра
+    // (`redraw_delay`), HUD-таймлайн обновляется ~30 Гц при видимом HUD.
+    // На паузе/конце таймер спит; перезапуск — toggle-play/открытие видео.
     let start_video_timer: Rc<dyn Fn()> = {
         let timer = Rc::clone(&video_timer);
         let renderer = Rc::clone(&renderer);
+        let player = Rc::clone(&player);
         let weak = ui.as_weak();
+        let hud_last = Rc::new(Cell::new(None::<Instant>));
         Rc::new(move || {
+            let timer = Rc::clone(&timer);
             let renderer = Rc::clone(&renderer);
+            let player = Rc::clone(&player);
             let weak = weak.clone();
-            timer.start(
-                slint::TimerMode::Repeated,
-                Duration::from_millis(8),
-                move || {
-                    let Some(ui) = weak.upgrade() else { return };
-                    // Чистый текст субтитров (Plain Text) — опрос в UI.
-                    let text = renderer
-                        .borrow()
-                        .video_pass()
-                        .subtitle_text()
-                        .unwrap_or_default();
-                    if ui.get_subtitle_text() != text {
-                        ui.set_subtitle_text(text.into());
-                    }
-                    if renderer.borrow_mut().video_pass_mut().needs_redraw() {
-                        ui.window().request_redraw();
-                    }
-                },
-            );
+            let hud_last = Rc::clone(&hud_last);
+            // Отдельный Rc для замыкания: сам `timer` нужен для start().
+            let tick_timer = Rc::clone(&timer);
+            let tick = move || video_tick(&tick_timer, &renderer, &player, &weak, &hud_last);
+            timer.start(slint::TimerMode::SingleShot, Duration::ZERO, tick);
         })
     };
 
@@ -735,6 +787,7 @@ fn main() -> anyhow::Result<()> {
     // Опрос плеера: события (Started/Ended/Error) + обновление таймлайна.
     // Таймер работает, пока трек играет; на паузе останавливается. Свойства
     // таймлайна обновляются только при видимом HUD (~12 Гц).
+    let audio_underruns_last = Rc::new(Cell::new(0u64));
     let audio_poll = {
         let ui = ui.as_weak();
         let player = Rc::clone(&player);
@@ -742,6 +795,7 @@ fn main() -> anyhow::Result<()> {
         let track_ended = Rc::clone(&track_ended);
         let spawn_cover = Rc::clone(&spawn_cover_decode);
         let playlist = Rc::clone(&playlist);
+        let underruns_last = Rc::clone(&audio_underruns_last);
         move || {
             let Some(ui) = ui.upgrade() else { return };
 
@@ -792,6 +846,19 @@ fn main() -> anyhow::Result<()> {
                     }
                     player::AudioEvent::Ended => track_ended(),
                 }
+            }
+
+            // Телеметрия: недогрузы аудиокольца (RT-колбэки с тишиной при
+            // играющем треке) — конвейер не успевает за аудио. Рост во время
+            // видео = demux/декодер заблокированы (диагностика фризов).
+            let underruns = player.borrow().audio_underruns();
+            if underruns != underruns_last.get() {
+                tracing::debug!(
+                    target: "audio",
+                    total = underruns,
+                    "аудио: кольцо недогружено (пустые RT-колбэки)"
+                );
+                underruns_last.set(underruns);
             }
 
             // Таймлайн — только когда HUD видим и трек играет.
@@ -933,6 +1000,7 @@ fn main() -> anyhow::Result<()> {
         let video_timer = Rc::clone(&video_timer);
         let start_audio_poll = Rc::clone(&start_audio_poll);
         let start_video_timer = Rc::clone(&start_video_timer);
+        let renderer = Rc::clone(&renderer);
         let weak = ui.as_weak();
         ui.on_toggle_play(move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -941,8 +1009,11 @@ fn main() -> anyhow::Result<()> {
                 player.pause();
                 ui.set_playing(false);
                 timer.stop(); // пауза — таймер таймлайна не нужен
-                // Видео: перерисовки на паузе не запрашиваются (сон).
+                // Видео: перерисовки на паузе не запрашиваются (сон);
+                // VideoPass отличает нарочитую паузу от гейта старта
+                // (снятие гейта не расталкивает паузу пользователя).
                 if player.has_video() {
+                    renderer.borrow_mut().video_pass_mut().on_pause_changed(true);
                     video_timer.stop();
                 }
             } else {
@@ -958,6 +1029,7 @@ fn main() -> anyhow::Result<()> {
                 ui.set_playing(true);
                 start_audio_poll();
                 if player.has_video() {
+                    renderer.borrow_mut().video_pass_mut().on_pause_changed(false);
                     start_video_timer();
                     ui.window().request_redraw();
                 }
@@ -976,7 +1048,15 @@ fn main() -> anyhow::Result<()> {
         let weak = ui.as_weak();
         ui.on_seek_to(move |sec| {
             let Some(ui) = weak.upgrade() else { return };
-            let us = (sec.max(0.0) * 1.0e6) as u64;
+            // Не перематывать ЗА конец потока: клик по таймлайну у самой
+            // границы (и Right-arrow до упора) давал pos_us > duration_us —
+            // av_seek_frame/symphonia ругались в консоль и сыпали warn'ы
+            // декодера. Точная граница = последняя микросекунда потока.
+            let dur_us = (ui.get_duration_sec() * 1.0e6) as u64;
+            let mut us = (sec.max(0.0) * 1.0e6) as u64;
+            if dur_us > 0 {
+                us = us.min(dur_us.saturating_sub(1));
+            }
             let _ = player.borrow_mut().seek(us);
             // Видео: сброс локальных Instant-часов (кадры нового поколения),
             // пересборка трека субтитров (дубли перемотанного диапазона).

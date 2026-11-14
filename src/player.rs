@@ -9,7 +9,7 @@
 //! перед записью нового PCM — без щелчков.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -84,6 +84,9 @@ pub struct Player {
     /// Флаг осушения кольца, общий с RT-колбэком (осушение подтверждается
     /// сбросом флага; поток декодирования дожидается перед записью).
     clear_flag: Option<Arc<AtomicBool>>,
+    /// Счётчик пустых RT-колбэков (кольцо опустело при играющем треке) —
+    /// телеметрия недогрузов аудиокольца.
+    underruns: Option<Arc<AtomicU64>>,
     worker: Option<JoinHandle<()>>,
     /// Активная видео-сессия (demux + декодеры + очередь кадров).
     video: Option<VideoSession>,
@@ -101,6 +104,7 @@ impl Player {
             output: None,
             clock: None,
             clear_flag: None,
+            underruns: None,
             worker: None,
             video: None,
         }
@@ -136,6 +140,7 @@ impl Player {
         };
         let clock = output.clock();
         let clear_flag = output.clear_flag();
+        let underruns = output.underruns();
         let worker = {
             let ctrl_rx = self.ctrl_rx.clone();
             let events_tx = self.events_tx.clone();
@@ -149,14 +154,26 @@ impl Player {
         self.output = Some(output);
         self.clock = Some(clock);
         self.clear_flag = Some(clear_flag);
+        self.underruns = Some(underruns);
         self.worker = Some(worker);
         Ok(())
+    }
+
+    /// Счётчик недогрузов аудиокольца (пустые RT-колбэки при играющем треке).
+    /// Телеметрия: рост во время видео = конвейер не успевает за аудио.
+    pub fn audio_underruns(&self) -> u64 {
+        self.underruns
+            .as_ref()
+            .map_or(0, |u| u.load(Ordering::Relaxed))
     }
 
     /// Открыть трек и играть с нуля.
     pub fn play(&mut self, path: &Path) -> anyhow::Result<()> {
         self.stop_video();
         self.ensure_output()?;
+        if let Some(out) = &self.output {
+            out.arm_underruns();
+        }
         if let Some(clock) = &self.clock {
             clock.set_position_us(0);
             clock.set_latency_us(0);
@@ -181,6 +198,9 @@ impl Player {
     ) -> anyhow::Result<crate::media::video_dec::VideoInfo> {
         self.stop_video();
         self.ensure_output()?;
+        if let Some(out) = &self.output {
+            out.arm_underruns();
+        }
         let output_rate = self.output.as_ref().map_or(48_000, |o| o.sample_rate);
         let mut session = {
             let t0 = std::time::Instant::now();
@@ -191,11 +211,15 @@ impl Player {
         };
         let info = session.info.clone();
 
-        // Общий сброс состояния часов/кольца (как в play()).
+        // Общий сброс состояния часов/кольца (как в play()), НО часы остаются
+        // на паузе: VideoPass снимает гейт после готовности первого видеокадра
+        // (render). Если пустить часы сразу, аудио-часы уйдут вперёд, пока
+        // декодер раскачивается (B-frames), и первые кадры отбросятся как
+        // «опоздавшие» — рывок на старте и после переоткрытия.
         if let Some(clock) = &self.clock {
             clock.set_position_us(0);
             clock.set_latency_us(0);
-            clock.set_paused(false);
+            clock.set_paused(true);
         }
         if let Some(flag) = &self.clear_flag {
             flag.store(true, Ordering::Relaxed);

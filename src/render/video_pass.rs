@@ -22,7 +22,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, TryRecvError};
 use ffmpeg_sys_next as av;
@@ -45,10 +45,21 @@ const EARLY_SLACK_US: u64 = 1_000;
 const LATE_DROP_US: u64 = 20_000;
 /// Период лога пропущенных кадров (сумма) — чтобы не заваливать журнал.
 const DROP_LOG_EVERY: u64 = 30;
-/// Лимит буфера переупорядочивания на UI-стороне (страховка от потока кадров).
+/// Лимит буфера показа на UI-стороне (страховка от потока кадров).
 const REORDER_CAP: usize = 12;
+/// Запас показа по времени: pull не выгребает из канала кадры дальше этого
+/// запаса от часов. Декодер (в разы быстрее реального времени) иначе
+/// переполнял буфер, а вытеснение убирало САМЫЙ РАННИЙ (ближайший к показу)
+/// кадр — голова становилась «будущей», и видео замирало, пока часы
+/// догоняли убежавшую очередь, затем шёл рывок на несколько секунд.
+const LOOKAHEAD_US: u64 = 250_000;
 /// Максимальная сторона атласа субтитров (R8, байт/пиксель: 16 МБ).
 const ATLAS_MAX: i32 = 4096;
+/// Гейт старта: часы не пускаются до готовности первого кадра, но неисправный
+/// поток не должен морозить воспроизведение навсегда — страховочный таймаут.
+const GATE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Период телеметрии рендера (каждый N-й отрисованный кадр).
+const RENDER_LOG_EVERY: u64 = 120;
 
 // C-глобалы libplacebo (пресеты рендера). В биндинги bindgen не попали
 // (allowlist `PL_.*` — верхний регистр), объявляем вручную; символы проверены
@@ -421,6 +432,17 @@ pub struct VideoPass {
     user_hooks: Vec<*const placebo::pl_hook>,
     /// ICC-профиль монитора (`pl_icc_open`), применяется к target-кадру.
     icc: Option<placebo::pl_icc_object>,
+    /// Гейт старта сессии: `Some(момент старта ожидания)` — часы воспроизве-
+    /// дения стоят на паузе до готовности первого видеокадра (иначе
+    /// audio-clock уходит вперёд, пока декодер раскачивается, и первые кадры
+    /// отбрасываются как «опоздавшие»). Снимается в `render` по первому кадру
+    /// текущего поколения или по страховочному таймауту.
+    gate: Option<Instant>,
+    /// Пауза, запрошенная пользователем (отличается от «часов на паузе»
+    /// гейта: снятие гейта не должно расталкивать нарочитую паузу).
+    user_pause: bool,
+    /// Телеметрия: момент предыдущего `render` (интервалы BeforeRendering).
+    last_render: Option<Instant>,
 }
 
 impl VideoPass {
@@ -442,6 +464,9 @@ impl VideoPass {
             rendered: 0,
             user_hooks: Vec::new(),
             icc: None,
+            gate: None,
+            user_pause: false,
+            last_render: None,
         }
     }
 
@@ -514,6 +539,14 @@ impl VideoPass {
         );
         self.clear();
         self.source = Some(source);
+        // Гейт старта: часы пускаются только после первого кадра (render).
+        self.gate = Some(Instant::now());
+    }
+
+    /// Пауза, запрошенная пользователем (UI): снимая гейт старта, не
+    /// расталкиваем нарочитую паузу.
+    pub fn on_pause_changed(&mut self, paused: bool) {
+        self.user_pause = paused;
     }
 
     /// Подключить субтитровый слой: вшитые шрифты, заголовок ASS-дорожки
@@ -607,6 +640,9 @@ impl VideoPass {
         self.dropped = 0;
         self.first_displayed = false;
         self.subs = None;
+        self.gate = None;
+        self.user_pause = false;
+        self.last_render = None;
     }
 
     /// Освободить текстуры текущего кадра и атлас субтитров
@@ -660,25 +696,44 @@ impl VideoPass {
         }
     }
 
-    /// Нужна ли перерисовка прямо сейчас (вызывается таймером UI ~8 мс).
-    /// Ранний кадр -> false (текущий остаётся на экране); кадр «на время»
-    /// или пустая очередь -> true.
-    pub fn needs_redraw(&mut self) -> bool {
-        let Some(src) = self.source.as_ref() else { return false };
+    /// Задержка до следующей перерисовки (вызывается таймером UI).
+    ///
+    /// - `None` — перерисовки не нужны: таймер спит (пауза, нет видео, конец);
+    ///   перезапуск через `start_video_timer` (toggle-play / новое видео).
+    /// - `ZERO` — рисовать немедленно: кадр «на время» или гейт старта
+    ///   (первый кадр должен выйти на экран до пуска часов).
+    /// - положительная — момент показа головы очереди (`next_pts - clock`):
+    ///   перерисовка планируется под реальный интервал кадров, а не под
+    ///   фиксированный тик.
+    pub fn redraw_delay(&mut self) -> Option<Duration> {
+        let src = self.source.as_ref()?;
+        if self.user_pause {
+            return None;
+        }
+        if self.gate.is_some() {
+            // Гейт старта: рисуем как можно раньше — render разрешит гейт.
+            return Some(Duration::ZERO);
+        }
         let clock = Arc::clone(&src.clock);
         let ended = Arc::clone(&src.ended);
         if clock.is_paused() {
-            return false;
+            return None;
         }
         self.advance_wall();
         if self.queue.is_empty() {
             // Кадров нет: если видео не закончилось — опрашиваем дальше.
-            return !ended.load(Ordering::Relaxed);
+            return (!ended.load(Ordering::Relaxed)).then_some(Duration::from_millis(8));
         }
         let clock_us = clock.position_us();
-        match self.queue.front() {
-            Some(f) => f.pts_us <= clock_us.saturating_add(EARLY_SLACK_US),
-            None => true,
+        let head = self.queue.front()?;
+        if head.pts_us <= clock_us.saturating_add(EARLY_SLACK_US) {
+            Some(Duration::ZERO)
+        } else {
+            // До показа головы: планирование к моменту `next_pts - clock`
+            // (с нижним пределом против спина и верхним — против сна мимо
+            // закончившегося видео).
+            let in_us = head.pts_us.saturating_sub(clock_us + EARLY_SLACK_US);
+            Some(Duration::from_micros(in_us.clamp(4_000, 50_000)))
         }
     }
 
@@ -720,11 +775,27 @@ impl VideoPass {
             return Ok(false);
         }
 
-        let paused = clock.is_paused();
+        let mut paused = clock.is_paused();
+        let clock_us = clock.position_us();
 
-        // ---- Pull: очередь сессии -> буфер переупорядочивания ----
-        if !paused {
+        // ---- Pull: очередь сессии -> буфер показа ----
+        // Во время гейта старта pull идёт и при «паузе» часов: первый кадр
+        // должен быть загружен, чтобы разрешить гейт и пустить часы.
+        // Граница запаса: не выгребать кадры дальше LOOKAHEAD от часов и
+        // не держать больше REORDER_CAP. Раньше pull дренировал канал
+        // целиком, а переполнение вытесняло самый ранний (ближайший к
+        // показу) кадр — декодер убегал на секунды вперёд, и видео
+        // замирало до подхода часов (см. телеметрию ahead_us).
+        if !paused || self.gate.is_some() {
             loop {
+                if self.queue.len() >= REORDER_CAP {
+                    break;
+                }
+                if let Some(back) = self.queue.back()
+                    && back.pts_us >= clock_us.saturating_add(LOOKAHEAD_US)
+                {
+                    break;
+                }
                 match frame_rx.try_recv() {
                     Ok(FrameMsg::Frame(f)) => {
                         if f.serial != cur_serial {
@@ -732,15 +803,36 @@ impl VideoPass {
                             self.dropped += 1;
                             continue;
                         }
-                        if self.queue.len() >= REORDER_CAP {
-                            self.queue.pop_front();
-                            self.dropped += 1;
-                        }
                         self.queue.push_back(f);
                     }
                     Ok(FrameMsg::Eof) => break,
                     Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
                 }
+            }
+        }
+
+        // ---- Гейт старта: пуск часов после готовности первого кадра ----
+        // Аудио-декодер и RT-колбэк стоят, пока часы на паузе: сначала кадр
+        // загружается, потом часы идут с нуля — первые кадры не «опаздывают».
+        if let Some(t0) = self.gate {
+            let ready = self.current.as_ref().is_some_and(|c| c.frame.serial == cur_serial)
+                || self.queue.front().is_some_and(|f| f.serial == cur_serial);
+            let expired = t0.elapsed() >= GATE_TIMEOUT;
+            if ready || expired {
+                if expired && !ready {
+                    tracing::warn!(
+                        target: "video",
+                        timeout_s = GATE_TIMEOUT.as_secs(),
+                        "видео: первый кадр не готов за таймаут — часы пущены принудительно"
+                    );
+                }
+                self.gate = None;
+                // Нарочитая пауза пользователя не расталкивается.
+                if !self.user_pause {
+                    clock.set_paused(false);
+                    tracing::debug!(target: "video", "часы пущены (гейт старта снят: первый кадр готов)");
+                }
+                paused = clock.is_paused();
             }
         }
 
@@ -845,6 +937,29 @@ impl VideoPass {
         result?;
         self.rendered += 1;
         self.maybe_capture(gl, vp_w, vp_h);
+
+        // ---- Телеметрия конвейера (каждый N-й кадр, уровень debug) ----
+        // Интервалы BeforeRendering, отставание головы очереди от часов и
+        // суммарные дропы — по ним читаются фризы/дёрганья в логах.
+        if self.rendered.is_multiple_of(RENDER_LOG_EVERY) {
+            let interval_us = self
+                .last_render
+                .map_or(0, |t| t.elapsed().as_micros() as u64);
+            let clock_us = clock.position_us();
+            let head_pts_us = self.queue.front().map(|f| f.pts_us);
+            tracing::debug!(
+                target: "video",
+                rendered = self.rendered,
+                dropped = self.dropped,
+                queue = self.queue.len(),
+                clock_us,
+                head_pts_us = ?head_pts_us,
+                ahead_us = head_pts_us.map_or(0, |p| p.saturating_sub(clock_us)),
+                interval_us,
+                "видео: телеметрия рендера"
+            );
+        }
+        self.last_render = Some(Instant::now());
 
         drop(guard);
         Ok(true)

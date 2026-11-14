@@ -39,7 +39,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, Receiver, Sender};
 use ffmpeg_sys_next as av;
@@ -51,10 +51,16 @@ use crate::media::subtitles::{self, srt_to_ass_dialogue};
 
 /// Ёмкость очереди готовых видеокадров (кадры, ждущие показа).
 const FRAME_QUEUE: usize = 4;
-/// Ёмкость очереди видеопакетов (демультиплексирование вперёд).
-const VIDEO_PKT_QUEUE: usize = 8;
-/// Ёмкость очереди аудиопакетов (больше: пакеты аудио мельче).
-const AUDIO_PKT_QUEUE: usize = 64;
+/// Ёмкость очереди видеопакетов (демультиплексирование вперёд). Запас ~2 с
+/// при 30 fps: крупные интерлив-пачки одного типа в MP4/MKV не должны
+/// блокировать demux-поток и замораживать чтение пакетов второго потока
+/// (иначе аудио иссякает, часы замирают — «буферизация» на экране).
+/// Худший случай по памяти: 4K HEVC (~200 КБ/пакет) ≈ 13 МБ.
+const VIDEO_PKT_QUEUE: usize = 64;
+/// Ёмкость очереди аудиопакетов: AAC ≈ 21 мс/пакет → запас ~5 с; пакеты
+/// мелкие, память несущественна. Пока demux заблокирован на полной
+/// видео-очереди, звук обязан продолжать поступать в декодер.
+const AUDIO_PKT_QUEUE: usize = 256;
 /// Ёмкость очереди субтитровых событий (переполнение = дроп событий).
 const SUB_EVENT_QUEUE: usize = 256;
 /// Таймаут ожидания init-результата demux-потока (UI-поток ждёт синхронно).
@@ -283,10 +289,13 @@ impl ChannelAudioDecoder {
         if code < 0 && code != AVERROR_EOF {
             tracing::warn!(target: "video", code, "ffmpeg: сброс аудиодекодера не удался");
         }
-        let out_ptr = self.scratch.as_mut_ptr() as *mut u8;
-        let out_ptrs: [*mut u8; 1] = [out_ptr];
+        // Указатель строго ПОСЛЕ resize: реаллокация scratch инвалидирует
+        // захваченный раньше указатель, и swr_convert писал бы в освобождённую
+        // память (порча кучи на EOF каждого видео со звуком).
         self.scratch.clear();
         self.scratch.resize(4096 * 2, 0.0);
+        let out_ptr = self.scratch.as_mut_ptr() as *mut u8;
+        let out_ptrs: [*mut u8; 1] = [out_ptr];
         // SAFETY: null-вход = дренаж внутреннего буфера swr.
         let drained = unsafe {
             av::swr_convert(
@@ -532,10 +541,19 @@ impl Drop for VideoSession {
     fn drop(&mut self) {
         self.quit.store(true, Ordering::Relaxed);
         let _ = self.ctrl_tx.send(DemuxCommand::Stop);
+        // Гарантия инварианта «старые потоки завершены ДО старта новой
+        // сессии»: VideoSession::open вызывается только после drop прежней
+        // сессии (player.play_video -> stop_video). Телеметрия: долгий join
+        // = потоки были заблокированы на полных очередях.
+        let t0 = Instant::now();
         for h in self.threads.drain(..) {
             let _ = h.join();
         }
-        tracing::debug!(target: "video", "видео-конвейер остановлен");
+        tracing::debug!(
+            target: "video",
+            elapsed_ms = t0.elapsed().as_millis() as u64,
+            "видео-конвейер остановлен (потоки завершены)"
+        );
     }
 }
 
@@ -754,16 +772,28 @@ fn video_thread(
 
 /// Отправка кадра в очередь с ожиданием места, но без вечной блокировки:
 /// при остановке сессии (`quit`) или уходе потребителя — отказ. Возвращает
-/// `true`, если кадр отправлен.
+/// `true`, если кадр отправлен. Телеметрия: длительное ожидание = кадровый
+/// буфер забит (рендер не выгребает — диагностика фризов).
 fn send_frame(
     frame_tx: &Sender<FrameMsg>,
     msg: FrameMsg,
     quit: &std::sync::atomic::AtomicBool,
 ) -> bool {
     let mut msg = Some(msg);
+    let t0 = Instant::now();
     loop {
         match frame_tx.try_send(msg.take().expect("сообщение кадра не потреблено")) {
-            Ok(()) => return true,
+            Ok(()) => {
+                let wait = t0.elapsed();
+                if wait > Duration::from_millis(20) {
+                    tracing::debug!(
+                        target: "video",
+                        wait_ms = wait.as_millis() as u64,
+                        "decode: кадровая очередь была полна (рендер отстаёт)"
+                    );
+                }
+                return true;
+            }
             Err(crossbeam_channel::TrySendError::Full(m)) => {
                 msg = Some(m);
                 if quit.load(Ordering::Relaxed) {
@@ -1096,7 +1126,8 @@ fn demux_thread(
         pts: 0,
     };
     let mut fmt_eof = false; // маркер EOF уже отправлен декодерам
-    let mut quit = false;
+    let mut stop = false; // локальный флаг остановки (имя не `quit`: Arc-флаг
+                          // сессии с тем же смыслом передан в route-функции)
 
     loop {
         // Команды UI-потока.
@@ -1134,17 +1165,17 @@ fn demux_thread(
                     tracing::debug!(target: "video", pos_us = us, "demux: перемотка");
                 }
                 Ok(DemuxCommand::Stop) => {
-                    quit = true;
+                    stop = true;
                     break;
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => break,
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                    quit = true;
+                    stop = true;
                     break;
                 }
             }
         }
-        if quit {
+        if stop {
             break;
         }
 
@@ -1163,8 +1194,8 @@ fn demux_thread(
             // Конец файла: маркер EOF декодерам и флаг конца видео (ставит
             // demux-поток — не зависит от дренирования кадровой очереди
             // рендером, который может быть приостановлен композитором).
-            send_eof_marker(&video_pkt_tx, &ctrl_rx);
-            send_eof_marker(&audio_pkt_tx, &ctrl_rx);
+            send_eof_marker(&video_pkt_tx, &quit);
+            send_eof_marker(&audio_pkt_tx, &quit);
             // Последнее текстовое событие: показать ещё 4 с.
             if let Some((prev_start, kind)) = pending.take() {
                 flush_pending(prev_start, kind, prev_start + 4_000_000, &sub_tx);
@@ -1178,9 +1209,9 @@ fn demux_thread(
         // SAFETY: чтение индекса валидного пакета.
         let idx = unsafe { (*pkt.as_mut_ptr()).stream_index } as usize;
         if idx == parts.video_index {
-            route_packet(&video_pkt_tx, serial.load(Ordering::Relaxed), &mut pkt, &ctrl_rx);
+            route_packet(&video_pkt_tx, serial.load(Ordering::Relaxed), &mut pkt, &quit);
         } else if Some(idx) == parts.audio_index {
-            route_packet(&audio_pkt_tx, serial.load(Ordering::Relaxed), &mut pkt, &ctrl_rx);
+            route_packet(&audio_pkt_tx, serial.load(Ordering::Relaxed), &mut pkt, &quit);
         } else if Some(idx) == parts.sub_index && let Some(sub_ctx) = sub_codec.as_mut() {
             // Субтитры декодируются здесь (текстовые кодеки — дёшево);
             // режим Off гейтит только рендер: события продолжают поступать,
@@ -1234,13 +1265,16 @@ fn demux_thread(
 }
 
 /// Отправка маркера EOF в очередь пакетов: ждём места (маркер терять нельзя),
-/// команды Stop проверяются между попытками.
-fn send_eof_marker(tx: &Sender<Option<OwnedPacket>>, ctrl_rx: &Receiver<DemuxCommand>) {
+/// остановка сессии проверяется по флагу `quit`. ВАЖНО: команды из `ctrl_rx`
+/// здесь не читаются — попытка «выловить» Stop среди команд поглощала Seek,
+/// и перемотка терялась (часы уже передвинуты, demux продолжает старую
+/// позицию). Флаг `quit` выставляется до отправки Stop в Drop сессии.
+fn send_eof_marker(tx: &Sender<Option<OwnedPacket>>, quit: &AtomicBool) {
     loop {
         match tx.try_send(None) {
             Ok(()) => return,
             Err(crossbeam_channel::TrySendError::Full(_)) => {
-                if let Ok(DemuxCommand::Stop) = ctrl_rx.try_recv() {
+                if quit.load(Ordering::Relaxed) {
                     return;
                 }
                 std::thread::park_timeout(Duration::from_millis(2));
@@ -1251,24 +1285,31 @@ fn send_eof_marker(tx: &Sender<Option<OwnedPacket>>, ctrl_rx: &Receiver<DemuxCom
 }
 
 /// Отправка пакета в очередь с ожиданием места без вечной блокировки:
-/// `try_send` + короткий сон; команды проверяются между попытками (seek
-/// должен дойти до декодеров даже при переполненных очередях).
-fn route_packet(
-    tx: &Sender<Option<OwnedPacket>>,
-    serial: u64,
-    pkt: &mut ffi::AvPacket,
-    ctrl_rx: &Receiver<DemuxCommand>,
-) {
+/// `try_send` + короткий сон; остановка сессии — по флагу `quit` (не по
+/// вычитыванию команд: см. [`send_eof_marker`]). Телеметрия: длительное
+/// ожидание места = обратное давление очереди (диагностика фризов).
+fn route_packet(tx: &Sender<Option<OwnedPacket>>, serial: u64, pkt: &mut ffi::AvPacket, quit: &AtomicBool) {
     let mut owned = OwnedPacket::from_pkt(serial, pkt);
+    let t0 = Instant::now();
     loop {
         match tx.try_send(Some(owned)) {
-            Ok(()) => return,
+            Ok(()) => {
+                let wait = t0.elapsed();
+                if wait > Duration::from_millis(10) {
+                    tracing::debug!(
+                        target: "video",
+                        wait_ms = wait.as_millis() as u64,
+                        "demux: очередь пакетов была полна (обратное давление)"
+                    );
+                }
+                return;
+            }
             Err(crossbeam_channel::TrySendError::Full(p)) => {
                 match p {
                     Some(o) => owned = o,
                     None => return, // не отправляем маркер EOF повторно
                 }
-                if let Ok(DemuxCommand::Stop) = ctrl_rx.try_recv() {
+                if quit.load(Ordering::Relaxed) {
                     return; // пакет теряется — конвейер останавливается
                 }
                 std::thread::park_timeout(Duration::from_millis(2));
