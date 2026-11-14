@@ -1330,6 +1330,11 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             winit::event::WindowEvent::DroppedFile(path) => {
+                // Настоящий drag-and-drop: X11/XWayland/Windows — апстримный
+                // winit; нативный Wayland — локальный патч winit
+                // (patches/winit: wl_data_device_manager, строгий Copy,
+                // асинхронное чтение pipe, отложенный DroppedFile до EOF).
+                // Ctrl+V (`paste-file`) остаётся резервом на всех платформах.
                 tracing::info!(target: "app", path = %path.display(), "drag-and-drop: файл получен");
                 open_path_drop(path.clone());
                 slint_window.request_redraw();

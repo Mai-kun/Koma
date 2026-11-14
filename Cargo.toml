@@ -58,6 +58,13 @@ libloading = "0.8"
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 rfd = { version = "0.15", default-features = false }
 
+# Локальный патч winit 0.30.13: нативный Wayland Drag & Drop
+# (HoveredFile/DroppedFile через wl_data_device_manager; апстрим 0.30.x
+# не реализует его — см. patches/winit/src/platform_impl/linux/wayland/dnd.rs).
+# Ctrl+V (src/clipboard.rs) и X11/Windows остаются без изменений.
+[patch.crates-io]
+winit = { path = "patches/winit" }
+
 # Релизный профиль: компактный и быстрый бинарник.
 # - lto "thin" + codegen-units 1: кросс-крейтовая оптимизация (~5-10% скорости
 #   декодирования/рендера) при приемлемом времени линковки;
