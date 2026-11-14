@@ -39,9 +39,14 @@ impl FfmpegRuntime {
         FFMPEG
             .get_or_init(|| {
                 let t0 = std::time::Instant::now();
-                // Логи libav* идут в stderr на уровне C-библиотеки; WARNING —
-                // достаточно для диагностики битых потоков без шума.
-                unsafe { ffmpeg_sys_next::av_log_set_level(ffmpeg_sys_next::AV_LOG_WARNING) };
+                // Логи libav* идут в stderr на уровне C-библиотеки. Порог
+                // FATAL: ошибки/предупреждения декодеров («Could not find
+                // ref with POC», «Skipping invalid undecodable NALU»,
+                // «Could not update timestamps») на несовместимых с hw
+                // потоках сыпали сотнями строк в консоль. Диагностика не
+                // теряется: конвейер логирует свои ошибки (send/receive,
+                // откат, регрессии PTS) через tracing с кодами возврата.
+                unsafe { ffmpeg_sys_next::av_log_set_level(ffmpeg_sys_next::AV_LOG_FATAL) };
 
                 // Сетевая подсистема нужна только сетевым протоколам; для
                 // локальных файлов безопасна. Код запоминаем для диагностики.
