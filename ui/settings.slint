@@ -7,11 +7,17 @@
 // - шейдеры: пользовательские .glsl/.hook (Anime4K, FSRCNNX) через
 //   pl_mpv_user_shader_parse; ICC-профиль монитора (pl_icc_open).
 //
+// Вёрстка: затемнённая полупрозрачная подложка-занавес на весь экран (клик по
+// ней или Esc закрывают) и почти непрозрачная карточка rgba(18, 20, 28, 0.96)
+// с рамкой 1px #2f364a — видео под окном не просвечивает и не мешает читать
+// текст. Карточка адаптивная (min(560px, окно - 48px) / min(640px, окно -
+// 48px)), содержимое прокручивается (clip: true); в каждой строке подпись
+// слева, контрол ограниченной ширины справа — ничего не выходит за границы.
+//
 // Значения приходят из Rust (глобальные настройки), изменения уходят
 // коллбэками обратно.
 
-import { ComboBox, CheckBox } from "std-widgets.slint";
-
+import { ComboBox, CheckBox, ScrollView } from "std-widgets.slint";
 
 // Заголовок раздела.
 component SectionTitle inherits Text {
@@ -20,21 +26,87 @@ component SectionTitle inherits Text {
     font-weight: 700;
 }
 
-// Строка настроек: подпись слева, элемент справа.
+// Кнопка-строка (Загрузить…/Сбросить/Убрать).
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> danger: false;
+    callback clicked();
+
+    height: 28px;
+    border-radius: 6px;
+    background: !root.enabled ? #1a1a26
+        : ta.has-hover ? #2a2a42 : #1e1e2c;
+    border-width: 1px;
+    border-color: !root.enabled ? #2f364a
+        : ta.has-hover && root.danger ? #e05555 : #2f364a;
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => root.clicked();
+    }
+    Text {
+        text: root.label;
+        font-size: 11px;
+        color: root.enabled ? #e8e8f0 : #6a6a78;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+// Строка настроек: подпись слева (переносится при нехватке места), контрол
+// справа в ячейке ограниченной ширины (240px) — за правую стенку карточки
+// ничего не выходит.
 component Row inherits HorizontalLayout {
     in property <string> label;
-    @children
+    spacing: 12px;
+
     Text {
-        width: 190px;
+        horizontal-stretch: 1;
         text: root.label;
         font-size: 12px;
         color: #c8c8d4;
         vertical-alignment: center;
+        horizontal-alignment: left;
+        wrap: word-wrap;
+        overflow: elide;
+    }
+    Rectangle {
+        width: 240px;
+        @children
+    }
+}
+
+// Строка двухколоночной сетки горячих клавиш: клавиша слева, действие справа.
+component HotkeyRow inherits HorizontalLayout {
+    in property <string> keys;
+    in property <string> action;
+    spacing: 10px;
+
+    Text {
+        min-width: 120px;
+        text: root.keys;
+        font-size: 11px;
+        color: #7aa2ff;
+        vertical-alignment: center;
+        horizontal-alignment: left;
+    }
+    Text {
+        horizontal-stretch: 1;
+        text: root.action;
+        font-size: 11px;
+        color: #b8b8c6;
+        vertical-alignment: center;
+        horizontal-alignment: left;
+        wrap: word-wrap;
     }
 }
 
 export component SettingsOverlay inherits Rectangle {
-    background: #d8050510;
+    // Затемнённая полупрозрачная подложка-занавес на весь экран.
+    background: #c0000000;
 
     // Состояние панелей (Rust).
     in property <[string]> audio-tracks: [];
@@ -68,22 +140,25 @@ export component SettingsOverlay inherits Rectangle {
     callback hud-mode-changed(bool);
     callback close();
 
-    // Клик по фону закрывает панель.
+    // Клик по занавесу закрывает панель (Esc обрабатывается в main.slint).
     TouchArea {
         clicked => { root.close(); }
     }
 
+    // Карточка: адаптивные размеры — при любом размере окна ничего не
+    // вылезает за границы.
     Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        width: 560px;
-        height: 470px;
+        width: min(560px, parent.width - 48px);
+        height: min(640px, parent.height - 48px);
         border-radius: 14px;
-        background: #ee101018;
+        // rgba(18, 20, 28, 0.96): видео под карточкой не просвечивает.
+        background: #12141cf5;
         border-width: 1px;
-        border-color: #3a3a50;
+        border-color: #2f364a;
 
-        // Поглощает клики внутри панели.
+        // Поглощает клики внутри панели (не пропускает к занавесу).
         TouchArea {}
 
         VerticalLayout {
@@ -92,6 +167,8 @@ export component SettingsOverlay inherits Rectangle {
             padding-right: 22px;
             spacing: 10px;
 
+            // Шапка: заголовок + аккуратная кнопка × (28x28) с фоном при
+            // наведении.
             HorizontalLayout {
                 spacing: 8px;
                 Text {
@@ -103,10 +180,13 @@ export component SettingsOverlay inherits Rectangle {
                     horizontal-stretch: 1;
                 }
                 Rectangle {
-                    width: 30px;
-                    height: 26px;
-                    border-radius: 6px;
-                    background: close-ta.has-hover ? #e0555555 : transparent;
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 7px;
+                    background: close-ta.has-hover ? #e055554d : #ffffff12;
+                    border-width: 1px;
+                    border-color: close-ta.has-hover ? #e05555 : #2f364a;
+
                     close-ta := TouchArea {
                         mouse-cursor: pointer;
                         clicked => { root.close(); }
@@ -121,210 +201,188 @@ export component SettingsOverlay inherits Rectangle {
                 }
             }
 
-            SectionTitle { text: "Окно"; }
-            Row {
-                label: "Рамка окна:";
-                ComboBox {
-                    width: 260px;
-                    model: ["Обычная", "Без рамки"];
-                    current-index: root.frameless ? 1 : 0;
-                    changed current-index => {
-                        root.frameless-changed(self.current-index == 1);
-                    }
-                }
-            }
-            Row {
-                label: "Титлбар:";
-                ComboBox {
-                    width: 260px;
-                    model: ["Поверх кадра (overlay)", "Закреплён (fixed)"];
-                    current-index: root.overlay-hud ? 0 : 1;
-                    changed current-index => {
-                        root.hud-mode-changed(self.current-index == 0);
-                    }
-                }
-            }
+            // Содержимое прокручивается при любом размере окна.
+            ScrollView {
+                vertical-stretch: 1;
 
-            SectionTitle { text: "Качество картинки (libplacebo)"; }
-            Row {
-                label: "Пресет:";
-                ComboBox {
-                    width: 260px;
-                    model: root.quality-names;
-                    current-index: root.quality-index;
-                    changed current-index => {
-                        root.quality-changed(self.current-index);
-                    }
-                }
-            }
-            Row {
-                label: "";
-                HorizontalLayout {
-                    width: 260px;
-                    spacing: 14px;
-                    CheckBox {
-                        text: "Debanding";
-                        checked <=> root.deband;
-                        toggled => { root.deband-changed(root.deband); }
-                    }
-                    CheckBox {
-                        text: "Dithering";
-                        checked <=> root.dither;
-                        toggled => { root.dither-changed(root.dither); }
-                    }
-                }
-            }
-            Row {
-                label: "";
-                CheckBox {
-                    text: "Аппаратное декодирование (VAAPI/D3D11VA)";
-                    checked <=> root.hwaccel;
-                    toggled => { root.hwaccel-changed(root.hwaccel); }
-                }
-            }
+                VerticalLayout {
+                    spacing: 10px;
 
-            SectionTitle { text: "Дорожки"; }
-            Row {
-                label: "Аудиодорожка:";
-                ComboBox {
-                    width: 260px;
-                    model: root.audio-tracks;
-                    current-index: root.audio-track-index;
-                    enabled: root.audio-tracks.length > 0;
-                    changed current-index => {
-                        root.audio-track-changed(self.current-index);
+                    SectionTitle { text: "Окно"; }
+                    Row {
+                        label: "Рамка окна:";
+                        ComboBox {
+                            width: 100%;
+                            model: ["Обычная", "Без рамки"];
+                            current-index: root.frameless ? 1 : 0;
+                            changed current-index => {
+                                root.frameless-changed(self.current-index == 1);
+                            }
+                        }
                     }
-                }
-            }
-            Row {
-                label: "Субтитры:";
-                ComboBox {
-                    width: 260px;
-                    model: root.sub-tracks;
-                    current-index: root.sub-track-index;
-                    enabled: root.sub-tracks.length > 0;
-                    changed current-index => {
-                        root.sub-track-changed(self.current-index);
+                    Row {
+                        label: "Титлбар:";
+                        ComboBox {
+                            width: 100%;
+                            model: ["Поверх кадра (overlay)", "Закреплён (fixed)"];
+                            current-index: root.overlay-hud ? 0 : 1;
+                            changed current-index => {
+                                root.hud-mode-changed(self.current-index == 0);
+                            }
+                        }
                     }
-                }
-            }
-            Row {
-                label: "Режим:";
-                ComboBox {
-                    width: 260px;
-                    model: root.sub-modes;
-                    current-index: root.sub-mode-index;
-                    changed current-index => {
-                        root.sub-mode-changed(self.current-index);
-                    }
-                }
-            }
 
-            SectionTitle { text: "Шейдеры и цветопередача"; }
-            Row {
-                label: "Пользовательские (.glsl/.hook):";
-                HorizontalLayout {
-                    width: 260px;
-                    spacing: 8px;
-                    Rectangle {
-                        height: 26px;
-                        border-radius: 6px;
-                        background: shader-ta.has-hover ? #2a2a42 : #1a1a26;
-                        border-width: 1px;
-                        border-color: #3a3a50;
-                        shader-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.load-shaders(); }
-                        }
-                        Text {
-                            text: "Загрузить…";
-                            font-size: 11px;
-                            color: #e8e8f0;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
+                    SectionTitle { text: "Качество картинки (libplacebo)"; }
+                    Row {
+                        label: "Пресет:";
+                        ComboBox {
+                            width: 100%;
+                            model: root.quality-names;
+                            current-index: root.quality-index;
+                            changed current-index => {
+                                root.quality-changed(self.current-index);
+                            }
                         }
                     }
-                    Rectangle {
-                        width: 110px;
-                        height: 26px;
-                        border-radius: 6px;
-                        background: clear-ta.has-hover && root.shader-count > 0 ? #2a2a42 : #1a1a26;
-                        border-width: 1px;
-                        border-color: clear-ta.has-hover ? #e05555 : #3a3a50;
-                        clear-ta := TouchArea {
-                            enabled: root.shader-count > 0;
-                            mouse-cursor: root.shader-count > 0 ? pointer : default;
-                            clicked => { root.clear-shaders(); }
-                        }
-                        Text {
-                            text: root.shader-count > 0
-                                ? "Сбросить (" + root.shader-count + ")"
-                                : "нет шейдеров";
-                            font-size: 11px;
-                            color: root.shader-count > 0 ? #e8e8f0 : #6a6a78;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
+                    Row {
+                        label: "Фильтры:";
+                        HorizontalLayout {
+                            spacing: 8px;
+                            CheckBox {
+                                text: "Debanding";
+                                checked <=> root.deband;
+                                toggled => { root.deband-changed(root.deband); }
+                            }
+                            CheckBox {
+                                text: "Dithering";
+                                checked <=> root.dither;
+                                toggled => { root.dither-changed(root.dither); }
+                            }
                         }
                     }
-                }
-            }
-            Row {
-                label: "ICC-профиль монитора:";
-                HorizontalLayout {
-                    width: 260px;
-                    spacing: 8px;
-                    Rectangle {
-                        height: 26px;
-                        border-radius: 6px;
-                        background: icc-ta.has-hover ? #2a2a42 : #1a1a26;
-                        border-width: 1px;
-                        border-color: #3a3a50;
-                        icc-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.load-icc(); }
-                        }
-                        Text {
-                            text: root.icc-path == "" ? "Загрузить…" : "Заменить…";
-                            font-size: 11px;
-                            color: #e8e8f0;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
+                    Row {
+                        label: "Декодирование:";
+                        CheckBox {
+                            width: 100%;
+                            text: "Аппаратное (VA-API / D3D11VA)";
+                            checked <=> root.hwaccel;
+                            toggled => { root.hwaccel-changed(root.hwaccel); }
                         }
                     }
-                    Rectangle {
-                        width: 110px;
-                        height: 26px;
-                        border-radius: 6px;
-                        background: icc-off-ta.has-hover && root.icc-path != "" ? #2a2a42 : #1a1a26;
-                        border-width: 1px;
-                        border-color: icc-off-ta.has-hover ? #e05555 : #3a3a50;
-                        icc-off-ta := TouchArea {
-                            enabled: root.icc-path != "";
-                            mouse-cursor: root.icc-path != "" ? pointer : default;
-                            clicked => { root.remove-icc(); }
-                        }
-                        Text {
-                            text: "Убрать";
-                            font-size: 11px;
-                            color: root.icc-path != "" ? #e8e8f0 : #6a6a78;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
-            }
 
-            Text {
-                text: root.icc-path;
-                font-size: 10px;
-                color: #8a8a98;
-                overflow: elide;
-            }
-            Text {
-                text: "Горячие клавиши: Space — пауза · ←/→ — ±5 с · Shift+←/→ — ±30 с · ↑/↓ — громкость · F — полный экран · M — звук · S — субтитры · PgUp/PgDn — трек · C — настройки";
-                font-size: 10px;
-                color: #6a6a78;
-                wrap: word-wrap;
+                    SectionTitle { text: "Дорожки"; }
+                    Row {
+                        label: "Аудиодорожка:";
+                        ComboBox {
+                            width: 100%;
+                            model: root.audio-tracks;
+                            current-index: root.audio-track-index;
+                            enabled: root.audio-tracks.length > 0;
+                            changed current-index => {
+                                root.audio-track-changed(self.current-index);
+                            }
+                        }
+                    }
+                    Row {
+                        label: "Субтитры:";
+                        ComboBox {
+                            width: 100%;
+                            model: root.sub-tracks;
+                            current-index: root.sub-track-index;
+                            enabled: root.sub-tracks.length > 0;
+                            changed current-index => {
+                                root.sub-track-changed(self.current-index);
+                            }
+                        }
+                    }
+                    Row {
+                        label: "Режим субтитров:";
+                        ComboBox {
+                            width: 100%;
+                            model: root.sub-modes;
+                            current-index: root.sub-mode-index;
+                            changed current-index => {
+                                root.sub-mode-changed(self.current-index);
+                            }
+                        }
+                    }
+
+                    SectionTitle { text: "Шейдеры и цветопередача"; }
+                    Row {
+                        label: "Пользовательские шейдеры (.glsl/.hook):";
+                        HorizontalLayout {
+                            spacing: 8px;
+                            ActionButton {
+                                height: 100%;
+                                horizontal-stretch: 1;
+                                label: "Загрузить…";
+                                clicked => { root.load-shaders(); }
+                            }
+                            ActionButton {
+                                height: 100%;
+                                width: 110px;
+                                enabled: root.shader-count > 0;
+                                danger: true;
+                                label: root.shader-count > 0
+                                    ? "Сбросить (" + root.shader-count + ")"
+                                    : "нет шейдеров";
+                                clicked => { root.clear-shaders(); }
+                            }
+                        }
+                    }
+                    Row {
+                        label: "ICC-профиль монитора:";
+                        HorizontalLayout {
+                            spacing: 8px;
+                            ActionButton {
+                                height: 100%;
+                                horizontal-stretch: 1;
+                                label: root.icc-path == "" ? "Загрузить…" : "Заменить…";
+                                clicked => { root.load-icc(); }
+                            }
+                            ActionButton {
+                                height: 100%;
+                                width: 110px;
+                                enabled: root.icc-path != "";
+                                danger: true;
+                                label: "Убрать";
+                                clicked => { root.remove-icc(); }
+                            }
+                        }
+                    }
+                    Text {
+                        text: root.icc-path == "" ? "ICC-профиль не выбран" : root.icc-path;
+                        font-size: 10px;
+                        color: root.icc-path == "" ? #6a6a78 : #8a8a98;
+                        overflow: elide;
+                    }
+
+                    SectionTitle { text: "Горячие клавиши"; }
+                    // Двухколоночная сетка внутри прокручиваемой области.
+                    Rectangle {
+                        border-radius: 8px;
+                        background: #ffffff0a;
+                        border-width: 1px;
+                        border-color: #2f364a;
+
+                        VerticalLayout {
+                            padding: 10px;
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 4px;
+
+                            HotkeyRow { keys: "Space"; action: "пауза / продолжить"; }
+                            HotkeyRow { keys: "← / →"; action: "±5 с (Shift — ±30 с)"; }
+                            HotkeyRow { keys: "↑ / ↓"; action: "громкость"; }
+                            HotkeyRow { keys: "F · M"; action: "полный экран · звук"; }
+                            HotkeyRow { keys: "I · O"; action: "характеристики · открыть файл"; }
+                            HotkeyRow { keys: "C · S"; action: "настройки · режим субтитров"; }
+                            HotkeyRow { keys: "PgUp / PgDn"; action: "предыдущий / следующий трек"; }
+                            HotkeyRow { keys: "Ctrl+V"; action: "файл из буфера обмена"; }
+                            HotkeyRow { keys: "Esc"; action: "закрыть панель"; }
+                        }
+                    }
+                }
             }
         }
     }
