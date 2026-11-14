@@ -345,8 +345,12 @@ struct PoolEntry {
 /// в `VideoPass` (current) + буфер переупорядочивания рендера + запас
 /// декодера, т.е. под нагрузкой ≥ 8–10 слотов. Ни зависаний, ни отбрасываний
 /// при временной занятости нет по построению: нет свободного слота нужной
-/// геометрии — выделяется новый (блокировок в `transfer` не существует).
-/// Свободные слоты чужой геометрии сбрасываются при смене геометрии
+/// геометрии — выделяется новый (блокировок в `transfer` не существует,
+/// ошибок нехватки не бывает — откат на софт из-за пула невозможен).
+///
+/// Инвариант индексов: `entries` только растёт (никакой компакции —
+/// [`PoolSlot::idx`] у потребителей обязан оставаться валидным до возврата
+/// слота). Свободные слоты чужой геометрии переиспользуются на месте
 /// (`allocate`), поэтому «мёртвые» буферы не копятся.
 pub struct HwFramePool {
     entries: Vec<PoolEntry>,
@@ -378,6 +382,11 @@ impl HwFramePool {
     }
 
     /// Выделить слот нужного размера/формата (лениво, по первому требованию).
+    ///
+    /// Индексы стабильны: вектор только растёт. При нехватке слота — новый
+    /// (никогда не ошибка); при смене геометрии один свободный слот чужой
+    /// геометрии переиспользуется на месте (буфер перевыделяется), остальные
+    /// ждут возврата потребителями.
     fn allocate(&mut self, width: c_int, height: c_int, fmt: c_int) -> Result<usize, AvError> {
         // Свободный слот подходящей геометрии — реиспользуем.
         for (i, entry) in self.entries.iter_mut().enumerate() {
@@ -393,8 +402,17 @@ impl HwFramePool {
                 }
             }
         }
-        // Новая геометрия: сбросить свободные слоты и выделить новый.
-        self.entries.retain(|e| e.busy);
+        // Нет свободного слота нужной геометрии: занятые держат кадры у
+        // потребителей (ждут возврата), свободные чужой геометрии
+        // перевыделяем на месте — индексы не смещаются.
+        let reuse = self.entries.iter().position(|e| !e.busy);
+        let idx = match reuse {
+            Some(i) => i,
+            None => {
+                self.entries.push(PoolEntry { frame: None, busy: false });
+                self.entries.len() - 1
+            }
+        };
         let mut frame = ffi::AvFrame::new();
         {
             // SAFETY: свежевыделенный пустой кадр.
@@ -410,7 +428,7 @@ impl HwFramePool {
                 return Err(AvError::new(code, "av_frame_get_buffer (hw-pool)"));
             }
         }
-        self.entries.push(PoolEntry { frame: Some(frame), busy: true });
+        self.entries[idx] = PoolEntry { frame: Some(frame), busy: true };
         // Телеметрия: рост пула = потребители держат кадры дольше обычного
         // (полный кадровый буфер, большой reorder-буфер рендера).
         tracing::debug!(
@@ -420,7 +438,7 @@ impl HwFramePool {
             height,
             "hw-pool: выделен новый слот (ленивый рост)"
         );
-        Ok(self.entries.len() - 1)
+        Ok(idx)
     }
 
     /// Перенести аппаратный кадр в системную память (NV12/P010) через слот
@@ -520,5 +538,50 @@ mod tests {
         assert!(is_hw_format(av::AVPixelFormat::AV_PIX_FMT_VAAPI as c_int));
         #[cfg(target_os = "windows")]
         assert!(is_hw_format(av::AVPixelFormat::AV_PIX_FMT_D3D11 as c_int));
+    }
+
+    /// Индексы слотов стабильны: занятые слоты не смещаются при росте пула
+    /// и смене геометрии (`PoolSlot::idx` у потребителей обязан оставаться
+    /// валидным), свободные слоты чужой геометрии перевыделяются на месте.
+    #[test]
+    fn pool_indices_stable_across_geometry_change() {
+        let mut pool = HwFramePool::new();
+        let nv12 = av::AVPixelFormat::AV_PIX_FMT_NV12 as c_int;
+        let a = pool.allocate(64, 64, nv12).expect("allocate a");
+        let b = pool.allocate(64, 64, nv12).expect("allocate b");
+        let c = pool.allocate(32, 32, nv12).expect("allocate c");
+        assert_eq!((a, b, c), (0, 1, 2));
+
+        // Возврат слотов a и b (потребитель отбросил кадры).
+        pool.entries[a].busy = false;
+        pool.entries[b].busy = false;
+
+        // Новая геометрия перевыделяет первый свободный слот НА МЕСТЕ.
+        let d = pool.allocate(48, 48, nv12).expect("allocate d");
+        assert_eq!(d, a, "переиспользование свободного слота той же позиции");
+        assert_eq!(pool.entries.len(), 3, "вектор не компактируется");
+
+        // Прежний слот b (64x64) сохранился и снова выдаётся как есть.
+        let e = pool.allocate(64, 64, nv12).expect("allocate e");
+        assert_eq!(e, b);
+        // Слот c (32x32) не тронут.
+        assert!(pool.entries[c].frame.is_some());
+    }
+
+    /// Нехватка слотов не является ошибкой: пул растёт лениво под максимум
+    /// одновременно живых кадров (откат на софт из-за пула невозможен).
+    #[test]
+    fn pool_grows_without_errors_under_pressure() {
+        let mut pool = HwFramePool::new();
+        let nv12 = av::AVPixelFormat::AV_PIX_FMT_NV12 as c_int;
+        // 12 «живых» кадров (больше кадровой очереди сессии) — все успешны.
+        let mut slots = Vec::new();
+        for i in 0..12 {
+            slots.push(pool.allocate(64, 64, nv12).expect("allocate под давлением"));
+            assert_eq!(slots[i], i);
+        }
+        assert_eq!(pool.entries.len(), 12);
+        // Все заняты — новая аллокация снова успешна (новый слот).
+        assert_eq!(pool.allocate(64, 64, nv12).expect("allocate сверх"), 12);
     }
 }
