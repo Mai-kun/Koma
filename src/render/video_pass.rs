@@ -85,10 +85,9 @@ pub struct VideoSource {
     pub path: PathBuf,
 }
 
-/// Загруженные текстуры текущего кадра.
+/// Загруженный кадр (текстуры планов живут в кэше [`VideoPass::tex_cache`]).
 struct Current {
     frame: VideoFrame,
-    textures: Vec<placebo::pl_tex>,
 }
 
 /// Контейнер оверлеев субтитров текущего кадра: атлас-текстура R8 + части.
@@ -415,6 +414,18 @@ pub struct VideoPass {
     current: Option<Current>,
     /// pl_gpu, сохранённый при первой загрузке — для уничтожения в Drop.
     gpu: Option<placebo::pl_gpu>,
+    /// Кэш текстур планов текущей геометрии: переиспользуется между кадрами
+    /// (пересоздание только при смене формата/размера). Создание/удаление
+    /// GL-текстур на каждый кадр — источник дёрганий (mem-manager драйвера).
+    tex_cache: Vec<placebo::pl_tex>,
+    /// Геометрия кэша: (формат, ширина, высота).
+    tex_key: Option<(c_int, u32, u32)>,
+    /// PTS последнего показанного кадра (защита от показа более старого
+    /// кадра при любой регрессии в очереди — «отмотка» назад).
+    last_shown_pts: Option<u64>,
+    /// Часы на предыдущей отрисовке (детектор замерших часов —
+    /// осушение аудиокольца / остановка cpal).
+    last_clock_us: Option<u64>,
     /// Локальные `Instant`-часы для видео без аудиопотока.
     wall_last: Option<Instant>,
     /// Суммарно отброшено кадров (поздних/устаревших) — для лога.
@@ -456,6 +467,10 @@ impl VideoPass {
             queue: VecDeque::new(),
             current: None,
             gpu: None,
+            tex_cache: Vec::new(),
+            tex_key: None,
+            last_shown_pts: None,
+            last_clock_us: None,
             wall_last: None,
             dropped: 0,
             first_displayed: false,
@@ -625,9 +640,11 @@ impl VideoPass {
         self.source.as_ref().map(|s| &s.info)
     }
 
-    /// Уведомление о seek: сброс локальных `Instant`-часов.
+    /// Уведомление о seek: сброс локальных `Instant`-часов и монотонности
+    /// показа (позиция после seek может быть ниже прежней).
     pub fn on_seek(&mut self) {
         self.wall_last = None;
+        self.last_shown_pts = None;
     }
 
     /// Очистить пасс (смена файла / остановка). Субтитровый слой тоже
@@ -638,6 +655,8 @@ impl VideoPass {
         self.current = None;
         self.wall_last = None;
         self.dropped = 0;
+        self.last_shown_pts = None;
+        self.last_clock_us = None;
         self.first_displayed = false;
         self.subs = None;
         self.gate = None;
@@ -645,17 +664,11 @@ impl VideoPass {
         self.last_render = None;
     }
 
-    /// Освободить текстуры текущего кадра и атлас субтитров
+    /// Освободить текстуры кэша планов и атлас субтитров
     /// (teardown / пересоздание).
     pub fn destroy_tex(&mut self) {
         if let Some(gpu) = self.gpu {
-            if let Some(mut cur) = self.current.take() {
-                for tex in cur.textures.drain(..) {
-                    let mut tex = tex;
-                    // SAFETY: единственная обёртка pl_tex для этой текстуры.
-                    unsafe { placebo::pl_tex_destroy(gpu, &mut tex) };
-                }
-            }
+            self.destroy_frame_texs(gpu);
             if let Some(subs) = &mut self.subs
                 && let Some(overlays) = subs.overlays.take()
             {
@@ -675,6 +688,17 @@ impl VideoPass {
                 unsafe { placebo::pl_icc_close(&mut icc) };
             }
         }
+    }
+
+    /// Уничтожить кэш текстур планов (GL-команды упорядочены в контексте:
+    /// предыдущие отрисовки, читавшие эти текстуры, уже выполнены).
+    fn destroy_frame_texs(&mut self, gpu: placebo::pl_gpu) {
+        for tex in self.tex_cache.drain(..) {
+            let mut tex = tex;
+            // SAFETY: единственная обёртка pl_tex для этой текстуры.
+            unsafe { placebo::pl_tex_destroy(gpu, &mut tex) };
+        }
+        self.tex_key = None;
     }
 
     /// Продвижение часов без аудиопотока (системные `Instant`-часы).
@@ -742,6 +766,7 @@ impl VideoPass {
     /// `BeforeRendering` (GL current). Возвращает `true`, если кадр
     /// отрисован.
     pub fn render(&mut self, ctx: &PlaceboContext, gl: &glow::Context) -> anyhow::Result<bool> {
+        let t_render = Instant::now();
         // gpu/шейдеры/ICC до заёма `self.source` (update_* требуют &mut self).
         let gpu = ctx.gpu;
         if self.gpu.is_none() {
@@ -758,6 +783,39 @@ impl VideoPass {
         let clock = Arc::clone(&src.clock);
         let frame_rx = src.frame_rx.clone();
         let cur_serial = src.serial.load(Ordering::Relaxed);
+
+        // Телеметрия пауз рендера. Штатные паузы (VFR-кадры, тик таймера
+        // 8 мс, ожидание раннего кадра) не логируются; предупреждение —
+        // только о реальном сбое:
+        // - часы не двинулись между отрисовками за >100 мс при играющем
+        //   аудио — кольцо осушилось (демультиплексор/декодер не успевают)
+        //   либо cpal-поток остановился;
+        // - кадр «на время» (ahead == 0) не был показан дольше 100 мс —
+        //   рендер/композитор пропустил очередь.
+        if self.rendered > 0
+            && let Some(last) = self.last_render
+            && let gap = last.elapsed()
+            && gap > Duration::from_millis(100)
+            && !clock.is_paused()
+        {
+            let clock_us = clock.position_us();
+            let head_pts_us = self.queue.front().map(|f| f.pts_us);
+            let ahead_us = head_pts_us.map_or(0, |p| p.saturating_sub(clock_us));
+            let clock_stalled = self.last_clock_us == Some(clock_us);
+            if clock_stalled || ahead_us == 0 {
+                tracing::warn!(
+                    target: "video",
+                    gap_ms = gap.as_millis() as u64,
+                    queue = self.queue.len(),
+                    clock_us,
+                    head_pts_us = ?head_pts_us,
+                    ahead_us,
+                    clock_stalled,
+                    "видео: сбой отрисовки (часы стоят или кадр не показан вовремя)"
+                );
+            }
+        }
+        self.last_clock_us = Some(clock.position_us());
 
         // Кадр-страж: сохранить состояние FemtoVG; на выходе восстановить.
         let guard = GlStateGuard::new(gl);
@@ -862,12 +920,28 @@ impl VideoPass {
                         );
                     }
                 }
-                // Показать голову очереди.
+                // Показать голову очереди. Кадр старее уже показанного
+                // (регрессия pts в очереди — «отмотка») не показывается.
                 if let Some(f) = self.queue.pop_front() {
-                    match self.display(gpu, f) {
-                        Ok(()) => {}
-                        Err(err) => {
-                            tracing::error!(target: "video", error = %err, "загрузка кадра в GPU не удалась");
+                    if self.last_shown_pts.is_some_and(|prev| f.pts_us < prev) {
+                        self.dropped += 1;
+                        tracing::warn!(
+                            target: "video",
+                            prev_pts_us = self.last_shown_pts.unwrap_or_default(),
+                            pts_us = f.pts_us,
+                            "видео: кадр с регрессией pts отброшен (защита от отмотки)"
+                        );
+                    } else {
+                        match self.display(gpu, f) {
+                            Ok(()) => {
+                                self.last_shown_pts = self
+                                    .current
+                                    .as_ref()
+                                    .map(|c| c.frame.pts_us);
+                            }
+                            Err(err) => {
+                                tracing::error!(target: "video", error = %err, "загрузка кадра в GPU не удалась");
+                            }
                         }
                     }
                 }
@@ -959,14 +1033,29 @@ impl VideoPass {
                 "видео: телеметрия рендера"
             );
         }
+        // Длительность самой отрисовки (перед render() -> здесь): >25 мс
+        // значит, что BeforeRendering съедает кадровые интервалы.
+        let render_ms = t_render.elapsed().as_millis() as u64;
+        if render_ms > 25 {
+            tracing::warn!(
+                target: "video",
+                render_ms,
+                rendered = self.rendered,
+                "видео: отрисовка затянулась"
+            );
+        }
         self.last_render = Some(Instant::now());
 
         drop(guard);
         Ok(true)
     }
 
-    /// Загрузить кадр в GPU (планы -> `pl_tex`). Старые текстуры уничтожаются
-    /// после успешной загрузки новых.
+    /// Загрузить кадр в GPU (планы -> `pl_tex`) с переиспользованием
+    /// текстур: пересоздание только при смене формата/размера, иначе
+    /// данные загружаются в существующие текстуры (`pl_upload_plane`
+    /// загружает в переданный непустой `pl_tex`). Порядок GL-потока
+    /// гарантирует: предыдущая отрисовка, читавшая текстуру, выполнена
+    /// до новой загрузки.
     fn display(&mut self, gpu: placebo::pl_gpu, frame: VideoFrame) -> anyhow::Result<()> {
         let pixfmt_i = {
             // SAFETY: чтение поля валидного кадра.
@@ -987,7 +1076,16 @@ impl VideoPass {
             (f.width.max(0) as u32, f.height.max(0) as u32)
         };
 
-        let mut textures = Vec::with_capacity(spec.planes.len());
+        // Смена геометрии: пересоздать кэш текстур.
+        let key = (pixfmt_i, width, height);
+        let cache_ready = self.tex_key == Some(key) && self.tex_cache.len() == spec.planes.len();
+        if !cache_ready {
+            self.destroy_frame_texs(gpu);
+            self.tex_key = Some(key);
+            self.tex_cache
+                .resize_with(spec.planes.len(), core::ptr::null);
+        }
+
         for (i, spec) in spec.planes.iter().enumerate() {
             // SAFETY: планы кадра валидны (data[i], linesize[i]).
             let (data, row_stride) = unsafe {
@@ -1011,26 +1109,20 @@ impl VideoPass {
                 pixels: data as *const c_void,
                 ..unsafe { zeroed() }
             };
-            let mut tex: placebo::pl_tex = core::ptr::null_mut();
             let mut plane = unsafe { zeroed::<placebo::pl_plane>() };
             // SAFETY: data ссылается на валидную память плана кадра; кадр
-            // живёт до конца рендера (очередь держит AVFrame).
-            let ok = unsafe { placebo::pl_upload_plane(gpu, &mut plane, &mut tex, &data) };
-            if !ok || tex.is_null() {
-                // Уничтожить уже загруженные планы.
-                for t in textures.drain(..) {
-                    let mut t = t;
-                    // SAFETY: единственная обёртка.
-                    unsafe { placebo::pl_tex_destroy(gpu, &mut t) };
-                }
+            // живёт до конца загрузки (очередь держит AVFrame); tex — наш
+            // кэш (NULL при пересоздании — тогда libplacebo создаст новый).
+            let ok = unsafe { placebo::pl_upload_plane(gpu, &mut plane, &mut self.tex_cache[i], &data) };
+            if !ok || self.tex_cache[i].is_null() {
+                // Кэш недействителен (несовместимые параметры): сбросить,
+                // следующий кадр пересоздаст текстуры.
+                self.destroy_frame_texs(gpu);
                 anyhow::bail!("pl_upload_plane плана {i} не удался (см. лог libplacebo)");
             }
-            textures.push(tex);
         }
 
-        // Новые текстуры готовы — старые больше не нужны.
-        self.destroy_tex();
-        self.current = Some(Current { frame, textures });
+        self.current = Some(Current { frame });
         Ok(())
     }
 
@@ -1348,11 +1440,16 @@ impl VideoPass {
                 | av::AVPixelFormat::AV_PIX_FMT_GRAY16LE
         );
 
-        // ---- pl_frame источника: планы ----
+        // ---- pl_frame источника: планы (текстуры из кэша VideoPass) ----
+        anyhow::ensure!(
+            self.tex_cache.len() >= spec.planes.len()
+                && self.tex_cache[..spec.planes.len()].iter().all(|t| !t.is_null()),
+            "текстуры планов не загружены (display не выполнен)"
+        );
         let mut planes: [placebo::pl_plane; 4] = unsafe { zeroed() };
         for (i, spec) in spec.planes.iter().enumerate() {
             planes[i] = placebo::pl_plane {
-                texture: cur.textures[i],
+                texture: self.tex_cache[i],
                 flipped: false,
                 components: spec.components as c_int,
                 component_mapping: spec.map,
