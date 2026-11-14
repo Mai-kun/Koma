@@ -10,7 +10,15 @@
 //!
 //! Диалог — `GtkFileChooserNative` (портал flatpak/нативный диалог
 //! дистрибутива), вызывается из UI-потока; `run` крутит вложенный GMainLoop,
-//! как и бэкенд gtk3 в rfd.
+//! как и бэкенд gtk3 в rfd. Запасной бэкенд: предпочтение отдаётся внешним
+//! zenity/kdialog (см. `exec.rs`) — свой процесс закрывается чисто рядом с
+//! циклом winit, а здесь после `run` поверхность обязана получить unmap:
+//! `hide` + прокачка цикла GTK (`gtk_events_pending` / `gtk_main_iteration_do`),
+//! иначе на Wayland окно диалога остаётся на экране.
+//!
+//! Ref-семантика (gtknativedialog.c gtk-3-24): `run` берёт/отдаёт свой ref,
+//! `destroy` — только `g_object_run_dispose`, unref НЕТ — значит после run
+//! порядок строго: hide → destroy → g_object_unref (наша ссылка из `new`).
 
 use core::ffi::{c_char, c_int, c_void};
 use std::ffi::{CStr, CString};
@@ -93,14 +101,19 @@ impl Gtk {
         const RESPONSE_ACCEPT: c_int = -3; // GTK_RESPONSE_ACCEPT
 
         let title_c = CString::new(title)?;
-        // (имя фильтра, шаблоны); CString::new может упасть только на
+        // (имя фильтра, шаблоны); голые расширения разворачиваем в "*.ext" —
+        // gtk_file_filter_add_pattern принимает ТОЛЬКО wildcard-шаблоны, и
+        // каждый — отдельным вызовом. CString::new может упасть только на
         // внутреннем NUL в наших литералах — деградируем в пустую строку.
         let filters_c: Vec<(CString, Vec<CString>)> = filters
             .iter()
             .map(|(name, pats)| {
                 (
                     CString::new(*name).unwrap_or_default(),
-                    pats.iter().filter_map(|p| CString::new(*p).ok()).collect(),
+                    pats.iter()
+                        .map(|p| crate::dialog::glob_pattern(p))
+                        .filter_map(|p| CString::new(p).ok())
+                        .collect(),
                 )
             })
             .collect();
@@ -121,8 +134,16 @@ impl Gtk {
             )?;
             let run =
                 self.sym::<unsafe extern "C" fn(*mut c_void) -> c_int>(b"gtk_native_dialog_run\0")?;
+            let hide =
+                self.sym::<unsafe extern "C" fn(*mut c_void)>(b"gtk_native_dialog_hide\0")?;
             let destroy =
                 self.sym::<unsafe extern "C" fn(*mut c_void)>(b"gtk_native_dialog_destroy\0")?;
+            let events_pending = self.sym::<unsafe extern "C" fn() -> c_int>(
+                b"gtk_events_pending\0",
+            )?;
+            let iteration_do = self.sym::<unsafe extern "C" fn(c_int) -> c_int>(
+                b"gtk_main_iteration_do\0",
+            )?;
             let get_filename = self.sym::<unsafe extern "C" fn(*mut c_void) -> *mut c_char>(
                 b"gtk_file_chooser_get_filename\0",
             )?;
@@ -161,6 +182,9 @@ impl Gtk {
                 let filter = filter_new();
                 if !filter.is_null() {
                     filter_set_name(filter, name.as_ptr());
+                    // КАЖДЫЙ шаблон — отдельный вызов gtk_file_filter_add_pattern:
+                    // список через ';'/пробел в одной строке = файлы невидимы.
+                    // Голое расширение уже развёрнуто в "*.ext" (glob_pattern).
                     for p in pats {
                         filter_add_pattern(filter, p.as_ptr());
                     }
@@ -168,6 +192,16 @@ impl Gtk {
                     add_filter(native, filter);
                     unref(filter);
                 }
+            }
+            // «Все файлы» — обязательный выход из ограничивающих фильтров.
+            let all = filter_new();
+            if !all.is_null() {
+                let all_name = CString::new("Все файлы").unwrap_or_default();
+                let all_pat = CString::new("*").unwrap_or_default();
+                filter_set_name(all, all_name.as_ptr());
+                filter_add_pattern(all, all_pat.as_ptr());
+                add_filter(native, all);
+                unref(all);
             }
 
             let response = run(native);
@@ -199,23 +233,23 @@ impl Gtk {
                     }
                 }
             }
+            // Wayland: в приложении крутится winit, а не gtk_main() — окно
+            // диалога закрывается только если явно hide'нуть поверхность и
+            // прокачать цикл GTK (unmap/destroy уходят в композитор).
+            hide(native);
             destroy(native);
+            unref(native);
+            while events_pending() != 0 {
+                // Неблокирующая итерация (blocking = FALSE).
+                let _ = iteration_do(0);
+            }
             Ok(out)
         }
     }
 }
 
-/// Открыть один файл. `filters` — пары (имя фильтра, шаблоны расширений).
-pub fn pick_file(title: &str, filters: &[(&str, &[&str])]) -> Option<PathBuf> {
-    pick_impl(title, filters, false).into_iter().next()
-}
-
-/// Открыть несколько файлов.
-pub fn pick_files(title: &str, filters: &[(&str, &[&str])]) -> Vec<PathBuf> {
-    pick_impl(title, filters, true)
-}
-
-fn pick_impl(title: &str, filters: &[(&str, &[&str])], multiple: bool) -> Vec<PathBuf> {
+/// Общая реализация (используется фасадом `mod.rs`).
+pub(crate) fn pick_impl(title: &str, filters: &[(&str, &[&str])], multiple: bool) -> Vec<PathBuf> {
     let gtk = match Gtk::get() {
         Ok(g) => g,
         Err(err) => {

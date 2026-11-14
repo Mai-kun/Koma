@@ -43,16 +43,25 @@ type DecodeResult = anyhow::Result<render::image_pass::DecodedImage>;
 type LateFnSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 
 /// Открыть файл через диалог (кнопка HUD / клавиша O).
+///
+/// Первый фильтр — объединённый «Все медиафайлы»: он выбирается в проводнике
+/// по умолчанию (первый в списке у всех бэкендов — zenity/kdialog/GTK/rfd),
+/// чтобы сразу были видны и видео, и аудио, и картинки. Расширения — те же
+/// константы, что и в `router::classify` (единый источник истины).
 fn pick_file() -> Option<PathBuf> {
+    let all_exts: Vec<&str> = router::VIDEO_EXTS
+        .iter()
+        .chain(router::AUDIO_EXTS)
+        .chain(router::IMAGE_EXTS)
+        .copied()
+        .collect();
     let path = dialog::pick_file(
         "Открыть медиафайл",
         &[
-            (
-                "Изображения",
-                &["jpg", "jpeg", "png", "bmp", "webp", "qoi", "ppm", "pgm", "pbm", "pam", "tga", "hdr", "ff"],
-            ),
-            ("Аудио", &["flac", "mp3", "ogg", "oga", "opus", "wav", "m4a", "aac", "aif", "aiff"]),
-            ("Видео", &["mp4", "mkv", "webm", "avi", "mov", "ts", "m4v", "ogv"]),
+            ("Все медиафайлы", all_exts.as_slice()),
+            ("Изображения", router::IMAGE_EXTS),
+            ("Аудио", router::AUDIO_EXTS),
+            ("Видео", router::VIDEO_EXTS),
         ],
     );
     if path.is_none() {
