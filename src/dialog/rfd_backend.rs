@@ -21,3 +21,18 @@ pub fn pick_files(title: &str, filters: &[(&str, &[&str])]) -> Vec<PathBuf> {
     }
     fd.pick_files().unwrap_or_default()
 }
+
+/// Диалог «Сохранить как…» (IFileDialog / NSSavePanel) с перезаписью имени.
+pub fn save_file(
+    title: &str,
+    filters: &[(&str, &[&str])],
+    default_name: &str,
+) -> Option<PathBuf> {
+    let mut fd = rfd::FileDialog::new()
+        .set_title(title)
+        .set_file_name(default_name);
+    for (name, exts) in filters {
+        fd = fd.add_filter(name, exts);
+    }
+    fd.save_file()
+}

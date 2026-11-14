@@ -28,6 +28,23 @@ pub fn pick(
     None
 }
 
+/// Диалог сохранения (Save As): тот же принцип, что и `pick`.
+/// `default_name` — предзаполненное имя файла.
+pub fn save(
+    title: &str,
+    filters: &[(&str, &[&str])],
+    default_name: &str,
+) -> Option<Vec<PathBuf>> {
+    if which("zenity") {
+        return zenity_save(title, filters, default_name).ok();
+    }
+    if which("kdialog") {
+        return kdialog_save(title, filters, default_name).ok();
+    }
+    tracing::debug!(target: "app", "zenity/kdialog не найдены — откат на GTK-диалог сохранения");
+    None
+}
+
 /// Есть ли исполняемый файл в PATH.
 pub(crate) fn which(bin: &str) -> bool {
     crate::paths::which(bin)
@@ -97,6 +114,60 @@ fn parse_paths(stdout: &str) -> Vec<PathBuf> {
         .filter_map(crate::paths::uri_or_plain_path)
         .map(PathBuf::from)
         .collect()
+}
+
+/// zenity: `--file-selection --save` + `--filename` (стартовое имя) +
+/// `--confirm-overwrite` (запрос при перезаписи существующего файла).
+fn zenity_save(
+    title: &str,
+    filters: &[(&str, &[&str])],
+    default_name: &str,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let mut cmd = Command::new("zenity");
+    cmd.arg("--file-selection")
+        .arg("--save")
+        .arg("--confirm-overwrite")
+        .arg("--filename")
+        .arg(default_name)
+        .arg("--title")
+        .arg(title);
+    for (name, pats) in filters {
+        let globs: Vec<String> = pats.iter().map(|p| crate::dialog::glob_pattern(p)).collect();
+        cmd.arg(format!("--file-filter={name} | {}", globs.join(" ")));
+    }
+    cmd.arg("--file-filter=Все файлы | *");
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Ok(Vec::new());
+    }
+    Ok(parse_paths(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// kdialog: `--getsavefilename . "шаблоны|Имя"` (перезапись подтверждает сам).
+fn kdialog_save(
+    title: &str,
+    filters: &[(&str, &[&str])],
+    default_name: &str,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let mut cmd = Command::new("kdialog");
+    cmd.arg("--title").arg(title);
+    let mut filter: Vec<String> = filters
+        .iter()
+        .map(|(name, pats)| {
+            let globs: Vec<String> =
+                pats.iter().map(|p| crate::dialog::glob_pattern(p)).collect();
+            format!("{}|{name}", globs.join(" "))
+        })
+        .collect();
+    filter.push("*|Все файлы".into());
+    cmd.arg("--getsavefilename")
+        .arg(default_name)
+        .arg(filter.join("\n"));
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Ok(Vec::new());
+    }
+    Ok(parse_paths(&String::from_utf8_lossy(&out.stdout)))
 }
 
 #[cfg(test)]

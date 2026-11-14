@@ -26,6 +26,20 @@ pub fn pick_files(title: &str, filters: &[(&str, &[&str])]) -> Vec<PathBuf> {
     pick_impl(title, filters, true)
 }
 
+/// Диалог «Сохранить как…»: тот же стек (внешние утилиты → ленивый GTK3),
+/// `default_name` — предзаполненное имя файла.
+#[cfg(target_os = "linux")]
+pub fn save_file(
+    title: &str,
+    filters: &[(&str, &[&str])],
+    default_name: &str,
+) -> Option<PathBuf> {
+    match exec::save(title, filters, default_name) {
+        Some(paths) => paths.into_iter().next(),
+        None => gtk::save_impl(title, filters, default_name).into_iter().next(),
+    }
+}
+
 /// Общая реализация Linux: внешние утилиты, при их отсутствии — GTK-бэкенд.
 #[cfg(target_os = "linux")]
 fn pick_impl(title: &str, filters: &[(&str, &[&str])], multiple: bool) -> Vec<PathBuf> {

@@ -88,6 +88,8 @@ impl Gtk {
 
     /// Открыть диалог GtkFileChooserNative. Все C-строки готовятся ДО создания
     /// диалога: после `new` путь единый, без `?` — `destroy` вызывается всегда.
+    /// `save` — режим сохранения (ACTION_SAVE = 1, подтверждение перезаписи,
+    /// предзаполненное имя `default_name`).
     ///
     /// SAFETY: GTK инициализирован; вызов из UI-потока; сигнатуры — из
     /// заголовков (см. доку модуля).
@@ -96,11 +98,16 @@ impl Gtk {
         title: &str,
         filters: &[(&str, &[&str])],
         multiple: bool,
+        save: bool,
+        default_name: &str,
     ) -> anyhow::Result<Vec<PathBuf>> {
-        const ACTION_OPEN: c_int = 0; // GTK_FILE_CHOOSER_ACTION_OPEN
+        // gtkfilechooser.h: ACTION_OPEN = 0, ACTION_SAVE = 1.
+        const ACTION_OPEN: c_int = 0;
+        const ACTION_SAVE: c_int = 1;
         const RESPONSE_ACCEPT: c_int = -3; // GTK_RESPONSE_ACCEPT
 
         let title_c = CString::new(title)?;
+        let default_name_c = CString::new(default_name)?;
         // (имя фильтра, шаблоны); голые расширения разворачиваем в "*.ext" —
         // gtk_file_filter_add_pattern принимает ТОЛЬКО wildcard-шаблоны, и
         // каждый — отдельным вызовом. CString::new может упасть только на
@@ -131,6 +138,12 @@ impl Gtk {
                 .sym::<unsafe extern "C" fn(*mut c_void, c_int)>(b"gtk_native_dialog_set_modal\0")?;
             let set_multiple = self.sym::<unsafe extern "C" fn(*mut c_void, c_int)>(
                 b"gtk_file_chooser_set_select_multiple\0",
+            )?;
+            let set_current_name = self.sym::<unsafe extern "C" fn(*mut c_void, *const c_char)>(
+                b"gtk_file_chooser_set_current_name\0",
+            )?;
+            let set_overwrite_confirm = self.sym::<unsafe extern "C" fn(*mut c_void, c_int)>(
+                b"gtk_file_chooser_set_do_overwrite_confirmation\0",
             )?;
             let run =
                 self.sym::<unsafe extern "C" fn(*mut c_void) -> c_int>(b"gtk_native_dialog_run\0")?;
@@ -168,14 +181,18 @@ impl Gtk {
             let native = new(
                 title_c.as_ptr(),
                 core::ptr::null_mut(), // без родителя (как rfd)
-                ACTION_OPEN,
+                if save { ACTION_SAVE } else { ACTION_OPEN },
                 core::ptr::null(),     // accept_label — по умолчанию
                 core::ptr::null(),     // cancel_label — по умолчанию
             );
             anyhow::ensure!(!native.is_null(), "gtk_file_chooser_native_new вернул NULL");
 
             set_modal(native, 1);
-            if multiple {
+            if save {
+                // Предзаполненное имя файла и запрос при перезаписи.
+                set_current_name(native, default_name_c.as_ptr());
+                set_overwrite_confirm(native, 1);
+            } else if multiple {
                 set_multiple(native, 1);
             }
             for (name, pats) in &filters_c {
@@ -250,16 +267,35 @@ impl Gtk {
 
 /// Общая реализация (используется фасадом `mod.rs`).
 pub(crate) fn pick_impl(title: &str, filters: &[(&str, &[&str])], multiple: bool) -> Vec<PathBuf> {
+    run_impl(title, filters, multiple, false, "")
+}
+
+/// Диалог сохранения (используется фасадом `mod.rs`).
+pub(crate) fn save_impl(
+    title: &str,
+    filters: &[(&str, &[&str])],
+    default_name: &str,
+) -> Vec<PathBuf> {
+    run_impl(title, filters, false, true, default_name)
+}
+
+fn run_impl(
+    title: &str,
+    filters: &[(&str, &[&str])],
+    multiple: bool,
+    save: bool,
+    default_name: &str,
+) -> Vec<PathBuf> {
     let gtk = match Gtk::get() {
         Ok(g) => g,
         Err(err) => {
-            tracing::warn!(target: "app", error = %err, "диалог открытия недоступен");
+            tracing::warn!(target: "app", error = %err, "диалог файлов недоступен");
             return Vec::new();
         }
     };
     // SAFETY: GTK инициализирован (gtk_init_check в Gtk::get), UI-поток.
-    unsafe { gtk.run_dialog(title, filters, multiple) }.unwrap_or_else(|err| {
-        tracing::warn!(target: "app", error = %err, "диалог открытия не выполнен");
+    unsafe { gtk.run_dialog(title, filters, multiple, save, default_name) }.unwrap_or_else(|err| {
+        tracing::warn!(target: "app", error = %err, "диалог файлов не выполнен");
         Vec::new()
     })
 }
