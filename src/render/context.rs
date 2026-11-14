@@ -87,7 +87,11 @@ impl PlaceboContext {
             // debug — при RUST_LOG=info фильтруются, при RUST_LOG=debug доступны
             // полностью (диагностика форматов/рендера). `debug: true` ниже
             // включает ещё и GL_KHR_debug.
-            log_level: placebo::pl_log_level_PL_LOG_DEBUG,
+            log_level: if std::env::var_os("KOMA_PL_TRACE").is_some() {
+                placebo::pl_log_level_PL_LOG_TRACE
+            } else {
+                placebo::pl_log_level_PL_LOG_DEBUG
+            },
         };
         // SAFETY: `placebo_log_cb` — глобальный C-коллбэк без состояния.
         let log = unsafe { placebo::pl_log_create_360(placebo::PL_API_VER as c_int, &log_params) };

@@ -227,7 +227,7 @@ struct Layout {
 
 /// Безопасная конверсия `AVFrame.format` (c_int) в пиксельный формат:
 /// перебор поддержанных значений (без transmute произвольных чисел).
-fn pixfmt_from_int(v: i32) -> Option<av::AVPixelFormat> {
+pub(crate) fn pixfmt_from_int(v: i32) -> Option<av::AVPixelFormat> {
     use av::AVPixelFormat as P;
     [
         P::AV_PIX_FMT_YUV420P,
@@ -464,6 +464,9 @@ pub struct VideoPass {
     /// Телеметрия: длительность предыдущей отрисовки (мс) — признак того,
     /// что пауза между `render` объясняется тяжёлым предыдущим кадром.
     last_render_ms: u64,
+    /// Фактический пиксельный формат показанного кадра (панель «ⓘ»):
+    /// после переноса hw-кадров это NV12/P010, а не «vaapi» из codecpar.
+    shown_pix_fmt: Option<String>,
 }
 
 impl VideoPass {
@@ -493,6 +496,7 @@ impl VideoPass {
             user_pause: false,
             last_render: None,
             last_render_ms: 0,
+            shown_pix_fmt: None,
         }
     }
 
@@ -651,6 +655,13 @@ impl VideoPass {
         self.source.as_ref().map(|s| &s.info)
     }
 
+    /// Фактический пиксельный формат показанного кадра (панель «ⓘ»):
+    /// после переноса hw-кадров это NV12/P010, а не «vaapi» из codecpar.
+    /// Очищается при смене источника.
+    pub fn shown_pix_fmt(&self) -> Option<&str> {
+        self.shown_pix_fmt.as_deref()
+    }
+
     /// Уведомление о seek: сброс локальных `Instant`-часов и монотонности
     /// показа (позиция после seek может быть ниже прежней).
     pub fn on_seek(&mut self) {
@@ -674,6 +685,7 @@ impl VideoPass {
         self.user_pause = false;
         self.last_render = None;
         self.last_render_ms = 0;
+        self.shown_pix_fmt = None;
     }
 
     /// Освободить текстуры кэша планов и атлас субтитров
@@ -1085,6 +1097,20 @@ impl VideoPass {
         };
         let Some(layout) = pixfmt_from_int(pixfmt_i) else {
             anyhow::bail!("неподдержанный пиксельный формат ({pixfmt_i})");
+        };
+        // Фактический формат показанного кадра — для панели «ⓘ».
+        self.shown_pix_fmt = {
+            // SAFETY: av_get_pix_fmt_name возвращает статическую строку или null.
+            let name = unsafe { av::av_get_pix_fmt_name(layout) };
+            if name.is_null() {
+                None
+            } else {
+                Some(
+                    unsafe { core::ffi::CStr::from_ptr(name) }
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            }
         };
         let Some(spec) = layout_for(layout) else {
             anyhow::bail!(
