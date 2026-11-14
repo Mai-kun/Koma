@@ -224,14 +224,13 @@ fn arm_hud_hide(timer: &Rc<slint::Timer>, weak: &slint::Weak<MainWindow>) {
     );
 }
 
-/// Один тик таймера видео: субтитры, HUD-таймлайн (~30 Гц) и планирование
-/// перерисовки под реальный момент показа кадра ([`render::video_pass::VideoPass::redraw_delay`]).
+/// Один тик таймера видео (Repeating, 8 мс): субтитры, HUD-таймлайн (~30 Гц)
+/// и запрос перерисовки, когда кадр «на время» ([`render::video_pass::VideoPass::redraw_delay`]).
 ///
-/// Таймер — SingleShot, перевзводится сам: задержка вычисляется как
-/// `next_pts - clock` (4–50 мс) вместо грубого фиксированного тика; на
-/// паузе/конце — `None`, таймер спит (перезапуск из toggle-play/открытия).
+/// Тик не владеет планированием (без перевзвода цепочки): нестабильность
+/// SingleShot-цепочки давала дыры в BeforeRendering до 0.5-0.7 с. На
+/// паузе/конце `redraw_delay` возвращает `None` — redraw не запрашивается.
 fn video_tick(
-    timer: &Rc<slint::Timer>,
     renderer: &Rc<RefCell<render::Renderer>>,
     player: &Rc<RefCell<player::Player>>,
     weak: &slint::Weak<MainWindow>,
@@ -262,25 +261,13 @@ fn video_tick(
             hud_last.set(Some(now));
         }
     }
-    // Планирование перерисовки под момент показа следующего кадра.
+    // Перерисовка под момент показа следующего кадра: ZERO — кадр «на время»
+    // или гейт старта; положительная — ждём (следующий тик проверит снова).
     let delay = renderer.borrow_mut().video_pass_mut().redraw_delay();
-    if let Some(delay) = delay {
-        if delay.is_zero() {
-            ui.window().request_redraw();
-        }
-        // Перевзвод: минимум против спина тиков, задержка — по кадрам.
-        // Отдельный Rc для замыкания: сам `timer` нужен для start().
-        let tick_timer = Rc::clone(timer);
-        let renderer = Rc::clone(renderer);
-        let player = Rc::clone(player);
-        let weak = weak.clone();
-        let hud_last = Rc::clone(hud_last);
-        let tick = move || video_tick(&tick_timer, &renderer, &player, &weak, &hud_last);
-        timer.start(
-            slint::TimerMode::SingleShot,
-            delay.max(Duration::from_millis(2)),
-            tick,
-        );
+    if let Some(delay) = delay
+        && delay.is_zero()
+    {
+        ui.window().request_redraw();
     }
 }
 
@@ -487,9 +474,13 @@ fn main() -> anyhow::Result<()> {
     let audio_timer = Rc::new(slint::Timer::default());
     let hud_hide_timer = Rc::new(slint::Timer::default());
     // Таймер перерисовки видео: живёт только пока видео играет (энергия —
-    // AGENT.md, инвариант про постоянные таймеры). SingleShot-цепочка
-    // `video_tick`: перерисовка планируется к моменту показа кадра
-    // (`VideoPass::redraw_delay`), на паузе/конце — спит.
+    // AGENT.md, инвариант про постоянные таймеры). Стабильный Repeating-тик
+    // `video_tick` (8 мс): перерисовка запрашивается, когда кадр «на время»
+    // (`VideoPass::redraw_delay`), на паузе/конце тик не запрашивает redraw.
+    // Раньше была SingleShot-цепочка — при пропуске перевзвода (гонка
+    // request_redraw/Wayland, состояние между BeforeRendering/AfterRendering)
+    // цепочка обрывалась, и BeforeRendering пропадал на 0.5-0.7 с (дыры в
+    // отрисовке); Repeating-тик дыр не даёт по построению.
     let video_timer = Rc::new(slint::Timer::default());
     // Состояние видео: выбранные дорожки, текущий файл (переоткрытие при
     // смене дорожки), полноэкранный режим.
@@ -516,10 +507,11 @@ fn main() -> anyhow::Result<()> {
         }
     };
 
-    // Запуск таймера перерисовки видео: SingleShot-цепочка `video_tick` —
-    // перерисовка планируется под реальный момент показа кадра
-    // (`redraw_delay`), HUD-таймлайн обновляется ~30 Гц при видимом HUD.
-    // На паузе/конце таймер спит; перезапуск — toggle-play/открытие видео.
+    // Запуск таймера перерисовки видео: стабильный Repeating-тик 8 мс.
+    // `video_tick` запрашивает перерисовку под момент показа кадра
+    // (`redraw_delay`); HUD-таймлайн обновляется ~30 Гц при видимом HUD.
+    // На паузе/конце тик не запрашивает redraw (таймер останавливается
+    // toggle-play/паузой/открытием — см. вызовы video_timer.stop()).
     let start_video_timer: Rc<dyn Fn()> = {
         let timer = Rc::clone(&video_timer);
         let renderer = Rc::clone(&renderer);
@@ -527,15 +519,12 @@ fn main() -> anyhow::Result<()> {
         let weak = ui.as_weak();
         let hud_last = Rc::new(Cell::new(None::<Instant>));
         Rc::new(move || {
-            let timer = Rc::clone(&timer);
             let renderer = Rc::clone(&renderer);
             let player = Rc::clone(&player);
             let weak = weak.clone();
             let hud_last = Rc::clone(&hud_last);
-            // Отдельный Rc для замыкания: сам `timer` нужен для start().
-            let tick_timer = Rc::clone(&timer);
-            let tick = move || video_tick(&tick_timer, &renderer, &player, &weak, &hud_last);
-            timer.start(slint::TimerMode::SingleShot, Duration::ZERO, tick);
+            let tick = move || video_tick(&renderer, &player, &weak, &hud_last);
+            timer.start(slint::TimerMode::Repeated, Duration::from_millis(8), tick);
         })
     };
 
