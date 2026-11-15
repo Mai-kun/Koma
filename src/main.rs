@@ -646,6 +646,8 @@ fn main() -> anyhow::Result<()> {
 
     // ---- Рендер-пайплайн (libplacebo underlay) ----
     let renderer = Rc::new(RefCell::new(render::Renderer::new()));
+    // Слабая ссылка на окно: геометрия стеклянных панелей + индикатор масштаба.
+    renderer.borrow_mut().set_ui(ui.as_weak());
     // Редактор изображений: undo/воркеры/оркестрация (см. image_editor.rs).
     let editor = image_editor::ImageEditor::new(Rc::clone(&renderer), ui.as_weak());
     // Плейлист объявлен до poll-цикла: готовые сканы из фонового потока
@@ -900,6 +902,7 @@ fn main() -> anyhow::Result<()> {
     let show_image_ui: Rc<dyn Fn(&Path)> = {
         let ui = ui.as_weak();
         let player = Rc::clone(&player);
+        let renderer = Rc::clone(&renderer);
         let audio_timer = Rc::clone(&audio_timer);
         let video_timer = Rc::clone(&video_timer);
         let spawn_playlist_scan = Rc::clone(&spawn_playlist_scan);
@@ -917,6 +920,10 @@ fn main() -> anyhow::Result<()> {
             ui.set_subtitle_text(String::new().into());
             ui.set_playing(false);
             ui.set_track_title(String::new().into());
+            // Явная смена режима: остаточный кадр видео очищается гарантированно
+            // (баг «фото не появляется после видео»), image-пасс тоже пуст до
+            // прихода декода.
+            renderer.borrow_mut().set_media_mode(render::ActiveMediaMode::Image);
             // Редактор: новый файл — сброс undo/режимов.
             editor.borrow_mut().reset_for_new_file();
             // Панель «ⓘ»: источник — изображение, аудио-характеристик нет.
@@ -957,6 +964,9 @@ fn main() -> anyhow::Result<()> {
                     ui.set_has_video(false);
                     ui.set_subtitle_text(String::new().into());
                     video_timer.stop();
+                    // Явная смена режима: видео-пасс (остаточный кадр) очищен,
+                    // старая картинка/обложка тоже.
+                    renderer.borrow_mut().set_media_mode(render::ActiveMediaMode::Image);
                     renderer.borrow_mut().clear_image();
                     // Панель «ⓘ»: характеристики придут с событием Started.
                     *current_media.borrow_mut() = Some((path.clone(), router::MediaKind::Audio));
@@ -997,6 +1007,8 @@ fn main() -> anyhow::Result<()> {
                     ui.set_has_image(false);
                     ui.set_has_video(false);
                     ui.set_subtitle_text(String::new().into());
+                    // Явная смена режима: старая картинка/обложка очищена.
+                    renderer.borrow_mut().set_media_mode(render::ActiveMediaMode::Video);
                     renderer.borrow_mut().clear_image();
                     // Панель «ⓘ»: источник — видео (характеристики из сессии).
                     *current_media.borrow_mut() = Some((path.clone(), router::MediaKind::Video));
@@ -1088,6 +1100,7 @@ fn main() -> anyhow::Result<()> {
                 }
                 None => {
                     ui.set_status_text("Неподдерживаемый формат файла".into());
+                    renderer.borrow_mut().set_media_mode(render::ActiveMediaMode::Empty);
                     *current_media.borrow_mut() = None;
                     *audio_info.borrow_mut() = None;
                 }
@@ -1140,6 +1153,7 @@ fn main() -> anyhow::Result<()> {
     let track_ended: Rc<dyn Fn()> = {
         let playlist = Rc::clone(&playlist);
         let player = Rc::clone(&player);
+        let renderer = Rc::clone(&renderer);
         let ui = ui.as_weak();
         let advance = Rc::clone(&advance_track);
         Rc::new(move || {
@@ -1147,6 +1161,8 @@ fn main() -> anyhow::Result<()> {
             tracing::debug!(target: "app", items = playlist.borrow().len(), "трек закончился: авто-переключение");
             if playlist.borrow().len() <= 1 {
                 player.borrow_mut().stop();
+                // Видео кончилось: последний кадр больше не нужен (экран — фон).
+                renderer.borrow_mut().clear_video();
                 ui.set_playing(false);
                 ui.set_has_video(false);
                 ui.set_subtitle_text(String::new().into());
@@ -1505,6 +1521,7 @@ fn main() -> anyhow::Result<()> {
     }
     {
         let weak = ui.as_weak();
+        let editor = Rc::clone(&editor);
         ui.on_color_toggle(move || {
             let Some(ui) = weak.upgrade() else { return };
             ui.set_color_open(!ui.get_color_open());
@@ -1512,23 +1529,122 @@ fn main() -> anyhow::Result<()> {
                 ui.set_resize_open(false);
                 ui.set_save_open(false);
             }
+            editor.borrow_mut().on_color_panel_toggled(ui.get_color_open());
         });
     }
     {
+        // Слайдеры коррекции: единая таблица полей 0..12 (12 — поворот).
         let editor = Rc::clone(&editor);
         ui.on_color_changed(move |field, v| {
-            let mut ed = editor.borrow_mut();
-            match field.clamp(0, 3) {
-                0 => ed.set_color_brightness(v.clamp(0.0, 1.0)),
-                1 => ed.set_color_contrast(v.clamp(0.0, 1.0)),
-                2 => ed.set_color_saturation(v.clamp(0.0, 1.0)),
-                _ => ed.set_color_gamma(v.clamp(0.0, 1.0)),
-            }
+            editor.borrow_mut().set_color_field(field, v.clamp(0.0, 1.0));
         });
     }
     {
         let editor = Rc::clone(&editor);
         ui.on_color_reset(move || editor.borrow_mut().reset_color());
+    }
+    {
+        // Ручной ввод значения цветокоррекции (LineEdit в панели, Enter).
+        let editor = Rc::clone(&editor);
+        ui.on_color_value_entered(move |field, text| {
+            editor.borrow_mut().set_color_value_text(field, text.as_ref());
+        });
+    }
+    {
+        // Двойной клик по слайдеру: сброс одного параметра.
+        let editor = Rc::clone(&editor);
+        ui.on_color_param_reset(move |field| editor.borrow_mut().reset_color_field(field));
+    }
+    {
+        // Начало жеста слайдера: undo-шаг = состояние до движения.
+        let editor = Rc::clone(&editor);
+        ui.on_color_drag_start(move |_| editor.borrow_mut().begin_color_edit());
+    }
+    {
+        // Конец жеста слайдера (undo уже записан на drag-start).
+        ui.on_color_drag_end(move |_| {});
+    }
+    {
+        // Пресеты цветокоррекции (0..6), один пресет — один шаг undo.
+        let editor = Rc::clone(&editor);
+        ui.on_preset_selected(move |i| editor.borrow_mut().apply_preset(i));
+    }
+    {
+        // Чекбокс «Автообрезка углов» (поворот).
+        let editor = Rc::clone(&editor);
+        ui.on_straighten_auto_changed(move |v| editor.borrow_mut().set_straighten_auto(v));
+    }
+    {
+        // Копирование/вставка коррекций между фото (Ctrl+Shift+C / V).
+        let editor = Rc::clone(&editor);
+        ui.on_copy_correction(move || editor.borrow_mut().copy_correction());
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_paste_correction(move || editor.borrow_mut().paste_correction());
+    }
+    {
+        // Пипетка: тумблер (K), движение мыши, клик = копирование цвета.
+        let editor = Rc::clone(&editor);
+        ui.on_eyedropper_toggle(move || {
+            let active = editor.borrow().eyedropper_active();
+            editor.borrow_mut().set_eyedropper(!active);
+        });
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_eyedropper_move(move |x, y| editor.borrow_mut().eyedropper_move(x, y));
+    }
+    {
+        let editor = Rc::clone(&editor);
+        ui.on_eyedropper_pick(move || editor.borrow_mut().eyedropper_pick());
+    }
+    {
+        // Redo (Ctrl+Y / Ctrl+Shift+Z / кнопка «Повтор»).
+        let editor = Rc::clone(&editor);
+        ui.on_redo_edit(move || editor.borrow_mut().redo());
+    }
+    {
+        // «До/После»: удержание клавиши `\` или кнопки тулбара.
+        let editor = Rc::clone(&editor);
+        let weak = ui.as_weak();
+        ui.on_compare_hold(move |on| {
+            // Подсветка — по факту переключения (без правок сравнивать нечего).
+            let active = editor.borrow_mut().set_compare(on);
+            if let Some(ui) = weak.upgrade() {
+                ui.set_compare_active(active);
+            }
+        });
+    }
+    {
+        // Режим фона (панель «Фон»): индекс 0..3 + hex «своего цвета».
+        let editor = Rc::clone(&editor);
+        ui.on_bg_mode_changed(move |index, hex| {
+            editor.borrow_mut().set_bg_mode(index, hex.as_ref());
+        });
+    }
+    {
+        // Кнопка «Фон» в тулбаре: открыть панель и подсветить текущий режим.
+        let editor = Rc::clone(&editor);
+        let weak = ui.as_weak();
+        ui.on_bg_toggle_requested(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let open = !ui.get_bg_open();
+            ui.set_bg_open(open);
+            if open {
+                ui.set_bg_mode_index(editor.borrow().bg_mode_index());
+            }
+        });
+    }
+    {
+        // Индикатор масштаба: «150» + Enter — точный зум в процентах.
+        let editor = Rc::clone(&editor);
+        let weak = ui.as_weak();
+        ui.on_zoom_percent_entered(move |text| {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_zoom_input_open(false);
+            editor.borrow_mut().set_zoom_percent(text.trim().parse().unwrap_or(100.0));
+        });
     }
 
     // ---- Управление плеером ----
@@ -2035,6 +2151,24 @@ fn main() -> anyhow::Result<()> {
             tracing::info!(target: "app", "KOMA_PANEL=info: панель характеристик на старте");
         }
         _ => {}
+    }
+
+    // ---- Диагностический env-хук: KOMA_BG=blur|dark|checker|#RRGGBB ----
+    // Стартовый режим фона вокруг изображения (проверка рендера фона).
+    if let Ok(spec) = std::env::var("KOMA_BG") {
+        let spec = spec.trim();
+        let index = match spec.to_ascii_lowercase().as_str() {
+            "blur" => Some(0),
+            "dark" => Some(1),
+            "checker" => Some(2),
+            s if s.starts_with('#') => Some(3),
+            _ => None,
+        };
+        if let Some(index) = index {
+            editor.borrow_mut().set_bg_mode(index, spec);
+            ui.set_bg_mode_index(index);
+            tracing::info!(target: "app", spec, "KOMA_BG: режим фона");
+        }
     }
 
     // ---- Диагностический env-хук: KOMA_EXPORT="путь:формат:качество" ----

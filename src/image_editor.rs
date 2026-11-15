@@ -19,10 +19,10 @@ use std::sync::Arc;
 use slint::ComponentHandle;
 
 use crate::render::image_edit::{
-    crop_pixels, export_pixels, resize_pixels, ColorAdjustment, ExportFormat, Orientation, Rect,
-    ResizeMethod,
+    compute_histogram, crop_pixels, export_pixels, render_histogram, resize_pixels,
+    ColorAdjustment, ExportFormat, Orientation, Rect, ResizeMethod,
 };
-use crate::render::image_pass::{DecodedImage, EditSnapshot, FitMode, Pixels};
+use crate::render::image_pass::{BgMode, DecodedImage, EditSnapshot, FitMode, Pixels};
 use crate::render::Renderer;
 
 /// Максимальная глубина undo-истории (буферы — Arc, память растёт только
@@ -31,6 +31,20 @@ const MAX_UNDO: usize = 12;
 
 /// Радиус захвата угловой ручки рамки кропа (логические пиксели UI).
 const HANDLE_RADIUS_LOG: f32 = 16.0;
+
+/// Размер живой гистограммы (рендерится в slint::Image, см. requirements):
+/// 256 бинов × 68 px — компактная полоса в панели цветокоррекции.
+const HIST_W: usize = 256;
+const HIST_H: usize = 68;
+
+/// Буфер обмена коррекций между фото (Ctrl+Shift+C / Ctrl+Shift+V).
+#[derive(Debug, Clone, Copy)]
+struct CorrectionClipboard {
+    color: ColorAdjustment,
+    straighten: f32,
+    straighten_auto: bool,
+    preset: i32,
+}
 
 /// Задача рабочего потока (тип определяет применение результата).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,8 +82,15 @@ pub struct ImageEditor {
     weak_self: Weak<RefCell<ImageEditor>>,
     /// Состояния ПЕРЕД каждой операцией (undo[0] — исходное изображение).
     undo: Vec<EditSnapshot>,
+    /// Отменённые состояния для повтора (Redo, Ctrl+Y / Ctrl+Shift+Z).
+    redo: Vec<EditSnapshot>,
+    /// Исходное состояние файла (для «До/После» — даже если undo вытеснило
+    /// старые записи лимитом глубины).
+    original: Option<EditSnapshot>,
     /// Состояние на момент входа в режим кропа (откат «Отменой»).
     crop_undo: Option<EditSnapshot>,
+    /// Состояние на момент включения «До/После» (возвращается на отпускание).
+    compare_saved: Option<EditSnapshot>,
     /// Накопленная целевая ориентация (коалесцированные быстрые нажатия).
     pending_orient: Option<Orientation>,
     /// Ориентация, уже выпеченная в текущий буфер пасса.
@@ -90,10 +111,18 @@ pub struct ImageEditor {
     crop_ratio: Option<f32>,
     /// Рамка кропа в процессе перетаскивания (ориентированное пространство,
     /// float-координаты пикселей: x0,y0 — левый верх, x1,y1 — правый низ).
+    ///
+    /// Неразрушающий кроп: картинка в режиме «Обрезать» НЕ меняется на экране
+    /// (пасс не трогается), рамка живёт только здесь и в UI-оверлее; пиксели
+    /// обрезаются по кнопке «Применить» (или Enter).
     drag_rect: Option<(f32, f32, f32, f32)>,
     /// Пользователь выбирал формат вручную: авто-дефолт (по исходнику)
     /// больше не перетирается при позднем появлении снапшота.
     save_format_touched: bool,
+    /// Активный пресет цветокоррекции (0 — Оригинал, −1 — свой набор).
+    preset_index: i32,
+    /// Буфер коррекций между фото (Ctrl+Shift+C / V); переживает смену файла.
+    clipboard_edit: Option<CorrectionClipboard>,
 }
 
 impl ImageEditor {
@@ -104,7 +133,10 @@ impl ImageEditor {
             ui,
             weak_self: Weak::new(),
             undo: Vec::new(),
+            redo: Vec::new(),
+            original: None,
             crop_undo: None,
+            compare_saved: None,
             pending_orient: None,
             buffer_orient: Orientation::default(),
             in_flight_target: None,
@@ -117,6 +149,8 @@ impl ImageEditor {
             crop_ratio: None,
             drag_rect: None,
             save_format_touched: false,
+            preset_index: 0,
+            clipboard_edit: None,
         }));
         // Poll-таймер запускается в start_task() и останавливается в
         // poll_results(), когда задачи кончились (энергосбережение).
@@ -128,19 +162,27 @@ impl ImageEditor {
     /// Новый файл: редактор обнуляется (undo-история, режим кропа).
     pub fn reset_for_new_file(&mut self) {
         self.undo.clear();
+        self.redo.clear();
+        self.original = None;
         self.crop_undo = None;
+        self.compare_saved = None;
         self.pending_orient = None;
         self.buffer_orient = Orientation::default();
         self.in_flight_target = None;
         self.drag = CropDrag::None;
         self.crop_ratio = None;
         self.drag_rect = None;
+        self.preset_index = 0;
+        // clipboard_edit НЕ очищается: коррекцию копируют с одного фото и
+        // вставляют на другое — это штатный сценарий смены файла.
         if let Some(ui) = self.ui() {
             ui.set_crop_open(false);
             ui.set_color_open(false);
             ui.set_resize_open(false);
             ui.set_save_open(false);
             ui.set_can_undo(false);
+            ui.set_can_redo(false);
+            ui.set_compare_active(false);
             ui.set_edited(false);
             ui.set_edit_busy(false);
             ui.set_fit_state(FitMode::Fit as u8 as i32);
@@ -169,12 +211,20 @@ impl ImageEditor {
 
     /// Положить снапшот в undo-историю (состояние ДО операции).
     fn push_snapshot(&mut self, snap: EditSnapshot) {
+        // Исходное состояние файла — для «До/После» (undo-стек вытесняет
+        // старые записи лимитом, original держится отдельно).
+        if self.original.is_none() {
+            self.original = Some(snap.clone());
+        }
         self.undo.push(snap);
+        // Новая операция обрывает redo-ветку (стандартное поведение).
+        self.redo.clear();
         if self.undo.len() > MAX_UNDO {
             self.undo.remove(0);
         }
         if let Some(ui) = self.ui() {
             ui.set_can_undo(true);
+            ui.set_can_redo(false);
             ui.set_edited(true);
         }
     }
@@ -189,11 +239,79 @@ impl ImageEditor {
     }
 
     /// Undo последней операции (буферы — Arc: без копирования пикселей).
+    /// Текущее состояние уходит в redo-стек.
     pub fn undo(&mut self) {
         let Some(snap) = self.undo.pop() else { return };
+        // Снапшот в отдельную переменную: временный заём пасса не должен
+        // жить до мутации self.redo (pass() занимает self на время RefMut).
+        let cur = self.pass().edit_snapshot();
+        if let Some(cur) = cur {
+            self.redo.push(cur);
+            if self.redo.len() > MAX_UNDO {
+                self.redo.remove(0);
+            }
+        }
         self.buffer_orient = snap.buffer_orient;
         self.pass().restore_edit(snap);
         self.after_state_change();
+        if let Some(ui) = self.ui() {
+            ui.set_can_undo(!self.undo.is_empty());
+            ui.set_can_redo(true);
+        }
+    }
+
+    /// Redo (Ctrl+Y / Ctrl+Shift+Z): повтор последней отменённой операции.
+    pub fn redo(&mut self) {
+        let Some(snap) = self.redo.pop() else { return };
+        // Снапшот отдельно (см. undo): RefMut пасса не пересекается с мутацией.
+        let cur = self.pass().edit_snapshot();
+        if let Some(cur) = cur {
+            self.undo.push(cur);
+            if self.undo.len() > MAX_UNDO {
+                self.undo.remove(0);
+            }
+        }
+        self.buffer_orient = snap.buffer_orient;
+        self.pass().restore_edit(snap);
+        self.after_state_change();
+        if let Some(ui) = self.ui() {
+            ui.set_can_undo(true);
+            ui.set_can_redo(!self.redo.is_empty());
+        }
+    }
+
+    /// «До/После»: удержание клавиши `\` или кнопки тулбара. На включение
+    /// текущее состояние сохраняется и показывается чистый оригинал (без
+    /// кропа/поворота/цвета), на отпускание — правки возвращаются.
+    /// Возвращает фактическое состояние режима (без правок сравнивать нечего).
+    pub fn set_compare(&mut self, on: bool) -> bool {
+        if on {
+            if self.compare_saved.is_some() {
+                return true; // уже включено (повторное нажатие клавиши)
+            }
+            let Some(cur) = self.pass().edit_snapshot() else { return false };
+            let Some(orig) = self.original.clone() else { return false };
+            self.compare_saved = Some(cur);
+            self.buffer_orient = orig.buffer_orient;
+            self.pass().restore_edit(orig);
+            if let Some(ui) = self.ui() {
+                ui.set_compare_active(true);
+                ui.window().request_redraw();
+            }
+            // Гистограмма обязана переключиться на оригинал вместе с кадром.
+            self.sync_color_sliders();
+            true
+        } else {
+            let Some(saved) = self.compare_saved.take() else { return false };
+            self.buffer_orient = saved.buffer_orient;
+            self.pass().restore_edit(saved);
+            if let Some(ui) = self.ui() {
+                ui.set_compare_active(false);
+                ui.window().request_redraw();
+            }
+            self.sync_color_sliders();
+            false
+        }
     }
 
     /// Изображение загружено: обновить геометрию оверлеев (кроп-панель может
@@ -203,15 +321,22 @@ impl ImageEditor {
         self.sync_color_sliders();
     }
 
-    /// Полный сброс к исходному изображению.
+    /// Полный сброс к исходному изображению (кроп + поворот + ресайз + цвет).
+    /// Текущее состояние уходит в redo — сброс сам обратим через Ctrl+Y.
     pub fn reset_all(&mut self) {
         let Some(first) = self.undo.first().cloned() else { return };
+        // Снапшот отдельно (см. undo): RefMut пасса не пересекается с мутацией.
+        let cur = self.pass().edit_snapshot();
+        if let Some(cur) = cur {
+            self.redo.push(cur);
+        }
         self.undo.clear();
         self.buffer_orient = first.buffer_orient;
         self.pass().restore_edit(first);
         self.after_state_change();
         if let Some(ui) = self.ui() {
             ui.set_can_undo(false);
+            ui.set_can_redo(!self.redo.is_empty());
             ui.set_edited(false);
         }
     }
@@ -222,8 +347,18 @@ impl ImageEditor {
             ui.set_fit_state(self.pass().fit_mode() as u8 as i32);
             ui.window().request_redraw();
         }
+        // Undo/redo мог вернуть другой цвет — активный пресет пересчитывается.
+        self.preset_index = self.detect_preset();
         self.sync_color_sliders();
         self.sync_crop_ui();
+    }
+
+    /// Панель цвета открыта/закрыта: при открытии пересчитать гистограмму
+    /// (она считается только когда панель видна — 0% работы в покое).
+    pub fn on_color_panel_toggled(&mut self, open: bool) {
+        if open {
+            self.sync_color_sliders();
+        }
     }
 
     // ------------------------------------------------------------------
@@ -286,70 +421,455 @@ impl ImageEditor {
     }
 
     // ------------------------------------------------------------------
-    // Цветокоррекция (значение слайдера — 0..1, маппинг в диапазон)
+    // Фон вокруг изображения
     // ------------------------------------------------------------------
 
-    /// Яркость: слайдер 0..1 → −1..1 (нейтраль 0.5).
-    pub fn set_color_brightness(&mut self, v: f32) {
-        let mut c = self.pass().color();
-        c.brightness = v * 2.0 - 1.0;
-        self.pass().set_color(c);
+    /// Режим фона (тулбар → «Фон»): 0 Размытый, 1 Тёмный, 2 Шахматный,
+    /// 3 Свой цвет (RGB 0..1 из hex-поля).
+    pub fn set_bg_mode(&mut self, index: i32, custom_hex: &str) {
+        let mode = match index.clamp(0, 3) {
+            0 => BgMode::Blur,
+            1 => BgMode::Dark,
+            2 => BgMode::Checker,
+            _ => BgMode::Custom { r: 0.09, g: 0.09, b: 0.13 },
+        };
+        let mode = if let BgMode::Custom { .. } = mode {
+            parse_hex_color(custom_hex).map_or(mode, |(r, g, b)| BgMode::Custom { r, g, b })
+        } else {
+            mode
+        };
+        self.pass().set_bg_mode(mode);
+        self.request_redraw();
+    }
+
+    /// Текущий режим фона (индекс 0..3) — для подсветки чипов панели.
+    pub fn bg_mode_index(&self) -> i32 {
+        match self.pass().bg_mode() {
+            BgMode::Blur => 0,
+            BgMode::Dark => 1,
+            BgMode::Checker => 2,
+            BgMode::Custom { .. } => 3,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Индикатор масштаба (тулбар): точный ввод процента
+    // ------------------------------------------------------------------
+
+    /// Точный масштаб из ввода «150» + Enter: зум = (p/100) / fit_scale.
+    pub fn set_zoom_percent(&mut self, percent: f32) {
+        let p = percent.clamp(2.0, 25_600.0);
+        self.pass().set_zoom_percent(p);
+        self.request_redraw();
+    }
+
+    // ------------------------------------------------------------------
+    // Цветокоррекция (значение слайдера — 0..1, ЛИНЕЙНЫЙ маппинг: дефолт
+    // каждого параметра в заданной точке шкалы; у симметричных — ровно 0.5,
+    // у резкости/фильтра — левый край 0.0)
+    // ------------------------------------------------------------------
+
+    /// Диапазон и нейтраль параметра по индексу (общая таблица CPU/UI):
+    /// 0 яркость, 1 контраст, 2 насыщенность, 3 гамма, 4 экспозиция,
+    /// 5 тени, 6 света, 7 температура, 8 тинт, 9 резкость, 10 виньетка,
+    /// 11 сила фильтра, 12 поворот (градусы).
+    fn color_range(field: usize) -> (f32, f32, f32) {
+        match field {
+            0 => (-1.0, 1.0, 0.0),
+            1 => (0.0, 2.0, 1.0),
+            2 => (0.0, 2.0, 1.0),
+            3 => (0.2, 1.8, 1.0),
+            4 => (-3.0, 3.0, 0.0),
+            5 => (-1.0, 1.0, 0.0),
+            6 => (-1.0, 1.0, 0.0),
+            7 => (-1.0, 1.0, 0.0),
+            8 => (-1.0, 1.0, 0.0),
+            9 => (0.0, 2.0, 0.0),
+            10 => (-1.0, 1.0, 0.0),
+            11 => (0.0, 1.0, 0.0),
+            _ => (-45.0, 45.0, 0.0),
+        }
+    }
+
+    /// Чтение параметра коррекции по индексу (только тесты: сверка нейтралей
+    /// таблицы с ColorAdjustment::default).
+    #[cfg(test)]
+    fn color_get(c: ColorAdjustment, field: usize) -> f32 {
+        match field {
+            0 => c.brightness,
+            1 => c.contrast,
+            2 => c.saturation,
+            3 => c.gamma,
+            4 => c.exposure,
+            5 => c.shadows,
+            6 => c.highlights,
+            7 => c.temperature,
+            8 => c.tint,
+            9 => c.sharpen,
+            10 => c.vignette,
+            11 => c.filter,
+            _ => 0.0,
+        }
+    }
+
+    /// Запись параметра коррекции по индексу.
+    fn color_set(c: &mut ColorAdjustment, field: usize, v: f32) {
+        match field {
+            0 => c.brightness = v,
+            1 => c.contrast = v,
+            2 => c.saturation = v,
+            3 => c.gamma = v,
+            4 => c.exposure = v,
+            5 => c.shadows = v,
+            6 => c.highlights = v,
+            7 => c.temperature = v,
+            8 => c.tint = v,
+            9 => c.sharpen = v,
+            10 => c.vignette = v,
+            11 => c.filter = v,
+            _ => {}
+        }
+    }
+
+    /// Начало жеста слайдера: undo-шаг = состояние ДО движения (один жест —
+    /// один шаг; нажатие, клик и драг обрабатываются одинаково).
+    pub fn begin_color_edit(&mut self) {
+        self.push_undo();
+    }
+
+    /// Слайдер `field` (0..12): позиция 0..1 → значение параметра.
+    pub fn set_color_field(&mut self, field: i32, v: f32) {
+        let field = field.clamp(0, 12) as usize;
+        let (lo, hi, _) = Self::color_range(field);
+        let value = lo + v.clamp(0.0, 1.0) * (hi - lo);
+        self.apply_color_value(field, value);
+    }
+
+    /// Ручной ввод значения из панели цвета (`field`, `text` — число).
+    /// Enter в LineEdit; некорректный ввод игнорируется (поле вернётся к
+    /// актуальному значению при следующей синхронизации).
+    pub fn set_color_value_text(&mut self, field: i32, text: &str) {
+        let Ok(v) = text.trim().trim_end_matches('°').replace(',', ".").parse::<f32>() else {
+            return;
+        };
+        let field = field.clamp(0, 12) as usize;
+        let (lo, hi, _) = Self::color_range(field);
+        self.push_undo();
+        self.apply_color_value(field, v.clamp(lo, hi));
+    }
+
+    /// Двойной клик по слайдеру: сброс ОДНОГО параметра к нейтрали.
+    pub fn reset_color_field(&mut self, field: i32) {
+        let field = field.clamp(0, 12) as usize;
+        let (_, _, def) = Self::color_range(field);
+        self.push_undo();
+        self.apply_color_value(field, def);
+    }
+
+    /// Применить значение параметра (общий хвост слайдера/ввода/сброса).
+    fn apply_color_value(&mut self, field: usize, value: f32) {
+        if field == 12 {
+            let auto = self.ui().is_none_or(|u| u.get_straighten_auto());
+            self.pass().set_straighten(value, auto);
+        } else {
+            let mut c = self.pass().color();
+            Self::color_set(&mut c, field, value);
+            self.pass().set_color(c);
+        }
+        self.preset_index = self.detect_preset();
         self.sync_color_sliders();
         self.request_redraw();
     }
 
-    /// Контраст: слайдер 0..1 → 0.25..4 (лог-шкала, нейтраль 0.5).
-    pub fn set_color_contrast(&mut self, v: f32) {
-        let mut c = self.pass().color();
-        c.contrast = 4.0f32.powf(v * 2.0 - 1.0);
-        self.pass().set_color(c);
+    /// Чекбокс «Автообрезка углов» (поворот): один шаг в undo-стеке.
+    pub fn set_straighten_auto(&mut self, on: bool) {
+        self.push_undo();
+        let deg = self.pass().straighten();
+        self.pass().set_straighten(deg, on);
         self.sync_color_sliders();
         self.request_redraw();
     }
 
-    /// Насыщенность: слайдер 0..1 → 0..3 (нейтраль 1/3).
-    pub fn set_color_saturation(&mut self, v: f32) {
-        let mut c = self.pass().color();
-        c.saturation = v * 3.0;
-        self.pass().set_color(c);
-        self.sync_color_sliders();
-        self.request_redraw();
-    }
-
-    /// Гамма: слайдер 0..1 → 0.25..4 (лог-шкала, нейтраль 0.5).
-    pub fn set_color_gamma(&mut self, v: f32) {
-        let mut c = self.pass().color();
-        c.gamma = 4.0f32.powf(v * 2.0 - 1.0);
-        self.pass().set_color(c);
-        self.sync_color_sliders();
-        self.request_redraw();
-    }
-
-    /// Кнопка «Сбросить» цветокоррекции.
+    /// Кнопка «Сбросить цвет» (только цветокоррекция целиком).
     pub fn reset_color(&mut self) {
+        self.push_undo();
         self.pass().set_color(ColorAdjustment::default());
+        self.preset_index = 0;
         self.sync_color_sliders();
         self.request_redraw();
+    }
+
+    /// Активный пресет по текущим параметрам (0 — Оригинал, −1 — свой).
+    fn detect_preset(&self) -> i32 {
+        if self.pass().color() == ColorAdjustment::default() {
+            0
+        } else {
+            -1
+        }
+    }
+
+    // ------------------------- Пресеты / фильтры ----------------------
+
+    /// Пресет цветокоррекции: 0 Оригинал, 1 Ч/Б, 2 Сепия, 3 Контраст,
+    /// 4 Тёплая плёнка, 5 Холодный тон, 6 Мягкий (Matte). Один пресет —
+    /// один шаг в undo-стеке.
+    pub fn apply_preset(&mut self, index: i32) {
+        let mut c = ColorAdjustment::default();
+        match index.clamp(0, 6) {
+            0 => {}
+            1 => {
+                c.saturation = 0.0;
+                c.contrast = 1.08;
+            }
+            2 => {
+                // Сепия: обесцвечивание + классическая матрица (поле filter).
+                c.saturation = 0.0;
+                c.filter = 0.85;
+                c.temperature = 0.1;
+            }
+            3 => {
+                c.contrast = 1.25;
+                c.shadows = -0.15;
+                c.highlights = -0.1;
+            }
+            4 => {
+                c.temperature = 0.35;
+                c.tint = 0.08;
+                c.exposure = 0.05;
+                c.contrast = 1.05;
+                c.saturation = 1.12;
+                c.vignette = -0.18;
+            }
+            5 => {
+                c.temperature = -0.35;
+                c.tint = -0.06;
+                c.contrast = 1.05;
+                c.saturation = 0.95;
+            }
+            _ => {
+                // Matte: приподнятые тени, приглушённые света.
+                c.brightness = 0.05;
+                c.contrast = 0.92;
+                c.saturation = 0.9;
+                c.shadows = 0.3;
+                c.highlights = -0.12;
+            }
+        }
+        self.push_undo();
+        self.pass().set_color(c);
+        self.preset_index = index.clamp(0, 6);
+        self.sync_color_sliders();
+        self.request_redraw();
+    }
+
+    // -------------------- Копирование коррекций -----------------------
+
+    /// «Копировать коррекцию» (Ctrl+Shift+C): цвет + поворот + пресет.
+    /// Буфер живёт в редакторе и переживает смену файла — так настройки
+    /// переносятся между фото папки.
+    pub fn copy_correction(&mut self) {
+        let (color, straighten, straighten_auto) = {
+            let pass = self.pass();
+            (pass.color(), pass.straighten(), pass.straighten_auto())
+        };
+        self.clipboard_edit = Some(CorrectionClipboard {
+            color,
+            straighten,
+            straighten_auto,
+            preset: self.preset_index,
+        });
+        if let Some(ui) = self.ui() {
+            ui.set_status_text("Коррекция скопирована".into());
+        }
+    }
+
+    /// «Вставить коррекцию» (Ctrl+Shift+V): применить к текущему фото
+    /// (один шаг в undo-стеке).
+    pub fn paste_correction(&mut self) {
+        let Some(clip) = self.clipboard_edit else {
+            if let Some(ui) = self.ui() {
+                ui.set_status_text("Буфер коррекций пуст".into());
+            }
+            return;
+        };
+        self.push_undo();
+        self.pass().set_color(clip.color);
+        self.pass().set_straighten(clip.straighten, clip.straighten_auto);
+        self.preset_index = clip.preset;
+        self.sync_color_sliders();
+        self.request_redraw();
+        if let Some(ui) = self.ui() {
+            ui.set_status_text("Коррекция применена".into());
+        }
+    }
+
+    // ---------------------------- Пипетка -----------------------------
+
+    /// Включить/выключить режим пипетки (клавиша K / кнопка тулбара).
+    pub fn set_eyedropper(&mut self, on: bool) {
+        let Some(ui) = self.ui() else { return };
+        ui.set_eyedropper_active(on);
+        if !on {
+            ui.set_eyedropper_hex("".into());
+        }
+    }
+
+    pub fn eyedropper_active(&self) -> bool {
+        self.ui().is_some_and(|u| u.get_eyedropper_active())
+    }
+
+    /// Движение мыши в режиме пипетки (`x`,`y` — логические пиксели окна).
+    pub fn eyedropper_move(&mut self, x: f32, y: f32) {
+        let Some(ui) = self.ui() else { return };
+        if !ui.get_eyedropper_active() {
+            return;
+        }
+        let sf = ui.window().scale_factor();
+        let px = match self.pass().pixel_at(x * sf, y * sf) {
+            Some(px) => px,
+            None => {
+                ui.set_eyedropper_hex("".into());
+                return;
+            }
+        };
+        let (r, g, b) = (px[0], px[1], px[2]);
+        ui.set_eyedropper_hex(format!("#{r:02X}{g:02X}{b:02X}").into());
+        ui.set_eyedropper_rgb(format!("RGB({r}, {g}, {b})").into());
+        let (h, s, l) = rgb_to_hsl(r, g, b);
+        ui.set_eyedropper_hsl(format!("HSL({h:.0}°, {s:.0}%, {l:.0}%)").into());
+        ui.set_eyedropper_swatch(slint::Color::from_rgb_u8(r, g, b));
+    }
+
+    /// Клик пипеткой: скопировать #RRGGBB в буфер обмена (toast).
+    pub fn eyedropper_pick(&mut self) {
+        let Some(ui) = self.ui() else { return };
+        let hex = ui.get_eyedropper_hex().to_string();
+        if hex.is_empty() {
+            return;
+        }
+        if crate::clipboard::copy_text(&hex) {
+            ui.set_status_text(format!("Скопировано {hex}").into());
+        } else {
+            ui.set_status_text("Не удалось скопировать цвет".into());
+        }
+    }
+
+    // ---------------------------- Гистограмма -------------------------
+
+    /// Живая RGB+Luma гистограмма: считается по 256px-миниатюре с текущей
+    /// коррекцией (в режиме «До/После» — оригинал). Рендер в slint::Image
+    /// через SharedPixelBuffer (256×68). 65 тыс. пикселей вместо 24 МП —
+    /// драг слайдеров остаётся плавным.
+    fn update_histogram(&mut self) {
+        let Some(ui) = self.ui() else { return };
+        if !ui.get_color_open() {
+            return; // панель закрыта — считать незачем
+        }
+        let (thumb, color) = if ui.get_compare_active() {
+            let Some(orig) = self.original.as_ref() else { return };
+            let Some(thumb) = orig.img.hist_thumb.clone() else { return };
+            (thumb, orig.color)
+        } else {
+            let Some(thumb) = self.pass().hist_thumb() else { return };
+            (thumb, self.pass().color())
+        };
+        let Pixels::U8(rgba) = thumb.pixels.as_ref() else { return };
+        let mut px = rgba.clone();
+        color.apply_u8(&mut px, thumb.width, thumb.height);
+        let hist = compute_histogram(&px);
+        let img = render_histogram(&hist, HIST_W, HIST_H);
+        let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(HIST_W as u32, HIST_H as u32);
+        for (i, b) in img.as_chunks::<4>().0.iter().enumerate() {
+            buf.make_mut_slice()[i] = slint::Rgba8Pixel::new(b[0], b[1], b[2], b[3]);
+        }
+        ui.set_histogram_image(slint::Image::from_rgba8(buf));
     }
 
     /// Синхронизировать слайдеры UI с текущим состоянием (undo/reset).
+    /// Шкалы линейные: t = (v − lo) / (hi − lo), нейтраль — по таблице.
     fn sync_color_sliders(&mut self) {
         let Some(ui) = self.ui() else { return };
         let c = self.pass().color();
-        // Логарифмическая шкала t = ln(v/lo) / ln(hi/lo): t=0.5 даёт
-        // v = sqrt(lo·hi) — для контраста/гаммы (lo·hi = 1) нейтраль в центре.
-        let log_pos = |v: f32, lo: f32, hi: f32| -> f32 {
-            (v.clamp(lo, hi) / lo).ln() / (hi / lo).ln()
+        let lin_pos = |v: f32, lo: f32, hi: f32| -> f32 {
+            ((v.clamp(lo, hi) - lo) / (hi - lo)).clamp(0.0, 1.0)
         };
-        ui.set_color_brightness_slider((c.brightness + 1.0) / 2.0);
-        ui.set_color_contrast_slider(log_pos(c.contrast, 0.25, 4.0));
-        ui.set_color_saturation_slider(c.saturation / 3.0);
-        ui.set_color_gamma_slider(log_pos(c.gamma, 0.25, 4.0));
-        // Числовые подписи значений.
-        ui.set_color_brightness_text(format!("{:+.2}", c.brightness).into());
-        ui.set_color_contrast_text(format!("{:.2}", c.contrast).into());
-        ui.set_color_saturation_text(format!("{:.2}", c.saturation).into());
-        ui.set_color_gamma_text(format!("{:.2}", c.gamma).into());
+        // (индекс поля, значение) — позиции и подписи собираются циклом.
+        let fields: [(usize, f32); 12] = [
+            (0, c.brightness),
+            (1, c.contrast),
+            (2, c.saturation),
+            (3, c.gamma),
+            (4, c.exposure),
+            (5, c.shadows),
+            (6, c.highlights),
+            (7, c.temperature),
+            (8, c.tint),
+            (9, c.sharpen),
+            (10, c.vignette),
+            (11, c.filter),
+        ];
+        for (field, value) in fields {
+            let (lo, hi, _) = Self::color_range(field);
+            let pos = lin_pos(value, lo, hi);
+            let text = format!("{value:.2}");
+            match field {
+                0 => {
+                    ui.set_color_brightness_slider(pos);
+                    ui.set_color_brightness_text(text.into());
+                }
+                1 => {
+                    ui.set_color_contrast_slider(pos);
+                    ui.set_color_contrast_text(text.into());
+                }
+                2 => {
+                    ui.set_color_saturation_slider(pos);
+                    ui.set_color_saturation_text(text.into());
+                }
+                3 => {
+                    ui.set_color_gamma_slider(pos);
+                    ui.set_color_gamma_text(text.into());
+                }
+                4 => {
+                    ui.set_color_exposure_slider(pos);
+                    ui.set_color_exposure_text(text.into());
+                }
+                5 => {
+                    ui.set_color_shadows_slider(pos);
+                    ui.set_color_shadows_text(text.into());
+                }
+                6 => {
+                    ui.set_color_highlights_slider(pos);
+                    ui.set_color_highlights_text(text.into());
+                }
+                7 => {
+                    ui.set_color_temperature_slider(pos);
+                    ui.set_color_temperature_text(text.into());
+                }
+                8 => {
+                    ui.set_color_tint_slider(pos);
+                    ui.set_color_tint_text(text.into());
+                }
+                9 => {
+                    ui.set_color_sharpen_slider(pos);
+                    ui.set_color_sharpen_text(text.into());
+                }
+                10 => {
+                    ui.set_color_vignette_slider(pos);
+                    ui.set_color_vignette_text(text.into());
+                }
+                _ => {
+                    ui.set_color_filter_slider(pos);
+                    ui.set_color_filter_text(text.into());
+                }
+            }
+        }
+        // Поворот (поле 12): подпись в градусах.
+        let deg = self.pass().straighten();
+        ui.set_color_straighten_slider(lin_pos(deg, -45.0, 45.0));
+        ui.set_color_straighten_text(format!("{deg:.1}°").into());
+        ui.set_straighten_auto(self.pass().straighten_auto());
+        ui.set_preset_index(self.preset_index);
+        self.update_histogram();
     }
 
     // ------------------------------------------------------------------
@@ -357,6 +877,10 @@ impl ImageEditor {
     // ------------------------------------------------------------------
 
     /// Войти в режим кропа: рамка на всё изображение (или применённая).
+    ///
+    /// Неразрушающий предпросмотр: картинка НЕ меняется на экране (пасс не
+    /// трогается) — рамка и затемнение рисуются оверлеем; обрезка происходит
+    /// только по «Применить» / Enter.
     pub fn crop_begin(&mut self) {
         let Some(ui) = self.ui() else { return };
         if ui.get_crop_open() {
@@ -365,6 +889,7 @@ impl ImageEditor {
         ui.set_color_open(false);
         ui.set_resize_open(false);
         ui.set_save_open(false);
+        ui.set_bg_open(false);
         ui.set_crop_open(true);
         ui.set_crop_ratio_index(0);
         self.crop_ratio = None;
@@ -422,18 +947,31 @@ impl ImageEditor {
         self.request_redraw();
     }
 
-    /// Применить кроп (GPU: рамка становится отображаемой областью буфера).
+    /// Применить кроп: рамка (drag_rect либо прежняя) становится отображаемой
+    /// областью буфера — единственный момент касания GPU-кропа.
     pub fn crop_apply(&mut self) {
         let Some(ui) = self.ui() else { return };
         ui.set_crop_open(false);
         self.drag = CropDrag::None;
-        self.drag_rect = None;
-        // Рамка на всё изображение — кропа нет.
         let (dw, dh) = self.pass().display_dims();
-        let applied = self.pass().crop();
-        let effective = match applied {
-            Some(rect) if rect.w == dw && rect.h == dh => None,
-            other => other,
+        // Рамка: тянущаяся, либо прежний кроп, либо всё изображение.
+        let frame = self.current_drag_rect(dw, dh);
+        self.drag_rect = None;
+        let rect_u = Rect {
+            x: frame.0.round() as u32,
+            y: frame.1.round() as u32,
+            w: ((frame.2 - frame.0).round() as u32).max(1),
+            h: ((frame.3 - frame.1).round() as u32).max(1),
+        };
+        // Рамка на всё изображение — кропа нет.
+        let effective = if rect_u.x == 0
+            && rect_u.y == 0
+            && rect_u.w >= dw
+            && rect_u.h >= dh
+        {
+            None
+        } else {
+            Some(rect_u)
         };
         let changed = effective != self.crop_undo.as_ref().and_then(|s| s.crop);
         self.pass().set_crop(effective);
@@ -461,6 +999,7 @@ impl ImageEditor {
         if let Some(ratio) = ratio {
             // Подогнать текущую рамку под пропорцию: максимальный прямоугольник
             // с этим отношением, вписанный в изображение, по центру рамки.
+            // Неразрушающий режим: рамка меняется только в оверлее.
             let (dw, dh) = self.pass().display_dims();
             let (w, h) = ratio_rect(dw, dh, ratio);
             let cur = self.current_drag_rect(dw, dh);
@@ -475,12 +1014,12 @@ impl ImageEditor {
                 dh as f32,
             );
             self.drag_rect = Some(rect);
-            self.apply_drag_rect();
         }
         self.sync_crop_ui();
     }
 
     /// Начало перетаскивания (`x`,`y` — логические пиксели окна).
+    /// Ручки: 4 угла + 4 середины сторон (всего 8).
     pub fn crop_drag_start(&mut self, x: f32, y: f32) {
         let Some((ix, iy)) = self.image_pt(x, y) else { return };
         let (dw, dh) = self.pass().display_dims();
@@ -489,14 +1028,21 @@ impl ImageEditor {
         let sf = self.ui().map_or(1.0, |u| u.window().scale_factor());
         let handle_img = HANDLE_RADIUS_LOG * sf / scale;
 
-        // Угловые ручки (приоритет над перемещением).
-        let corners = [
-            (rect.0, rect.1, (rect.2, rect.3)), // TL → фикс BR
-            (rect.2, rect.1, (rect.0, rect.3)), // TR → фикс BL
-            (rect.0, rect.3, (rect.2, rect.1)), // BL → фикс TR
-            (rect.2, rect.3, (rect.0, rect.1)), // BR → фикс TL
+        // Ручки: 4 угла + 4 середины сторон. Кортеж: ( hx, hy, (ax, ay) ) —
+        // якорь — противоположная точка рамки.
+        let (x0, y0, x1, y1) = rect;
+        let (mx, my) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        let handles = [
+            (x0, y0, (x1, y1)), // TL
+            (x1, y0, (x0, y1)), // TR
+            (x0, y1, (x1, y0)), // BL
+            (x1, y1, (x0, y0)), // BR
+            (mx, y0, (mx, y1)), // top mid
+            (mx, y1, (mx, y0)), // bottom mid
+            (x0, my, (x1, my)), // left mid
+            (x1, my, (x0, my)), // right mid
         ];
-        for (hx, hy, anchor) in corners {
+        for (hx, hy, anchor) in handles {
             let dx = ix - hx;
             let dy = iy - hy;
             if dx * dx + dy * dy <= handle_img * handle_img {
@@ -507,14 +1053,17 @@ impl ImageEditor {
 
         // Внутри рамки — перемещение; снаружи — ничего (новая рамка не
         // рисуется: проще перетащить существующую или изменить ручкой).
-        self.drag = if ix >= rect.0 && ix <= rect.2 && iy >= rect.1 && iy <= rect.3 {
-            CropDrag::Move(ix - rect.0, iy - rect.1)
+        self.drag = if ix >= x0 && ix <= x1 && iy >= y0 && iy <= y1 {
+            CropDrag::Move(ix - x0, iy - y0)
         } else {
             CropDrag::None
         };
     }
 
     /// Перемещение при перетаскивании (`x`,`y` — логические пиксели окна).
+    ///
+    /// Неразрушающий кроп: меняется ТОЛЬКО рамка оверлея (drag_rect + UI),
+    /// пиксели/GPU-кроп не трогаются до «Применить».
     pub fn crop_drag_move(&mut self, x: f32, y: f32) {
         if self.drag == CropDrag::None {
             return;
@@ -537,14 +1086,12 @@ impl ImageEditor {
             }
             CropDrag::None => {}
         }
-        self.apply_drag_rect();
         self.sync_crop_ui();
     }
 
-    /// Конец перетаскивания.
+    /// Конец перетаскивания (рамка остаётся в оверлее до «Применить»).
     pub fn crop_drag_end(&mut self) {
         self.drag = CropDrag::None;
-        self.apply_drag_rect();
     }
 
     /// Рамка кропа (float, ориентированное пространство): тянется — drag_rect,
@@ -563,22 +1110,6 @@ impl ImageEditor {
         .unwrap_or((0.0, 0.0, dw as f32, dh as f32))
     }
 
-    /// Применить float-рамку к GPU-кропу (округление до пикселей, кламп).
-    fn apply_drag_rect(&mut self) {
-        let Some(rect) = self.drag_rect else { return };
-        let (dw, dh) = self.pass().display_dims();
-        let r = clamp_rect(rect.0, rect.1, rect.2, rect.3, dw as f32, dh as f32);
-        let mut rect_u = Rect {
-            x: r.0.round() as u32,
-            y: r.1.round() as u32,
-            w: ((r.2 - r.0).round() as u32).max(1),
-            h: ((r.3 - r.1).round() as u32).max(1),
-        };
-        rect_u.w = rect_u.w.min(dw.saturating_sub(rect_u.x)).max(1);
-        rect_u.h = rect_u.h.min(dh.saturating_sub(rect_u.y)).max(1);
-        self.pass().set_crop(Some(rect_u));
-    }
-
     /// Прямоугольник отображаемой области в логических пикселях окна
     /// (x, y, w, h, масштаб физ./пиксель изображения).
     fn disp_rect_logical(&self) -> Option<(f32, f32, f32, f32, f32)> {
@@ -590,24 +1121,31 @@ impl ImageEditor {
     }
 
     /// Точка изображения (float-пиксели отображаемой области) по логическим
-    /// координатам окна.
+    /// координатам окна. Учитывает зум/пан, произвольный поворот, зум
+    /// автообрезки и кроп — полная инверсия GPU-маппинга.
     fn image_pt(&self, x: f32, y: f32) -> Option<(f32, f32)> {
         let ui = self.ui()?;
-        let (dx, dy, scale) = self.pass().display_mapping()?;
         let sf = ui.window().scale_factor();
-        let (cx, cy) = self.pass().crop_origin();
-        Some(((x * sf - dx) / scale + cx, (y * sf - dy) / scale + cy))
+        self.pass().window_to_image(x * sf, y * sf)
     }
 
-    /// Масштаб отображения: физических пикселей окна на пиксель изображения.
+    /// Масштаб отображения: физических пикселей окна на пиксель изображения
+    /// (с учётом зума автообрезки — им живёт crop-оверлей).
     fn image_scale(&self) -> f32 {
-        self.pass().display_mapping().map_or(1.0, |(_, _, s)| s)
+        self.pass().display_mapping().map_or(1.0, |(_, _, s)| s) * self.pass().auto_crop_zoom()
     }
 
     /// Обновить геометрию crop-оверлея в UI (логические пиксели окна).
+    /// Рамка: тянущаяся (drag_rect) → иначе применённый кроп → иначе вся
+    /// картинка (неразрушающий предпросмотр не трогает пасс).
+    ///
+    /// При произвольном повороте вся группа (затемнение, сетка, рамка, ручки)
+    /// живёт в повёрнутом контейнере `crop-rot-*`: он охватывает изображение
+    /// с зумом автообрезки (k), а координаты рамки считаются относительно
+    /// него — оверлей вращается вместе с картинкой.
     fn sync_crop_ui(&mut self) {
         let Some(ui) = self.ui() else { return };
-        let Some((x, y, w, h, _)) = self.disp_rect_logical() else {
+        let Some((x, y, w, h, ls)) = self.disp_rect_logical() else {
             ui.set_crop_size_text(String::new().into());
             return;
         };
@@ -616,25 +1154,27 @@ impl ImageEditor {
         ui.set_crop_img_w(w);
         ui.set_crop_img_h(h);
 
-        let crop = self.pass().crop();
-        if let Some(r) = crop {
-            let (dx, dy, _, _, _) = self.disp_rect_logical().unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0));
-            let sf = ui.window().scale_factor();
-            let scale = self.image_scale();
-            let (cx, cy) = self.pass().crop_origin();
-            ui.set_crop_rect_x((dx + (r.x as f32 - cx) * scale) / sf);
-            ui.set_crop_rect_y((dy + (r.y as f32 - cy) * scale) / sf);
-            ui.set_crop_rect_w(r.w as f32 * scale / sf);
-            ui.set_crop_rect_h(r.h as f32 * scale / sf);
-        } else {
-            ui.set_crop_rect_x(x);
-            ui.set_crop_rect_y(y);
-            ui.set_crop_rect_w(w);
-            ui.set_crop_rect_h(h);
-        }
+        let k = self.pass().auto_crop_zoom();
+        let (rw, rh) = (w * k, h * k);
+        let (rx, ry) = (x + (w - rw) / 2.0, y + (h - rh) / 2.0);
+        ui.set_crop_rot_x(rx);
+        ui.set_crop_rot_y(ry);
+        ui.set_crop_rot_w(rw);
+        ui.set_crop_rot_h(rh);
+        ui.set_straighten_angle(self.pass().straighten());
 
         let (dw, dh) = self.pass().display_dims();
-        ui.set_crop_size_text(format!("{} × {}", dw, dh).into());
+        let frame = self.current_drag_rect(dw, dh);
+        let (cx, cy) = self.pass().crop_origin();
+        // Рамка относительно повёрнутого контейнера (центрированный зум k).
+        ui.set_crop_rect_x((frame.0 - cx - dw as f32 / 2.0) * ls * k + rw / 2.0);
+        ui.set_crop_rect_y((frame.1 - cy - dh as f32 / 2.0) * ls * k + rh / 2.0);
+        ui.set_crop_rect_w((frame.2 - frame.0) * ls * k);
+        ui.set_crop_rect_h((frame.3 - frame.1) * ls * k);
+
+        let fw = (frame.2 - frame.0).round().max(1.0) as u32;
+        let fh = (frame.3 - frame.1).round().max(1.0) as u32;
+        ui.set_crop_size_text(format!("{fw} × {fh}").into());
     }
 
     // ------------------------------------------------------------------
@@ -859,10 +1399,15 @@ impl ImageEditor {
 
         let (pixels, w, h) = (Arc::clone(&snap.img.pixels), snap.img.width, snap.img.height);
         let (crop, color) = (snap.crop, snap.color);
+        // Поворот/резкость применяются тем же конвейером, что и GPU-просмотр.
+        let (straighten, straighten_auto) = (snap.straighten, snap.straighten_auto);
         let tx = self.result_tx.clone();
         self.start_task();
         std::thread::spawn(move || {
-            let img = export_pixels(&pixels, w, h, Orientation::default(), crop, color, format, quality)
+            let img = export_pixels(
+                &pixels, w, h, Orientation::default(), crop, color, format, quality,
+                straighten, straighten_auto,
+            )
                 .and_then(|data| {
                     std::fs::write(&path, &data)?;
                     tracing::info!(target: "app", path = %path.display(), bytes = data.len(), "изображение сохранено");
@@ -876,6 +1421,8 @@ impl ImageEditor {
                         format: String::new(),
                         bit_depth: 0,
                         exif: Vec::new(),
+                        bg_thumb: None,
+                        hist_thumb: None,
                     })
                 });
             let _ = tx.send(EditResult { task: EditTask::Export, img, crop: None });
@@ -922,6 +1469,78 @@ impl ImageEditor {
                         self.sync_crop_ui();
                         self.request_redraw();
                     }
+                } else if let Some(rest) = token.strip_prefix("vig=") {
+                    if let Ok(v) = rest.trim().parse::<f32>() {
+                        let mut c = self.pass().color();
+                        c.vignette = v.clamp(-1.0, 1.0);
+                        self.pass().set_color(c);
+                        self.sync_color_sliders();
+                        self.request_redraw();
+                    }
+                } else if let Some(rest) = token.strip_prefix("exposure=") {
+                    if let Ok(v) = rest.trim().parse::<f32>() {
+                        let mut c = self.pass().color();
+                        c.exposure = v.clamp(-3.0, 3.0);
+                        self.pass().set_color(c);
+                        self.sync_color_sliders();
+                        self.request_redraw();
+                    }
+                } else if let Some(rest) = token.strip_prefix("shadows=") {
+                    if let Ok(v) = rest.trim().parse::<f32>() {
+                        let mut c = self.pass().color();
+                        c.shadows = v.clamp(-1.0, 1.0);
+                        self.pass().set_color(c);
+                        self.sync_color_sliders();
+                        self.request_redraw();
+                    }
+                } else if let Some(rest) = token.strip_prefix("highlights=") {
+                    if let Ok(v) = rest.trim().parse::<f32>() {
+                        let mut c = self.pass().color();
+                        c.highlights = v.clamp(-1.0, 1.0);
+                        self.pass().set_color(c);
+                        self.sync_color_sliders();
+                        self.request_redraw();
+                    }
+                } else if let Some(rest) = token.strip_prefix("temperature=") {
+                    if let Ok(v) = rest.trim().parse::<f32>() {
+                        let mut c = self.pass().color();
+                        c.temperature = v.clamp(-1.0, 1.0);
+                        self.pass().set_color(c);
+                        self.sync_color_sliders();
+                        self.request_redraw();
+                    }
+                } else if let Some(rest) = token.strip_prefix("tint=") {
+                    if let Ok(v) = rest.trim().parse::<f32>() {
+                        let mut c = self.pass().color();
+                        c.tint = v.clamp(-1.0, 1.0);
+                        self.pass().set_color(c);
+                        self.sync_color_sliders();
+                        self.request_redraw();
+                    }
+                } else if let Some(rest) = token.strip_prefix("sharpen=") {
+                    if let Ok(v) = rest.trim().parse::<f32>() {
+                        let mut c = self.pass().color();
+                        c.sharpen = v.clamp(0.0, 2.0);
+                        self.pass().set_color(c);
+                        self.sync_color_sliders();
+                        self.request_redraw();
+                    }
+                } else if let Some(rest) = token.strip_prefix("filter=") {
+                    if let Ok(v) = rest.trim().parse::<f32>() {
+                        let mut c = self.pass().color();
+                        c.filter = v.clamp(0.0, 1.0);
+                        c.saturation = 0.0;
+                        self.pass().set_color(c);
+                        self.sync_color_sliders();
+                        self.request_redraw();
+                    }
+                } else if let Some(rest) = token.strip_prefix("straighten=") {
+                    if let Ok(deg) = rest.trim().parse::<f32>() {
+                        let auto = self.pass().straighten_auto();
+                        self.pass().set_straighten(deg.clamp(-45.0, 45.0), auto);
+                        self.sync_color_sliders();
+                        self.request_redraw();
+                    }
                 } else if let Some(rest) = token.strip_prefix("color=") {
                     let nums: Vec<f32> =
                         rest.split(',').filter_map(|s| s.trim().parse().ok()).collect();
@@ -931,6 +1550,7 @@ impl ImageEditor {
                             contrast: nums[1],
                             saturation: nums[2],
                             gamma: nums[3],
+                            ..Default::default()
                         });
                         self.sync_color_sliders();
                         self.request_redraw();
@@ -1208,6 +1828,42 @@ fn with_extension(path: std::path::PathBuf, ext: &str) -> std::path::PathBuf {
     }
 }
 
+/// RGB (0..255) → HSL: h в градусах 0..360, s/l в процентах 0..100.
+/// Классические формулы (для пипетки — формат «HSL(h°, s%, l%)»).
+fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let (r, g, b) = (f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) / 2.0;
+    if (max - min).abs() < f32::EPSILON {
+        return (0.0, 0.0, l * 100.0);
+    }
+    let d = max - min;
+    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let h = if max == r {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    (h * 60.0, s * 100.0, l * 100.0)
+}
+
+/// Hex-цвет «#RRGGBB» / «RRGGBB» → (r, g, b) в 0..1. None — некорректный.
+fn parse_hex_color(text: &str) -> Option<(f32, f32, f32)> {
+    let hex = text.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let v = u32::from_str_radix(hex, 16).ok()?;
+    Some((
+        ((v >> 16) & 0xFF) as f32 / 255.0,
+        ((v >> 8) & 0xFF) as f32 / 255.0,
+        (v & 0xFF) as f32 / 255.0,
+    ))
+}
+
 /// Результат воркера: пиксельная операция (`make`) + метаданные исходника.
 fn make_decoded(
     make: impl FnOnce() -> anyhow::Result<(Pixels, u32, u32)>,
@@ -1229,6 +1885,10 @@ fn make_decoded(
         format,
         bit_depth,
         exif,
+        // Воркеры правок не пересчитывают миниатюру фона — она живёт
+        // отдельно в ImagePass (bg_thumb) и переживает операции.
+        bg_thumb: None,
+        hist_thumb: None,
     })
 }
 
@@ -1282,6 +1942,36 @@ mod tests {
         // ширина 40 ведёт, высота 40 → (20,20,60,60).
         let r = enforce_ratio(20.0, 50.0, 60.0, 60.0, Some(1.0), 100.0, 100.0);
         assert_eq!(r, (20.0, 20.0, 60.0, 60.0));
+    }
+
+    #[test]
+    fn rgb_to_hsl_primaries() {
+        // Чистые цвета: hue 0/120/240, серый — s=0.
+        assert_eq!(rgb_to_hsl(255, 0, 0).0.round(), 0.0);
+        assert_eq!(rgb_to_hsl(0, 255, 0).0.round(), 120.0);
+        assert_eq!(rgb_to_hsl(0, 0, 255).0.round(), 240.0);
+        let (_, s, _) = rgb_to_hsl(128, 128, 128);
+        assert_eq!(s, 0.0);
+        // Чёрный/белый: l 0/100.
+        assert_eq!(rgb_to_hsl(0, 0, 0).2, 0.0);
+        assert_eq!(rgb_to_hsl(255, 255, 255).2, 100.0);
+        // Красный/белый mix: hue в красном секторе.
+        let (h, _, _) = rgb_to_hsl(255, 128, 128);
+        assert!(h < 15.0 || h > 345.0, "hue красного оттенка: {h}");
+    }
+
+    #[test]
+    fn color_field_ranges_cover_all_params() {
+        // Таблица диапазонов: нейтрали совпадают с ColorAdjustment::default,
+        // позиция слайдера нейтрали симметрична.
+        for field in 0..12 {
+            let (lo, hi, def) = ImageEditor::color_range(field);
+            assert!(lo < hi, "поле {field}: диапазон вырожден");
+            let c = ColorAdjustment::default();
+            assert!((ImageEditor::color_get(c, field) - def).abs() < 1e-6, "поле {field}");
+        }
+        // Поворот: −45..45, нейтраль 0.
+        assert_eq!(ImageEditor::color_range(12), (-45.0, 45.0, 0.0));
     }
 
     #[test]
