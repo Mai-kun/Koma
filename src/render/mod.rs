@@ -302,9 +302,11 @@ impl Renderer {
         self.maybe_dump(gl);
     }
 
-    /// Прямоугольники стеклянных панелей (тулбар + панель цвета) из UI-свойств
-    /// → `image_pass.set_glass_rects`. Читается до рендера каждого кадра;
-    /// когда тулбар скрыт — список пуст (рёндер идёт сразу на экран).
+    /// Прямоугольники стеклянных панелей (тулбар + панель цвета + лента
+    /// миниатюр) из UI-свойств → `image_pass.set_glass_rects`. Читается до
+    /// рендера каждого кадра; когда тулбар скрыт — список пуст (рёндер идёт
+    /// сразу на экран). Лента — отдельное условие: она не привязана к
+    /// тулбару (видна и при скрытом HUD по кнопке T).
     fn sync_glass_rects(&mut self) {
         let Some(ui) = self.ui.as_ref().and_then(slint::Weak::upgrade) else {
             self.image_pass.set_glass_rects(Vec::new());
@@ -318,8 +320,8 @@ impl Renderer {
             && !ui.get_settings_open()
             && !ui.get_info_open();
         let mut rects = Vec::new();
+        let sf = ui.window().scale_factor();
         if visible {
-            let sf = ui.window().scale_factor();
             // Логические px → физические (y уже сверху вниз, как в UI).
             let bar = ui.get_glass_bar_rect();
             rects.push(gfx::GlassRect {
@@ -344,6 +346,18 @@ impl Renderer {
                     y: b.y * sf,
                     w: b.w * sf,
                     h: b.h * sf,
+                });
+            }
+        }
+        // Лента миниатюр: размытие под ней — независимо от тулбара.
+        if ui.get_has_image() && ui.get_filmstrip_open() && !ui.get_crop_open() {
+            let s = ui.get_glass_strip_rect();
+            if s.w > 0.0 && s.h > 0.0 {
+                rects.push(gfx::GlassRect {
+                    x: s.x * sf,
+                    y: s.y * sf,
+                    w: s.w * sf,
+                    h: s.h * sf,
                 });
             }
         }

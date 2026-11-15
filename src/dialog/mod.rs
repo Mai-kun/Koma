@@ -40,6 +40,15 @@ pub fn save_file(
     }
 }
 
+/// Диалог выбора папки: тот же стек (внешние утилиты → ленивый GTK3).
+#[cfg(target_os = "linux")]
+pub fn pick_dir(title: &str) -> Option<PathBuf> {
+    match exec::pick_dir(title) {
+        Some(paths) => paths.into_iter().next(),
+        None => gtk::dir_impl(title).into_iter().next(),
+    }
+}
+
 /// Общая реализация Linux: внешние утилиты, при их отсутствии — GTK-бэкенд.
 #[cfg(target_os = "linux")]
 fn pick_impl(title: &str, filters: &[(&str, &[&str])], multiple: bool) -> Vec<PathBuf> {
@@ -64,4 +73,4 @@ pub(crate) fn glob_pattern(ext: &str) -> String {
 #[cfg(not(target_os = "linux"))]
 mod rfd_backend;
 #[cfg(not(target_os = "linux"))]
-pub use rfd_backend::{pick_file, pick_files};
+pub use rfd_backend::{pick_dir, pick_file, pick_files};

@@ -412,6 +412,10 @@ export component ImageToolbar inherits Rectangle {
     in property <int> preset-index: 0;
     in property <image> histogram-img;
     in property <bool> eyedropper-active: false;
+    // Этап 3: слайдшоу (интервал 0..3 → 2/3/5/10 с) и лента миниатюр.
+    in property <bool> slideshow-running: false;
+    in property <int> slideshow-interval: 1;
+    in property <bool> filmstrip-open: false;
 
     callback rotate-ccw();
     callback rotate-cw();
@@ -442,6 +446,11 @@ export component ImageToolbar inherits Rectangle {
     callback copy-correction();
     callback paste-correction();
     callback eyedropper-toggle();
+    // Этап 3: слайдшоу, лента миниатюр, пакетная обработка.
+    callback slideshow-toggle();
+    callback slideshow-interval-changed(int);
+    callback filmstrip-toggle();
+    callback batch-requested();
 
     // Прямоугольники стеклянных панелей (логические px, относительно тулбара;
     // в MainWindow конвертируются в координаты окна для Rust).
@@ -751,6 +760,66 @@ export component ImageToolbar inherits Rectangle {
             }
         }
 
+        // ---- Слайдшоу: интервал 2/3/5/10 с (появляется при запуске) ----
+        Rectangle {
+            visible: root.slideshow-running;
+            height: 54px;
+            width: min(root.width - 16px, slide-row.preferred-width + 32px);
+            border-radius: 12px;
+            background: #b3000000;
+            border-width: 1px;
+            border-color: #ffffff14;
+
+            TouchArea {}
+
+            slide-panel := Rectangle {
+                x: 0;
+                y: 0;
+                width: 100%;
+                height: 100%;
+
+                slide-row := HorizontalLayout {
+                    padding: 12px;
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 8px;
+                    alignment: center;
+
+                    Text {
+                        text: "Слайдшоу";
+                        font-size: 12px;
+                        font-weight: 700;
+                        color: #7aa2ff;
+                        vertical-alignment: center;
+                    }
+                    PresetChip {
+                        label: "2 с";
+                        active: root.slideshow-interval == 0;
+                        clicked => root.slideshow-interval-changed(0);
+                    }
+                    PresetChip {
+                        label: "3 с";
+                        active: root.slideshow-interval == 1;
+                        clicked => root.slideshow-interval-changed(1);
+                    }
+                    PresetChip {
+                        label: "5 с";
+                        active: root.slideshow-interval == 2;
+                        clicked => root.slideshow-interval-changed(2);
+                    }
+                    PresetChip {
+                        label: "10 с";
+                        active: root.slideshow-interval == 3;
+                        clicked => root.slideshow-interval-changed(3);
+                    }
+                    PresetChip {
+                        label: "Пауза";
+                        clicked => root.slideshow-toggle();
+                    }
+                }
+            }
+        }
+
         // ---- Фон вокруг изображения ----
         Rectangle {
             visible: root.bg-open;
@@ -907,6 +976,20 @@ export component ImageToolbar inherits Rectangle {
                             vertical-alignment: center;
                         }
                     }
+                    // Слайдшоу: запуск/пауза (интервалы — в панели выше).
+                    ToolButton {
+                        icon: @image-url("icons/slideshow.svg");
+                        tooltip: root.slideshow-running ? "Пауза слайдшоу" : "Слайдшоу (клик по кадру — пауза)";
+                        active: root.slideshow-running;
+                        clicked => root.slideshow-toggle();
+                    }
+                    // Лента миниатюр (клавиша T).
+                    ToolButton {
+                        icon: @image-url("icons/filmstrip.svg");
+                        tooltip: "Лента миниатюр (T)";
+                        active: root.filmstrip-open;
+                        clicked => root.filmstrip-toggle();
+                    }
                     Sep {}
 
                     // Группа 3: Инструменты.
@@ -971,9 +1054,16 @@ export component ImageToolbar inherits Rectangle {
                     }
                     ToolButton {
                         icon: @image-url("icons/save.svg");
-                        tooltip: "Сохранить как… (Ctrl+S)";
+                        tooltip: "Сохранить как… (Ctrl+Shift+S)";
                         enabled: !root.busy;
                         clicked => root.save-requested();
+                    }
+                    // Пакетная обработка (экспорт папки/выбора файлов).
+                    ToolButton {
+                        icon: @image-url("icons/batch.svg");
+                        tooltip: "Пакетная обработка";
+                        enabled: !root.busy;
+                        clicked => root.batch-requested();
                     }
                     ToolButton {
                         icon: @image-url("icons/info.svg");
@@ -1286,14 +1376,20 @@ export component ResizePanel inherits Rectangle {
     }
 }
 
-// Модальная панель сохранения: формат + качество JPEG.
+// Модальная панель сохранения: формат + качество (JPEG/WebP) + итоговое
+// разрешение; подтверждение открывает системный диалог сохранения файла.
 export component SavePanel inherits Rectangle {
     in-out property <int> format-index: 0;
     in-out property <int> quality: 90;
     in property <string> file-name;
+    // Превью итогового разрешения после подтверждения («1920 × 1080 px»).
+    in property <string> size-text;
     callback apply(int, int);
     callback cancel();
     callback format-changed(int);
+
+    // Качество активно для форматов с потерями (JPEG и WebP).
+    property <bool> quality-active: root.format-index == 1 || root.format-index == 2;
 
     background: #c0000000;
 
@@ -1305,8 +1401,8 @@ export component SavePanel inherits Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         width: min(380px, parent.width - 48px);
-        // Строка качества (JPEG) требует больше места.
-        height: root.format-index == 1 ? 264px : 220px;
+        // Строка качества + превью разрешения требуют больше места.
+        height: 264px;
         border-radius: 14px;
         background: #12141cf5;
         border-width: 1px;
@@ -1324,25 +1420,35 @@ export component SavePanel inherits Rectangle {
                 font-weight: 700;
                 color: #e8e8f0;
             }
-            Text {
-                text: root.file-name;
-                font-size: 11px;
-                color: #6a6a78;
-                overflow: elide;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.file-name;
+                    font-size: 11px;
+                    color: #6a6a78;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                if root.size-text != "": Text {
+                    text: root.size-text;
+                    font-size: 11px;
+                    color: #8fa4d0;
+                    vertical-alignment: center;
+                }
             }
 
             VerticalLayout {
                 spacing: 4px;
                 Text { text: "Формат"; font-size: 11px; color: #9a9aa8; }
                 ComboBox {
-                    model: ["PNG (без потерь)", "JPEG", "WebP (lossless)", "BMP"];
+                    model: ["PNG (без потерь)", "JPEG", "WebP", "BMP"];
                     current-index <=> root.format-index;
                     changed current-index => root.format-changed(self.current-index);
                 }
             }
 
-            // Качество — только для JPEG.
-            if root.format-index == 1: HorizontalLayout {
+            // Качество — JPEG и WebP (с потерями).
+            if root.quality-active: HorizontalLayout {
                 spacing: 10px;
                 Text {
                     width: 110px;
@@ -1370,6 +1476,361 @@ export component SavePanel inherits Rectangle {
                     clicked => root.apply(root.format-index, root.quality);
                 }
                 ActionButton { label: "Отмена"; clicked => root.cancel(); }
+            }
+        }
+    }
+}
+
+// Компактное подтверждение перезаписи оригинала («Сохранить», Ctrl+S).
+export component OverwritePanel inherits Rectangle {
+    in property <string> file-name;
+    in-out property <bool> dont-ask: false;
+    callback confirmed(bool); // true — «Сохранить» (+ не спрашивать)
+    callback cancel();
+
+    background: #c0000000;
+
+    TouchArea {
+        clicked => root.cancel();
+    }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(400px, parent.width - 48px);
+        height: 190px;
+        border-radius: 14px;
+        background: #12141cf5;
+        border-width: 1px;
+        border-color: #2f364a;
+
+        TouchArea {}
+
+        VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+
+            Text {
+                text: "Перезаписать оригинал?";
+                font-size: 15px;
+                font-weight: 700;
+                color: #e8e8f0;
+            }
+            Text {
+                text: "Правки будут сохранены в файл\n" + root.file-name;
+                font-size: 11px;
+                color: #9a9aa8;
+                wrap: word-wrap;
+            }
+
+            CheckBox {
+                text: "Больше не спрашивать в этой сессии";
+                checked <=> root.dont-ask;
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+                Rectangle { horizontal-stretch: 1; }
+                ActionButton {
+                    label: "Сохранить";
+                    primary: true;
+                    clicked => root.confirmed(root.dont-ask);
+                }
+                ActionButton { label: "Отмена"; clicked => root.cancel(); }
+            }
+        }
+    }
+}
+
+// Компактный диалог переименования (F2): поле предзаполнено именем БЕЗ
+// расширения (оно показано рядом — «выделение имени до расширения»).
+export component RenamePanel inherits Rectangle {
+    in property <string> base-name;
+    in property <string> extension;
+    in-out property <string> name-text <=> name-field.text;
+    callback apply(string);
+    callback cancel();
+
+    background: #c0000000;
+
+    TouchArea {
+        clicked => root.cancel();
+    }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(400px, parent.width - 48px);
+        height: 150px;
+        border-radius: 14px;
+        background: #12141cf5;
+        border-width: 1px;
+        border-color: #2f364a;
+
+        TouchArea {}
+
+        VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+
+            Text {
+                text: "Переименовать";
+                font-size: 15px;
+                font-weight: 700;
+                color: #e8e8f0;
+            }
+
+            HorizontalLayout {
+                spacing: 2px;
+                // Поле содержит только имя (без точки): расширение — суффикс.
+                name-field := LineEdit {
+                    height: 32px;
+                    horizontal-stretch: 1;
+                    accepted => { root.apply(root.name-text); }
+                }
+                if root.extension != "": Rectangle {
+                    height: 32px;
+                    width: ext-text.preferred-width + 12px;
+                    border-radius: 5px;
+                    background: #ffffff0f;
+                    ext-text := Text {
+                        x: 6px;
+                        text: "." + root.extension;
+                        font-size: 12px;
+                        color: #8a8a9a;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+                Rectangle { horizontal-stretch: 1; }
+                ActionButton {
+                    label: "Переименовать";
+                    primary: true;
+                    clicked => root.apply(root.name-text);
+                }
+                ActionButton { label: "Отмена"; clicked => root.cancel(); }
+            }
+        }
+    }
+}
+
+// Панель пакетной обработки (Batch Export): источник, коррекция, ресайз,
+// формат/качество, целевая папка; прогресс с отменой.
+export component BatchPanel inherits Rectangle {
+    // 0 — текущая папка, 1 — выбранные файлы.
+    in-out property <int> source-index: 0;
+    in-out property <bool> apply-edits: true;
+    // 0 — без ресайза, 1 — длинная сторона, 2 — фиксированный размер.
+    in-out property <int> resize-mode: 0;
+    in-out property <string> resize-long: "2000";
+    in-out property <string> resize-w: "1920";
+    in-out property <string> resize-h: "1080";
+    in-out property <int> format-index: 0;
+    in-out property <int> quality: 90;
+    in property <string> out-dir;
+    in property <int> file-count: 0;
+    // Прогресс: running=false — панель настроек, true — полоса с отменой.
+    in-out property <bool> running: false;
+    in property <int> progress-done: 0;
+    in property <int> progress-total: 0;
+    in property <string> result-text: "";
+
+    callback start();
+    callback cancel-run();
+    callback close();
+    callback pick-dir();
+    callback pick-files();
+
+    property <bool> quality-active: root.format-index == 1 || root.format-index == 2;
+    property <float> progress-fraction: root.progress-total > 0
+        ? Math.clamp(root.progress-done / (root.progress-total * 1.0), 0, 1) : 0.0;
+
+    background: #c0000000;
+
+    TouchArea {
+        enabled: !root.running;
+        clicked => root.close();
+    }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(430px, parent.width - 48px);
+        height: 430px;
+        border-radius: 14px;
+        background: #12141cf5;
+        border-width: 1px;
+        border-color: #2f364a;
+
+        TouchArea {}
+
+        VerticalLayout {
+            padding: 18px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Пакетная обработка";
+                    font-size: 16px;
+                    font-weight: 700;
+                    color: #e8e8f0;
+                    horizontal-stretch: 1;
+                }
+                if root.result-text != "": Text {
+                    text: root.result-text;
+                    font-size: 11px;
+                    color: #9bd49b;
+                    vertical-alignment: center;
+                }
+            }
+
+            VerticalLayout {
+                spacing: 4px;
+                Text { text: "Источник"; font-size: 11px; color: #9a9aa8; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    ComboBox {
+                        horizontal-stretch: 1;
+                        model: ["Текущая папка", "Выбрать файлы…"];
+                        current-index <=> root.source-index;
+                    }
+                    ToolTextButton {
+                        label: "\{root.file-count} фото";
+                        tooltip: "Изображений к обработке";
+                        active: false;
+                    }
+                }
+            }
+
+            CheckBox {
+                text: "Применить текущую цветокоррекцию и поворот";
+                checked <=> root.apply-edits;
+            }
+
+            VerticalLayout {
+                spacing: 4px;
+                Text { text: "Ресайз"; font-size: 11px; color: #9a9aa8; }
+                ComboBox {
+                    model: ["Без изменения", "Ограничить длинную сторону", "Фиксированный размер"];
+                    current-index <=> root.resize-mode;
+                }
+            }
+            if root.resize-mode == 1: LineEdit {
+                height: 30px;
+                placeholder-text: "Длинная сторона, px";
+                text <=> root.resize-long;
+            }
+            if root.resize-mode == 2: HorizontalLayout {
+                spacing: 8px;
+                LineEdit {
+                    height: 30px;
+                    placeholder-text: "Ширина";
+                    text <=> root.resize-w;
+                }
+                LineEdit {
+                    height: 30px;
+                    placeholder-text: "Высота";
+                    text <=> root.resize-h;
+                }
+            }
+
+            VerticalLayout {
+                spacing: 4px;
+                Text { text: "Формат"; font-size: 11px; color: #9a9aa8; }
+                ComboBox {
+                    model: ["PNG (без потерь)", "JPEG", "WebP", "BMP"];
+                    current-index <=> root.format-index;
+                }
+            }
+
+            if root.quality-active: HorizontalLayout {
+                spacing: 10px;
+                Text {
+                    width: 110px;
+                    text: "Качество: \{root.quality}";
+                    font-size: 12px;
+                    color: #9a9aa8;
+                    vertical-alignment: center;
+                }
+                Slider {
+                    minimum: 1;
+                    maximum: 100;
+                    value: root.quality;
+                    changed(v) => { root.quality = Math.round(v); }
+                    horizontal-stretch: 1;
+                }
+            }
+
+            // Целевая папка (суффикс _edited; исходники не перезаписываются).
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.out-dir == "" ? "Целевая папка: не выбрана" : "В: " + root.out-dir;
+                    font-size: 11px;
+                    color: #9a9aa8;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+                ToolTextButton {
+                    label: "Папка…";
+                    tooltip: "Выбрать целевую папку";
+                    clicked => root.pick-dir();
+                }
+            }
+
+            // Прогресс с кнопкой отмены (во время работы).
+            if root.running: VerticalLayout {
+                spacing: 6px;
+                Rectangle {
+                    height: 6px;
+                    border-radius: 3px;
+                    background: #ffffff2c;
+                    Rectangle {
+                        x: 0;
+                        y: 0;
+                        width: parent.width * root.progress-fraction;
+                        height: 100%;
+                        border-radius: 3px;
+                        background: #7aa2ff;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "\{root.progress-done} / \{root.progress-total}";
+                        font-size: 11px;
+                        color: #9a9aa8;
+                        horizontal-stretch: 1;
+                    }
+                    ActionButton {
+                        label: "Отменить";
+                        clicked => root.cancel-run();
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+                Rectangle { horizontal-stretch: 1; }
+                ActionButton {
+                    label: root.running ? "Обработка…" : "Начать";
+                    primary: true;
+                    enabled: !root.running && root.file-count > 0;
+                    clicked => root.start();
+                }
+                ActionButton {
+                    label: "Закрыть";
+                    enabled: !root.running;
+                    clicked => root.close();
+                }
             }
         }
     }

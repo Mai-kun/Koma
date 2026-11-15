@@ -13,14 +13,18 @@
 //! только при видимом HUD и играющем треке.
 
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod audio;
+mod batch;
 mod clipboard;
 mod dialog;
+mod files;
+mod gallery;
 mod image_editor;
 mod media;
 mod paths;
@@ -42,6 +46,9 @@ type DecodeResult = anyhow::Result<render::image_pass::DecodedImage>;
 /// Позднее связывание замыканий запуска (open_path нужен до определения
 /// audio_poll, а тот — до заполнения слота).
 type LateFnSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+
+/// Слот с аргументом: позднее связывание open_image(PathBuf) для слайдшоу.
+type LatePathFnSlot = Rc<RefCell<Option<Rc<dyn Fn(PathBuf)>>>>;
 
 /// Открыть файл через диалог (кнопка HUD / клавиша O).
 ///
@@ -251,13 +258,12 @@ fn build_info_rows(
             rows.push(info_row("Файл", file_name));
             rows.push(info_row("Путь", path.display().to_string()));
             if let Some(img) = image {
-                if img.file_size > 0 {
-                    rows.push(info_row("Размер файла", fmt_size(img.file_size)));
-                }
                 rows.push(info_row(
                     "Разрешение",
                     format!("{} × {} px", img.width, img.height),
                 ));
+                let mp = img.width as f64 * img.height as f64 / 1.0e6;
+                rows.push(info_row("Мегапиксели", format!("{mp:.1} Мп")));
                 if !img.format.is_empty() {
                     rows.push(info_row("Формат", img.format.clone()));
                 }
@@ -267,14 +273,60 @@ fn build_info_rows(
                     format!("{} бит", img.bit_depth)
                 };
                 rows.push(info_row("Глубина цвета", depth));
-                rows.push(info_row(
-                    "Тайлов на GPU",
-                    img.tiles.to_string(),
-                ));
-                if !img.exif.is_empty() {
-                    rows.push(info_header("EXIF"));
-                    for (label, value) in &img.exif {
-                        rows.push(info_row(label, value.clone()));
+                rows.push(info_row("Тайлов на GPU", img.tiles.to_string()));
+                if img.file_size > 0 {
+                    rows.push(info_row("Размер на диске", fmt_size(img.file_size)));
+                }
+                // EXIF: секции «Съёмка» / «Файл и цвет» / «Геометка».
+                const SHOOTING: &[&str] = &[
+                    "Камера",
+                    "Модель камеры",
+                    "Производитель объектива",
+                    "Объектив",
+                    "Фокусное расстояние",
+                    "Диафрагма",
+                    "Выдержка",
+                    "Чувствительность",
+                    "Экспокоррекция",
+                    "Вспышка",
+                    "Баланс белого",
+                    "Дата съёмки",
+                ];
+                const FILE_COLOR: &[&str] = &["Цветовое пространство", "Дата изменения"];
+                let mut shooting = false;
+                let mut file_color = false;
+                for (label, value) in &img.exif {
+                    if label == "Координаты" {
+                        continue; // Геометка — отдельной секцией ниже
+                    }
+                    let section = if SHOOTING.contains(&label.as_str()) {
+                        "Съёмка"
+                    } else if FILE_COLOR.contains(&label.as_str()) {
+                        "Файл и цвет"
+                    } else {
+                        "Прочее"
+                    };
+                    match section {
+                        "Съёмка" if !shooting => {
+                            rows.push(info_header("Съёмка"));
+                            shooting = true;
+                        }
+                        "Файл и цвет" if !file_color => {
+                            rows.push(info_header("Файл и цвет"));
+                            file_color = true;
+                        }
+                        _ => {}
+                    }
+                    rows.push(info_row(label, value.clone()));
+                }
+                if let Some(gps) = media::exif::gps_coords(&img.exif) {
+                    rows.push(info_header("Геометка"));
+                    rows.push(info_row(
+                        "Координаты",
+                        format!("{:.6}, {:.6}", gps.lat, gps.lon),
+                    ));
+                    if let Some(alt) = gps.altitude {
+                        rows.push(info_row("Высота", format!("{alt:.0} м")));
                     }
                 }
             }
@@ -425,16 +477,24 @@ fn info_rows_to_text(rows: &[InfoRow]) -> String {
 
 /// Обновить строки панели «Характеристики медиа» из текущего состояния
 /// рендера/плеера. Все данные уже прочитаны рабочими потоками (инвариант
-/// №3) — UI-поток диска не касается.
+/// №3) — UI-поток диска не касается. GPS-геометка — в отдельный слот для
+/// кнопок «Открыть на карте» / «Копировать координаты».
 fn refresh_info_panel(
     ui: &MainWindow,
     renderer: &Rc<RefCell<render::Renderer>>,
     player: &Rc<RefCell<player::Player>>,
     current_media: &CurrentMedia,
     audio_info: &AudioInfoSlot,
+    gps_slot: &Rc<RefCell<Option<media::exif::GpsCoords>>>,
 ) {
     let Some((path, kind)) = current_media.borrow().clone() else { return };
     let image = renderer.borrow().image_pass().info_snapshot();
+    // GPS: только для изображений (координаты разбираются из EXIF-тегов).
+    *gps_slot.borrow_mut() = match &image {
+        Some(img) if kind == router::MediaKind::Image => media::exif::gps_coords(&img.exif),
+        _ => None,
+    };
+    ui.set_has_gps(gps_slot.borrow().is_some());
     let (video, streams, hw) = player
         .borrow()
         .video_session()
@@ -523,11 +583,170 @@ fn refresh_settings_panel(ui: &MainWindow, prefs: &VideoPrefs) {
     );
 }
 
+/// Готовый кэш миниатюр ленты: путь → slint-изображение (декод — рабочий
+/// поток, UI-поток только оборачивает буфер).
+type ThumbCache = Rc<RefCell<HashMap<PathBuf, slint::Image>>>;
+
+/// Пересобрать модель ленты миниатюр из плейлиста (дёшево: пути + готовые
+/// изображения; декодирования в UI-потоке нет).
+fn sync_filmstrip(
+    ui: &MainWindow,
+    playlist: &Rc<RefCell<router::Playlist>>,
+    thumbs: &ThumbCache,
+) {
+    let pl = playlist.borrow();
+    let thumbs = thumbs.borrow();
+    let items: Vec<FilmstripItem> = pl
+        .items()
+        .iter()
+        .enumerate()
+        .map(|(i, m)| FilmstripItem {
+            path: m.path.display().to_string().into(),
+            name: m
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("?")
+                .to_string()
+                .into(),
+            kind: match m.kind {
+                router::MediaKind::Image => 0,
+                router::MediaKind::Audio => 1,
+                router::MediaKind::Video => 2,
+            },
+            thumb: thumbs.get(&m.path).cloned().unwrap_or_default(),
+            current: i == pl.position(),
+        })
+        .collect();
+    ui.set_filmstrip_items(slint::ModelRc::new(slint::VecModel::from(items)));
+    ui.set_filmstrip_current(pl.position() as i32);
+}
+
+/// Запросить декод миниатюр видимого окна ленты (±40 вокруг текущего
+/// индекса, только изображения). Возвращает число НОВЫХ запросов —
+/// вызывающий взводит aux-таймер. Декод — в фоне ПОСЛЕ первого кадра
+/// (инвариант холодного старта); UI-поток диска не касается.
+fn request_thumbs(
+    playlist: &Rc<RefCell<router::Playlist>>,
+    thumbs: &ThumbCache,
+    in_flight: &Rc<RefCell<HashSet<PathBuf>>>,
+    pending: &Rc<Cell<usize>>,
+    first_frame: &Rc<Cell<bool>>,
+    jobs_tx: &crossbeam_channel::Sender<PathBuf>,
+) -> usize {
+    if !first_frame.get() {
+        return 0;
+    }
+    let pl = playlist.borrow();
+    let thumbs = thumbs.borrow();
+    let pos = pl.position();
+    let lo = pos.saturating_sub(40);
+    let hi = (pos + 40).min(pl.len());
+    let mut requested = 0usize;
+    for i in lo..hi {
+        let m = &pl.items()[i];
+        if m.kind != router::MediaKind::Image || thumbs.contains_key(&m.path) {
+            continue;
+        }
+        if !in_flight.borrow_mut().insert(m.path.clone()) {
+            continue; // декод уже идёт
+        }
+        if jobs_tx.send(m.path.clone()).is_ok() {
+            requested += 1;
+        }
+    }
+    pending.set(pending.get() + requested);
+    if requested > 0 {
+        tracing::debug!(target: "app", requested, window = pos, "лента: заявки на миниатюры видимого окна");
+    }
+    requested
+}
+
+/// Фоновая предзагрузка соседних фото (±2, LRU на 5): генерация отменяет
+/// неактуальные задачи при быстром листании. Вызывается из poll-цикла
+/// ПОСЛЕ применения декода (первый кадр уже показан — инвариант старта).
+fn spawn_prefetch(
+    cache: &Arc<gallery::PrefetchCache>,
+    playlist: &Rc<RefCell<router::Playlist>>,
+    current_media: &CurrentMedia,
+    first_frame: &Rc<Cell<bool>>,
+) {
+    if !first_frame.get() {
+        return;
+    }
+    let Some(cur) = current_media
+        .borrow()
+        .as_ref()
+        .filter(|(_, k)| *k == router::MediaKind::Image)
+        .map(|(p, _)| p.clone())
+    else {
+        return;
+    };
+    let paths: Vec<PathBuf> = {
+        let pl = playlist.borrow();
+        pl.items()
+            .iter()
+            .filter(|m| m.kind == router::MediaKind::Image)
+            .map(|m| m.path.clone())
+            .collect()
+    };
+    // Новое поколение: задачи прошлых переключений перестают быть нужными.
+    cache.bump_generation();
+    let neighbors = cache.missing_neighbors(&paths, &cur, 2);
+    if !neighbors.is_empty() {
+        tracing::debug!(target: "app", count = neighbors.len(), current = %cur.display(), "предзагрузка: задачи соседей ±2");
+    }
+    for p in neighbors {
+        if !cache.mark_in_flight(&p) {
+            continue;
+        }
+        let cache = Arc::clone(cache);
+        let gen_counter = cache.generation();
+        std::thread::spawn(move || {
+            match crate::render::image_pass::decode_image_file(&p) {
+                Ok(img) => {
+                    // put отбрасывает результат устаревшей генерации.
+                    cache.put(img, gen_counter.load(std::sync::atomic::Ordering::Relaxed));
+                }
+                Err(err) => {
+                    tracing::warn!(target: "app", path = %p.display(), error = %err, "предзагрузка не удалась");
+                }
+            }
+        });
+    }
+}
+
+/// Мгновенное открытие изображения из кэша предзагрузки: попадание —
+/// готовый декод уходит в общий канал (без чтения диска), промах —
+/// штатный спавн воркера.
+fn open_image_cached(
+    path: PathBuf,
+    cache: &Arc<gallery::PrefetchCache>,
+    decode_tx: &crossbeam_channel::Sender<DecodeResult>,
+    start_poll: impl FnOnce(),
+    spawn_decode: &dyn Fn(PathBuf),
+) {
+    if let Some(img) = cache.get(&path) {
+        tracing::info!(target: "app", path = %path.display(), "навигация: декод из кэша предзагрузки (мгновенно)");
+        start_poll();
+        let _ = decode_tx.send(Ok(img));
+    } else {
+        spawn_decode(path);
+    }
+}
+
+/// URL карты OpenStreetMap по GPS-координатам.
+fn osm_url(gps: &media::exif::GpsCoords) -> String {
+    format!(
+        "https://www.openstreetmap.org/?mlat={:.6}&mlon={:.6}#map=16/{:.6}/{:.6}",
+        gps.lat, gps.lon, gps.lat, gps.lon
+    )
+}
+
 /// Взвести SingleShot-таймер автоскрытия HUD (2.5 с без движения мыши).
 /// Если курсор стоит над панелью управления — скрытие откладывается
 /// (перевзводим таймер).
-fn arm_hud_hide(timer: &Rc<slint::Timer>, weak: &slint::Weak<MainWindow>) {
-    let cb_timer = Rc::clone(timer);
+fn arm_hud_hide(timer: &Rc<slint::Timer>, weak: &slint::Weak<MainWindow>) {    let cb_timer = Rc::clone(timer);
     let cb_weak = weak.clone();
     timer.start(
         slint::TimerMode::SingleShot,
@@ -671,6 +890,9 @@ fn main() -> anyhow::Result<()> {
     // «Характеристики медиа» (клавиша I / ⓘ).
     let current_media: CurrentMedia = Rc::new(RefCell::new(None));
     let audio_info: AudioInfoSlot = Rc::new(RefCell::new(None));
+    // GPS-геометка изображения (кнопки «Открыть на карте» / «Копировать
+    // координаты» панели «ⓘ»).
+    let gps_slot: Rc<RefCell<Option<media::exif::GpsCoords>>> = Rc::new(RefCell::new(None));
     // Диагностика KOMA_PANEL=info для CLI-изображения (открывается в poll).
     let diag_info_pending = Rc::new(Cell::new(false));
 
@@ -698,6 +920,41 @@ fn main() -> anyhow::Result<()> {
         })
     };
 
+    // ---- Этап 3: примитивы просмотра (до poll-цикла — он их использует) ----
+    // Первый отрисованный кадр: гейт фоновых дисковых задач (предзагрузка и
+    // миниатюры стартуют строго ПОСЛЕ показа первого кадра — инвариант
+    // холодного старта). Ставится в RedrawRequested ниже.
+    let first_frame = Rc::new(Cell::new(false));
+    // Лента миниатюр: кэш готовых slint-изображений + запросы декодирования
+    // (декод — в единственном воркере, результаты — каналом).
+    let thumbs: ThumbCache = Rc::new(RefCell::new(HashMap::new()));
+    let thumb_pending = Rc::new(Cell::new(0usize));
+    let thumb_in_flight: Rc<RefCell<HashSet<PathBuf>>> = Rc::new(RefCell::new(HashSet::new()));
+    let (thumb_jobs_tx, thumb_jobs_rx) = crossbeam_channel::unbounded::<PathBuf>();
+    let (thumb_tx, thumb_rx) = crossbeam_channel::bounded::<(PathBuf, Option<gallery::Thumb>)>(64);
+    // Предзагрузка соседей (±2) в LRU-кэш на 5 декодированных изображений
+    // (генерации отменяют неактуальные задачи при быстром листании).
+    let prefetch_cache = Arc::new(gallery::PrefetchCache::new(5));
+    // Вспомогательный таймер этапа 3 (миниатюры/файловые операции/пакет):
+    // живёт только пока есть работа; тик подключается позднее через слот.
+    let aux_timer = Rc::new(slint::Timer::default());
+    let aux_poll_slot: LateFnSlot = Rc::new(RefCell::new(None));
+    // Слот позднего связывания open_image (слайдшоу-тик открывает через него).
+    let open_image_slot: LatePathFnSlot = Rc::new(RefCell::new(None));
+    let start_aux: Rc<dyn Fn()> = {
+        let timer = Rc::clone(&aux_timer);
+        let slot = Rc::clone(&aux_poll_slot);
+        Rc::new(move || {
+            let poll = slot.borrow().clone();
+            let Some(poll) = poll else { return };
+            timer.start(
+                slint::TimerMode::Repeated,
+                Duration::from_millis(100),
+                move || poll(),
+            );
+        })
+    };
+
     // Обработчик результата декодирования: общая логика для poll-цикла.
     let poll_ui = ui.as_weak();
     let poll_renderer = Rc::clone(&renderer);
@@ -713,7 +970,16 @@ fn main() -> anyhow::Result<()> {
     let poll_player = Rc::clone(&player);
     let poll_current_media = Rc::clone(&current_media);
     let poll_audio_info = Rc::clone(&audio_info);
+    let poll_gps = Rc::clone(&gps_slot);
     let poll_diag = Rc::clone(&diag_info_pending);
+    // Этап 3: предзагрузка соседей и лента миниатюр (см. примитивы выше).
+    let poll_prefetch = Arc::clone(&prefetch_cache);
+    let poll_thumbs = Rc::clone(&thumbs);
+    let poll_thumb_pending = Rc::clone(&thumb_pending);
+    let poll_thumb_in_flight = Rc::clone(&thumb_in_flight);
+    let poll_thumb_jobs = thumb_jobs_tx.clone();
+    let poll_first_frame = Rc::clone(&first_frame);
+    let poll_start_aux = Rc::clone(&start_aux);
     let poll = {
         let pending = Rc::clone(&decode_pending);
         let timer = Rc::clone(&poll_timer);
@@ -721,9 +987,22 @@ fn main() -> anyhow::Result<()> {
         move || {
             let Some(ui) = poll_ui.upgrade() else { return };
 
-            // Готовые плейлисты из фонового скана (см. spawn_playlist_scan).
+            // Готовые плейлисты из фонового скана (см. spawn_playlist_scan):
+            // пересборка ленты + заявки на миниатюры видимого окна.
             while let Ok(pl) = poll_playlist_rx.try_recv() {
                 *poll_playlist.borrow_mut() = pl;
+                sync_filmstrip(&ui, &poll_playlist, &poll_thumbs);
+                if request_thumbs(
+                    &poll_playlist,
+                    &poll_thumbs,
+                    &poll_thumb_in_flight,
+                    &poll_thumb_pending,
+                    &poll_first_frame,
+                    &poll_thumb_jobs,
+                ) > 0
+                {
+                    poll_start_aux();
+                }
             }
 
             while let Ok(result) = decode_rx.try_recv() {
@@ -741,6 +1020,14 @@ fn main() -> anyhow::Result<()> {
                         // Геометрия оверлеев редактора под новый кадр.
                         if !is_cover {
                             poll_editor.borrow_mut().on_image_loaded();
+                            // Предзагрузка соседей — строго ПОСЛЕ показа
+                            // первого кадра (гейт внутри).
+                            spawn_prefetch(
+                                &poll_prefetch,
+                                &poll_playlist,
+                                &poll_current_media,
+                                &poll_first_frame,
+                            );
                         }
                         // KOMA_EDIT (диагностика): цепочка правок после декода.
                         if !is_cover
@@ -752,7 +1039,7 @@ fn main() -> anyhow::Result<()> {
                         // готовы — открыть панель один раз.
                         if diag.get() && !is_cover {
                             diag.set(false);
-                            refresh_info_panel(&ui, &poll_renderer, &poll_player, &poll_current_media, &poll_audio_info);
+                            refresh_info_panel(&ui, &poll_renderer, &poll_player, &poll_current_media, &poll_audio_info, &poll_gps);
                             ui.set_info_open(true);
                         }
                         ui.window().request_redraw();
@@ -839,6 +1126,84 @@ fn main() -> anyhow::Result<()> {
         })
     };
 
+    // ---- Этап 3: открытие изображения с кэшем предзагрузки ----
+    // Попадание в LRU (сосед ±2 уже декодирован) — мгновенный показ без
+    // чтения диска; промах — штатный воркер декодирования.
+    let open_image: Rc<dyn Fn(PathBuf)> = {
+        let cache = Arc::clone(&prefetch_cache);
+        let spawn_decode = Rc::clone(&spawn_decode);
+        let start_poll = start_poll.clone();
+        let decode_tx = decode_tx.clone();
+        let playlist = Rc::clone(&playlist);
+        let thumbs = Rc::clone(&thumbs);
+        let ui = ui.as_weak();
+        Rc::new(move |path: PathBuf| {
+            if let Some(pl_ui) = ui.upgrade() {
+                sync_filmstrip(&pl_ui, &playlist, &thumbs);
+            }
+            open_image_cached(
+                path,
+                &cache,
+                &decode_tx,
+                start_poll.clone(),
+                spawn_decode.as_ref(),
+            );
+        })
+    };
+    // Позднее связывание для слайдшоу-тика (слот объявлен выше).
+    *open_image_slot.borrow_mut() = Some(Rc::clone(&open_image));
+
+    // Навигация стрелками ←/→ (режим фото): соседнее изображение папки.
+    let nav_image: Rc<dyn Fn(isize)> = {
+        let playlist = Rc::clone(&playlist);
+        let open_image = Rc::clone(&open_image);
+        let thumbs = Rc::clone(&thumbs);
+        let thumb_in_flight = Rc::clone(&thumb_in_flight);
+        let thumb_pending = Rc::clone(&thumb_pending);
+        let thumb_jobs = thumb_jobs_tx.clone();
+        let first_frame = Rc::clone(&first_frame);
+        let start_aux = Rc::clone(&start_aux);
+        let ui = ui.as_weak();
+        Rc::new(move |dir: isize| {
+            let next = {
+                let mut pl = playlist.borrow_mut();
+                pl.step_kind(dir, router::MediaKind::Image).cloned()
+            };
+            if let Some(f) = next {
+                if let Some(pl_ui) = ui.upgrade() {
+                    sync_filmstrip(&pl_ui, &playlist, &thumbs);
+                    if request_thumbs(
+                        &playlist,
+                        &thumbs,
+                        &thumb_in_flight,
+                        &thumb_pending,
+                        &first_frame,
+                        &thumb_jobs,
+                    ) > 0
+                    {
+                        start_aux();
+                    }
+                }
+                open_image(f.path);
+            }
+        })
+    };
+
+    // ---- Этап 3: файловые операции (корзина / переименование) ----
+    // События файловых операций: воркер → aux-таймер → UI.
+    enum FsEvent {
+        Trashed { old: PathBuf, result: anyhow::Result<PathBuf> },
+        Renamed { old: PathBuf, new: PathBuf, result: anyhow::Result<()> },
+    }
+    let (fs_tx, fs_rx) = crossbeam_channel::bounded::<FsEvent>(4);
+    let fs_busy = Rc::new(Cell::new(false));
+    // Файлы, выбранные для пакета («Выбрать файлы…»).
+    let batch_files: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
+    let (batch_tx, batch_rx) = crossbeam_channel::bounded::<batch::BatchEvent>(64);
+    let batch_busy = Rc::new(Cell::new(false));
+    let batch_progress: Rc<RefCell<Option<Arc<batch::BatchProgress>>>> =
+        Rc::new(RefCell::new(None));
+
     // ---- Плеер, плейлист, таймеры ----
     let audio_timer = Rc::new(slint::Timer::default());
     let hud_hide_timer = Rc::new(slint::Timer::default());
@@ -855,6 +1220,117 @@ fn main() -> anyhow::Result<()> {
     // смене дорожки), полноэкранный режим.
     let video_prefs = Rc::new(RefCell::new(VideoPrefs::default()));
     let fullscreen = Rc::new(Cell::new(false));
+
+    // ---- Этап 3: контроллеры просмотра ----
+    // Примитивы (кэши, каналы, aux-таймер) объявлены выше — до poll-цикла.
+    let slideshow_timer = Rc::new(slint::Timer::default());
+    let toast_timer = Rc::new(slint::Timer::default());
+    {
+        // Один воркер миниатюр: последовательно декодирует запросы
+        // (zune-image, только рабочий поток), результаты — в канал.
+        let tx = thumb_tx.clone();
+        std::thread::spawn(move || {
+            while let Ok(path) = thumb_jobs_rx.recv() {
+                let thumb = gallery::decode_thumbnail(&path);
+                if let Err(err) = &thumb {
+                    tracing::warn!(target: "app", path = %path.display(), error = %err, "миниатюра не декодирована");
+                }
+                if tx.send((path, thumb.ok())).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    // Тост: короткое уведомление с автоскрытием (таймер живёт 2 с).
+    let show_toast: Rc<dyn Fn(&str)> = {
+        let weak = ui.as_weak();
+        let timer = Rc::clone(&toast_timer);
+        Rc::new(move |text: &str| {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_toast(text.into());
+            timer.start(
+                slint::TimerMode::SingleShot,
+                Duration::from_secs(2),
+                {
+                    let weak = weak.clone();
+                    move || {
+                        if let Some(ui) = weak.upgrade() {
+                            ui.set_toast(String::new().into());
+                        }
+                    }
+                },
+            );
+        })
+    };
+
+    // Слайдшоу: тик листает следующее изображение; открытые панели
+    // редактора/диалоги или уход из режима фото ставят на паузу.
+    // `open_image` определяется раньше контроллеров — через слот выше.
+    let start_slideshow: Rc<dyn Fn()> = {
+        let timer = Rc::clone(&slideshow_timer);
+        let weak = ui.as_weak();
+        let playlist = Rc::clone(&playlist);
+        let thumbs = Rc::clone(&thumbs);
+        Rc::new(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_slideshow_running(true);
+            let interval_ms = match ui.get_slideshow_interval().clamp(0, 3) {
+                0 => 2000,
+                2 => 5000,
+                3 => 10_000,
+                _ => 3000,
+            };
+            let tick_timer = Rc::clone(&timer);
+            let weak2 = weak.clone();
+            let playlist2 = Rc::clone(&playlist);
+            let thumbs2 = Rc::clone(&thumbs);
+            let open_slot = Rc::clone(&open_image_slot);
+            timer.start(
+                slint::TimerMode::Repeated,
+                Duration::from_millis(interval_ms),
+                move || {
+                    let Some(ui) = weak2.upgrade() else { tick_timer.stop(); return };
+                    // Пауза: открытые панели или уход из режима фото.
+                    let panel_open = ui.get_crop_open()
+                        || ui.get_color_open()
+                        || ui.get_resize_open()
+                        || ui.get_save_open()
+                        || ui.get_rename_open()
+                        || ui.get_overwrite_open()
+                        || ui.get_batch_open()
+                        || !ui.get_has_image();
+                    if panel_open {
+                        tick_timer.stop();
+                        ui.set_slideshow_running(false);
+                        return;
+                    }
+                    // Листаем к следующему изображению папки.
+                    let next = playlist2
+                        .borrow_mut()
+                        .step_kind(1, router::MediaKind::Image)
+                        .cloned();
+                    if let Some(f) = next
+                        && let Some(open) = open_slot.borrow().as_ref()
+                    {
+                        sync_filmstrip(&ui, &playlist2, &thumbs2);
+                        open(f.path);
+                    }
+                },
+            );
+        })
+    };
+    // Пауза слайдшоу (клик по кадру, Space, открытие панели).
+    let pause_slideshow: Rc<dyn Fn()> = {
+        let timer = Rc::clone(&slideshow_timer);
+        let weak = ui.as_weak();
+        Rc::new(move || {
+            timer.stop();
+            if let Some(ui) = weak.upgrade() {
+                ui.set_slideshow_running(false);
+            }
+        })
+    };
 
     // Показ HUD + взвод таймера автоскрытия (2.5 с неактивности мыши).
     let wake_hud = {
@@ -1108,17 +1584,22 @@ fn main() -> anyhow::Result<()> {
         })
     };
 
-    // Смена трека плейлиста (Next/Prev/окончание трека).
+    // Смена трека плейлиста (Next/Prev/окончание трека). Изображения —
+    // через кэш предзагрузки (мгновенно), аудио/видео — штатное открытие.
     let advance_track: Rc<dyn Fn(isize)> = {
         let playlist = Rc::clone(&playlist);
         let open_path = Rc::clone(&open_path);
+        let open_image = Rc::clone(&open_image);
         Rc::new(move |dir| {
             let next = {
                 let mut pl = playlist.borrow_mut();
                 if dir >= 0 { pl.next().cloned() } else { pl.prev().cloned() }
             };
             if let Some(file) = next {
-                open_path(file.path);
+                match file.kind {
+                    router::MediaKind::Image => open_image(file.path),
+                    _ => open_path(file.path),
+                }
             }
         })
     };
@@ -1293,7 +1774,169 @@ fn main() -> anyhow::Result<()> {
     };
     *start_audio_poll_slot.borrow_mut() = Some(Rc::clone(&start_audio_poll));
 
-    // ---- Коллбэки UI ----
+    // ---- Aux-цикл этапа 3: миниатюры, файловые операции, пакет ----
+    // Тик 100 мс; останавливается, когда вся фоновая работа этапа завершена
+    // (энергосбережение — постоянных таймеров нет).
+    {
+        let ui = ui.as_weak();
+        let playlist = Rc::clone(&playlist);
+        let thumbs = Rc::clone(&thumbs);
+        let thumb_pending = Rc::clone(&thumb_pending);
+        let thumb_in_flight = Rc::clone(&thumb_in_flight);
+        let thumb_rx = thumb_rx.clone();
+        let fs_rx = fs_rx.clone();
+        let fs_busy = Rc::clone(&fs_busy);
+        let batch_rx = batch_rx.clone();
+        let batch_busy = Rc::clone(&batch_busy);
+        let batch_progress = Rc::clone(&batch_progress);
+        let current_media = Rc::clone(&current_media);
+        let renderer = Rc::clone(&renderer);
+        let editor = Rc::clone(&editor);
+        let open_image = Rc::clone(&open_image);
+        let open_path = Rc::clone(&open_path);
+        let player = Rc::clone(&player);
+        let audio_info = Rc::clone(&audio_info);
+        let gps_slot = Rc::clone(&gps_slot);
+        let prefetch_cache = Arc::clone(&prefetch_cache);
+        let show_toast = Rc::clone(&show_toast);
+        let aux_poll: Rc<dyn Fn()> = Rc::new(move || {
+            let Some(ui) = ui.upgrade() else { return };
+            let mut filmstrip_dirty = false;
+
+            // Готовые миниатюры: убрать из «в полёте», положить в кэш.
+            while let Ok((path, res)) = thumb_rx.try_recv() {
+                thumb_pending.set(thumb_pending.get().saturating_sub(1));
+                thumb_in_flight.borrow_mut().remove(&path);
+                if let Some(t) = res {
+                    let img = slint::Image::from_rgba8(
+                        slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                            &t.rgba, t.width, t.height,
+                        ),
+                    );
+                    thumbs.borrow_mut().insert(path, img);
+                    filmstrip_dirty = true;
+                }
+            }
+
+            // События файловых операций.
+            while let Ok(ev) = fs_rx.try_recv() {
+                fs_busy.set(false);
+                match ev {
+                    FsEvent::Trashed { old, result } => {
+                        prefetch_cache.invalidate(&old);
+                        thumbs.borrow_mut().remove(&old);
+                        match result {
+                            Ok(_) => {
+                                let next = playlist.borrow_mut().remove(&old).cloned();
+                                show_toast("Перемещено в корзину");
+                                filmstrip_dirty = true;
+                                match next {
+                                    // Показать следующее фото (или аудио/видео).
+                                    Some(f) => match f.kind {
+                                        router::MediaKind::Image => open_image(f.path),
+                                        _ => open_path(f.path),
+                                    },
+                                    None => {
+                                        // Файл был последним: пустой экран.
+                                        ui.set_has_image(false);
+                                        renderer.borrow_mut().clear_image();
+                                        renderer
+                                            .borrow_mut()
+                                            .set_media_mode(render::ActiveMediaMode::Empty);
+                                        *current_media.borrow_mut() = None;
+                                        ui.set_file_title(String::new().into());
+                                        ui.window().request_redraw();
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                tracing::error!(target: "app", error = %err, "удаление в корзину не удалось");
+                                ui.set_status_text(format!("Корзина: {err}").into());
+                            }
+                        }
+                    }
+                    FsEvent::Renamed { old, new, result } => {
+                        match result {
+                            Ok(()) => {
+                                playlist.borrow_mut().replace_path(&old, new.clone());
+                                // Миниатюра не менялась — переименовать ключ
+                                // (borrow снят до вставки: RefCell не должен
+                                // быть занят дважды).
+                                let moved = thumbs.borrow_mut().remove(&old);
+                                if let Some(img) = moved {
+                                    thumbs.borrow_mut().insert(new.clone(), img);
+                                }
+                                prefetch_cache.invalidate(&old);
+                                editor.borrow_mut().rename_current_display(&new);
+                                if let Some((p, _)) = current_media.borrow_mut().as_mut()
+                                    && *p == old
+                                {
+                                    *p = new.clone();
+                                }
+                                let name = new
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("?")
+                                    .to_string();
+                                ui.set_file_title(name.clone().into());
+                                show_toast("Файл переименован");
+                                filmstrip_dirty = true;
+                                if ui.get_info_open() {
+                                    refresh_info_panel(
+                                        &ui,
+                                        &renderer,
+                                        &player,
+                                        &current_media,
+                                        &audio_info,
+                                        &gps_slot,
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                tracing::error!(target: "app", error = %err, "переименование не удалось");
+                                ui.set_status_text(format!("Переименование: {err}").into());
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Пакетная обработка: прогресс + финал.
+            while let Ok(ev) = batch_rx.try_recv() {
+                match ev {
+                    batch::BatchEvent::FileDone => {
+                        if let Some(p) = batch_progress.borrow().as_ref() {
+                            ui.set_batch_done(p.done.load(std::sync::atomic::Ordering::Relaxed) as i32);
+                        }
+                    }
+                    batch::BatchEvent::Finished { ok, failed, cancelled } => {
+                        batch_busy.set(false);
+                        ui.set_batch_running(false);
+                        let text = if cancelled {
+                            format!("Отменено: {ok} готово, {failed} с ошибкой")
+                        } else if failed > 0 {
+                            format!("Готово: {ok}, ошибок: {failed}")
+                        } else {
+                            format!("Готово: {ok}")
+                        };
+                        ui.set_batch_result(text.clone().into());
+                        show_toast(&format!("Пакет: {text}"));
+                        *batch_progress.borrow_mut() = None;
+                    }
+                }
+            }
+
+            if filmstrip_dirty {
+                sync_filmstrip(&ui, &playlist, &thumbs);
+            }
+            // Статика: фоновых задач нет — таймер не нужен.
+            if thumb_pending.get() == 0 && !fs_busy.get() && !batch_busy.get() {
+                aux_timer.stop();
+            }
+        });
+        *aux_poll_slot.borrow_mut() = Some(aux_poll);
+    }
+
     {
         let open_path = Rc::clone(&open_path);
         ui.on_open_file(move || {
@@ -1951,11 +2594,12 @@ fn main() -> anyhow::Result<()> {
         let player = Rc::clone(&player);
         let current_media = Rc::clone(&current_media);
         let audio_info = Rc::clone(&audio_info);
+        let gps_slot = Rc::clone(&gps_slot);
         let weak = ui.as_weak();
         ui.on_info_toggle(move || {
             let Some(ui) = weak.upgrade() else { return };
             if !ui.get_info_open() {
-                refresh_info_panel(&ui, &renderer, &player, &current_media, &audio_info);
+                refresh_info_panel(&ui, &renderer, &player, &current_media, &audio_info, &gps_slot);
             }
             ui.set_info_open(!ui.get_info_open());
             ui.window().request_redraw();
@@ -1968,10 +2612,11 @@ fn main() -> anyhow::Result<()> {
         let player = Rc::clone(&player);
         let current_media = Rc::clone(&current_media);
         let audio_info = Rc::clone(&audio_info);
+        let gps_slot = Rc::clone(&gps_slot);
         let weak = ui.as_weak();
         ui.on_info_copy(move || {
             let Some(ui) = weak.upgrade() else { return };
-            refresh_info_panel(&ui, &renderer, &player, &current_media, &audio_info);
+            refresh_info_panel(&ui, &renderer, &player, &current_media, &audio_info, &gps_slot);
             let model = ui.get_info_rows();
             let rows: Vec<InfoRow> = slint::Model::iter(&model).collect();
             let text = info_rows_to_text(&rows);
@@ -1988,6 +2633,8 @@ fn main() -> anyhow::Result<()> {
             let Some(ui) = weak.upgrade() else { return };
             let on = !fullscreen.get();
             fullscreen.set(on);
+            // Свойство для Esc (выход, если не открыт кроп/диалог).
+            ui.set_fullscreen(on);
             tracing::info!(target: "app", fullscreen = on, "полноэкранный режим");
             ui.window().with_winit_window(|w| {
                 w.set_fullscreen(if on {
@@ -1999,6 +2646,452 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
+    // ---- Этап 3: просмотр и файловые операции (коллбэки UI) ----
+    {
+        // Клик по кадру: пауза слайдшоу.
+        let pause = Rc::clone(&pause_slideshow);
+        let weak = ui.as_weak();
+        ui.on_pointer_down(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_slideshow_running() {
+                pause();
+            }
+        });
+    }
+    {
+        // Стрелки ←/→: соседнее изображение папки.
+        let nav = Rc::clone(&nav_image);
+        ui.on_nav_image(move |dir| nav(if dir < 0 { -1 } else { 1 }));
+    }
+    {
+        // Слайдшоу: тумблер (кнопка тулбара / Space) и выбор интервала.
+        let start = Rc::clone(&start_slideshow);
+        let pause = Rc::clone(&pause_slideshow);
+        let weak = ui.as_weak();
+        ui.on_slideshow_toggle(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_slideshow_running() {
+                pause();
+            } else {
+                start();
+            }
+        });
+        let start = Rc::clone(&start_slideshow);
+        let pause = Rc::clone(&pause_slideshow);
+        let weak = ui.as_weak();
+        ui.on_slideshow_interval_changed(move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_slideshow_interval(index.clamp(0, 3));
+            // Смена интервала на ходу: перезапуск с новым периодом.
+            if ui.get_slideshow_running() {
+                pause();
+                start();
+            }
+        });
+    }
+    {
+        // Лента миниатюр: тумблер (T / кнопка) + запрос миниатюр окна.
+        let playlist = Rc::clone(&playlist);
+        let thumbs = Rc::clone(&thumbs);
+        let thumb_in_flight = Rc::clone(&thumb_in_flight);
+        let thumb_pending = Rc::clone(&thumb_pending);
+        let thumb_jobs = thumb_jobs_tx.clone();
+        let first_frame = Rc::clone(&first_frame);
+        let start_aux = Rc::clone(&start_aux);
+        let weak = ui.as_weak();
+        ui.on_filmstrip_toggle(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let open = !ui.get_filmstrip_open();
+            ui.set_filmstrip_open(open);
+            if open {
+                sync_filmstrip(&ui, &playlist, &thumbs);
+                if request_thumbs(
+                    &playlist,
+                    &thumbs,
+                    &thumb_in_flight,
+                    &thumb_pending,
+                    &first_frame,
+                    &thumb_jobs,
+                ) > 0
+                {
+                    start_aux();
+                }
+            }
+            ui.window().request_redraw();
+        });
+    }
+    {
+        // Клик по миниатюре: прыжок курсора плейлиста + открытие.
+        let playlist = Rc::clone(&playlist);
+        let open_image = Rc::clone(&open_image);
+        let thumbs = Rc::clone(&thumbs);
+        let weak = ui.as_weak();
+        ui.on_filmstrip_clicked(move |path| {
+            let Some(ui) = weak.upgrade() else { return };
+            let path = PathBuf::from(path.as_str());
+            if playlist.borrow_mut().jump_to(&path) {
+                sync_filmstrip(&ui, &playlist, &thumbs);
+                open_image(path);
+            }
+        });
+    }
+    {
+        // Ctrl+C: копировать изображение с правками (PNG в буфер обмена).
+        let editor = Rc::clone(&editor);
+        ui.on_copy_image(move || editor.borrow_mut().copy_image_to_clipboard());
+    }
+    // Delete: удалить текущий файл в корзину (механизм корзины обратим;
+    // воркер → событие → aux-цикл → UI). Отдельное замыкание — им же
+    // пользуется диагностический хук KOMA_FS=trash.
+    let delete_current: Rc<dyn Fn()> = {
+        let current_media = Rc::clone(&current_media);
+        let fs_tx = fs_tx.clone();
+        let fs_busy = Rc::clone(&fs_busy);
+        let start_aux = Rc::clone(&start_aux);
+        let pause = Rc::clone(&pause_slideshow);
+        Rc::new(move || {
+            let Some((path, kind)) = current_media.borrow().clone() else { return };
+            if kind != router::MediaKind::Image || fs_busy.get() {
+                return;
+            }
+            fs_busy.set(true);
+            pause();
+            let tx = fs_tx.clone();
+            start_aux();
+            std::thread::spawn(move || {
+                let result = files::trash_file(&path);
+                let _ = tx.send(FsEvent::Trashed { old: path, result });
+            });
+        })
+    };
+    ui.on_delete_file({
+        let delete_current = Rc::clone(&delete_current);
+        move || delete_current()
+    });
+    {
+        // F2: открыть диалог переименования (имя до расширения).
+        let current_media = Rc::clone(&current_media);
+        let weak = ui.as_weak();
+        ui.on_rename_requested(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some((path, kind)) = current_media.borrow().clone() else { return };
+            if kind != router::MediaKind::Image {
+                return;
+            }
+            let base = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            ui.set_rename_base(base.clone().into());
+            ui.set_rename_ext(ext.into());
+            ui.set_rename_text(base.into());
+            ui.set_rename_open(true);
+        });
+    }
+    // Применение переименования: валидация + воркер + событие (замыкание
+    // переиспользуется диагностическим хуком KOMA_FS=rename).
+    let apply_rename: Rc<dyn Fn(&str)> = {
+        let current_media = Rc::clone(&current_media);
+        let fs_tx = fs_tx.clone();
+        let fs_busy = Rc::clone(&fs_busy);
+        let start_aux = Rc::clone(&start_aux);
+        let weak = ui.as_weak();
+        Rc::new(move |name| {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_rename_open(false);
+            let Some((path, kind)) = current_media.borrow().clone() else { return };
+            if kind != router::MediaKind::Image || fs_busy.get() {
+                return;
+            }
+            let name = name.trim().to_string();
+            if name.is_empty() || name == path.file_stem().and_then(|s| s.to_str()).unwrap_or("") {
+                return; // пустое имя или без изменений
+            }
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let new_path = path.with_file_name(format!("{name}.{ext}"));
+            if new_path.exists() {
+                ui.set_status_text(format!("Файл уже существует: {}", new_path.display()).into());
+                return;
+            }
+            fs_busy.set(true);
+            let tx = fs_tx.clone();
+            start_aux();
+            std::thread::spawn(move || {
+                let result = std::fs::rename(&path, &new_path).map_err(anyhow::Error::from);
+                let _ = tx.send(FsEvent::Renamed { old: path, new: new_path, result });
+            });
+        })
+    };
+    ui.on_rename_apply({
+        let apply_rename = Rc::clone(&apply_rename);
+        move |name| apply_rename(&name)
+    });
+    {
+        let weak = ui.as_weak();
+        ui.on_rename_cancel(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_rename_open(false);
+            }
+        });
+    }
+    {
+        // Ctrl+S: «Сохранить» в текущий файл — подтверждение перезаписи,
+        // если не выбрано «Больше не спрашивать в сессии».
+        let current_media = Rc::clone(&current_media);
+        let editor = Rc::clone(&editor);
+        let weak = ui.as_weak();
+        ui.on_save_direct_requested(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some((path, kind)) = current_media.borrow().clone() else { return };
+            if kind != router::MediaKind::Image {
+                return;
+            }
+            if ui.get_overwrite_dont_ask() {
+                editor.borrow_mut().save_direct();
+            } else {
+                ui.set_overwrite_name(
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("?")
+                        .to_string()
+                        .into(),
+                );
+                ui.set_overwrite_dont_ask(false);
+                ui.set_overwrite_open(true);
+            }
+        });
+    }
+    {
+        // Подтверждение перезаписи: сохраняем; отметка чекбокса — на сессию.
+        let editor = Rc::clone(&editor);
+        let prefetch_cache = Arc::clone(&prefetch_cache);
+        let thumbs = Rc::clone(&thumbs);
+        let current_media = Rc::clone(&current_media);
+        let weak = ui.as_weak();
+        ui.on_overwrite_confirm(move |dont_ask| {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_overwrite_open(false);
+            if dont_ask {
+                ui.set_overwrite_dont_ask(true);
+            }
+            // Кэш предзагрузки и миниатюра устареют после записи на диск.
+            if let Some((path, _)) = current_media.borrow().as_ref() {
+                prefetch_cache.invalidate(path);
+                thumbs.borrow_mut().remove(path);
+            }
+            editor.borrow_mut().save_direct();
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_overwrite_cancel(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_overwrite_open(false);
+            }
+        });
+    }
+    {
+        // GPS: OpenStreetMap в системном браузере.
+        let gps_slot = Rc::clone(&gps_slot);
+        let weak = ui.as_weak();
+        ui.on_open_map(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(gps) = gps_slot.borrow().as_ref() {
+                files::open_url(&osm_url(gps));
+            } else {
+                ui.set_status_text("У файла нет GPS-геометки".into());
+            }
+        });
+    }
+    {
+        // GPS: десятичные координаты в буфер обмена.
+        let gps_slot = Rc::clone(&gps_slot);
+        let show_toast = Rc::clone(&show_toast);
+        let weak = ui.as_weak();
+        ui.on_copy_coords(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(gps) = gps_slot.borrow().as_ref() {
+                let text = format!("{:.6}, {:.6}", gps.lat, gps.lon);
+                if clipboard::copy_text(&text) {
+                    show_toast("Координаты скопированы");
+                } else {
+                    ui.set_status_text("Не удалось скопировать: нет wl-copy/xclip".into());
+                }
+            }
+        });
+    }
+    {
+        // «Показать в папке»: файловый менеджер с выделением файла.
+        let current_media = Rc::clone(&current_media);
+        let weak = ui.as_weak();
+        ui.on_show_in_folder(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some((path, _)) = current_media.borrow().as_ref()
+                && !files::show_in_file_manager(path)
+            {
+                ui.set_status_text("Не удалось открыть файловый менеджер".into());
+            }
+        });
+    }
+
+    // ---- Пакетная обработка ----
+    {
+        // Пересчёт числа файлов к обработке (источник: папка / выбор).
+        let weak = ui.as_weak();
+        let weak_upd = weak.clone();
+        let bf_for_update = Rc::clone(&batch_files);
+        let pl_for_update = Rc::clone(&playlist);
+        let update: Rc<dyn Fn(i32)> = Rc::new(move |source_index: i32| {
+            let Some(ui) = weak_upd.upgrade() else { return };
+            let n = match source_index {
+                1 => bf_for_update.borrow().len(),
+                _ => pl_for_update
+                    .borrow()
+                    .items()
+                    .iter()
+                    .filter(|m| m.kind == router::MediaKind::Image)
+                    .count(),
+            };
+            ui.set_batch_file_count(n as i32);
+        });
+
+        ui.on_batch_pick_files({
+            let batch_files = Rc::clone(&batch_files);
+            let weak = weak.clone();
+            let update = Rc::clone(&update);
+            move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let picked = dialog::pick_files(
+                    "Выбрать изображения для пакетной обработки",
+                    &[("Изображения", router::IMAGE_EXTS)],
+                );
+                if !picked.is_empty() {
+                    *batch_files.borrow_mut() = picked;
+                    ui.set_batch_source_index(1);
+                    update(1);
+                }
+            }
+        });
+        ui.on_batch_start({
+            let editor = Rc::clone(&editor);
+            let current_media = Rc::clone(&current_media);
+            let playlist = Rc::clone(&playlist);
+            let batch_files = Rc::clone(&batch_files);
+            let batch_progress = Rc::clone(&batch_progress);
+            let batch_busy = Rc::clone(&batch_busy);
+            let tx2 = batch_tx.clone();
+            let start_aux = Rc::clone(&start_aux);
+            let weak = weak.clone();
+            let update = Rc::clone(&update);
+            move || {
+                let Some(ui) = weak.upgrade() else { return };
+                if batch_busy.get() {
+                    return;
+                }
+                let source = ui.get_batch_source_index();
+                let files: Vec<PathBuf> = match source {
+                    1 => batch_files.borrow().clone(),
+                    _ => playlist
+                        .borrow()
+                        .items()
+                        .iter()
+                        .filter(|m| m.kind == router::MediaKind::Image)
+                        .map(|m| m.path.clone())
+                        .collect(),
+                };
+                update(source);
+                if files.is_empty() {
+                    ui.set_status_text("Пакет: нет изображений для обработки".into());
+                    return;
+                }
+                let out_dir = {
+                    let dir = ui.get_batch_out_dir().to_string();
+                    if dir.trim().is_empty() {
+                        // По умолчанию — папка текущего файла (суффикс
+                        // _edited не даёт перезаписать исходники).
+                        current_media
+                            .borrow()
+                            .as_ref()
+                            .and_then(|(p, _)| p.parent().map(Path::to_path_buf))
+                            .unwrap_or_else(|| PathBuf::from("."))
+                    } else {
+                        PathBuf::from(dir)
+                    }
+                };
+                let correction = if ui.get_batch_apply_edits() {
+                    editor.borrow().batch_correction()
+                } else {
+                    None
+                };
+                let resize = match ui.get_batch_resize_mode() {
+                    1 => batch::BatchResize::LongSide(
+                        ui.get_batch_resize_long().parse().unwrap_or(2000).max(16),
+                    ),
+                    2 => batch::BatchResize::Fixed(
+                        ui.get_batch_resize_w().parse().unwrap_or(1920).max(1),
+                        ui.get_batch_resize_h().parse().unwrap_or(1080).max(1),
+                    ),
+                    _ => batch::BatchResize::None,
+                };
+                let format = match ui.get_batch_format_index().clamp(0, 3) {
+                    0 => render::image_edit::ExportFormat::Png,
+                    1 => render::image_edit::ExportFormat::Jpeg,
+                    2 => render::image_edit::ExportFormat::Webp,
+                    _ => render::image_edit::ExportFormat::Bmp,
+                };
+                let options = batch::BatchOptions {
+                    files,
+                    correction,
+                    resize,
+                    format,
+                    quality: ui.get_batch_quality().clamp(1, 100) as u8,
+                    out_dir,
+                    suffix: "_edited".into(),
+                };
+                let total = options.files.len();
+                let progress = Arc::new(batch::BatchProgress::new(total));
+                *batch_progress.borrow_mut() = Some(Arc::clone(&progress));
+                batch_busy.set(true);
+                ui.set_batch_running(true);
+                ui.set_batch_done(0);
+                ui.set_batch_total(total as i32);
+                ui.set_batch_result(String::new().into());
+                start_aux();
+                let tx3 = tx2.clone();
+                std::thread::spawn(move || {
+                    batch::run(options, progress, tx3);
+                });
+            }
+        });
+        ui.on_batch_cancel({
+            let batch_progress = Rc::clone(&batch_progress);
+            move || {
+                if let Some(p) = batch_progress.borrow().as_ref() {
+                    p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+        ui.on_batch_pick_dir({
+            let weak = weak.clone();
+            move || {
+                let Some(ui) = weak.upgrade() else { return };
+                if let Some(dir) = dialog::pick_dir("Целевая папка пакетной обработки") {
+                    ui.set_batch_out_dir(dir.display().to_string().into());
+                }
+            }
+        });
+    }
+
+
     ui.show()?;
 
     // Явный курсор по умолчанию на старте (Wayland может дать произвольный).
@@ -2008,8 +3101,18 @@ fn main() -> anyhow::Result<()> {
 
     // Первый отрисованный кадр: RedrawRequested из winit event loop;
     // там же перехват drag-and-drop (до обработки Slint'ом) и мышь для HUD.
-    let first_frame = Rc::new(Cell::new(false));
+    // (first_frame объявлен в примитивах этапа 3 — гейт фоновых задач.)
     let flag = Rc::clone(&first_frame);
+    // После первого кадра: предзагрузка соседей и миниатюры ленты стартуют
+    // ровно здесь (гейт пройден; декод первого фото мог примениться раньше).
+    let post_thumbs = Rc::clone(&thumbs);
+    let post_in_flight = Rc::clone(&thumb_in_flight);
+    let post_pending = Rc::clone(&thumb_pending);
+    let post_jobs = thumb_jobs_tx.clone();
+    let post_playlist = Rc::clone(&playlist);
+    let post_prefetch = Arc::clone(&prefetch_cache);
+    let post_media = Rc::clone(&current_media);
+    let post_aux = Rc::clone(&start_aux);
     let open_path_drop = Rc::clone(&open_path);
     let wake_hud_mouse = Rc::clone(&wake_hud);
     ui.window().on_winit_window_event(move |slint_window, event| {
@@ -2018,6 +3121,19 @@ fn main() -> anyhow::Result<()> {
                 if !flag.get() {
                     flag.set(true);
                     prof::mark("ui: первый кадр отрисован (RedrawRequested)");
+                    // Фоновые задачи этапа 3 (строго после показа первого кадра).
+                    if request_thumbs(
+                        &post_playlist,
+                        &post_thumbs,
+                        &post_in_flight,
+                        &post_pending,
+                        &flag,
+                        &post_jobs,
+                    ) > 0
+                    {
+                        post_aux();
+                    }
+                    spawn_prefetch(&post_prefetch, &post_playlist, &post_media, &flag);
                 }
             }
             winit::event::WindowEvent::DroppedFile(path) => {
@@ -2084,7 +3200,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     // ---- CLI-аргумент: путь к медиафайлу ----
-    if let Some(path) = cli_arg {
+    if let Some(path) = cli_arg.clone() {
         if early_decode {
             // Изображение уже декодируется с t=0 (параллельно окну/GL):
             // повторный spawn_decode не нужен — только UI-состояние и взвод
@@ -2119,6 +3235,42 @@ fn main() -> anyhow::Result<()> {
             editor.borrow_mut().save_begin();
             tracing::info!(target: "app", "KOMA_PANEL=save: панель сохранения на старте");
         }
+        Ok("filmstrip") => {
+            ui.set_filmstrip_open(true);
+            tracing::info!(target: "app", "KOMA_PANEL=filmstrip: лента миниатюр на старте");
+        }
+        Ok("rename") => {
+            // Диалог переименования с реальным именем открытого файла
+            // (клик по панели не нужен — проверка вёрстки).
+            if early_decode
+                && let Some(path) = cli_arg.as_ref()
+            {
+                let base = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                ui.set_rename_base(base.clone().into());
+                ui.set_rename_ext(ext.into());
+                ui.set_rename_text(base.into());
+            }
+            ui.set_rename_open(true);
+            tracing::info!(target: "app", "KOMA_PANEL=rename: диалог переименования на старте");
+        }
+        Ok("overwrite") => {
+            ui.set_overwrite_name("фото-2026-11-16.png".into());
+            ui.set_overwrite_open(true);
+            tracing::info!(target: "app", "KOMA_PANEL=overwrite: подтверждение перезаписи на старте");
+        }
+        Ok("batch") => {
+            ui.set_batch_open(true);
+            tracing::info!(target: "app", "KOMA_PANEL=batch: панель пакетной обработки на старте");
+        }
         Ok("settings") => {
             refresh_settings_panel(&ui, &video_prefs.borrow());
             ui.set_settings_open(true);
@@ -2136,6 +3288,7 @@ fn main() -> anyhow::Result<()> {
                 let player = Rc::clone(&player);
                 let current_media = Rc::clone(&current_media);
                 let audio_info = Rc::clone(&audio_info);
+                let gps_slot = Rc::clone(&gps_slot);
                 // Таймер намеренно «утекает» (diagnostic-хук живёт весь
                 // процесс): сброшенный Timer остановился бы до срабатывания.
                 Box::leak(Box::new(slint::Timer::default())).start(
@@ -2143,7 +3296,7 @@ fn main() -> anyhow::Result<()> {
                     Duration::from_millis(1200),
                     move || {
                         let Some(ui) = weak.upgrade() else { return };
-                        refresh_info_panel(&ui, &renderer, &player, &current_media, &audio_info);
+                        refresh_info_panel(&ui, &renderer, &player, &current_media, &audio_info, &gps_slot);
                         ui.set_info_open(true);
                     },
                 );
@@ -2203,6 +3356,104 @@ fn main() -> anyhow::Result<()> {
             },
         );
         tracing::info!(target: "app", spec, "KOMA_EXPORT: диагностический экспорт на старте");
+    }
+
+    // ---- Диагностический env-хук: KOMA_NAV="±N" ----
+    // N нажатий стрелки ←/→ после показа первого кадра (проверка навигации
+    // по папке, кэша предзагрузки и синхронизации ленты без ввода).
+    if let Some(spec) = std::env::var("KOMA_NAV").ok().filter(|s| !s.is_empty())
+        && let Ok(dir) = spec.parse::<isize>()
+        && dir != 0
+    {
+        let nav = Rc::clone(&nav_image);
+        let first = Rc::clone(&first_frame);
+        let steps = dir.unsigned_abs() as u32;
+        let step_dir = if dir > 0 { 1 } else { -1 };
+        let timer = Box::leak(Box::new(slint::Timer::default()));
+        let tick_timer = &*timer;
+        let done = Cell::new(0u32);
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(400),
+            move || {
+                if !first.get() {
+                    return;
+                }
+                if done.get() >= steps {
+                    tick_timer.stop();
+                    return;
+                }
+                done.set(done.get() + 1);
+                nav(step_dir);
+            },
+        );
+        tracing::info!(target: "app", spec, "KOMA_NAV: диагностическая навигация стрелками");
+    }
+
+    // ---- Диагностический env-хук: KOMA_FS="trash" ----
+    // Удалить текущий файл в корзину после показа первого кадра (проверка
+    // файловой операции, обновления плейлиста/ленты и показа следующего фото).
+    if std::env::var("KOMA_FS").as_deref() == Ok("trash") {
+        let delete_current = Rc::clone(&delete_current);
+        let first = Rc::clone(&first_frame);
+        let timer = Box::leak(Box::new(slint::Timer::default()));
+        let tick_timer = &*timer;
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(500),
+            move || {
+                if !first.get() {
+                    return;
+                }
+                tick_timer.stop();
+                delete_current();
+            },
+        );
+        tracing::info!(target: "app", "KOMA_FS=trash: удаление текущего файла в корзину после первого кадра");
+    }
+
+    // ---- Диагностический env-хук: KOMA_FS="rename:<новое имя>" ----
+    if let Some(spec) = std::env::var("KOMA_FS").ok().filter(|s| s.starts_with("rename:")) {
+        let new_name = spec.trim_start_matches("rename:").to_string();
+        if !new_name.is_empty() {
+            let apply_rename = Rc::clone(&apply_rename);
+            let first = Rc::clone(&first_frame);
+            let timer = Box::leak(Box::new(slint::Timer::default()));
+            let tick_timer = &*timer;
+            timer.start(
+                slint::TimerMode::Repeated,
+                Duration::from_millis(500),
+                move || {
+                    if !first.get() {
+                        return;
+                    }
+                    tick_timer.stop();
+                    apply_rename(&new_name);
+                },
+            );
+            tracing::info!(target: "app", name = %spec, "KOMA_FS=rename: переименование текущего файла после первого кадра");
+        }
+    }
+
+    // ---- Диагностический env-хук: KOMA_SLIDESHOW=1 ----
+    // Запустить слайдшоу после показа первого кадра (проверка автолистания).
+    if std::env::var("KOMA_SLIDESHOW").as_deref() == Ok("1") {
+        let start_slideshow = Rc::clone(&start_slideshow);
+        let first = Rc::clone(&first_frame);
+        let timer = Box::leak(Box::new(slint::Timer::default()));
+        let tick_timer = &*timer;
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(700),
+            move || {
+                if !first.get() {
+                    return;
+                }
+                tick_timer.stop();
+                start_slideshow();
+            },
+        );
+        tracing::info!(target: "app", "KOMA_SLIDESHOW=1: слайдшоу после первого кадра");
     }
 
     ui.run()?;

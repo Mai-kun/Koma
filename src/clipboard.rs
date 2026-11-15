@@ -25,12 +25,12 @@ pub fn paste_path() -> Option<PathBuf> {
 pub fn copy_text(text: &str) -> bool {
     let mut sent = false;
     if crate::paths::which("wl-copy") {
-        sent = spawn_copy(&["wl-copy"], text) || sent;
+        sent = spawn_copy(&["wl-copy"], text.as_bytes()) || sent;
     }
     if !sent && crate::paths::which("xclip") {
         // xclip: данные подаются через stdin, процесс сам уходит в фон
         // (демонизируется) и держит содержимое до вставки.
-        sent = spawn_copy(&["xclip", "-selection", "clipboard"], text);
+        sent = spawn_copy(&["xclip", "-selection", "clipboard"], text.as_bytes());
     }
     if sent {
         tracing::info!(target: "app", bytes = text.len(), "текст скопирован в буфер обмена");
@@ -38,10 +38,78 @@ pub fn copy_text(text: &str) -> bool {
     sent
 }
 
-/// Запустить инструмент копирования, записать текст в stdin; процесс
-/// дожидается в фоновом потоке (wl-copy/xclip уходит в фон сами — wait
-/// не блокирует UI, а зомби не остаётся).
-fn spawn_copy(args: &[&str], text: &str) -> bool {
+/// Положить изображение (PNG-байты) в буфер обмена как изображение
+/// (Ctrl+C в режиме фото: текущее изображение с применёнными правками).
+/// Wayland — `wl-copy -t image/png`, X11 — `xclip -t image/png`,
+/// Windows — PowerShell (System.Drawing → CF_BITMAP).
+pub fn copy_image_png(png: &[u8]) -> bool {
+    let sent = platform_copy_image(png);
+    if sent {
+        tracing::info!(target: "app", bytes = png.len(), "изображение скопировано в буфер обмена");
+    }
+    sent
+}
+
+#[cfg(target_os = "linux")]
+fn platform_copy_image(png: &[u8]) -> bool {
+    let mut sent = false;
+    if crate::paths::which("wl-copy") {
+        sent = spawn_copy(&["wl-copy", "-t", "image/png"], png) || sent;
+    }
+    if !sent && crate::paths::which("xclip") {
+        // xclip: `-t image/png` обязателен до `-i`, иначе клиенты увидят
+        // не тот MIME (GIMP/браузер вставят файл-мусор).
+        sent = spawn_copy(
+            &["xclip", "-selection", "clipboard", "-t", "image/png"],
+            png,
+        );
+    }
+    sent
+}
+
+#[cfg(windows)]
+fn platform_copy_image(png: &[u8]) -> bool {
+    // PowerShell -STA: PNG из stdin → Bitmap → Clipboard.SetImage.
+    use std::io::Write;
+    let script = "\
+$b = [Console]::OpenStandardInput();\
+$ms = New-Object System.IO.MemoryStream;\
+$b.CopyTo($ms);\
+$img = [System.Drawing.Image]::FromStream($ms);\
+[System.Windows.Forms.Clipboard]::SetImage($img);\
+";
+    match Command::new("powershell")
+        .args([
+            "-NoProfile", "-STA", "-Command",
+            "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing;",
+            script,
+        ])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(mut child) => {
+            let ok = child
+                .stdin
+                .take()
+                .is_some_and(|mut stdin| stdin.write_all(png).is_ok());
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            ok
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn platform_copy_image(_png: &[u8]) -> bool {
+    false
+}
+
+/// Запустить инструмент копирования, записать полезную нагрузку в stdin;
+/// процесс дожидается в фоновом потоке (wl-copy/xclip уходят в фон сами —
+/// wait не блокирует UI, а зомби не остаётся).
+fn spawn_copy(args: &[&str], payload: &[u8]) -> bool {
     use std::io::Write;
     match Command::new(args[0])
         .args(&args[1..])
@@ -54,7 +122,7 @@ fn spawn_copy(args: &[&str], text: &str) -> bool {
             let ok = child
                 .stdin
                 .take()
-                .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+                .is_some_and(|mut stdin| stdin.write_all(payload).is_ok());
             // stdin закрыт (drop) — инструмент получил EOF; переапим в фоне.
             std::thread::spawn(move || {
                 let _ = child.wait();

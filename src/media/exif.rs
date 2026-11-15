@@ -10,18 +10,81 @@
 /// Распознанные EXIF-теги (подпись на русском → значение).
 pub type ExifTags = Vec<(String, String)>;
 
+/// Десятичные GPS-координаты (широта/долгота, север/восток положительны).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpsCoords {
+    pub lat: f64,
+    pub lon: f64,
+    /// Высота над уровнем моря, метры (None — тег отсутствует).
+    pub altitude: Option<f64>,
+}
+
 /// Извлечь EXIF из файла по расширению: JPEG — APP1, PNG — чанк `eXIf`,
-/// WebP — RIFF-чанк `EXIF`. Остальные форматы: фото-EXIF обычно отсутствует —
-/// пустой список.
+/// WebP — RIFF-чанк `EXIF`, JPEG XL — бокс `Exif` контейнера. Остальные
+/// форматы: фото-EXIF обычно отсутствует — пустой список.
 pub fn parse(bytes: &[u8], ext: &str) -> ExifTags {
     let ext = ext.to_ascii_lowercase();
     let tiff: Option<&[u8]> = match ext.as_str() {
         "jpg" | "jpeg" => jpeg_exif_blob(bytes),
         "png" => png_exif_blob(bytes),
         "webp" => webp_exif_blob(bytes),
+        "jxl" => jxl_exif_blob(bytes),
         _ => None,
     };
     tiff.map(tiff_tags).unwrap_or_default()
+}
+
+/// Десятичные GPS-координаты из разобранных тегов (значение тега
+/// «Координаты» — «55.755800, 37.617300, 150 м»; парсится обратно,
+/// чтобы UI не носил параллельную структуру).
+pub fn gps_coords(tags: &ExifTags) -> Option<GpsCoords> {
+    let raw = tags
+        .iter()
+        .find(|(l, _)| l == "Координаты")
+        .map(|(_, v)| v.as_str())?;
+    let mut parts = raw.split(',');
+    let lat = parts.next()?.trim().parse().ok()?;
+    let lon = parts.next()?.trim().parse().ok()?;
+    let altitude = parts
+        .next()
+        .and_then(|s| s.trim().strip_suffix(" м"))
+        .and_then(|s| s.trim().parse().ok());
+    Some(GpsCoords { lat, lon, altitude })
+}
+
+/// DMS (градусы/минуты/секунды, RATIONAL) → десятичные градусы.
+fn dms_to_deg(parts: [(u32, u32); 3], sign: f64) -> Option<f64> {
+    let d = parts[0].0 as f64 / parts[0].1 as f64;
+    let m = parts[1].0 as f64 / parts[1].1 as f64;
+    let s = parts[2].0 as f64 / parts[2].1 as f64;
+    if !d.is_finite() || !m.is_finite() || !s.is_finite() {
+        return None;
+    }
+    Some(sign * (d + m / 60.0 + s / 3600.0))
+}
+
+/// Выдержка: «1/250 с» для дробных (быстрее секунды), красивые секунды для
+/// длинных — «2.5 с» с дробью, «2 с» целые.
+fn fmt_exposure_time(num: u32, den: u32) -> String {
+    if den == 0 || num == 0 {
+        return "неизвестно".to_string();
+    }
+    let v = num as f64 / den as f64;
+    if v < 1.0 {
+        format!("1/{} с", (den as f64 / num as f64).round())
+    } else if den == 1 {
+        format!("{num} с")
+    } else {
+        format!("{v:.1} с")
+    }
+}
+
+/// Экспокоррекция со знаком: «+0.3 EV» / «−1.0 EV».
+fn fmt_exposure_bias(num: i32, den: i32) -> String {
+    if den == 0 {
+        return "неизвестно".to_string();
+    }
+    format!("{:+.1} EV", num as f64 / den as f64)
 }
 
 /// Найти TIFF-блоб EXIF в JPEG: сканируем сегменты до SOS.
@@ -117,6 +180,43 @@ fn webp_exif_blob(bytes: &[u8]) -> Option<&[u8]> {
     None
 }
 
+/// Найти TIFF-блоб EXIF в JPEG XL: бокс-контейнер (ISOBMFF-подобный).
+/// Сигнатура `\0\0\0\x0C JXL \r\n\x87\n`, дальше боксы «размер (u32 BE) +
+/// тип»; `Exif` содержит 4-байтный префикс выравнивания и TIFF-блоб.
+/// Lossless JXL (без контейнера) EXIF не несёт — None.
+fn jxl_exif_blob(bytes: &[u8]) -> Option<&[u8]> {
+    const SIG: &[u8] = &[0, 0, 0, 0xC, b'J', b'X', b'L', b' ', 0xD, 0xA, 0x87, 0xA];
+    if !bytes.starts_with(SIG) {
+        return None;
+    }
+    let mut i = SIG.len();
+    while i + 8 <= bytes.len() {
+        let size = u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
+        let kind = &bytes[i + 4..i + 8];
+        if kind == b"Exif" {
+            // Payload: префикс выравнивания (4 байта) + TIFF. Ищем порядок
+            // байт TIFF по сигнатуре II/MM в первых 16 байтах префиксной зоны.
+            let payload = bytes.get(i + 8..)?;
+            for skip in [4usize, 0, 8] {
+                if let Some(tiff) = payload
+                    .get(skip..)
+                    .filter(|s| s.len() >= 8 && (s.starts_with(b"II") || s.starts_with(b"MM")))
+                {
+                    return Some(tiff);
+                }
+            }
+            return None;
+        }
+        if size == 0 {
+            return None; // бокс до конца файла: дальше EXIF не ищем
+        }
+        // Расширенный размер (size == 1): 8 байт после заголовка; сам размер
+        // не нужен — EXIF всегда в первых гигабайтах, шагаем на 8 + 8.
+        i = if size == 1 { i + 8 + 8 } else { i + size }.max(i + 8);
+    }
+    None
+}
+
 /// Разобрать TIFF-блоб (IFD0 + SubIFD Exif) в список подписанных тегов.
 fn tiff_tags(tiff: &[u8]) -> ExifTags {    let little = match tiff.get(0..2) {
         Some(b"II") => true,
@@ -132,8 +232,9 @@ fn tiff_tags(tiff: &[u8]) -> ExifTags {    let little = match tiff.get(0..2) {
     let ifd0 = ifd0 as usize;
 
     let mut out = Vec::new();
-    // IFD0: камера/объектив/дата + ссылка на Exif SubIFD.
+    // IFD0: камера/объектив/дата + ссылки на Exif SubIFD и GPS IFD.
     let mut exif_sub = None;
+    let mut gps_sub = None;
     if let Some((entries, next)) = ifd_entries(tiff, ifd0, little) {
         for e in entries {
             match e.tag {
@@ -143,24 +244,21 @@ fn tiff_tags(tiff: &[u8]) -> ExifTags {    let little = match tiff.get(0..2) {
                 0xA434 => push_str(&mut out, "Объектив", tiff, e, little, str::to_owned),
                 0x0132 => push_str(&mut out, "Дата изменения", tiff, e, little, str::to_owned),
                 0x8769 => exif_sub = ifd_value_u32(tiff, e, little),
+                0x8825 => gps_sub = ifd_value_u32(tiff, e, little),
                 _ => {}
             }
         }
         let _ = next; // ThumbnailIFD не нужен
     }
-    // Exif SubIFD: выдержка/диафрагма/ISO/фокус/дата съёмки.
+    // Exif SubIFD: выдержка/диафрагма/ISO/фокус/экспокоррекция/вспышка/ББ/
+    // цветовое пространство/дата съёмки/фокус 35 мм.
     if let Some(off) = exif_sub
         && let Some((entries, _)) = ifd_entries(tiff, off as usize, little)
     {
         for e in entries {
             match e.tag {
                 0x829A => push_rational(&mut out, tiff, e, little, |sec| {
-                    // Выдержка: «1/250 с» или десятичная дробь.
-                    if sec.0 == 1 {
-                        format!("1/{} с", sec.1)
-                    } else {
-                        format!("{:.1} с", sec.0 as f64 / sec.1 as f64)
-                    }
+                    fmt_exposure_time(sec.0, sec.1)
                 }, "Выдержка"),
                 0x829D => push_rational(&mut out, tiff, e, little, |f| {
                     format!("f/{:.1}", f.0 as f64 / f.1 as f64)
@@ -169,12 +267,135 @@ fn tiff_tags(tiff: &[u8]) -> ExifTags {    let little = match tiff.get(0..2) {
                 0x920A => push_rational(&mut out, tiff, e, little, |mm| {
                     format!("{:.0} мм", mm.0 as f64 / mm.1 as f64)
                 }, "Фокусное расстояние"),
+                0xA405 => push_rational(&mut out, tiff, e, little, |mm| {
+                    format!("{:.0} мм (эквив. 35 мм)", mm.0 as f64 / mm.1 as f64)
+                }, "Фокусное расстояние"),
+                0x9204 => push_srational(&mut out, tiff, e, little, |ev| {
+                    // Экспокоррекция: −3…+3 EV, обычно шаг 1/3.
+                    fmt_exposure_bias(ev.0, ev.1)
+                }, "Экспокоррекция"),
+                0x9209 => push_int(&mut out, tiff, e, little, flash_desc, "Вспышка"),
+                0xA403 => push_int(&mut out, tiff, e, little, |v| {
+                    match v {
+                        1 => "ручной".to_string(),
+                        _ => "авто".to_string(),
+                    }
+                }, "Баланс белого"),
+                0xA001 => push_int(&mut out, tiff, e, little, |v| {
+                    match v {
+                        1 => "sRGB".to_string(),
+                        2 => "Adobe RGB".to_string(),
+                        _ => "не задано".to_string(),
+                    }
+                }, "Цветовое пространство"),
                 0x9003 => push_str(&mut out, "Дата съёмки", tiff, e, little, str::to_owned),
                 _ => {}
             }
         }
     }
+    // GPS IFD: широта/долгота (DMS RATIONAL) + ссылки сторон + высота.
+    if let Some(off) = gps_sub
+        && let Some(coords) = gps_tags(tiff, off as usize, little)
+    {
+        let alt = coords.altitude.map(|a| format!(", {:.0} м", a)).unwrap_or_default();
+        push(
+            &mut out,
+            "Координаты",
+            format!("{:.6}, {:.6}{alt}", coords.lat, coords.lon),
+        );
+    }
     out
+}
+
+/// GPS IFD: десятичные координаты из DMS-тегов (2 широта, 4 долгота,
+/// ссылки N/S/E/W — 1/3, высота — 5/6, RATIONAL).
+fn gps_tags(tiff: &[u8], off: usize, little: bool) -> Option<GpsCoords> {
+    let (entries, _) = ifd_entries(tiff, off, little)?;
+    let mut lat_ref = b'N';
+    let mut lon_ref = b'E';
+    let mut alt_below = false;
+    let mut lat = None;
+    let mut lon = None;
+    let mut alt = None;
+    for e in &entries {
+        match e.tag {
+            0x0001 => {
+                if let Some(s) = value_string(tiff, *e, little) {
+                    lat_ref = s.as_bytes().first().copied().unwrap_or(b'N');
+                }
+            }
+            0x0003 => {
+                if let Some(s) = value_string(tiff, *e, little) {
+                    lon_ref = s.as_bytes().first().copied().unwrap_or(b'E');
+                }
+            }
+            0x0005 => {
+                // GPSAltitudeRef: 0 — выше уровня моря, 1 — ниже.
+                alt_below = e.raw.first().is_some_and(|&b| b == 1);
+            }
+            0x0002 => lat = dms_triplet(tiff, *e, little),
+            0x0004 => lon = dms_triplet(tiff, *e, little),
+            0x0006 => {
+                if let Some(off_v) = e.value_offset(little)
+                    && let (Some(num), Some(den)) = (
+                        u32_at(tiff, off_v, little),
+                        u32_at(tiff, off_v + 4, little),
+                    )
+                    && den > 0
+                {
+                    let sign = if alt_below { -1.0 } else { 1.0 };
+                    alt = Some(sign * num as f64 / den as f64);
+                }
+            }
+            _ => {}
+        }
+    }
+    let lat_sign = if lat_ref == b'S' { -1.0 } else { 1.0 };
+    let lon_sign = if lon_ref == b'W' { -1.0 } else { 1.0 };
+    Some(GpsCoords {
+        lat: dms_to_deg(lat?, lat_sign)?,
+        lon: dms_to_deg(lon?, lon_sign)?,
+        altitude: alt,
+    })
+}
+
+/// Тег GPS-координаты: 3 RATIONAL (градусы/минуты/секунды).
+fn dms_triplet(tiff: &[u8], e: IfdEntry, little: bool) -> Option<[(u32, u32); 3]> {
+    if e.type_ != 5 || e.count != 3 {
+        return None;
+    }
+    let off = u32_from(e.raw, little) as usize;
+    let mut parts = [(0u32, 1u32); 3];
+    for (i, part) in parts.iter_mut().enumerate() {
+        let p = off + i * 8;
+        part.0 = u32_at(tiff, p, little)?;
+        part.1 = u32_at(tiff, p + 4, little)?;
+    }
+    Some(parts)
+}
+
+/// Человекочитаемое описание тега Flash (0x9209) по битам спецификации.
+fn flash_desc(v: u64) -> String {
+    let fired = v & 0x1 == 1;
+    let mode = match (v >> 3) & 0x3 {
+        1 => ", принудительная",
+        2 => ", запрет",
+        3 => ", авто",
+        _ => "",
+    };
+    let red_eye = (v >> 6) & 0x1 == 1;
+    let missing = v & 0x20 != 0; // бит 5: вспышка не сработала
+    if missing {
+        "не сработала".to_string()
+    } else if fired {
+        let mut s = format!("сработала{mode}");
+        if red_eye {
+            s.push_str(", подавление красных глаз");
+        }
+        s
+    } else {
+        "не сработала".to_string()
+    }
 }
 
 /// Оставить только непустые значения с дедупликацией подписей.
@@ -225,6 +446,23 @@ fn push_rational(
     else {
         return;
     };
+    if den > 0 {
+        push(out, label, fmt((num, den)));
+    }
+}
+
+fn push_srational(
+    out: &mut ExifTags,
+    tiff: &[u8],
+    e: IfdEntry,
+    little: bool,
+    fmt: impl Fn((i32, i32)) -> String,
+    label: &str,
+) {
+    // SRATIONAL: два LONG в дополнительном коде — числитель и знаменатель.
+    let Some(off) = e.value_offset(little) else { return };
+    let num = i32::from_be_bytes(u32_at(tiff, off, little).unwrap_or(0).to_be_bytes());
+    let den = i32::from_be_bytes(u32_at(tiff, off + 4, little).unwrap_or(0).to_be_bytes());
     if den > 0 {
         push(out, label, fmt((num, den)));
     }
@@ -521,5 +759,170 @@ mod tests {
         assert!(parse(&[0xFF, 0xD8, 0x00, 0x01], "jpg").is_empty());
         assert!(parse(b"\x89PNG\r\n\x1a\ntruncated", "png").is_empty());
         assert!(parse(b"RIFF\x00\x00\x00\x00WEBP", "webp").is_empty());
+        assert!(parse(b"\0\0\0\x0CJXL \r\n\x87\xA0garbage", "jxl").is_empty());
+    }
+
+    /// Синтетический GPS IFD ( little-endian): 55°45′21″ N, 37°37′2″ E,
+    /// высота 150 м — раскладывается в компактные смещения от `base`.
+    fn synth_gps_tiff() -> Vec<u8> {
+        // Заголовок 8 байт; IFD0 @ 8 (одна запись — ссылка на GPS);
+        // GPS IFD @ 8 + 2 + 12 + 4; данные (ссылки, DMS, высота) дальше.
+        let ifd0_off: u32 = 8;
+        let gps_off: u32 = ifd0_off + 2 + 12 + 4;
+        let data_off: u32 = gps_off + 2 + 12 * 6 + 4;
+
+        let mut v = Vec::new();
+        v.extend_from_slice(b"II");
+        v.extend_from_slice(&42u16.to_le_bytes());
+        v.extend_from_slice(&ifd0_off.to_le_bytes());
+
+        // IFD0: одна запись — GPS IFD-ссылка (0x8825, LONG, инлайн).
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&0x8825u16.to_le_bytes());
+        v.extend_from_slice(&4u16.to_le_bytes());
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(&gps_off.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+
+        // GPS IFD: 6 записей — ссылки сторон, широта, долгота, высота.
+        v.extend_from_slice(&6u16.to_le_bytes());
+        // (GPSLatitudeRef, ASCII "N\0" — инлайн)
+        v.extend_from_slice(&0x0001u16.to_le_bytes());
+        v.extend_from_slice(&2u16.to_le_bytes());
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(b"N\0\0\0");
+        // GPSLatitude (0x0002, RATIONAL[3], по смещению).
+        v.extend_from_slice(&0x0002u16.to_le_bytes());
+        v.extend_from_slice(&5u16.to_le_bytes());
+        v.extend_from_slice(&3u32.to_le_bytes());
+        v.extend_from_slice(&data_off.to_le_bytes());
+        // (GPSLongitudeRef, ASCII "E\0" — инлайн)
+        v.extend_from_slice(&0x0003u16.to_le_bytes());
+        v.extend_from_slice(&2u16.to_le_bytes());
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(b"E\0\0\0");
+        // GPSLongitude (0x0004, RATIONAL[3], по смещению).
+        v.extend_from_slice(&0x0004u16.to_le_bytes());
+        v.extend_from_slice(&5u16.to_le_bytes());
+        v.extend_from_slice(&3u32.to_le_bytes());
+        v.extend_from_slice(&(data_off + 24).to_le_bytes());
+        // GPSAltitudeRef (0x0005, BYTE 0 — выше уровня моря, инлайн).
+        v.extend_from_slice(&0x0005u16.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(&[0, 0, 0, 0]);
+        // GPSAltitude (0x0006, RATIONAL, по смещению).
+        v.extend_from_slice(&0x0006u16.to_le_bytes());
+        v.extend_from_slice(&5u16.to_le_bytes());
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(&(data_off + 48).to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+
+        // Данные: широта 55/1, 45/1, 21/1; долгота 37/1, 37/1, 2/1; 150/1.
+        let mut data = Vec::new();
+        for (num, den) in [(55u32, 1u32), (45, 1), (21, 1), (37, 1), (37, 1), (2, 1), (150, 1)] {
+            data.extend_from_slice(&num.to_le_bytes());
+            data.extend_from_slice(&den.to_le_bytes());
+        }
+        v.extend_from_slice(&data);
+        v
+    }
+
+    /// GPS: DMS → десятичные градусы с точностью подписи, высота, парсинг
+    /// из тега «Координаты» ( gps_coords).
+    #[test]
+    fn gps_dms_to_decimal() {
+        let tiff = synth_gps_tiff();
+        let tags = tiff_tags(&tiff);
+        let coords = gps_coords(&tags).expect("координаты найдены");
+        // 55°45′21″ = 55.755833…, 37°37′2″ = 37.617222…
+        assert!((coords.lat - 55.755833).abs() < 1.0e-5, "lat = {}", coords.lat);
+        assert!((coords.lon - 37.617222).abs() < 1.0e-5, "lon = {}", coords.lon);
+        assert_eq!(coords.altitude, Some(150.0));
+    }
+
+    /// Южная широта / западная долгота дают отрицательные градусы.
+    #[test]
+    fn gps_ref_signs() {
+        let mut tiff = synth_gps_tiff();
+        // Меняем ссылки "N\0\0\0" → "S…", "E\0\0\0" → "W…" (инлайн-значения в IFD).
+        let pos = tiff.windows(4).position(|w| w == b"N\0\0\0").unwrap();
+        tiff[pos] = b'S';
+        let pos = tiff.windows(4).position(|w| w == b"E\0\0\0").unwrap();
+        tiff[pos] = b'W';
+        let coords = gps_coords(&tiff_tags(&tiff)).expect("координаты найдены");
+        assert!(coords.lat < 0.0 && coords.lon < 0.0);
+        assert!((coords.lat + 55.755833).abs() < 1.0e-5);
+    }
+
+    /// Дробная выдержка < 1 с → «1/N с», длинная → секунды с дробью/целые.
+    #[test]
+    fn exposure_time_formats() {
+        assert_eq!(fmt_exposure_time(1, 1000), "1/1000 с");
+        assert_eq!(fmt_exposure_time(1, 250), "1/250 с");
+        // Нечётная дробь округляется к красивому знаменателю.
+        assert_eq!(fmt_exposure_time(1, 333), "1/333 с");
+        assert_eq!(fmt_exposure_time(5, 2), "2.5 с");
+        assert_eq!(fmt_exposure_time(2, 1), "2 с");
+        assert_eq!(fmt_exposure_time(0, 1), "неизвестно");
+    }
+
+    /// Экспокоррекция (SRATIONAL) со знаком: −1.0 EV и +0.3 EV.
+    #[test]
+    fn exposure_bias_srational() {
+        assert_eq!(fmt_exposure_bias(-3, 3), "-1.0 EV");
+        assert_eq!(fmt_exposure_bias(1, 3), "+0.3 EV");
+        assert_eq!(fmt_exposure_bias(0, 1), "+0.0 EV");
+        assert_eq!(fmt_exposure_bias(-2, 3), "-0.7 EV");
+    }
+
+    /// Вспышка: биты «сработала/режим/красные глаза/не сработала».
+    #[test]
+    fn flash_description_bits() {
+        assert_eq!(flash_desc(0), "не сработала");
+        assert_eq!(flash_desc(1), "сработала");
+        assert_eq!(flash_desc(1 | (1 << 3)), "сработала, принудительная");
+        assert_eq!(flash_desc(1 | (2 << 3)), "сработала, запрет");
+        assert_eq!(flash_desc(1 | (3 << 3)), "сработала, авто");
+        assert_eq!(flash_desc(1 | (3 << 3) | (1 << 6)), "сработала, авто, подавление красных глаз");
+        assert_eq!(flash_desc(1 | 0x20), "не сработала");
+    }
+
+    /// Баланс белого / цветовое пространство: короткие коды.
+    #[test]
+    fn wb_and_colorspace_codes() {
+        let wb = |v: u64| match v {
+            1 => "ручной".to_string(),
+            _ => "авто".to_string(),
+        };
+        let cs = |v: u64| match v {
+            1 => "sRGB".to_string(),
+            2 => "Adobe RGB".to_string(),
+            _ => "не задано".to_string(),
+        };
+        assert_eq!(wb(0), "авто");
+        assert_eq!(wb(1), "ручной");
+        assert_eq!(cs(1), "sRGB");
+        assert_eq!(cs(2), "Adobe RGB");
+        assert_eq!(cs(0xFFFF), "не задано");
+    }
+
+    /// JPEG XL: бокс Exif контейнера найден и разобран.
+    #[test]
+    fn jxl_exif_box_is_found() {
+        let tiff = synth_tiff();
+        let mut jxl = Vec::new();
+        jxl.extend_from_slice(&[0, 0, 0, 0xC, b'J', b'X', b'L', b' ', 0xD, 0xA, 0x87, 0xA]);
+        // Пропустим боксы до Exif: фиктивный бокс размера 20.
+        jxl.extend_from_slice(&20u32.to_be_bytes());
+        jxl.extend_from_slice(b"junk");
+        jxl.extend_from_slice(&[0; 12]);
+        let payload = [0u8, 0, 0, 0].iter().copied().chain(tiff.iter().copied()).collect::<Vec<u8>>();
+        jxl.extend_from_slice(&(8 + payload.len() as u32).to_be_bytes());
+        jxl.extend_from_slice(b"Exif");
+        jxl.extend_from_slice(&payload);
+        let blob = jxl_exif_blob(&jxl).expect("TIFF-блоб найден в JXL");
+        assert_eq!(blob, tiff.as_slice());
+        assert_eq!(tiff_tags(blob).len(), 4);
     }
 }

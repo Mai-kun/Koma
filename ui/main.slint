@@ -17,7 +17,8 @@ import { TitleBar } from "titlebar.slint";
 import { Hud } from "hud.slint";
 import { SettingsOverlay } from "settings.slint";
 import { InfoPanel, InfoRow } from "info.slint";
-import { ImageToolbar, CropOverlay, ResizePanel, SavePanel, GlassRect } from "image_tools.slint";
+import { ImageToolbar, CropOverlay, ResizePanel, SavePanel, OverwritePanel, RenamePanel, BatchPanel, GlassRect } from "image_tools.slint";
+import { Filmstrip, FilmstripItem } from "filmstrip.slint";
 
 export component MainWindow inherits Window {
     background: transparent;
@@ -155,6 +156,50 @@ export component MainWindow inherits Window {
     in-out property <int> save-format-index: 0;
     in-out property <int> save-quality: 90;
     in property <string> save-file-name: "";
+    in property <string> save-size-text: "";
+
+    // ---- Этап 3: просмотр ----
+    // Полноэкранный режим (F/F11, выход — Esc, если нет кропа/диалогов).
+    in-out property <bool> fullscreen: false;
+    // Слайдшоу: состояние и индекс интервала (0..3 → 2/3/5/10 с).
+    in-out property <bool> slideshow-running: false;
+    in-out property <int> slideshow-interval: 1;
+    // Лента миниатюр (клавиша T / кнопка тулбара).
+    in-out property <bool> filmstrip-open: false;
+    in property <[FilmstripItem]> filmstrip-items: [];
+    in property <int> filmstrip-current: 0;
+
+    // ---- Этап 3: файловые операции ----
+    // Переименование (F2): имя без расширения + суффикс-расширение.
+    in-out property <bool> rename-open: false;
+    in property <string> rename-base: "";
+    in property <string> rename-ext: "";
+    in-out property <string> rename-text: "";
+    // Подтверждение перезаписи оригинала («Сохранить», Ctrl+S).
+    in-out property <bool> overwrite-open: false;
+    in property <string> overwrite-name: "";
+    in-out property <bool> overwrite-dont-ask: false;
+    // Пакетная обработка.
+    in-out property <bool> batch-open: false;
+    in-out property <int> batch-source-index: 0;
+    in-out property <bool> batch-apply-edits: true;
+    in-out property <int> batch-resize-mode: 0;
+    in-out property <string> batch-resize-long: "2000";
+    in-out property <string> batch-resize-w: "1920";
+    in-out property <string> batch-resize-h: "1080";
+    in-out property <int> batch-format-index: 0;
+    in-out property <int> batch-quality: 90;
+    in property <string> batch-out-dir: "";
+    in property <int> batch-file-count: 0;
+    in-out property <bool> batch-running: false;
+    in property <int> batch-done: 0;
+    in property <int> batch-total: 0;
+    in property <string> batch-result: "";
+    // Всплывающее уведомление (тост): «Изображение скопировано», …
+    in-out property <string> toast: "";
+
+    // GPS-геометка (панель «ⓘ»): показать кнопки карты/копии координат.
+    in property <bool> has-gps: false;
 
     callback open-file();
     // Ctrl+V: открыть медиафайл, путь которого лежит в буфере обмена
@@ -239,6 +284,29 @@ export component MainWindow inherits Window {
     callback bg-mode-changed(int, string);
     callback zoom-percent-entered(string);
 
+    // ---- Этап 3: просмотр и файловые операции ----
+    callback nav-image(int);           // ←/→: соседнее изображение (±1)
+    callback slideshow-toggle();
+    callback slideshow-interval-changed(int);
+    callback filmstrip-toggle();
+    callback filmstrip-clicked(string);
+    callback pointer-down();           // клик по кадру (пауза слайдшоу)
+    callback copy-image();             // Ctrl+C: изображение с правками
+    callback delete-file();            // Delete: в корзину
+    callback rename-requested();       // F2: открыть диалог
+    callback rename-apply(string);
+    callback rename-cancel();
+    callback save-direct-requested();  // Ctrl+S: открыть подтверждение/сохранить
+    callback overwrite-confirm(bool);  // true — «Больше не спрашивать»
+    callback overwrite-cancel();
+    callback show-in-folder();
+    callback open-map();
+    callback copy-coords();
+    callback batch-start();
+    callback batch-cancel();
+    callback batch-pick-dir();
+    callback batch-pick-files();
+
     // Есть ли вообще контент (картинка или аудио): для заглушки HUD.
     property <bool> has-media: root.has-image || root.has-audio || root.has-video;
 
@@ -266,6 +334,8 @@ export component MainWindow inherits Window {
                 if root.eyedropper-active {
                     root.eyedropper-pick();
                 }
+                // Клик по кадру ставит слайдшоу на паузу.
+                root.pointer-down();
                 root.titlebar-latched = false;
             }
             if ev.kind == PointerEventKind.up {
@@ -375,7 +445,8 @@ export component MainWindow inherits Window {
         width: 100%;
         height: 36px;
         visible: root.titlebar-visible;
-        file-title: root.file-title;
+        // `*` у имени — есть несохранённые правки.
+        file-title: root.edited ? "* " + root.file-title : root.file-title;
         no-frame <=> root.frameless;
         overlay-hud <=> root.overlay-hud;
 
@@ -430,9 +501,34 @@ export component MainWindow inherits Window {
     InfoPanel {
         visible: root.info-open;
         rows: root.info-rows;
+        has-gps: root.has-gps;
+        has-path: root.has-media;
 
         close => { root.info-open = false; }
         copy-requested => { root.info-copy(); }
+        open-map => { root.open-map(); }
+        copy-coords => { root.copy-coords(); }
+        show-in-folder => { root.show-in-folder(); }
+    }
+
+    // ---- Лента миниатюр (этап 3): полоса внизу, тулбар поднимается выше ----
+    // Тулбар = 52px панель + интервал 12px снизу; лента 92px + 4px.
+    property <bool> strip-shown: root.has-image && root.filmstrip-open
+        && !root.crop-open && !root.resize-open && !root.save-open
+        && !root.rename-open && !root.overwrite-open && !root.batch-open;
+    property <length> strip-height: 92px;
+    property <length> strip-offset: root.strip-shown ? root.strip-height + 8px : 0px;
+
+    filmstrip := Filmstrip {
+        visible: root.strip-shown;
+        x: 12px;
+        y: parent.height - self.height - 4px;
+        width: parent.width - 24px;
+        height: root.strip-height;
+        items: root.filmstrip-items;
+        current-index: root.filmstrip-current;
+
+        item-clicked(path) => { root.filmstrip-clicked(path); }
     }
 
     // ---- Редактор изображений: тулбар (только для изображений) ----
@@ -442,9 +538,10 @@ export component MainWindow inherits Window {
     // ленивых биндингов геометрии.
     toolbar := ImageToolbar {
         visible: root.has-image && !root.crop-open && !root.resize-open && !root.save-open
+            && !root.rename-open && !root.overwrite-open && !root.batch-open
             && root.hud-visible && !root.settings-open && !root.info-open;
         x: 0;
-        y: parent.height - self.height - 12px;
+        y: parent.height - self.height - 12px - root.strip-offset;
         width: 100%;
 
         fit-state: root.fit-state;
@@ -489,6 +586,9 @@ export component MainWindow inherits Window {
         preset-index: root.preset-index;
         histogram-img: root.histogram-image;
         eyedropper-active: root.eyedropper-active;
+        slideshow-running: root.slideshow-running;
+        slideshow-interval: root.slideshow-interval;
+        filmstrip-open: root.filmstrip-open;
 
         rotate-cw => root.rotate-image(true);
         rotate-ccw => root.rotate-image(false);
@@ -527,29 +627,41 @@ export component MainWindow inherits Window {
         copy-correction => root.copy-correction();
         paste-correction => root.paste-correction();
         eyedropper-toggle => root.eyedropper-toggle();
+        slideshow-toggle => root.slideshow-toggle();
+        slideshow-interval-changed(i) => { root.slideshow-interval = i; root.slideshow-interval-changed(i); }
+        filmstrip-toggle => root.filmstrip-toggle();
+        batch-requested => { root.batch-open = true; }
     }
 
     // Прямоугольники стеклянных панелей в координатах окна (лог. px; тулбар
-    // стоит на y = parent.height - toolbar.height - 12px). Читаются Rust'ом
+    // стоит на y = parent.height - toolbar.height - 12px - strip-offset,
+    // где strip-offset — место под лентой миниатюр). Читаются Rust'ом
     // каждый кадр — биндинги пересчитываются сами; скрытый тулбар даёт нули
     // (Rust дополнительно фильтрует по флагам видимости).
     in property <GlassRect> glass-bar-rect: {
         x: toolbar.bar-rect.x,
-        y: toolbar.bar-rect.y + (root.height - toolbar.height - 12px) / 1px,
+        y: toolbar.bar-rect.y + (root.height - toolbar.height - 12px - root.strip-offset) / 1px,
         w: toolbar.bar-rect.w,
         h: toolbar.bar-rect.h,
     };
     in property <GlassRect> glass-color-rect: {
         x: toolbar.color-rect.x,
-        y: toolbar.color-rect.y + (root.height - toolbar.height - 12px) / 1px,
+        y: toolbar.color-rect.y + (root.height - toolbar.height - 12px - root.strip-offset) / 1px,
         w: toolbar.color-rect.w,
         h: toolbar.color-rect.h,
     };
     in property <GlassRect> glass-bg-rect: {
         x: toolbar.bg-rect.x,
-        y: toolbar.bg-rect.y + (root.height - toolbar.height - 12px) / 1px,
+        y: toolbar.bg-rect.y + (root.height - toolbar.height - 12px - root.strip-offset) / 1px,
         w: toolbar.bg-rect.w,
         h: toolbar.bg-rect.h,
+    };
+    // Лента миниатюр: собственное стекло (не зависит от тулбара).
+    in property <GlassRect> glass-strip-rect: {
+        x: 12,
+        y: (root.height - root.strip-height - 4px) / 1px,
+        w: (root.width - 24px) / 1px,
+        h: root.strip-shown ? root.strip-height / 1px : 0,
     };
 
     // Режим кропа: оверлей затемнения + рамка (поверх тулбара — он скрыт).
@@ -601,7 +713,7 @@ export component MainWindow inherits Window {
         lock-changed(v) => { root.resize-lock = v; root.resize-lock-changed(v); }
     }
 
-    // Панель сохранения (модальная).
+    // Панель сохранения (модальная) — «Сохранить как…» (Ctrl+Shift+S).
     if root.save-open: SavePanel {
         width: 100%;
         height: 100%;
@@ -609,10 +721,83 @@ export component MainWindow inherits Window {
         format-index: root.save-format-index;
         quality: root.save-quality;
         file-name: root.save-file-name;
+        size-text: root.save-size-text;
 
         apply(fmt, q) => root.save-apply(fmt, q);
         cancel => root.save-cancel();
         format-changed(i) => root.save-format-changed(i);
+    }
+
+    // Подтверждение перезаписи оригинала («Сохранить», Ctrl+S).
+    if root.overwrite-open: OverwritePanel {
+        width: 100%;
+        height: 100%;
+
+        file-name: root.overwrite-name;
+        dont-ask <=> root.overwrite-dont-ask;
+
+        confirmed(dont_ask) => root.overwrite-confirm(dont_ask);
+        cancel => root.overwrite-cancel();
+    }
+
+    // Диалог переименования (F2).
+    if root.rename-open: RenamePanel {
+        width: 100%;
+        height: 100%;
+
+        base-name: root.rename-base;
+        extension: root.rename-ext;
+        name-text <=> root.rename-text;
+
+        apply(t) => root.rename-apply(t);
+        cancel => root.rename-cancel();
+    }
+
+    // Панель пакетной обработки.
+    if root.batch-open: BatchPanel {
+        width: 100%;
+        height: 100%;
+
+        source-index <=> root.batch-source-index;
+        apply-edits <=> root.batch-apply-edits;
+        resize-mode <=> root.batch-resize-mode;
+        resize-long <=> root.batch-resize-long;
+        resize-w <=> root.batch-resize-w;
+        resize-h <=> root.batch-resize-h;
+        format-index <=> root.batch-format-index;
+        quality <=> root.batch-quality;
+        out-dir: root.batch-out-dir;
+        file-count: root.batch-file-count;
+        running: root.batch-running;
+        progress-done: root.batch-done;
+        progress-total: root.batch-total;
+        result-text: root.batch-result;
+
+        start => root.batch-start();
+        cancel-run => root.batch-cancel();
+        close => { root.batch-open = false; }
+        pick-dir => root.batch-pick-dir();
+        pick-files => root.batch-pick-files();
+    }
+
+    // Тост: короткое уведомление над тулбаром (скрывается таймером Rust).
+    if root.toast != "": Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - self.height - 96px - root.strip-offset;
+        width: toast-text.preferred-width + 28px;
+        height: 34px;
+        border-radius: 9px;
+        background: #12141cf0;
+        border-width: 1px;
+        border-color: #7aa2ff66;
+
+        toast-text := Text {
+            text: root.toast;
+            font-size: 12px;
+            color: #e8e8f0;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
     }
 
     // Сетка выравнивания горизонта: видна, пока тянется слайдер «Поворот»
@@ -685,7 +870,7 @@ export component MainWindow inherits Window {
     FocusScope {
         key-pressed(e) => {
             // Esc: закрыть открытую панель/режим (кроп, ресайз, сохранение,
-            // настройки, характеристики).
+            // диалоги, настройки, характеристики) или выйти из полного экрана.
             if e.text == Key.Escape {
                 if root.eyedropper-active {
                     root.eyedropper-toggle();
@@ -695,6 +880,12 @@ export component MainWindow inherits Window {
                     root.resize-cancel();
                 } else if root.save-open {
                     root.save-cancel();
+                } else if root.rename-open {
+                    root.rename-cancel();
+                } else if root.overwrite-open {
+                    root.overwrite-cancel();
+                } else if root.batch-open {
+                    root.batch-open = false;
                 } else if root.color-open {
                     root.color-open = false;
                 } else if root.bg-open {
@@ -705,6 +896,8 @@ export component MainWindow inherits Window {
                     root.settings-open = false;
                 } else if root.info-open {
                     root.info-open = false;
+                } else if root.fullscreen {
+                    root.toggle-fullscreen();
                 }
                 return accept;
             }
@@ -715,6 +908,33 @@ export component MainWindow inherits Window {
                 && (e.text == "c" || e.text == "C" || e.text == "с" || e.text == "С"
                     || e.text == "\u{3}") {
                 root.copy-correction();
+                return accept;
+            }
+            // Ctrl+Shift+S: «Сохранить как…» (до Ctrl+S).
+            if root.has-image
+                && (e.modifiers.control || e.modifiers.meta)
+                && e.modifiers.shift
+                && (e.text == "s" || e.text == "S" || e.text == "ы" || e.text == "Ы"
+                    || e.text == "\u{13}") {
+                root.save-requested();
+                return accept;
+            }
+            // Ctrl+C: копировать изображение с правками (до Ctrl+V/настроек).
+            if root.has-image
+                && (e.modifiers.control || e.modifiers.meta)
+                && !e.modifiers.shift
+                && (e.text == "c" || e.text == "C" || e.text == "с" || e.text == "С"
+                    || e.text == "\u{3}") {
+                root.copy-image();
+                return accept;
+            }
+            // Ctrl+S: «Сохранить» в текущий файл (подтверждение перезаписи).
+            if root.has-image
+                && (e.modifiers.control || e.modifiers.meta)
+                && !e.modifiers.shift
+                && (e.text == "s" || e.text == "S" || e.text == "ы" || e.text == "Ы"
+                    || e.text == "\u{13}") {
+                root.save-direct-requested();
                 return accept;
             }
             // Ctrl+Shift+V: вставить коррекцию (до Ctrl+V вставки файла).
@@ -823,9 +1043,22 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if e.text == " " {
-                if root.has-audio || root.has-video {
+                // Слайдшоу: Space ставит на паузу/возобновляет.
+                if root.slideshow-running {
+                    root.slideshow-toggle();
+                } else if root.has-audio || root.has-video {
                     root.toggle-play();
                 }
+                return accept;
+            }
+            // ←/→ в режиме фото: предыдущее/следующее изображение папки.
+            // В аудио/видео — перемотка ±5 с (±30 с с Shift).
+            if e.text == Key.LeftArrow && root.has-image {
+                root.nav-image(-1);
+                return accept;
+            }
+            if e.text == Key.RightArrow && root.has-image {
+                root.nav-image(1);
                 return accept;
             }
             if e.text == Key.LeftArrow && (root.has-audio || root.has-video) {
@@ -848,6 +1081,26 @@ export component MainWindow inherits Window {
             }
             if e.text == "f" || e.text == "F" || e.text == "а" || e.text == "А" {
                 root.toggle-fullscreen();
+                return accept;
+            }
+            if e.text == Key.F11 {
+                root.toggle-fullscreen();
+                return accept;
+            }
+            // T: лента миниатюр (и русская раскладка: T — «е»).
+            if root.has-image
+                && (e.text == "t" || e.text == "T" || e.text == "е" || e.text == "Е") {
+                root.filmstrip-toggle();
+                return accept;
+            }
+            // F2: переименовать файл.
+            if root.has-image && e.text == Key.F2 {
+                root.rename-requested();
+                return accept;
+            }
+            // Delete: переместить файл в корзину.
+            if root.has-image && e.text == Key.Delete {
+                root.delete-file();
                 return accept;
             }
             if e.text == "m" || e.text == "M" || e.text == "ь" || e.text == "Ь" {

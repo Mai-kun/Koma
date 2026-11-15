@@ -1,0 +1,140 @@
+// Лента миниатюр (Filmstrip): сворачиваемая полоса миниатюр внизу окна,
+// над тулбаром. Миниатюры декодируются лениво в фоновом потоке Rust
+// (окно ±N вокруг текущего индекса) и приходят в модели `items` готовыми
+// `image`; аудио/видео плейлиста показываются глифом без декодирования.
+// Клик по миниатюре переключает файл; лента прокручивается перетаскиванием,
+// при смене текущего файла автоматически подскроллится к нему.
+//
+// Стекло (blur подложка) рисуется рендером по `glass-strip-rect` окна —
+// здесь только прозрачный фон (инвариант №1: кадр рисуется до UI).
+
+// Элемент ленты: путь (клик → открытие), имя, тип (0 изо / 1 аудио / 2 видео),
+// готовая миниатюра (пустая — глиф), признак текущего файла.
+export struct FilmstripItem {
+    path: string,
+    name: string,
+    kind: int,
+    thumb: image,
+    current: bool,
+}
+
+export component Filmstrip inherits Rectangle {
+    in property <[FilmstripItem]> items: [];
+    in property <int> current-index: 0;
+    callback item-clicked(string); // путь выбранного файла
+
+    background: transparent;
+    clip: true;
+
+    // Шаг сетки миниатюр: 120 px превью + зазор.
+    property <length> item-w: 124px;
+    // Суммарная ширина контента (для клампа прокрутки).
+    property <length> content-w: self.item-w * root.items.length;
+
+    // Автоскролл к текущему файлу (центрирование), кламп к границам.
+    function ensure-visible() {
+        if (content-w <= self.width) {
+            flick.content-x = 0px;
+        } else {
+            flick.content-x = Math.clamp(
+                root.width / 2 - (root.current-index * self.item-w + self.item-w / 2),
+                root.width - content-w,
+                0px);
+        }
+    }
+
+    changed current-index => { self.ensure-visible(); }
+    init => { self.ensure-visible(); }
+
+    flick := Flickable {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        content-width: content-w;
+        content-height: self.height;
+
+        strip-content := HorizontalLayout {
+            spacing: 4px;
+            padding-left: 2px;
+            padding-right: 2px;
+
+            for it[idx] in root.items: Rectangle {
+                width: 120px;
+                height: parent.height - 8px;
+                y: 4px;
+                border-radius: 6px;
+                background: #ffffff0f;
+                border-width: it.current ? 2px : 1px;
+                border-color: it.current ? #7aa2ff
+                    : item-ta.has-hover ? #ffffff44 : #ffffff14;
+
+                item-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.item-clicked(it.path); }
+                }
+
+                // Миниатюра изображения или глиф аудио/видео.
+                if it.kind == 0: Image {
+                    x: 4px;
+                    y: 4px;
+                    width: parent.width - 8px;
+                    height: parent.height - 8px;
+                    source: it.thumb;
+                    image-fit: ImageFit.contain;
+                }
+                if it.kind == 1: Text {
+                    text: "♪";
+                    font-size: 26px;
+                    color: item-ta.has-hover ? #d8d8e4 : #8a8a9a;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                if it.kind == 2: Text {
+                    text: "▶";
+                    font-size: 24px;
+                    color: item-ta.has-hover ? #d8d8e4 : #8a8a9a;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                // Подпись файла: только у текущего (не мельтешит).
+                if it.current: Rectangle {
+                    x: 0;
+                    y: parent.height - self.height;
+                    width: parent.width;
+                    height: 16px;
+                    border-radius: 6px;
+                    background: #c4000000;
+                    clip: true;
+                    Text {
+                        x: 4px;
+                        width: parent.width - 8px;
+                        text: it.name;
+                        font-size: 9px;
+                        color: #e8e8f0;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+
+    // Индикатор позиции (i/N) в правом углу полосы.
+    Rectangle {
+        x: parent.width - self.width - 6px;
+        y: 4px;
+        width: pos-text.preferred-width + 14px;
+        height: 18px;
+        border-radius: 9px;
+        background: #b3000000;
+        pos-text := Text {
+            text: "\{root.current-index + 1} / \{root.items.length}";
+            font-size: 10px;
+            color: #c8c8d4;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}

@@ -251,6 +251,83 @@ impl Playlist {
         self.index = (self.index + self.items.len() - 1) % self.items.len();
         self.current()
     }
+
+    /// Позиция файла в плейлисте (0 — не найден).
+    pub fn index_of(&self, path: &Path) -> Option<usize> {
+        self.items.iter().position(|m| m.path == path)
+    }
+
+    /// Все элементы плейлиста (лента миниатюр).
+    pub fn items(&self) -> &[MediaFile] {
+        &self.items
+    }
+
+    /// Прыжок курсора к файлу (клик по миниатюре ленты). Возвращает true,
+    /// если файл найден.
+    pub fn jump_to(&mut self, path: &Path) -> bool {
+        match self.index_of(path) {
+            Some(pos) => {
+                self.index = pos;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Соседний файл `kind` по кругу с шагом `dir` (+1/-1): пропускает
+    /// элементы другого типа (режим фото листает только изображения).
+    /// None — других файлов `kind` в плейлисте нет.
+    pub fn step_kind(&mut self, dir: isize, kind: MediaKind) -> Option<&MediaFile> {
+        let n = self.items.len();
+        if n == 0 {
+            return None;
+        }
+        let step = if dir >= 0 { 1 } else { n - 1 };
+        for i in 1..=n {
+            let idx = (self.index + step * i) % n;
+            if self.items[idx].kind == kind {
+                self.index = idx;
+                return self.current();
+            }
+        }
+        None
+    }
+
+    /// Удалить файл из плейлиста (корзина/потеря файла). Курсор остаётся на
+    /// той же позиции (следующий элемент сдвигается на место удалённого);
+    /// для последнего элемента — на новый последний. Возвращает элемент,
+    /// ставший текущим.
+    pub fn remove(&mut self, path: &Path) -> Option<&MediaFile> {
+        let pos = self.index_of(path)?;
+        self.items.remove(pos);
+        if self.items.is_empty() {
+            self.index = 0;
+            return None;
+        }
+        if self.index >= self.items.len() {
+            self.index = self.items.len() - 1;
+        }
+        self.current()
+    }
+
+    /// Переименование файла на диске: обновить путь в плейлисте. Курсор
+    /// следует за переименованным элементом. Возвращает true, если файл
+    /// был найден.
+    pub fn replace_path(&mut self, old: &Path, new: PathBuf) -> bool {
+        if let Some(pos) = self.index_of(old) {
+            if self.items[pos].path != new {
+                self.items[pos].path = new;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Индекс текущего элемента (для ленты миниатюр).
+    pub fn position(&self) -> usize {
+        self.index
+    }
 }
 
 #[cfg(test)]
@@ -415,5 +492,87 @@ mod tests {
         assert_eq!(classify(Path::new("x/clip.m4v")), Some(MediaKind::Video));
         assert_eq!(classify(Path::new("x/a.IFI")), None);
         assert_eq!(classify(Path::new("x/a.aif")), Some(MediaKind::Audio));
+    }
+
+    /// Режим фото: step_kind листает только изображения, пропуская аудио/видео.
+    #[test]
+    fn step_kind_skips_other_kinds() {
+        let dir = std::env::temp_dir().join("koma-test-stepkind");
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = ["a.jpg", "b.flac", "c.mp4", "d.png", "e.mkv", "f.webp"];
+        for n in names {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        // Порядок: a.jpg, b.flac, c.mp4, d.png, e.mkv, f.webp.
+        let mut pl = Playlist::new_around(&dir.join("a.jpg"));
+        assert_eq!(pl.len(), 6);
+        assert_eq!(pl.step_kind(1, MediaKind::Image).unwrap().path, dir.join("d.png"));
+        assert_eq!(pl.step_kind(1, MediaKind::Image).unwrap().path, dir.join("f.webp"));
+        // Через круг назад: f.webp → d.png → a.jpg.
+        assert_eq!(pl.step_kind(-1, MediaKind::Image).unwrap().path, dir.join("d.png"));
+        assert_eq!(pl.step_kind(-1, MediaKind::Image).unwrap().path, dir.join("a.jpg"));
+        // Единственное изображение: курсор не двигается.
+        let mut one = Playlist::new_around(&dir.join("a.jpg"));
+        // Сузим плейлист до одного элемента вручную (файлы уже на диске).
+        one.items.truncate(1);
+        one.index = 0;
+        assert_eq!(one.step_kind(1, MediaKind::Image).unwrap().path, dir.join("a.jpg"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// step_kind: в плейлисте нет изображений — None.
+    #[test]
+    fn step_kind_no_target_kind() {
+        let mut pl = Playlist {
+            items: vec![
+                MediaFile { path: PathBuf::from("/x/a.mp3"), kind: MediaKind::Audio },
+            ],
+            index: 0,
+        };
+        assert!(pl.step_kind(1, MediaKind::Image).is_none());
+    }
+
+    /// Удаление из плейлиста: текущий сдвигается, последний элемент — к
+    /// новому последнему, пустой плейлист — None.
+    #[test]
+    fn remove_updates_cursor() {
+        let dir = std::env::temp_dir().join("koma-test-remove");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("1.jpg"), b"x").unwrap();
+        std::fs::write(dir.join("2.png"), b"x").unwrap();
+        std::fs::write(dir.join("3.jpg"), b"x").unwrap();
+        let mut pl = Playlist::new_around(&dir.join("2.png"));
+        assert_eq!(pl.position(), 1);
+        // Удаление текущего: следующим становится 3.jpg (та же позиция).
+        let next = pl.remove(&dir.join("2.png")).cloned().unwrap();
+        assert_eq!(next.path, dir.join("3.jpg"));
+        assert_eq!(pl.len(), 2);
+        // Удаление последнего: курсор к новому последнему.
+        let last = pl.remove(&dir.join("3.jpg")).cloned().unwrap();
+        assert_eq!(last.path, dir.join("1.jpg"));
+        // Полная очистка.
+        assert!(pl.remove(&dir.join("1.jpg")).is_none());
+        assert!(pl.is_empty());
+        assert_eq!(pl.position(), 0);
+        // Чужой путь — ничего не меняется.
+        let mut again = Playlist::new_around(&dir.join("1.jpg"));
+        assert!(!again.remove(&dir.join("ghost.png")).is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Переименование: путь обновлён, курсор следует за элементом.
+    #[test]
+    fn replace_path_renames() {
+        let dir = std::env::temp_dir().join("koma-test-rename");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.jpg"), b"x").unwrap();
+        std::fs::write(dir.join("b.jpg"), b"x").unwrap();
+        let mut pl = Playlist::new_around(&dir.join("a.jpg"));
+        let new_path = dir.join("renamed.jpg");
+        assert!(pl.replace_path(&dir.join("a.jpg"), new_path.clone()));
+        assert_eq!(pl.current().unwrap().path, new_path, "курсор следует за файлом");
+        // Чужой путь — false.
+        assert!(!pl.replace_path(&dir.join("nope.jpg"), new_path.clone()));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

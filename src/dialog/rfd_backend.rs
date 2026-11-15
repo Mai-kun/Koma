@@ -36,3 +36,8 @@ pub fn save_file(
     }
     fd.save_file()
 }
+
+/// Диалог выбора папки (IFileDialog FOS_PICKFOLDERS / NSOpenPanel).
+pub fn pick_dir(title: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new().set_title(title).pick_folder()
+}

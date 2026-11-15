@@ -628,6 +628,20 @@ impl ImagePass {
         self.pending_fit = None;
     }
 
+    /// Файл переименован на диске: обновить путь у активного/ожидающего
+    /// буфера (пиксели не трогаются — Arc, рендер не прерывается).
+    pub fn update_path(&mut self, path: &str) {
+        if let Some(a) = self.active.as_mut() {
+            a.path = path.to_string();
+        }
+        if let Some(p) = self.pending.as_mut() {
+            p.path = path.to_string();
+        }
+        if let Some(key) = self.uploaded_key.as_mut() {
+            key.0 = path.to_string();
+        }
+    }
+
     /// Сброс состояния редактора (новый файл / полный сброс правок).
     fn reset_edit_state(&mut self) {
         self.view = View::default();
@@ -679,8 +693,10 @@ impl ImagePass {
 
     /// Число тайлов сетки для изображения `width × height` (по лимиту GL;
     /// pl-лимит учтён в ensure_uploaded — для UI-подсчёта достаточно).
+    /// Лимит ещё не запрошен (панель открыта до первого кадра) — типичный
+    /// максимум 8192, чтобы не считать сетку 1×1 px.
     fn tiles_count_grid(&self, width: u32, height: u32) -> usize {
-        let max = self.max_tex_size.max(1);
+        let max = if self.max_tex_size > 0 { self.max_tex_size } else { 8192 };
         tile_rects(width, height, max).map_or(1, |t| t.len())
     }
 

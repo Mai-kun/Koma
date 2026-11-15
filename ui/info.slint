@@ -56,8 +56,15 @@ export component InfoPanel inherits Rectangle {
 
     in property <string> title: "Характеристики медиа";
     in property <[InfoRow]> rows: [];
+    // GPS-геометка разобрана (показать кнопки карты) и путь файла
+    // (показать «Показать в папке»).
+    in property <bool> has-gps: false;
+    in property <bool> has-path: false;
     callback close();
     callback copy-requested();
+    callback open-map();
+    callback copy-coords();
+    callback show-in-folder();
 
     // Клик по занавесу закрывает панель (Esc обрабатывается в main.slint).
     TouchArea {
@@ -147,24 +154,89 @@ export component InfoPanel inherits Rectangle {
                 }
             }
 
-            // Копирование характеристик в буфер обмена.
-            Rectangle {
-                height: 32px;
-                border-radius: 7px;
-                background: copy-ta.has-hover ? #2a2a42 : #1e1e2c;
-                border-width: 1px;
-                border-color: copy-ta.has-hover ? #7aa2ff : #2f364a;
+            // Кнопки действий: геометка (карта/копия координат), «Показать
+            // в папке», копирование характеристик.
+            HorizontalLayout {
+                spacing: 8px;
+                if root.has-gps: Rectangle {
+                    height: 32px;
+                    width: map-text.preferred-width + 24px;
+                    border-radius: 7px;
+                    background: map-ta.has-hover ? #2a2a42 : #1e1e2c;
+                    border-width: 1px;
+                    border-color: map-ta.has-hover ? #7aa2ff : #2f364a;
 
-                copy-ta := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.copy-requested(); }
+                    map-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.open-map(); }
+                    }
+                    map-text := Text {
+                        text: "Открыть на карте";
+                        font-size: 12px;
+                        color: #e8e8f0;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
                 }
-                Text {
-                    text: "Копировать характеристики";
-                    font-size: 12px;
-                    color: #e8e8f0;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                if root.has-gps: Rectangle {
+                    height: 32px;
+                    width: coord-text.preferred-width + 24px;
+                    border-radius: 7px;
+                    background: coord-ta.has-hover ? #2a2a42 : #1e1e2c;
+                    border-width: 1px;
+                    border-color: coord-ta.has-hover ? #7aa2ff : #2f364a;
+
+                    coord-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.copy-coords(); }
+                    }
+                    coord-text := Text {
+                        text: "Копировать координаты";
+                        font-size: 12px;
+                        color: #e8e8f0;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                if root.has-path: Rectangle {
+                    height: 32px;
+                    width: folder-text.preferred-width + 24px;
+                    border-radius: 7px;
+                    background: folder-ta.has-hover ? #2a2a42 : #1e1e2c;
+                    border-width: 1px;
+                    border-color: folder-ta.has-hover ? #7aa2ff : #2f364a;
+
+                    folder-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.show-in-folder(); }
+                    }
+                    folder-text := Text {
+                        text: "Показать в папке";
+                        font-size: 12px;
+                        color: #e8e8f0;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                Rectangle {
+                    height: 32px;
+                    horizontal-stretch: 1;
+                    border-radius: 7px;
+                    background: copy-ta.has-hover ? #2a2a42 : #1e1e2c;
+                    border-width: 1px;
+                    border-color: copy-ta.has-hover ? #7aa2ff : #2f364a;
+
+                    copy-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.copy-requested(); }
+                    }
+                    Text {
+                        text: "Копировать характеристики";
+                        font-size: 12px;
+                        color: #e8e8f0;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
                 }
             }
         }

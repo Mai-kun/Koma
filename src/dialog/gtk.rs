@@ -99,11 +99,14 @@ impl Gtk {
         filters: &[(&str, &[&str])],
         multiple: bool,
         save: bool,
+        dir: bool,
         default_name: &str,
     ) -> anyhow::Result<Vec<PathBuf>> {
-        // gtkfilechooser.h: ACTION_OPEN = 0, ACTION_SAVE = 1.
+        // gtkfilechooser.h: ACTION_OPEN = 0, ACTION_SAVE = 1,
+        // ACTION_SELECT_FOLDER = 2.
         const ACTION_OPEN: c_int = 0;
         const ACTION_SAVE: c_int = 1;
+        const ACTION_SELECT_FOLDER: c_int = 2;
         const RESPONSE_ACCEPT: c_int = -3; // GTK_RESPONSE_ACCEPT
 
         let title_c = CString::new(title)?;
@@ -181,7 +184,13 @@ impl Gtk {
             let native = new(
                 title_c.as_ptr(),
                 core::ptr::null_mut(), // без родителя (как rfd)
-                if save { ACTION_SAVE } else { ACTION_OPEN },
+                if dir {
+                    ACTION_SELECT_FOLDER
+                } else if save {
+                    ACTION_SAVE
+                } else {
+                    ACTION_OPEN
+                },
                 core::ptr::null(),     // accept_label — по умолчанию
                 core::ptr::null(),     // cancel_label — по умолчанию
             );
@@ -192,7 +201,7 @@ impl Gtk {
                 // Предзаполненное имя файла и запрос при перезаписи.
                 set_current_name(native, default_name_c.as_ptr());
                 set_overwrite_confirm(native, 1);
-            } else if multiple {
+            } else if multiple && !dir {
                 set_multiple(native, 1);
             }
             for (name, pats) in &filters_c {
@@ -267,7 +276,7 @@ impl Gtk {
 
 /// Общая реализация (используется фасадом `mod.rs`).
 pub(crate) fn pick_impl(title: &str, filters: &[(&str, &[&str])], multiple: bool) -> Vec<PathBuf> {
-    run_impl(title, filters, multiple, false, "")
+    run_impl(title, filters, multiple, false, false, "")
 }
 
 /// Диалог сохранения (используется фасадом `mod.rs`).
@@ -276,7 +285,12 @@ pub(crate) fn save_impl(
     filters: &[(&str, &[&str])],
     default_name: &str,
 ) -> Vec<PathBuf> {
-    run_impl(title, filters, false, true, default_name)
+    run_impl(title, filters, false, true, false, default_name)
+}
+
+/// Диалог выбора папки (используется фасадом `mod.rs`).
+pub(crate) fn dir_impl(title: &str) -> Vec<PathBuf> {
+    run_impl(title, &[], false, false, true, "")
 }
 
 fn run_impl(
@@ -284,6 +298,7 @@ fn run_impl(
     filters: &[(&str, &[&str])],
     multiple: bool,
     save: bool,
+    dir: bool,
     default_name: &str,
 ) -> Vec<PathBuf> {
     let gtk = match Gtk::get() {
@@ -294,7 +309,7 @@ fn run_impl(
         }
     };
     // SAFETY: GTK инициализирован (gtk_init_check в Gtk::get), UI-поток.
-    unsafe { gtk.run_dialog(title, filters, multiple, save, default_name) }.unwrap_or_else(|err| {
+    unsafe { gtk.run_dialog(title, filters, multiple, save, dir, default_name) }.unwrap_or_else(|err| {
         tracing::warn!(target: "app", error = %err, "диалог файлов не выполнен");
         Vec::new()
     })

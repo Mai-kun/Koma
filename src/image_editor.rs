@@ -55,6 +55,9 @@ enum EditTask {
     BakeOrientation(Orientation),
     /// Экспорт в файл (буфер не меняется).
     Export,
+    /// Копирование текущего изображения (с правками) в буфер обмена
+    /// как PNG — пиксели в память, `wl-copy -t image/png`.
+    CopyImage,
 }
 
 struct EditResult {
@@ -123,6 +126,9 @@ pub struct ImageEditor {
     preset_index: i32,
     /// Буфер коррекций между фото (Ctrl+Shift+C / V); переживает смену файла.
     clipboard_edit: Option<CorrectionClipboard>,
+    /// «Сохранить» (Ctrl+S) в полёте: после успешного экспорта сбросить
+    /// признак несохранённых изменений (`edited`).
+    save_in_place: bool,
 }
 
 impl ImageEditor {
@@ -151,6 +157,7 @@ impl ImageEditor {
             save_format_touched: false,
             preset_index: 0,
             clipboard_edit: None,
+            save_in_place: false,
         }));
         // Poll-таймер запускается в start_task() и останавливается в
         // poll_results(), когда задачи кончились (энергосбережение).
@@ -1298,6 +1305,13 @@ impl ImageEditor {
         ui.set_save_open(true);
         self.save_format_touched = false;
         self.sync_save_defaults();
+        // Превью итогового разрешения (кроп учтён — он применяется при экспорте).
+        if let Some(snap) = self.pass().edit_snapshot() {
+            let (w, h) = snap
+                .crop
+                .map_or((snap.img.width, snap.img.height), |r| (r.w, r.h));
+            ui.set_save_size_text(format!("{w} × {h} px").into());
+        }
         // Панель могла открыться до первого кадра (снапшот пуст): дефолт
         // формата доустанавливается retry-тиком.
         self.ensure_overlay_synced();
@@ -1348,6 +1362,108 @@ impl ImageEditor {
             })
             .unwrap_or_else(|| "image".into());
         format!("{base}.{}", format.extension())
+    }
+
+    /// «Сохранить» (Ctrl+S): записать правки в ТЕКУЩИЙ файл в его исходном
+    /// формате (подтверждение перезаписи — со стороны UI/main.rs).
+    /// После успешной записи признак несохранённых изменений сбрасывается.
+    pub fn save_direct(&mut self) {
+        let Some(snap) = self.pass().edit_snapshot() else { return };
+        let path = std::path::PathBuf::from(&snap.img.path);
+        if !path.is_absolute() {
+            return; // обложка/тестовый декод — некуда сохранять
+        }
+        // Исходный формат: по расширению файла; неизвестное — PNG.
+        let format = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(ExportFormat::from_extension)
+            .unwrap_or_default();
+        let quality = 92u8;
+        self.save_in_place = true;
+        self.export_to(path, format, quality);
+    }
+
+    /// Копировать текущее изображение (с применёнными правками) в буфер
+    /// обмена как PNG (Ctrl+C). Экспорт — в рабочем потоке; результат —
+    /// через poll_results (тост «Изображение скопировано»).
+    pub fn copy_image_to_clipboard(&mut self) {
+        let Some(snap) = self.pass().edit_snapshot() else { return };
+        let (pixels, w, h) = (Arc::clone(&snap.img.pixels), snap.img.width, snap.img.height);
+        let (crop, color) = (snap.crop, snap.color);
+        let (straighten, straighten_auto) = (snap.straighten, snap.straighten_auto);
+        let tx = self.result_tx.clone();
+        self.start_task();
+        std::thread::spawn(move || {
+            let img = export_pixels(
+                &pixels, w, h, Orientation::default(), crop, color,
+                ExportFormat::Png, 90, straighten, straighten_auto,
+            )
+            .and_then(|png| {
+                if crate::clipboard::copy_image_png(&png) {
+                    Ok(DecodedImage {
+                        path: String::new(),
+                        width: 0,
+                        height: 0,
+                        pixels: Arc::new(Pixels::U8(Vec::new())),
+                        hdr: false,
+                        file_size: 0,
+                        format: String::new(),
+                        bit_depth: 0,
+                        exif: Vec::new(),
+                        bg_thumb: None,
+                        hist_thumb: None,
+                    })
+                } else {
+                    Err(anyhow::anyhow!("нет wl-copy/xclip в PATH"))
+                }
+            });
+            let _ = tx.send(EditResult { task: EditTask::CopyImage, img, crop: None });
+        });
+    }
+
+    /// Сброс признака несохранённых изменений (`*` у имени в шапке) —
+    /// вызывается после успешного «Сохранить» (Ctrl+S).
+    pub fn clear_edited(&mut self) {
+        if let Some(ui) = self.ui() {
+            ui.set_edited(false);
+        }
+    }
+
+    /// Снимок коррекции для пакетной обработки: текущие правки, а при их
+    /// отсутствии — скопированная коррекция (Ctrl+Shift+C).
+    pub fn batch_correction(&self) -> Option<crate::batch::BatchCorrection> {
+        if let Some(s) = self.pass().edit_snapshot() {
+            return Some(crate::batch::BatchCorrection {
+                color: s.color,
+                straighten: s.straighten,
+                straighten_auto: s.straighten_auto,
+            });
+        }
+        self.clipboard_edit.map(|c| crate::batch::BatchCorrection {
+            color: c.color,
+            straighten: c.straighten,
+            straighten_auto: c.straighten_auto,
+        })
+    }
+
+    /// Файл переименован на диске (F2): обновить путь во всех снапшотах
+    /// редактора и в буфере пасса (правки и вид не сбрасываются).
+    pub fn rename_current_display(&mut self, new_path: &std::path::Path) {
+        let s = new_path.display().to_string();
+        self.pass().update_path(&s);
+        for snap in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            snap.img.path = s.clone();
+        }
+        if let Some(o) = self.original.as_mut() {
+            o.img.path = s.clone();
+        }
+        if let Some(c) = self.crop_undo.as_mut() {
+            c.img.path = s.clone();
+        }
+        if let Some(c) = self.compare_saved.as_mut() {
+            c.img.path = s.clone();
+        }
     }
 
     pub fn save_cancel(&mut self) {
@@ -1704,14 +1820,34 @@ impl ImageEditor {
                 },
                 EditTask::Export => match res.img {
                     Ok(img) => {
+                        // «Сохранить» (Ctrl+S): перезапись текущего файла
+                        // удалась — признак несохранённых изменений снят.
+                        if self.save_in_place {
+                            self.save_in_place = false;
+                            self.clear_edited();
+                        }
                         if let Some(ui) = self.ui() {
                             ui.set_status_text(format!("Сохранено: {}", img.path).into());
                         }
                         false
                     }
                     Err(err) => {
+                        self.save_in_place = false;
                         tracing::error!(target: "app", error = %err, "экспорт не удался");
                         self.report_error("Сохранение", err);
+                        false
+                    }
+                },
+                EditTask::CopyImage => match res.img {
+                    Ok(_) => {
+                        if let Some(ui) = self.ui() {
+                            ui.set_toast("Изображение скопировано".into());
+                        }
+                        false
+                    }
+                    Err(err) => {
+                        tracing::error!(target: "app", error = %err, "копирование изображения не удалось");
+                        self.report_error("Копирование", err);
                         false
                     }
                 },

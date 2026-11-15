@@ -45,6 +45,40 @@ pub fn save(
     None
 }
 
+/// Диалог выбора папки: zenity `--directory` / kdialog `--getexistingdirectory`.
+pub fn pick_dir(title: &str) -> Option<Vec<PathBuf>> {
+    if which("zenity") {
+        return zenity_dir(title).ok();
+    }
+    if which("kdialog") {
+        return kdialog_dir(title).ok();
+    }
+    tracing::debug!(target: "app", "zenity/kdialog не найдены — откат на GTK-диалог папки");
+    None
+}
+
+/// zenity: выбор папки (`--directory`, без фильтров).
+fn zenity_dir(title: &str) -> anyhow::Result<Vec<PathBuf>> {
+    let out = Command::new("zenity")
+        .args(["--file-selection", "--directory", "--title", title])
+        .output()?;
+    if !out.status.success() {
+        return Ok(Vec::new());
+    }
+    Ok(parse_paths(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// kdialog: выбор папки.
+fn kdialog_dir(title: &str) -> anyhow::Result<Vec<PathBuf>> {
+    let out = Command::new("kdialog")
+        .args(["--title", title, "--getexistingdirectory", "."])
+        .output()?;
+    if !out.status.success() {
+        return Ok(Vec::new());
+    }
+    Ok(parse_paths(&String::from_utf8_lossy(&out.stdout)))
+}
+
 /// Есть ли исполняемый файл в PATH.
 pub(crate) fn which(bin: &str) -> bool {
     crate::paths::which(bin)

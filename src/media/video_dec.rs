@@ -2225,21 +2225,16 @@ mod tests {
             }
             // SAFETY: контекст и пакет валидны.
             unsafe { av::avcodec_send_packet(codec.as_mut_ptr(), pkt.as_mut_ptr()) };
-            loop {
-                match ffi::receive_frame(codec.as_mut_ptr(), frame.as_mut_ptr()) {
-                    ffi::Receive::Frame => {
-                        // SAFETY: чтение полей кадра.
-                        let be = unsafe { (*frame.as_ptr()).best_effort_timestamp };
-                        if let Some(&prev) = out.last()
-                            && be != av::AV_NOPTS_VALUE
-                            && be < prev
-                        {
-                            regressions += 1;
-                        }
-                        out.push(be);
-                    }
-                    _ => break,
+            while let ffi::Receive::Frame = ffi::receive_frame(codec.as_mut_ptr(), frame.as_mut_ptr()) {
+                // SAFETY: чтение полей кадра.
+                let be = unsafe { (*frame.as_ptr()).best_effort_timestamp };
+                if let Some(&prev) = out.last()
+                    && be != av::AV_NOPTS_VALUE
+                    && be < prev
+                {
+                    regressions += 1;
                 }
+                out.push(be);
             }
             // SAFETY: пакет выбранному потоку больше не нужен.
             unsafe { av::av_packet_unref(pkt.as_mut_ptr()) };
