@@ -19,15 +19,17 @@
 //! область буфера (мгновенно и без потерь). Цветокоррекция —
 //! `pl_color_adjustment` в `pl_render_params`.
 
-use core::ffi::{c_int, c_uint, c_void};
+use core::ffi::{c_int, c_void};
 use std::path::Path;
 use std::sync::Arc;
 
 use glow::HasContext;
 
 use super::context::{CLEAR_COLOR, PlaceboContext};
+use super::gfx::{GlassGfx, GlassRect, RenderTarget};
 use super::gl_state::GlStateGuard;
 pub use super::image_edit::{ColorAdjustment, Orientation, Pixels, Rect};
+use super::image_edit::{BG_THUMB_SIDE, ResizeMethod, blurred_thumbnail, resize_pixels};
 use super::placebo;
 
 /// `GL_RGBA8` — внутренний формат target-обёртки (см. `pl_opengl_wrap_params`).
@@ -48,6 +50,38 @@ pub enum FitMode {
     Fill,
     /// 1:1 — один пиксель изображения на физический пиксель окна.
     Percent,
+}
+
+/// Режим фона вокруг изображения (переключатель «Фон» в тулбаре).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum BgMode {
+    /// Размытая затемнённая копия самого изображения (cover) — по умолчанию
+    /// для фото. Миниатюра готовится при декодировании (0% CPU в рендере).
+    #[default]
+    Blur,
+    /// Плоский тёмный фон (символический `#0F0F14`).
+    Dark,
+    /// Шахматная сетка — видна под прозрачными участками PNG/WebP/JXL.
+    Checker,
+    /// Свой цвет (RGB 0..1).
+    Custom { r: f32, g: f32, b: f32 },
+}
+
+/// Размытая миниатюра для фона: готовится в рабочем потоке при декодировании
+/// (даунскейл + multi-pass blur), в рендере — единственная плоская текстура.
+pub struct BgThumb {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Arc<Pixels>,
+}
+
+/// Чистая (без блюра) миниатюра ≤256px для живой гистограммы и пипетки:
+/// считается из неё цветокоррекция в реальном времени — 65 тыс. пикселей
+/// вместо 24 МП, драг слайдеров остаётся плавным.
+pub struct HistThumb {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Arc<Pixels>,
 }
 
 /// Zero-инициализация POD-структур bindgen; обязательные поля заполняются явно.
@@ -102,6 +136,13 @@ pub struct DecodedImage {
     pub bit_depth: u32,
     /// EXIF-теги съёмки (камера/объектив/выдержка/…) — рабочий поток.
     pub exif: Vec<(String, String)>,
+    /// Размытая миниатюра фона (режим «Размытый»); воркер готовит её вместе
+    /// с декодированием, редакторские операции (bake/resize) поле несут как
+    /// None — миниатюра живёт отдельно в `ImagePass::bg_thumb`.
+    pub bg_thumb: Option<Arc<BgThumb>>,
+    /// Чистая миниатюра для гистограммы (как bg_thumb — готовит декодер,
+    /// правки поле не переносят: живёт отдельно в `ImagePass::hist_thumb`).
+    pub hist_thumb: Option<Arc<HistThumb>>,
 }
 
 impl Clone for DecodedImage {
@@ -116,6 +157,8 @@ impl Clone for DecodedImage {
             format: self.format.clone(),
             bit_depth: self.bit_depth,
             exif: self.exif.clone(),
+            bg_thumb: self.bg_thumb.clone(),
+            hist_thumb: self.hist_thumb.clone(),
         }
     }
 }
@@ -128,6 +171,10 @@ pub struct EditSnapshot {
     pub crop: Option<Rect>,
     pub color: ColorAdjustment,
     pub fit_mode: FitMode,
+    /// Произвольный поворот (выравнивание горизонта), градусы.
+    pub straighten: f32,
+    /// Автообрезка углов.
+    pub straighten_auto: bool,
     /// Ориентация, уже выпеченная в `img` относительно исходного файла
     /// (заполняется редактором — пасс не хранит ориентацию).
     pub buffer_orient: Orientation,
@@ -157,6 +204,11 @@ pub fn decode_image_file(path: &Path) -> anyhow::Result<DecodedImage> {
     decoded.format = format_name(&ext);
     decoded.bit_depth = bit_depth;
     decoded.exif = exif;
+    // Миниатюра фона (режим «Размытый»): даунскейл + блюр в этом же воркере
+    // — рендер получает готовую текстуру, 0% CPU в кадре.
+    decoded.bg_thumb = make_bg_thumb(decoded.pixels.as_ref(), decoded.width, decoded.height);
+    // Чистая миниатюра гистограммы — из того же декодированного буфера.
+    decoded.hist_thumb = make_hist_thumb(decoded.pixels.as_ref(), decoded.width, decoded.height);
     Ok(decoded)
 }
 
@@ -276,7 +328,60 @@ fn image_to_decoded(mut img: zune_image::image::Image, label: &str) -> anyhow::R
         format: String::new(),
         bit_depth: 0,
         exif: Vec::new(),
+        bg_thumb: None,
+        hist_thumb: None,
     })
+}
+
+/// Размытая миниатюра фона из декодированных пикселей (рабочий поток).
+/// HDR/16-бит приводятся к 8 битам — фон не требует точности.
+fn make_bg_thumb(pixels: &Pixels, width: u32, height: u32) -> Option<Arc<BgThumb>> {
+    let rgba = match pixels {
+        Pixels::U8(v) => std::borrow::Cow::Borrowed(v),
+        other => std::borrow::Cow::Owned(other.to_rgba8()),
+    };
+    match blurred_thumbnail(&rgba, width, height, BG_THUMB_SIDE) {
+        Ok((px, w, h)) => Some(Arc::new(BgThumb {
+            width: w,
+            height: h,
+            pixels: Arc::new(Pixels::U8(px)),
+        })),
+        Err(err) => {
+            tracing::warn!(target: "render", error = %err, "миниатюра фона не построена — будет тёмный фон");
+            None
+        }
+    }
+}
+
+/// Чистая миниатюра гистограммы ≤256px (рабочий поток, без блюра —
+/// гистограмма и пипетка должны видеть реальные тона).
+fn make_hist_thumb(pixels: &Pixels, width: u32, height: u32) -> Option<Arc<HistThumb>> {
+    let rgba = match pixels {
+        Pixels::U8(v) => std::borrow::Cow::Borrowed(v),
+        other => std::borrow::Cow::Owned(other.to_rgba8()),
+    };
+    // Даунскейл с сохранением пропорций (апскейл запрещён).
+    let scale = f32::min(
+        BG_THUMB_SIDE as f32 / width as f32,
+        BG_THUMB_SIDE as f32 / height as f32,
+    )
+    .min(1.0);
+    let (tw, th) = (
+        ((width as f32 * scale).round().max(1.0)) as u32,
+        ((height as f32 * scale).round().max(1.0)) as u32,
+    );
+    match resize_pixels(&Pixels::U8(rgba.to_vec()), width, height, tw, th, ResizeMethod::Bilinear) {
+        Ok(Pixels::U8(px)) => Some(Arc::new(HistThumb {
+            width: tw,
+            height: th,
+            pixels: Arc::new(Pixels::U8(px)),
+        })),
+        Ok(_) => None,
+        Err(err) => {
+            tracing::warn!(target: "render", error = %err, "миниатюра гистограммы не построена");
+            None
+        }
+    }
 }
 
 /// Планарные каналы изображения как срезы `T` (разрядность уже согласована).
@@ -404,14 +509,32 @@ pub struct ImagePass {
     // ---- Состояние редактора (управляется из UI-потока, image_editor.rs) ----
     /// Кроп в пространстве буфера (None — всё изображение).
     crop: Option<Rect>,
-    /// Цветокоррекция (передаётся в pl_render_params.color_adjustment).
+    /// Цветокоррекция (считается нашим GPU-пассом трансформации в gfx.rs —
+    /// формулы идентичны CPU-экспорту; pl_color_adjustment больше не нужен).
     color: ColorAdjustment,
-    /// POD-структура для libplacebo, обновляется в set_color.
-    color_pl: placebo::pl_color_adjustment,
+    /// Произвольный поворот (выравнивание горизонта), градусы −45..45.
+    straighten: f32,
+    /// Автообрезка углов (зум покрытия повернутым кадром).
+    straighten_auto: bool,
     /// Режим вписывания (для подсветки тулбара).
     fit_mode: FitMode,
     /// Отложенный режим вписывания: окно ещё не отрисовалось.
     pending_fit: Option<FitMode>,
+    // ---- Фон и стеклянные панели ----
+    /// Режим фона вокруг изображения.
+    bg_mode: BgMode,
+    /// Размытая миниатюра текущего файла (воркер); живёт отдельно от буфера —
+    /// правки (поворот/кроп/ресайз) не пересчитывают фон.
+    bg_thumb: Option<Arc<BgThumb>>,
+    /// Чистая миниатюра гистограммы текущего файла (воркер).
+    hist_thumb: Option<Arc<HistThumb>>,
+    /// Текстура миниатюры (загружена лениво при первом кадре).
+    bg_thumb_tex: Option<placebo::pl_tex>,
+    /// GL-инфраструктура (сцена/блюр/шахматка) для фона и стеклянных панелей.
+    gfx: GlassGfx,
+    /// Прямоугольники стеклянных панелей от UI (физ. пиксели, y вниз).
+    /// Приходят через set_glass_rects, применяются в render.
+    pending_glass: Vec<GlassRect>,
 }
 
 impl ImagePass {
@@ -427,9 +550,16 @@ impl ImagePass {
             last_viewport: None,
             crop: None,
             color: ColorAdjustment::default(),
-            color_pl: unsafe { zeroed() },
+            straighten: 0.0,
+            straighten_auto: true,
             fit_mode: FitMode::Fit,
             pending_fit: None,
+            bg_mode: BgMode::default(),
+            bg_thumb: None,
+            hist_thumb: None,
+            bg_thumb_tex: None,
+            gfx: GlassGfx::new(),
+            pending_glass: Vec::new(),
         }
     }
 
@@ -440,7 +570,7 @@ impl ImagePass {
 
     /// Новый декодированный кадр (вызывается из UI-потока). Вид и состояние
     /// редактора сбрасываются на нейтральные.
-    pub fn set_decoded(&mut self, img: DecodedImage) {
+    pub fn set_decoded(&mut self, mut img: DecodedImage) {
         tracing::info!(
             target: "render",
             path = %img.path,
@@ -449,8 +579,36 @@ impl ImagePass {
             bytes = img.pixels.bytes_per_pixel() * img.pixels.pixel_count(),
             "ImagePass: получено декодированное изображение"
         );
+        // Миниатюра фона нового файла: старая уничтожается вместе с текстурой.
+        self.set_bg_thumb(img.bg_thumb.take());
+        self.hist_thumb = img.hist_thumb.take();
         self.pending = Some(img);
         self.reset_edit_state();
+    }
+
+    // ---- Фон и стеклянные панели (UI-поток) ----
+
+    /// Заменить миниатюру фона (сброс текстуры — перезагрузится в кадре).
+    fn set_bg_thumb(&mut self, thumb: Option<Arc<BgThumb>>) {
+        self.bg_thumb = thumb;
+        if let (Some(gpu), Some(tex)) = (self.gpu, self.bg_thumb_tex.take()) {
+            // SAFETY: единственная обёртка текстуры миниатюры.
+            unsafe { placebo::pl_tex_destroy(gpu, &mut { tex }) };
+        }
+    }
+
+    /// Режим фона вокруг изображения.
+    pub fn bg_mode(&self) -> BgMode {
+        self.bg_mode
+    }
+
+    pub fn set_bg_mode(&mut self, mode: BgMode) {
+        self.bg_mode = mode;
+    }
+
+    /// Прямоугольники стеклянных панелей (физ. пиксели, y вниз от верха).
+    pub fn set_glass_rects(&mut self, rects: Vec<GlassRect>) {
+        self.pending_glass = rects;
     }
 
     /// Новый буфер после операции редактора (ресайз/выпекание ориентации):
@@ -475,6 +633,8 @@ impl ImagePass {
         self.view = View::default();
         self.crop = None;
         self.set_color(ColorAdjustment::default());
+        self.straighten = 0.0;
+        self.straighten_auto = true;
         self.fit_mode = FitMode::Fit;
         self.pending_fit = None;
     }
@@ -486,6 +646,8 @@ impl ImagePass {
         self.active = None;
         self.reset_edit_state();
         self.destroy_tex();
+        self.set_bg_thumb(None);
+        self.hist_thumb = None;
     }
 
     /// Есть ли изображение для рендера (для UI: курсор, HUD).
@@ -539,19 +701,65 @@ impl ImagePass {
 
     pub fn set_color(&mut self, c: ColorAdjustment) {
         self.color = c;
-        // Нейтральная коррекция передаётся как NULL — пайплайн не меняется.
-        self.color_pl = if c.is_neutral() {
-            unsafe { zeroed() }
-        } else {
-            placebo::pl_color_adjustment {
-                brightness: c.brightness,
-                contrast: c.contrast,
-                saturation: c.saturation,
-                hue: 0.0,
-                gamma: c.gamma,
-                temperature: 0.0,
-            }
+    }
+
+    /// Произвольный поворот (выравнивание горизонта), градусы −45..45.
+    pub fn straighten(&self) -> f32 {
+        self.straighten
+    }
+
+    /// Автообрезка углов включена.
+    pub fn straighten_auto(&self) -> bool {
+        self.straighten_auto
+    }
+
+    pub fn set_straighten(&mut self, deg: f32, auto: bool) {
+        self.straighten = deg.clamp(-45.0, 45.0);
+        self.straighten_auto = auto;
+    }
+
+    /// Зум автообрезки (>= 1): во сколько раз растянуть содержимое, чтобы
+    /// повернутый кадр накрыл ОКНО целиком (без клиньев фона по углам).
+    /// Окно обычно шире/уже изображения, поэтому покрытие считается от
+    /// размеров окна (в экспорте — от размеров кадра, см. rotate_cover_zoom).
+    pub fn auto_crop_zoom(&self) -> f32 {
+        if !self.straighten_auto || self.straighten.abs() < 1e-4 {
+            return 1.0;
+        }
+        let (dw, dh) = self.display_dims();
+        let Some((win_w, win_h)) = self.last_viewport else {
+            return 1.0;
         };
+        if dw == 0 || dh == 0 || win_w <= 0.0 || win_h <= 0.0 {
+            return 1.0;
+        }
+        let t = self.straighten.to_radians().abs();
+        let (c, s) = (t.cos(), t.sin());
+        let (wf, hf) = (dw as f32, dh as f32);
+        // Проекции углов ОКНА на оси повернутого кадра против полуразмеров
+        // кадра: максимум = зум покрытия (окно целиком внутри кадра).
+        let cover_x = (win_w * c + win_h * s) / wf;
+        let cover_y = (win_w * s + win_h * c) / hf;
+        cover_x.max(cover_y).max(1.0)
+    }
+
+    /// Активен ли GPU-пасс трансформации (цветокоррекция или поворот).
+    fn transform_needed(&self) -> bool {
+        !self.color.is_neutral() || self.straighten.abs() > 1e-4
+    }
+
+    /// Миниатюра гистограммы активного изображения (UI-поток; для compare —
+    /// редактор берёт миниатюру оригинала из собственного снапшота).
+    pub fn hist_thumb(&self) -> Option<Arc<HistThumb>> {
+        self.hist_thumb.clone()
+    }
+
+    /// Пипетка: цвет пикселя под курсором окна (физ. px, y вниз) с учётом
+    /// зума/пана/поворота/кропа и текущей коррекции. RGBA8 (0..255).
+    pub fn pixel_at(&self, win_x: f32, win_y: f32) -> Option<[u8; 4]> {
+        let a = self.active_or_pending()?;
+        let (ix, iy) = self.window_to_image(win_x, win_y)?;
+        super::image_edit::sample_pixel(&a.pixels, a.width, a.height, ix, iy, &self.color)
     }
 
     pub fn fit_mode(&self) -> FitMode {
@@ -603,6 +811,20 @@ impl ImagePass {
         };
     }
 
+    /// Точный масштаб по проценту (индикатор масштаба: «150» + Enter):
+    /// зум = (p/100) / fit_scale, пан сбрасывается в центр.
+    pub fn set_zoom_percent(&mut self, percent: f32) {
+        let Some((win_w, win_h)) = self.last_viewport else { return };
+        let (dw, dh) = self.display_dims();
+        if dw == 0 || dh == 0 {
+            return;
+        }
+        let fit = fit_scale(dw, dh, win_w, win_h);
+        let zoom = (percent / 100.0 / fit.max(f32::EPSILON)).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.view = View { zoom, pan_x: 0.0, pan_y: 0.0 };
+        self.fit_mode = FitMode::Percent;
+    }
+
     /// Текущее состояние редактора одним снапшотом (для undo-стека).
     /// Берётся active либо pending (кадр может быть ещё не отрисован).
     pub fn edit_snapshot(&self) -> Option<EditSnapshot> {
@@ -612,6 +834,8 @@ impl ImagePass {
             crop: self.crop,
             color: self.color,
             fit_mode: self.fit_mode,
+            straighten: self.straighten,
+            straighten_auto: self.straighten_auto,
             // Ориентация буфера известна редактору — он дозаполнит поле.
             buffer_orient: Orientation::default(),
         })
@@ -622,7 +846,38 @@ impl ImagePass {
         self.set_edited(snap.img);
         self.crop = snap.crop;
         self.set_color(snap.color);
+        self.straighten = snap.straighten;
+        self.straighten_auto = snap.straighten_auto;
         self.fit_mode = snap.fit_mode;
+    }
+
+    /// Окно (физические пиксели, y вниз) → пиксель отображаемой области
+    /// (float, буферное пространство с учётом кропа). Инверсия GPU-маппинга:
+    /// зум/пан + произвольный поворот + зум автообрезки. Для пипетки и
+    /// кроп-драгов.
+    pub fn window_to_image(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let (win_w, win_h) = self.last_viewport?;
+        if win_w <= 0.0 || win_h <= 0.0 {
+            return None;
+        }
+        let (dw, dh) = self.display_dims();
+        if dw == 0 || dh == 0 {
+            return None;
+        }
+        let (dx, dy, scale) = self.view.dest_rect(dw, dh, win_w, win_h);
+        let zoom = self.auto_crop_zoom();
+        let (cx, cy) = (dx + dw as f32 * scale / 2.0, dy + dh as f32 * scale / 2.0);
+        // Инверсия: поворот по часовой на θ (экран, y вниз) → R_s(−θ).
+        let t = -self.straighten.to_radians();
+        let (c, s) = (t.cos(), t.sin());
+        let (ddx, ddy) = (x - cx, y - cy);
+        let k = scale * zoom;
+        let (ix, iy) = (
+            (c * ddx + s * ddy) / k,
+            (-s * ddx + c * ddy) / k,
+        );
+        let (cx_off, cy_off) = self.crop_origin();
+        Some((dw as f32 / 2.0 + ix + cx_off, dh as f32 / 2.0 + iy + cy_off))
     }
 
     // ---- Ввод: зум / панорамирование ----
@@ -687,6 +942,12 @@ impl ImagePass {
         Some((dx, dy, scale))
     }
 
+    /// Освободить GL-ресурсы стекла/фона (вызывается из RenderingTeardown).
+    pub fn destroy_gfx(&mut self, gl: &glow::Context) {
+        // SAFETY: контекст current; ресурсы принадлежат GlassGfx.
+        unsafe { self.gfx.destroy(gl) };
+    }
+
     /// Освободить все текстуры изображения (teardown / пересоздание).
     pub fn destroy_tex(&mut self) {
         for tile in self.tiles.drain(..) {
@@ -695,6 +956,10 @@ impl ImagePass {
                 // SAFETY: `tex` — единственная обёртка pl_tex для этой текстуры.
                 unsafe { placebo::pl_tex_destroy(gpu, &mut tex) };
             }
+        }
+        if let (Some(gpu), Some(tex)) = (self.gpu, self.bg_thumb_tex.take()) {
+            // SAFETY: единственная обёртка текстуры миниатюры.
+            unsafe { placebo::pl_tex_destroy(gpu, &mut { tex }) };
         }
         self.uploaded_key = None;
     }
@@ -708,6 +973,12 @@ impl ImagePass {
     /// если кадр был отрисован; `false` — пустое состояние (фон уже залит).
     ///
     /// Вызывается только из `RenderingState::BeforeRendering` (GL current).
+    ///
+    /// Пайплайн: если включён фон (Blur/Checker/Custom) или есть стеклянные
+    /// панели — кадр рендерится в промежуточную сцену (GlassGfx), фон
+    /// подкладывается под тайлы, затем сцена композитится на экран и в
+    /// прямоугольниках панелей рисуется размытая копия. Простой путь
+    /// (Тёмный фон без панелей) не менялся: рендер сразу на экран.
     pub fn render(&mut self, ctx: &PlaceboContext, gl: &glow::Context) -> anyhow::Result<bool> {
         let gpu = ctx.gpu;
 
@@ -723,28 +994,11 @@ impl ImagePass {
             self.gpu = Some(gpu);
         }
 
-        // Базовая заливка: непрозрачный тёмный фон. На Wayland без неё окно
-        // становится «стеклом» (FemtoVG очистил backbuffer прозрачным).
-        unsafe {
-            gl.clear_color(CLEAR_COLOR[0], CLEAR_COLOR[1], CLEAR_COLOR[2], CLEAR_COLOR[3]);
-            gl.clear(glow::COLOR_BUFFER_BIT);
-        }
-
         // Смена изображения: pending -> active, текстуры пересоздаются.
         if let Some(img) = self.pending.take() {
             self.destroy_tex();
             self.active = Some(img);
             self.uploaded_key = None;
-        }
-        if self.active.is_none() {
-            tracing::debug!(
-                target: "render",
-                fbo,
-                viewport_w = vp_w,
-                viewport_h = vp_h,
-                "BeforeRendering: пустое состояние — фон залит"
-            );
-            return Ok(false);
         }
 
         // Физический размер фреймбуфера == GL_VIEWPORT (FemtoVG выставляет
@@ -760,23 +1014,69 @@ impl ImagePass {
             self.set_fit_mode(mode);
         }
 
+        if self.active.is_none() {
+            // Пустое состояние: фон по выбранному режиму (на Wayland без
+            // непрозрачной заливки окно становится «стеклом»).
+            self.draw_background(ctx, gl, vp_w, vp_h, None)?;
+            tracing::debug!(
+                target: "render",
+                fbo,
+                viewport_w = vp_w,
+                viewport_h = vp_h,
+                "BeforeRendering: пустое состояние — фон залит"
+            );
+            return Ok(false);
+        }
+
         self.ensure_uploaded(gpu)?;
 
-        let (_img_w, _img_h, hdr) = {
-            let a = self.active.as_ref().expect("проверено выше");
-            (a.width, a.height, a.hdr)
+        let hdr = self.active.as_ref().expect("проверено выше").hdr;
+        let glass = core::mem::take(&mut self.pending_glass);
+        // Пасс трансформации (цвет/резкость/виньетка/поворот) требует сцену:
+        // тайлы идут в прозрачный слой, результат смешивается поверх фона.
+        let scene_needed =
+            !matches!(self.bg_mode, BgMode::Dark) || !glass.is_empty() || self.transform_needed();
+
+        let (target_rt, screen_fbo) = if scene_needed {
+            // Промежуточная сцена: рендер туда, композит на экран в конце.
+            self.gfx.ensure(gl, vp_w, vp_h)?;
+            // SAFETY: контекст current (BeforeRendering); GlStateGuard
+            // восстановит состояние FemtoVG на выходе.
+            unsafe { self.gfx.bind_scene(gl) };
+            let rt = self.gfx.scene_target().expect("ensure создал сцену");
+            (rt, fbo)
+        } else {
+            // Простой путь: экран.
+            (
+                RenderTarget { texture: 0, fbo: fbo.max(0) as u32, w: vp_w, h: vp_h },
+                fbo,
+            )
         };
 
-        // Обёртка текущего framebuffer (texture=0 => FBO-only wrap; формат
-        // libplacebo инферирует из attachment, iformat задан для полноты).
+        // Фон (letterbox вокруг изображения) — в сцену. При активном пассе
+        // тайлы рендерятся в ОТДЕЛЬНЫЙ прозрачный слой (image_rt): поворот
+        // не должен вращать фон, а пустые углы остаются фоном.
+        self.draw_background(ctx, gl, vp_w, vp_h, Some(target_rt))?;
+
+        let transform = self.transform_needed();
+        let tile_target = if transform {
+            // SAFETY: контекст current; очистка прозрачным перед тайлами.
+            unsafe { self.gfx.begin_image_pass(gl) };
+            self.gfx.image_target().expect("ensure создал image_rt")
+        } else {
+            target_rt
+        };
+
+        // Обёртка таргета (texture=0 => FBO-only wrap; формат libplacebo
+        // инферирует из attachment, iformat задан для полноты).
         let mut target_tex: placebo::pl_tex = unsafe {
             placebo::pl_opengl_wrap(
                 gpu,
                 &placebo::pl_opengl_wrap_params {
-                    texture: 0,
-                    framebuffer: fbo.max(0) as c_uint,
-                    width: vp_w,
-                    height: vp_h,
+                    texture: tile_target.texture,
+                    framebuffer: tile_target.fbo,
+                    width: tile_target.w,
+                    height: tile_target.h,
                     depth: 0,
                     target: 0,
                     iformat: GL_RGBA8,
@@ -785,7 +1085,10 @@ impl ImagePass {
         };
         anyhow::ensure!(
             !target_tex.is_null(),
-            "pl_opengl_wrap(fbo={fbo}, {vp_w}x{vp_h}) вернул NULL"
+            "pl_opengl_wrap(fbo={}, {}x{}) вернул NULL",
+            target_rt.fbo,
+            target_rt.w,
+            target_rt.h
         );
 
         let (dw, dh) = self.display_dims();
@@ -798,16 +1101,14 @@ impl ImagePass {
         let disp_x1 = dx + dw as f32 * scale;
         let disp_y1 = dy + dh as f32 * scale;
 
-        let color_ptr = if self.color.is_neutral() {
-            std::ptr::null()
-        } else {
-            &self.color_pl
-        };
+        // Цветокоррекция выполняется нашим GPU-пассом (gfx.rs, uniform'ы,
+        // формулы идентичны CPU-экспорту) — libplacebo рендерит без правок.
+        let color_ptr = std::ptr::null();
 
         // skip_target_clearing ОБЯЗАТЕЛЕН для многотайлового рендера:
         // pl_render_image с border=PL_CLEAR_COLOR вызывает pl_tex_clear на
         // ВСЁМ фреймбуфере перед каждым тайлом — оставался бы виден только
-        // последний. Фон (letterbox) уже залит нашим gl.clear выше.
+        // последний. Фон (letterbox) уже залит нашим draw_background выше.
         let params = placebo::pl_render_params {
             background: placebo::pl_clear_mode_PL_CLEAR_COLOR,
             border: placebo::pl_clear_mode_PL_CLEAR_COLOR,
@@ -950,8 +1251,275 @@ impl ImagePass {
             anyhow::bail!("ни один тайл не отрисован (см. лог libplacebo выше)");
         }
 
+        // Пасс трансформации: слой тайлов (прозрачный) → сцена поверх фона.
+        // Все параметры — uniform'ы (glUniform1f), шейдер не перекомпилируется.
+        if transform {
+            let (dw, dh) = self.display_dims();
+            let zoom = self.auto_crop_zoom();
+            let unis = super::gfx::TransformUniforms {
+                exposure: self.color.exposure,
+                brightness: self.color.brightness,
+                contrast: self.color.contrast,
+                saturation: self.color.saturation,
+                gamma: self.color.gamma,
+                shadows: self.color.shadows,
+                highlights: self.color.highlights,
+                temperature: self.color.temperature,
+                tint: self.color.tint,
+                sharpen: self.color.sharpen,
+                filter: self.color.filter,
+                straighten_deg: self.straighten,
+                zoom,
+                win_h,
+                center_x: dx + dw as f32 * scale / 2.0,
+                center_y: dy + dh as f32 * scale / 2.0,
+            };
+            // SAFETY: контекст current; blend восстанавливает GlStateGuard.
+            unsafe { self.gfx.apply_transform(gl, &unis) };
+
+            // Виньетка — overlay-квад с CPU-запечённой текстурой (умножение
+            // RGB), поверх изображения в сцене. Квад = отображаемая область
+            // с зумом автообрезки (виньетка масштабируется с контентом).
+            if self.color.vignette != 0.0 {
+                let (rw, rh) = (dw as f32 * scale * zoom, dh as f32 * scale * zoom);
+                let rx = dx + (dw as f32 * scale - rw) / 2.0;
+                let ry = dy + (dh as f32 * scale - rh) / 2.0;
+                let aspect = rw / rh.max(1.0);
+                self.gfx.ensure_vignette(gl, self.color.vignette, aspect);
+                // SAFETY: контекст current; blend/program восстанавливаются.
+                unsafe { self.gfx.draw_vignette(gl, (rx, ry, rw, rh), (win_w, win_h)) };
+            }
+        }
+
+        // Композит сцены на экран: резкий кадр целиком + размытая копия в
+        // прямоугольниках стеклянных панелей.
+        if scene_needed {
+            // SAFETY: контекст current; состояние восстановит GlStateGuard.
+            unsafe {
+                self.gfx.blur_and_composite(gl, screen_fbo, vp_w, vp_h, &glass);
+            }
+        }
+
         drop(guard);
         Ok(rendered > 0)
+    }
+
+    /// Залить фон (letterbox) текущего FBO по выбранному режиму.
+    /// `target` — None для пустого состояния (рендер в текущий FBO).
+    fn draw_background(
+        &mut self,
+        ctx: &PlaceboContext,
+        gl: &glow::Context,
+        vp_w: i32,
+        vp_h: i32,
+        target: Option<RenderTarget>,
+    ) -> anyhow::Result<()> {
+        match self.bg_mode {
+            BgMode::Dark => {
+                // SAFETY: контекст current; обычная заливка.
+                unsafe {
+                    gl.clear_color(CLEAR_COLOR[0], CLEAR_COLOR[1], CLEAR_COLOR[2], CLEAR_COLOR[3]);
+                    gl.clear(glow::COLOR_BUFFER_BIT);
+                }
+            }
+            BgMode::Custom { r, g, b } => {
+                // SAFETY: контекст current; обычная заливка.
+                unsafe {
+                    gl.clear_color(r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0), 1.0);
+                    gl.clear(glow::COLOR_BUFFER_BIT);
+                }
+            }
+            BgMode::Checker => {
+                // ensure — безопасная функция (защёлкивает сам); рисование
+                // требует current-контекст, состояние восстановит GlStateGuard.
+                self.gfx.ensure(gl, vp_w, vp_h)?;
+                // SAFETY: контекст current; программа/VAO наши.
+                unsafe { self.gfx.draw_checkerboard(gl, 12.0) };
+            }
+            BgMode::Blur => {
+                // Размытая копия изображения (cover) + затемнение. Без
+                // миниатюры — тёмный фон (миниатюра могла не построиться).
+                // Arc-клон: снимает конфликт заёмов с ensure_thumb_tex.
+                let Some(thumb) = self.bg_thumb.clone() else {
+                    // SAFETY: контекст current; обычная заливка.
+                    unsafe {
+                        gl.clear_color(CLEAR_COLOR[0], CLEAR_COLOR[1], CLEAR_COLOR[2], CLEAR_COLOR[3]);
+                        gl.clear(glow::COLOR_BUFFER_BIT);
+                    }
+                    return Ok(());
+                };
+                let gpu = ctx.gpu;
+                let tex = self.ensure_thumb_tex(gpu, &thumb)?;
+                // Cover-кроп источника: миниатюра заполняет окно целиком.
+                let (tw, th) = (thumb.width as f32, thumb.height as f32);
+                let win_aspect = vp_w as f32 / vp_h.max(1) as f32;
+                let (sx0, sy0, sx1, sy1) = if tw / th > win_aspect {
+                    let w = th * win_aspect;
+                    ((tw - w) / 2.0, 0.0, (tw + w) / 2.0, th)
+                } else {
+                    let h = tw / win_aspect;
+                    (0.0, (th - h) / 2.0, tw, (th + h) / 2.0)
+                };
+                // Затемнение ~0.42 через brightness пл_render_params.
+                // ВАЖНО: остальные поля нейтральные (contrast=0 давал чистый
+                // чёрный — вычитание всей картинки в ноль).
+                let bg_adj = placebo::pl_color_adjustment {
+                    brightness: -0.42,
+                    contrast: 1.0,
+                    saturation: 1.0,
+                    hue: 0.0,
+                    gamma: 1.0,
+                    temperature: 0.0,
+                };
+                let params = placebo::pl_render_params {
+                    background: placebo::pl_clear_mode_PL_CLEAR_COLOR,
+                    border: placebo::pl_clear_mode_PL_CLEAR_COLOR,
+                    background_color: [CLEAR_COLOR[0], CLEAR_COLOR[1], CLEAR_COLOR[2]],
+                    background_transparency: 0.0,
+                    skip_target_clearing: true,
+                    color_adjustment: &bg_adj,
+                    ..unsafe { zeroed() }
+                };
+                let image = placebo::pl_frame {
+                    num_planes: 1,
+                    planes: [
+                        placebo::pl_plane {
+                            texture: tex,
+                            flipped: false,
+                            components: 4,
+                            component_mapping: [0, 1, 2, 3],
+                            address_mode: placebo::pl_tex_address_mode_PL_TEX_ADDRESS_CLAMP,
+                            shift_x: 0.0,
+                            shift_y: 0.0,
+                        },
+                        unsafe { zeroed() },
+                        unsafe { zeroed() },
+                        unsafe { zeroed() },
+                    ],
+                    repr: placebo::pl_color_repr {
+                        sys: placebo::pl_color_system_PL_COLOR_SYSTEM_RGB,
+                        levels: placebo::pl_color_levels_PL_COLOR_LEVELS_FULL,
+                        alpha: placebo::pl_alpha_mode_PL_ALPHA_INDEPENDENT,
+                        ..unsafe { zeroed() }
+                    },
+                    color: frame_color_space(false),
+                    crop: placebo::pl_rect2df { x0: sx0, y0: sy0, x1: sx1, y1: sy1 },
+                    rotation: placebo::PL_ROTATION_0 as i32,
+                    ..unsafe { zeroed() }
+                };
+                // Таргет: промежуточная сцена либо текущий FBO (пустое
+                // состояние). Обёртка уничтожается после отрисовки.
+                let rt = target.unwrap_or(RenderTarget {
+                    texture: 0,
+                    fbo: 0, // заменяется ниже текущим FBO — берём из viewport'а
+                    w: vp_w,
+                    h: vp_h,
+                });
+                let fbo = if target.is_some() {
+                    rt.fbo
+                } else {
+                    // SAFETY: чтение текущего FBO (контекст current).
+                    let mut cur: i32 = 0;
+                    unsafe {
+                        gl.get_parameter_i32_slice(
+                            glow::DRAW_FRAMEBUFFER_BINDING,
+                            core::slice::from_mut(&mut cur),
+                        );
+                    }
+                    cur.max(0) as u32
+                };
+                let mut target_tex: placebo::pl_tex = unsafe {
+                    placebo::pl_opengl_wrap(
+                        gpu,
+                        &placebo::pl_opengl_wrap_params {
+                            texture: rt.texture,
+                            framebuffer: fbo,
+                            width: rt.w,
+                            height: rt.h,
+                            depth: 0,
+                            target: 0,
+                            iformat: GL_RGBA8,
+                        },
+                    )
+                };
+                anyhow::ensure!(!target_tex.is_null(), "pl_opengl_wrap фона вернул NULL");
+                let target_frame = placebo::pl_frame {
+                    num_planes: 1,
+                    planes: [
+                        placebo::pl_plane {
+                            texture: target_tex,
+                            flipped: true,
+                            components: 4,
+                            component_mapping: [0, 1, 2, 3],
+                            address_mode: placebo::pl_tex_address_mode_PL_TEX_ADDRESS_CLAMP,
+                            shift_x: 0.0,
+                            shift_y: 0.0,
+                        },
+                        unsafe { zeroed() },
+                        unsafe { zeroed() },
+                        unsafe { zeroed() },
+                    ],
+                    repr: placebo::pl_color_repr {
+                        sys: placebo::pl_color_system_PL_COLOR_SYSTEM_RGB,
+                        levels: placebo::pl_color_levels_PL_COLOR_LEVELS_FULL,
+                        alpha: placebo::pl_alpha_mode_PL_ALPHA_PREMULTIPLIED,
+                        ..unsafe { zeroed() }
+                    },
+                    color: frame_color_space(false),
+                    crop: placebo::pl_rect2df {
+                        x0: 0.0,
+                        y0: 0.0,
+                        x1: rt.w as f32,
+                        y1: rt.h as f32,
+                    },
+                    rotation: placebo::PL_ROTATION_0 as i32,
+                    ..unsafe { zeroed() }
+                };
+                // Ошибка фона не роняет кадр: остаётся тёмная заливка.
+                let ok = unsafe {
+                    placebo::pl_render_image(ctx.renderer, &image, &target_frame, &params)
+                };
+                if !ok {
+                    tracing::warn!(target: "render", "пл фона (размытая миниатюра) не отрисовался");
+                }
+                unsafe { placebo::pl_tex_destroy(gpu, &mut target_tex) };
+            }
+        }
+        Ok(())
+    }
+
+    /// Текстура миниатюры фона: ленивая загрузка (одна плоская текстура
+    /// ~256px — в кадре только выборки, 0% CPU).
+    fn ensure_thumb_tex(
+        &mut self,
+        gpu: placebo::pl_gpu,
+        thumb: &BgThumb,
+    ) -> anyhow::Result<placebo::pl_tex> {
+        if let Some(tex) = self.bg_thumb_tex {
+            return Ok(tex);
+        }
+        let Pixels::U8(rgba) = thumb.pixels.as_ref() else {
+            anyhow::bail!("миниатюра фона не RGBA8");
+        };
+        let data = placebo::pl_plane_data {
+            type_: placebo::pl_fmt_type_PL_FMT_UNORM,
+            width: thumb.width as c_int,
+            height: thumb.height as c_int,
+            component_size: [8, 8, 8, 8],
+            component_pad: [0, 0, 0, 0],
+            component_map: [0, 1, 2, 3],
+            pixel_stride: 4,
+            row_stride: thumb.width as usize * 4,
+            pixels: rgba.as_ptr().cast::<c_void>(),
+            ..unsafe { zeroed() }
+        };
+        let mut plane = unsafe { zeroed::<placebo::pl_plane>() };
+        let mut tex: placebo::pl_tex = core::ptr::null_mut();
+        // SAFETY: данные живут до возврата (pl_upload_plane копирует синхронно).
+        let ok = unsafe { placebo::pl_upload_plane(gpu, &mut plane, &mut tex, &data) };
+        anyhow::ensure!(ok && !tex.is_null(), "загрузка миниатюры фона не удалась");
+        self.bg_thumb_tex = Some(tex);
+        Ok(tex)
     }
 
     /// Действующий лимит текстуры: min(GL_MAX_TEXTURE_SIZE, лимит pl_gpu).
@@ -1299,6 +1867,8 @@ mod tests {
             format: "PNG".into(),
             bit_depth: 8,
             exif: Vec::new(),
+            bg_thumb: None,
+            hist_thumb: None,
         };
         pass.set_decoded(img.clone());
 
@@ -1308,7 +1878,7 @@ mod tests {
 
         // Меняем всё подряд.
         pass.set_crop(Some(Rect::new(2, 2, 4, 4)));
-        pass.set_color(ColorAdjustment { brightness: 0.3, contrast: 1.4, saturation: 0.8, gamma: 1.2 });
+        pass.set_color(ColorAdjustment { brightness: 0.3, contrast: 1.4, saturation: 0.8, gamma: 1.2, ..Default::default() });
         pass.set_fit_mode(FitMode::Percent);
 
         // Откат: снапшот вернул всё.
@@ -1333,6 +1903,8 @@ mod tests {
             format: String::new(),
             bit_depth: 8,
             exif: Vec::new(),
+            bg_thumb: None,
+            hist_thumb: None,
         });
         // Кроп отсекает отображаемую область в углу буфера.
         pass.set_crop(Some(Rect::new(1, 2, 4, 4)));

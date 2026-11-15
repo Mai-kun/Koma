@@ -293,8 +293,31 @@ fn copy_px<T: Copy>(
 // Цветокоррекция
 // ---------------------------------------------------------------------------
 
-/// Базовая цветокоррекция, семантика `pl_color_adjustment` (libplacebo):
-/// применяется к гамма-кодированным значениям (для SDR sRGB) до линеаризации.
+/// Люминанс BT.709 (тот же вес, что и в GPU-шейдере `src/render/gfx.rs`).
+const LUMA_W: [f32; 3] = [0.2126, 0.7152, 0.0722];
+
+/// Доля макс. эффекта теней/светов на краях шкалы (мультипликативная маска
+/// по люминансу: `(1−L)²` для теней, `L²` для светов).
+const SHADOWS_GAIN: f32 = 0.75;
+const HIGHLIGHTS_GAIN: f32 = 0.75;
+
+/// Мультипликативное смещение канала температуры/тинта на краях шкалы.
+const TEMP_GAIN: f32 = 0.25;
+const TINT_GAIN: f32 = 0.25;
+
+/// Классическая сепия-матрица (пресет «Сепия», смешивается с силой `filter`).
+const SEPIA_R: [f32; 3] = [0.393, 0.769, 0.189];
+const SEPIA_G: [f32; 3] = [0.349, 0.686, 0.168];
+const SEPIA_B: [f32; 3] = [0.272, 0.534, 0.131];
+
+/// Полная цветокоррекция: базовые параметры (семантика бывшего
+/// `pl_color_adjustment`) + дополнительные (этап 2). Формулы ТОЧНО
+/// совпадают с фрагментным шейдером `FS_TRANSFORM` (`src/render/gfx.rs`) —
+/// предпросмотр на GPU и CPU-экспорт математически идентичны по построению.
+///
+/// Все операции точечные (пиксель = функция пикселя + радиус виньетки),
+/// кроме резкости — отдельный пространственный проход `sharpen_pixels`,
+/// применяемый ДО цветокоррекции и на GPU, и на CPU.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColorAdjustment {
     /// Яркость: −1..1 (0 — нейтрально, 1 — сплошной белый).
@@ -303,13 +326,42 @@ pub struct ColorAdjustment {
     pub contrast: f32,
     /// Насыщенность: усиление хромы через BT.709 (1.0 — нейтрально).
     pub saturation: f32,
-    /// Гамма: 1.0 — нейтрально, `pow(c, 1/gamma)` в гамма-пространстве.
+    /// Гамма: 1.0 — нейтрально, `pow(c, 1/gamma)`.
     pub gamma: f32,
+    /// Экспозиция, EV: −3..3 (0 — нейтрально; умножение на 2^EV).
+    pub exposure: f32,
+    /// Тени: −1..1 (0 — нейтрально; вытягивание/притемнение по люминансу).
+    pub shadows: f32,
+    /// Света: −1..1 (0 — нейтрально; восстановление/усиление светов).
+    pub highlights: f32,
+    /// Температура: −1..1 (0 — нейтрально; холодный синий ↔ тёплый жёлтый).
+    pub temperature: f32,
+    /// Тинт: −1..1 (0 — нейтрально; зелёный ↔ маджента).
+    pub tint: f32,
+    /// Резкость: 0..2 (0 — нейтрально; Unsharp Mask 3×3).
+    pub sharpen: f32,
+    /// Виньетка: −1..1 (0 — нейтрально; тёмная ↔ светлая радиальная).
+    pub vignette: f32,
+    /// Сила тонального фильтра (сепия-матрица): 0..1.
+    pub filter: f32,
 }
 
 impl Default for ColorAdjustment {
     fn default() -> Self {
-        Self { brightness: 0.0, contrast: 1.0, saturation: 1.0, gamma: 1.0 }
+        Self {
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            gamma: 1.0,
+            exposure: 0.0,
+            shadows: 0.0,
+            highlights: 0.0,
+            temperature: 0.0,
+            tint: 0.0,
+            sharpen: 0.0,
+            vignette: 0.0,
+            filter: 0.0,
+        }
     }
 }
 
@@ -318,150 +370,450 @@ impl ColorAdjustment {
         self == Self::default()
     }
 
-    /// Матрица насыщенности: BT.709 RGB→YUV→(хрома × sat)→RGB.
-    /// Точное воспроизведение ветки RGB из `pl_color_repr_decode`.
-    fn saturation_matrix(self) -> [f32; 9] {
-        // yuv2rgb = luma_coeffs(0.2126, 0.7152, 0.0722) из libplacebo.
-        let yuv2rgb = [1.0, 0.0, 2.0 * (1.0 - 0.2126), 1.0, -2.0 * (1.0 - 0.0722) * 0.0722 / 0.7152, -2.0 * (1.0 - 0.2126) * 0.2126 / 0.7152, 1.0, 2.0 * (1.0 - 0.0722), 0.0];
-        let mut rgb2yuv = yuv2rgb;
-        invert3(&mut rgb2yuv);
-        // Насыщенность масштабирует столбцы [U, V] матрицы YUV→RGB.
-        let mut scaled = yuv2rgb;
-        scaled[1] *= self.saturation;
-        scaled[2] *= self.saturation;
-        scaled[4] *= self.saturation;
-        scaled[5] *= self.saturation;
-        scaled[7] *= self.saturation;
-        scaled[8] *= self.saturation;
-        mul3(&scaled, &rgb2yuv)
+    /// Есть ли точечная коррекция (без пространственной резкости).
+    pub fn has_point_ops(self) -> bool {
+        let mut c = self;
+        c.sharpen = 0.0;
+        !c.is_neutral()
+    }
+
+    /// Фактор виньетки в точке (`px`, `py` — пиксельные координаты центра
+    /// пикселя в кадре `w × h`): `1 + vignette · r²`, r — нормированное
+    /// расстояние до центра кадра (1 на углу). Совпадает с шейдером.
+    pub fn vignette_factor(&self, px: f32, py: f32, w: f32, h: f32) -> f32 {
+        if self.vignette == 0.0 || w <= 0.0 || h <= 0.0 {
+            return 1.0;
+        }
+        let (dx, dy) = (px - w / 2.0, py - h / 2.0);
+        let half = 0.5 * (w * w + h * h).sqrt();
+        let r = (dx * dx + dy * dy).sqrt() / half.max(f32::EPSILON);
+        1.0 + self.vignette * r * r
+    }
+
+    /// Точечное преобразование одного пикселя (общая математика CPU и GPU).
+    /// `vign` — готовый фактор виньетки (`vignette_factor`). Порядок операций:
+    /// экспозиция → яркость/контраст → насыщенность → тени/света →
+    /// температура/тинт → гамма → сепия-фильтр → виньетка → кламп.
+    pub fn transform_rgb(&self, c: [f32; 3], vign: f32) -> [f32; 3] {
+        let mut c = c;
+        if self.exposure != 0.0 {
+            let k = self.exposure.exp2();
+            c = [c[0] * k, c[1] * k, c[2] * k];
+        }
+        if self.brightness != 0.0 || self.contrast != 1.0 {
+            c = [
+                self.contrast * c[0] + self.brightness,
+                self.contrast * c[1] + self.brightness,
+                self.contrast * c[2] + self.brightness,
+            ];
+        }
+        let luma = LUMA_W[0] * c[0] + LUMA_W[1] * c[1] + LUMA_W[2] * c[2];
+        if self.saturation != 1.0 {
+            c = [
+                luma + (c[0] - luma) * self.saturation,
+                luma + (c[1] - luma) * self.saturation,
+                luma + (c[2] - luma) * self.saturation,
+            ];
+        }
+        let mut k = 1.0f32;
+        if self.shadows != 0.0 {
+            let m = (1.0 - luma).max(0.0);
+            k *= 1.0 + SHADOWS_GAIN * self.shadows * m * m;
+        }
+        if self.highlights != 0.0 {
+            let m = luma.max(0.0);
+            k *= 1.0 + HIGHLIGHTS_GAIN * self.highlights * m * m;
+        }
+        if k != 1.0 {
+            c = [c[0] * k, c[1] * k, c[2] * k];
+        }
+        if self.temperature != 0.0 {
+            c[0] *= 1.0 + TEMP_GAIN * self.temperature;
+            c[2] *= 1.0 - TEMP_GAIN * self.temperature;
+        }
+        if self.tint != 0.0 {
+            c[1] *= 1.0 - TINT_GAIN * self.tint;
+        }
+        if self.gamma != 1.0 {
+            let e = 1.0 / self.gamma;
+            c = [c[0].max(0.0).powf(e), c[1].max(0.0).powf(e), c[2].max(0.0).powf(e)];
+        }
+        if self.filter > 0.0 {
+            let sep = [
+                SEPIA_R[0] * c[0] + SEPIA_R[1] * c[1] + SEPIA_R[2] * c[2],
+                SEPIA_G[0] * c[0] + SEPIA_G[1] * c[1] + SEPIA_G[2] * c[2],
+                SEPIA_B[0] * c[0] + SEPIA_B[1] * c[1] + SEPIA_B[2] * c[2],
+            ];
+            c = [
+                c[0] + (sep[0] - c[0]) * self.filter,
+                c[1] + (sep[1] - c[1]) * self.filter,
+                c[2] + (sep[2] - c[2]) * self.filter,
+            ];
+        }
+        if vign != 1.0 {
+            c = [c[0] * vign, c[1] * vign, c[2] * vign];
+        }
+        c.map(|v| v.clamp(0.0, 1.0))
+    }
+
+    /// Цикл точечной коррекции для любого типа канала (8/16/32 бит).
+    fn apply_loop<T: Chan>(&self, rgba: &mut [T], w: u32, h: u32) {
+        let (wf, hf) = (w as f32, h as f32);
+        for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = (i % w as usize) as f32 + 0.5;
+            let y = (i / w as usize) as f32 + 0.5;
+            let vign = self.vignette_factor(x, y, wf, hf);
+            let c = [px[0].to_norm(), px[1].to_norm(), px[2].to_norm()];
+            let o = self.transform_rgb(c, vign);
+            for ch in 0..3 {
+                px[ch] = T::from_norm(o[ch]);
+            }
+        }
     }
 
     /// Применить коррекцию к interleaved RGBA8 (значения 0..255).
-    pub fn apply_u8(&self, rgba: &mut [u8]) {
-        if self.is_neutral() {
+    pub fn apply_u8(&self, rgba: &mut [u8], w: u32, h: u32) {
+        if !self.has_point_ops() {
             return;
         }
-        // Все монотонные по каналу операции (гамма + sRGB-круг) сворачиваются
-        // в одну LUT; матрица насыщенности применяется поканально до LUT.
-        let lut = gamma_lut_u8(self.gamma);
-        let m = self.saturation_matrix();
-        for px in rgba.as_chunks_mut::<4>().0 {
-            let c = [px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0];
-            let mut out = [0.0f32; 3];
-            for i in 0..3 {
-                let v = self.contrast * (m[i * 3] * c[0] + m[i * 3 + 1] * c[1] + m[i * 3 + 2] * c[2]) + self.brightness;
-                // pow(max(c,0)) в шейдере: отрицательные уходят в чёрный,
-                // итог всё равно клампится в 0..1 при записи.
-                let clamped = v.clamp(0.0, 1.0);
-                out[i] = lut[(clamped * 255.0).round() as usize];
-            }
-            px[0] = (out[0] * 255.0).round() as u8;
-            px[1] = (out[1] * 255.0).round() as u8;
-            px[2] = (out[2] * 255.0).round() as u8;
-        }
+        self.apply_loop(rgba, w, h);
     }
 
     /// Применить коррекцию к interleaved RGBA16 (значения 0..65535).
-    pub fn apply_u16(&self, rgba: &mut [u16]) {
-        if self.is_neutral() {
+    pub fn apply_u16(&self, rgba: &mut [u16], w: u32, h: u32) {
+        if !self.has_point_ops() {
             return;
         }
-        let m = self.saturation_matrix();
-        for px in rgba.as_chunks_mut::<4>().0 {
-            let c = [px[0] as f32 / 65535.0, px[1] as f32 / 65535.0, px[2] as f32 / 65535.0];
-            for i in 0..3 {
-                let v = self.contrast * (m[i * 3] * c[0] + m[i * 3 + 1] * c[1] + m[i * 3 + 2] * c[2]) + self.brightness;
-                let clamped = v.clamp(0.0, 1.0);
-                let g = if (self.gamma - 1.0).abs() < f32::EPSILON {
-                    clamped
-                } else {
-                    clamped.powf(1.0 / self.gamma)
-                };
-                px[i] = (srgb_oetf(srgb_eotf(g)).clamp(0.0, 1.0) * 65535.0).round() as u16;
-            }
-        }
+        self.apply_loop(rgba, w, h);
     }
 
     /// Применить коррекцию к interleaved RGBA32F (HDR: значения линейные).
     /// Для линейного света sRGB-круг не применяется (transfer = LINEAR).
-    pub fn apply_f32(&self, rgba: &mut [f32]) {
-        if self.is_neutral() {
+    pub fn apply_f32(&self, rgba: &mut [f32], w: u32, h: u32) {
+        if !self.has_point_ops() {
             return;
         }
-        let m = self.saturation_matrix();
-        for px in rgba.as_chunks_mut::<4>().0 {
-            let c = [px[0], px[1], px[2]];
-            for i in 0..3 {
-                let v = self.contrast * (m[i * 3] * c[0] + m[i * 3 + 1] * c[1] + m[i * 3 + 2] * c[2]) + self.brightness;
-                let g = if (self.gamma - 1.0).abs() < f32::EPSILON {
-                    v
-                } else {
-                    v.max(0.0).powf(1.0 / self.gamma)
-                };
-                px[i] = g.clamp(0.0, 1.0);
+        self.apply_loop(rgba, w, h);
+    }
+}
+
+/// Канал пикселя: нормированное преобразование 0..1 ↔ тип хранилища.
+/// Общий код цветокоррекции/резкости/поворота/гистограммы для 8/16/32-бит.
+trait Chan: Copy {
+    fn to_norm(self) -> f32;
+    fn from_norm(v: f32) -> Self;
+}
+
+impl Chan for u8 {
+    fn to_norm(self) -> f32 {
+        f32::from(self) / 255.0
+    }
+    fn from_norm(v: f32) -> Self {
+        (v.clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+}
+
+impl Chan for u16 {
+    fn to_norm(self) -> f32 {
+        f32::from(self) / 65535.0
+    }
+    fn from_norm(v: f32) -> Self {
+        (v.clamp(0.0, 1.0) * 65535.0).round() as u16
+    }
+}
+
+impl Chan for f32 {
+    fn to_norm(self) -> f32 {
+        self
+    }
+    fn from_norm(v: f32) -> Self {
+        v
+    }
+}
+
+/// Выборка пикселя с клампом координат (края реплицируются).
+fn sample_chan<T: Chan>(src: &[T], w: usize, h: usize, x: isize, y: isize, ch: usize) -> f32 {
+    let cx = x.clamp(0, w as isize - 1) as usize;
+    let cy = y.clamp(0, h as isize - 1) as usize;
+    src[(cy * w + cx) * 4 + ch].to_norm()
+}
+
+/// Резкость (Unsharp Mask 3×3): `out = c + amount·(c − box3×3(c))`.
+/// Пространственный проход, применяется ДО цветокоррекции (и на GPU —
+/// в том же порядке, см. `FS_TRANSFORM`). Края реплицируются (clamp),
+/// как и CLAMP_TO_EDGE в шейдере.
+pub fn sharpen_pixels(pixels: &Pixels, width: u32, height: u32, amount: f32) -> Pixels {
+    if amount <= 0.0 || width < 3 || height < 3 {
+        return pixels.clone();
+    }
+    match pixels {
+        Pixels::U8(v) => Pixels::U8(sharpen_channels(v, width, height, amount)),
+        Pixels::U16(v) => Pixels::U16(sharpen_channels(v, width, height, amount)),
+        Pixels::F32(v) => Pixels::F32(sharpen_channels(v, width, height, amount)),
+    }
+}
+
+fn sharpen_channels<T: Chan>(src: &[T], width: u32, height: u32, amount: f32) -> Vec<T> {
+    let (w, h) = (width as usize, height as usize);
+    let mut out = Vec::with_capacity(src.len());
+    for y in 0..h {
+        for x in 0..w {
+            let mut c = [0.0f32; 3];
+            for (ch, cc) in c.iter_mut().enumerate() {
+                *cc = sample_chan(src, w, h, x as isize, y as isize, ch);
             }
+            let mut blur = [0.0f32; 3];
+            for j in -1..=1isize {
+                for i in -1..=1isize {
+                    for (ch, b) in blur.iter_mut().enumerate() {
+                        *b += sample_chan(src, w, h, x as isize + i, y as isize + j, ch);
+                    }
+                }
+            }
+            for (ch, cc) in c.iter().enumerate() {
+                out.push(T::from_norm(cc + amount * (cc - blur[ch] / 9.0)));
+            }
+            // Альфа копируется без изменений.
+            let a = src[(y * w + x) * 4 + 3];
+            out.push(a);
         }
     }
+    out
 }
 
-/// LUT 256 значений: гамма + sRGB EOTF/OETF для 8-битного экспорта.
-/// Отрицательные значения гамма-шейдера дают 0 (pow(max(c,0))); результат
-/// всё равно клампится при записи в 8 бит, поэтому домен — [0,1].
-fn gamma_lut_u8(gamma: f32) -> [f32; 256] {
-    let mut lut = [0.0f32; 256];
-    for (i, item) in lut.iter_mut().enumerate() {
-        let c = i as f32 / 255.0;
-        let g = if (gamma - 1.0).abs() < f32::EPSILON {
-            c
-        } else {
-            c.powf(1.0 / gamma)
-        };
-        *item = srgb_oetf(srgb_eotf(g)).clamp(0.0, 1.0);
+/// Произвольный поворот (выравнивание горизонта) с билинейной выборкой.
+/// Кадр сохраняет размеры `width × height`: содержимое поворачивается на
+/// `deg` (по часовой, как на экране) вокруг центра; без `auto_crop` углы
+/// за пределами источника становятся прозрачными, с `auto_crop` содержимое
+/// дополнительно масштабируется так, чтобы повернутый кадр накрыл весь
+/// выход (без пустых клиньев — как «Автообрезка углов» в Lightroom).
+///
+/// Формула зума совпадает с GPU-пассом (`auto_crop_zoom` в image_pass.rs)
+/// и с шейдером: k = max((w·cos+h·sin)/w, (w·sin+h·cos)/h).
+pub fn rotate_pixels(pixels: &Pixels, width: u32, height: u32, deg: f32, auto_crop: bool) -> Pixels {
+    if deg.abs() < 1e-4 {
+        return pixels.clone();
     }
-    lut
+    match pixels {
+        Pixels::U8(v) => Pixels::U8(rotate_channels(v, width, height, deg, auto_crop)),
+        Pixels::U16(v) => Pixels::U16(rotate_channels(v, width, height, deg, auto_crop)),
+        Pixels::F32(v) => Pixels::F32(rotate_channels(v, width, height, deg, auto_crop)),
+    }
 }
 
-/// sRGB EOTF (гамма-кодирование → линейный свет), знак-зеркально как в
-/// libplacebo.
-fn srgb_eotf(c: f32) -> f32 {
-    let a = c.abs();
-    let lin = if a <= 0.04045 { a / 12.92 } else { ((a + 0.055) / 1.055).powf(2.4) };
-    if c < 0.0 { -lin } else { lin }
+/// Зум покрытия для непрерывных размеров (GPU: размеры окна/кадра в px;
+/// CPU-пиксельные центры передают `w−1 × h−1`). k = max по углам кадра
+/// max(2|x′|/w, 2|y′|/h) — свёрнуто в две формулы-члена.
+pub fn rotate_cover_zoom_ext(w: f32, h: f32, deg: f32) -> f32 {
+    let t = deg.to_radians().abs();
+    let (c, s) = (t.cos(), t.sin());
+    ((w * c + h * s) / w).max((w * s + h * c) / h)
 }
 
-/// sRGB OETF (линейный свет → гамма-кодирование).
-fn srgb_oetf(c: f32) -> f32 {
-    let a = c.abs();
-    let enc = if a <= 0.003_130_8 { a * 12.92 } else { 1.055 * a.powf(1.0 / 2.4) - 0.055 };
-    if c < 0.0 { -enc } else { enc }
+fn rotate_channels<T: Chan>(src: &[T], width: u32, height: u32, deg: f32, auto_crop: bool) -> Vec<T> {
+    let (w, h) = (width as usize, height as usize);
+    let (wf, hf) = (width as f32, height as f32);
+    // Пиксельно-центровые координаты: домен [0, w−1], центр (w−1)/2 —
+    // поэтому зум покрытия считается по полурасширениям (w−1, h−1).
+    let zoom = if auto_crop {
+        rotate_cover_zoom_ext(wf - 1.0, hf - 1.0, deg)
+    } else {
+        1.0
+    };
+    // Обратное отображение (экран → источник), y вниз, поворот по часовой.
+    let t = -deg.to_radians();
+    let (c, s) = (t.cos(), t.sin());
+    let (cx, cy) = ((wf - 1.0) / 2.0, (hf - 1.0) / 2.0);
+    let mut out = Vec::with_capacity(src.len());
+    for y in 0..h {
+        for x in 0..w {
+            let (px, py) = (x as f32, y as f32);
+            let (dx, dy) = (px - cx, py - cy);
+            let sx = cx + (c * dx + s * dy) / zoom;
+            let sy = cy + (-s * dx + c * dy) / zoom;
+            // Внутри ли точка источника (иначе — прозрачный угол).
+            let inside =
+                sx >= 0.0 && sx <= wf - 1.0 && sy >= 0.0 && sy <= hf - 1.0;
+            let (x0, y0) = (sx.floor() as isize, sy.floor() as isize);
+            let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
+            for ch in 0..3 {
+                let a = sample_chan(src, w, h, x0, y0, ch) * (1.0 - fx)
+                    + sample_chan(src, w, h, x0 + 1, y0, ch) * fx;
+                let b = sample_chan(src, w, h, x0, y0 + 1, ch) * (1.0 - fx)
+                    + sample_chan(src, w, h, x0 + 1, y0 + 1, ch) * fx;
+                out.push(T::from_norm(a * (1.0 - fy) + b * fy));
+            }
+            // Альфа: билинейная, за пределами источника — прозрачный угол.
+            let a0 = sample_chan(src, w, h, x0, y0, 3) * (1.0 - fx)
+                + sample_chan(src, w, h, x0 + 1, y0, 3) * fx;
+            let a1 = sample_chan(src, w, h, x0, y0 + 1, 3) * (1.0 - fx)
+                + sample_chan(src, w, h, x0 + 1, y0 + 1, 3) * fx;
+            let a = a0 * (1.0 - fy) + a1 * fy;
+            let alpha = if inside { a } else { 0.0 };
+            out.push(T::from_norm(alpha.max(0.0)));
+        }
+    }
+    out
 }
 
-/// Инверсия 3x3 матрицы (row-major, in place).
-fn invert3(m: &mut [f32; 9]) {
-    let (a, b, c, d, e, f, g, h, i) =
-        (m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]);
-    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
-    // Аджугат 3×3 (row-major), делённый на определитель.
-    let inv = [
-        (e * i - f * h) / det,
-        (c * h - b * i) / det,
-        (b * f - c * e) / det,
-        (f * g - d * i) / det,
-        (a * i - c * g) / det,
-        (c * d - a * f) / det,
-        (d * h - e * g) / det,
-        (b * g - a * h) / det,
-        (a * e - b * d) / det,
-    ];
-    *m = inv;
+/// Пипетка: значение пикселя (`fx`, `fy` — float-координаты отображаемой
+/// области, ближайший пиксель) с применением текущей коррекции — те же
+/// формулы, что у GPU-пасса (включая локальный Unsharp Mask 3×3).
+/// Возвращает RGBA8 (0..255).
+pub fn sample_pixel(
+    pixels: &Pixels,
+    width: u32,
+    height: u32,
+    fx: f32,
+    fy: f32,
+    color: &ColorAdjustment,
+) -> Option<[u8; 4]> {
+    if fx < 0.0 || fy < 0.0 || fx >= width as f32 || fy >= height as f32 {
+        return None;
+    }
+    let (w, h) = (width as usize, height as usize);
+    let (x, y) = (fx.floor() as usize, fy.floor() as usize);
+    let idx = (y * w + x) * 4 + 3;
+    let alpha = match pixels {
+        Pixels::U8(v) => v[idx].to_norm(),
+        Pixels::U16(v) => v[idx].to_norm(),
+        Pixels::F32(v) => v[idx].clamp(0.0, 1.0),
+    };
+    // Выборка канала (кламп координат — края реплицируются, как в шейдере).
+    let chan = |dx: isize, dy: isize, ch: usize| -> f32 {
+        let (sx, sy) = (x as isize + dx, y as isize + dy);
+        match pixels {
+            Pixels::U8(v) => sample_chan(v, w, h, sx, sy, ch),
+            Pixels::U16(v) => sample_chan(v, w, h, sx, sy, ch),
+            Pixels::F32(v) => sample_chan(v, w, h, sx, sy, ch),
+        }
+    };
+    let mut rgb = [0.0f32; 3];
+    for (ch, c) in rgb.iter_mut().enumerate() {
+        *c = chan(0, 0, ch);
+    }
+    if color.sharpen > 0.0 {
+        // Локальный box 3×3 по буферу (края реплицируются) — как в шейдере.
+        let mut blur = [0.0f32; 3];
+        for j in -1..=1isize {
+            for i in -1..=1isize {
+                for (ch, b) in blur.iter_mut().enumerate() {
+                    *b += chan(i, j, ch);
+                }
+            }
+        }
+        for (ch, c) in rgb.iter_mut().enumerate() {
+            *c += color.sharpen * (*c - blur[ch] / 9.0);
+        }
+    }
+    Some(finish_sample(rgb, color, x, y, width, height, alpha * 255.0))
 }
 
-/// Произведение 3x3 матриц (row-major): a * b.
-fn mul3(a: &[f32; 9], b: &[f32; 9]) -> [f32; 9] {
-    let mut out = [0.0f32; 9];
-    for i in 0..3 {
-        for j in 0..3 {
-            out[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j];
+/// Хвост пипетки: виньетка + точечная коррекция + упаковка в RGBA8.
+fn finish_sample(
+    rgb: [f32; 3],
+    color: &ColorAdjustment,
+    x: usize,
+    y: usize,
+    width: u32,
+    height: u32,
+    alpha: f32,
+) -> [u8; 4] {
+    let vign = color.vignette_factor(x as f32 + 0.5, y as f32 + 0.5, width as f32, height as f32);
+    let o = color.transform_rgb(rgb, vign);
+    [
+        (o[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (o[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (o[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        alpha.round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Гистограмма (RGB + Luma)
+// ---------------------------------------------------------------------------
+
+/// Гистограмма изображения: 256 бинов на канал RGB + люминанс BT.709.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Histogram {
+    pub r: [u32; 256],
+    pub g: [u32; 256],
+    pub b: [u32; 256],
+    pub luma: [u32; 256],
+}
+
+impl Default for Histogram {
+    fn default() -> Self {
+        Self { r: [0; 256], g: [0; 256], b: [0; 256], luma: [0; 256] }
+    }
+}
+
+impl Histogram {
+    /// Максимум по всем бинам всех каналов (для нормировки высоты).
+    pub fn max(&self) -> u32 {
+        self.r.iter().chain(&self.g).chain(&self.b).chain(&self.luma).copied().max().unwrap_or(0)
+    }
+}
+
+/// Подсчёт гистограммы по RGBA8 (0..255). Чистая функция — вызывается
+/// по 256px-миниатюре (быстро даже для 200 МП исходников).
+pub fn compute_histogram(rgba: &[u8]) -> Histogram {
+    let mut h = Histogram::default();
+    for px in rgba.as_chunks::<4>().0 {
+        let (r, g, b) = (px[0] as usize, px[1] as usize, px[2] as usize);
+        h.r[r] += 1;
+        h.g[g] += 1;
+        h.b[b] += 1;
+        let l = (LUMA_W[0] * r as f32 + LUMA_W[1] * g as f32 + LUMA_W[2] * b as f32).round()
+            as usize;
+        h.luma[l.min(255)] += 1;
+    }
+    h
+}
+
+/// Рендер гистограммы в RGBA8 `w × h` (для `slint::Image` через
+/// `SharedPixelBuffer`): полупрозрачные столбцы R/G/B (перекрытие даёт
+/// смешение каналов) + светло-серая линия люминанса поверх.
+pub fn render_histogram(hist: &Histogram, w: usize, h: usize) -> Vec<u8> {
+    let max = hist.max().max(1) as f32;
+    let height_at = |count: u32| -> usize {
+        ((count as f32 / max) * h as f32).round().min(h as f32) as usize
+    };
+    let (hr, hg, hb, hl) = (
+        hist.r.map(height_at),
+        hist.g.map(height_at),
+        hist.b.map(height_at),
+        hist.luma.map(height_at),
+    );
+    let mut out = vec![0u8; w * h * 4];
+    for x in 0..w {
+        // Бин гистограммы для столбца (бин > столбца при w < 256).
+        let bin = (x * 256 / w).min(255);
+        let (r, g, b, l) = (hr[bin], hg[bin], hb[bin], hl[bin]);
+        for y in 0..h {
+            // y = 0 — верх изображения; столбцы растут снизу.
+            let row = h - 1 - y;
+            let i = (row * w + x) * 4;
+            let (mut cr, mut cg, mut cb) = (18u8, 20u8, 30u8);
+            if y < r {
+                cr = cr.saturating_add(200);
+            }
+            if y < g {
+                cg = cg.saturating_add(200);
+            }
+            if y < b {
+                cb = cb.saturating_add(200);
+            }
+            if y < l {
+                // Люминанс — светлая линия поверх.
+                cr = cr.max(220);
+                cg = cg.max(220);
+                cb = cb.max(235);
+            }
+            out[i] = cr;
+            out[i + 1] = cg;
+            out[i + 2] = cb;
+            out[i + 3] = 255;
         }
     }
     out
@@ -609,6 +961,90 @@ fn buffer_as_f32(v: &[u8]) -> &[f32] {
 }
 
 // ---------------------------------------------------------------------------
+// Размытая миниатюра для фона (режим «Размытый»)
+// ---------------------------------------------------------------------------
+
+/// Размер стороны миниатюры фона: даунскейл + блюр при загрузке — в рендере
+/// лишь одна плоская текстура (0% CPU), см. требования этапа.
+pub const BG_THUMB_SIDE: u32 = 256;
+
+/// Размытая миниатюра RGBA8 для фонового режима «Размытый»: быстрый даунскейл
+/// (SIMD `fast_image_resize`, билинейно) + 3 прохода box-blur (классическая
+/// аппроксимация гауссианы). Чистая функция, вызывается ТОЛЬКО из рабочего
+/// потока декодирования (инвариант №3). Возвращает (пиксели, ширина, высота).
+pub fn blurred_thumbnail(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    max_side: u32,
+) -> anyhow::Result<(Vec<u8>, u32, u32)> {
+    anyhow::ensure!(w > 0 && h > 0 && rgba.len() == (w as usize) * (h as usize) * 4);
+    // Целевые размеры: вписаться в max_side с сохранением пропорции.
+    let scale = f32::min(max_side as f32 / w as f32, max_side as f32 / h as f32).min(1.0);
+    let (tw, th) = ((w as f32 * scale).round().max(1.0) as u32, (h as f32 * scale).round().max(1.0) as u32);
+
+    // Даунскейл SIMD-ресайзером (быстрее и качественнее стрид-сэмплинга).
+    let src = fir::images::ImageRef::new(w, h, rgba, fir::PixelType::U8x4)?;
+    let mut dst = fir::images::Image::new(tw, th, fir::PixelType::U8x4);
+    let options = fir::ResizeOptions::default()
+        .resize_alg(fir::ResizeAlg::Interpolation(fir::FilterType::Bilinear));
+    fir::Resizer::new().resize(&src, &mut dst, &options)?;
+    let small = dst.buffer().to_vec();
+
+    // Радиус блюра пропорционален миниатюре; 3 прохода box ≈ гауссиана.
+    let radius = (tw.max(th) / 32).clamp(2, 8) as usize;
+    let mut buf = small;
+    for _ in 0..3 {
+        box_blur_pass(&mut buf, tw as usize, th as usize, radius, true);
+        box_blur_pass(&mut buf, tw as usize, th as usize, radius, false);
+    }
+    Ok((buf, tw, th))
+}
+
+/// Один box-blur проход по строкам (horizontal=true) или столбцам.
+/// Скользящее окно с репликацией краёв (растяжение), альфа не трогается
+/// (фон — подложка, альфа всегда 255 после интерливинга). Считается через
+/// префикс-суммы: O(len) на канал на линию.
+fn box_blur_pass(rgba: &mut [u8], w: usize, h: usize, radius: usize, horizontal: bool) {
+    let len = if horizontal { w } else { h };
+    let lines = if horizontal { h } else { w };
+    if len == 0 || radius == 0 {
+        return;
+    }
+    let window = (radius * 2 + 1) as u32;
+    let mut scratch = vec![0u8; len * 4];
+    for line in 0..lines {
+        // Копия исходной линии: запись идёт в rgba поверх — нужна копия.
+        for i in 0..len {
+            let (x, y) = if horizontal { (i, line) } else { (line, i) };
+            let src = (y * w + x) * 4;
+            scratch[i * 4..i * 4 + 4].copy_from_slice(&rgba[src..src + 4]);
+        }
+        // Префикс-суммы RGB по линии: pref[i+1][ch] = сумма [0..=i].
+        let mut pref = vec![[0u32; 3]; len + 1];
+        for i in 0..len {
+            for ch in 0..3 {
+                pref[i + 1][ch] = pref[i][ch] + scratch[i * 4 + ch] as u32;
+            }
+        }
+        for i in 0..len {
+            let lo = i.saturating_sub(radius);
+            let hi = (i + radius).min(len - 1);
+            // Репликация краёв: позиции за границами дают крайний пиксель.
+            let neg = radius.saturating_sub(i);
+            let over = (i + radius).saturating_sub(len - 1);
+            let out = if horizontal { line * w + i } else { i * w + line } * 4;
+            for ch in 0..3 {
+                let mut s = pref[hi + 1][ch] - pref[lo][ch];
+                s += neg as u32 * scratch[ch] as u32;
+                s += over as u32 * scratch[(len - 1) * 4 + ch] as u32;
+                rgba[out + ch] = (s / window).min(255) as u8;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Экспорт
 // ---------------------------------------------------------------------------
 
@@ -644,12 +1080,16 @@ impl ExportFormat {
     }
 }
 
-/// Итоговый конвейер экспорта: выпекание ориентации → кроп → цветокоррекция
-/// → кодирование выбранного формата. Без FFmpeg (zune-image + свой BMP).
+/// Итоговый конвейер экспорта: выпекание ориентации → кроп → произвольный
+/// поворот (выравнивание горизонта) → резкость → цветокоррекция →
+/// кодирование выбранного формата. Без FFmpeg (zune-image + свой BMP).
+///
+/// Порядок и формулы совпадают с GPU-пайплайном (`image_pass.rs` +
+/// `FS_TRANSFORM` в gfx.rs): предпросмотр и экспорт идентичны по построению.
 ///
 /// Цветокоррекция применяется в родном пространстве буфера: для 8/16-бит —
-/// в гамма-кодированном sRGB (как в GPU-пайплайне libplacebo), для float HDR
-/// — в линейном свете (transfer LINEAR), до приведения к 8 битам.
+/// в гамма-кодированном sRGB (как в GPU-пайплайне), для float HDR — в
+/// линейном свете (transfer LINEAR), до приведения к 8 битам.
 /// Для JPEG/WebP/BMP 16-битные и float-источники предварительно приводятся
 /// к 8 битам; PNG сохраняет родную глубину (8/16 бит).
 #[allow(clippy::too_many_arguments)] // полный конвейер: буфер, геометрия, правки, формат
@@ -662,6 +1102,8 @@ pub fn export_pixels(
     color: ColorAdjustment,
     format: ExportFormat,
     jpeg_quality: u8,
+    straighten: f32,
+    straighten_auto: bool,
 ) -> anyhow::Result<Vec<u8>> {
     // 1. Ориентация (точная перестановка).
     let owned_orient: Option<Pixels> = if orientation.is_neutral() {
@@ -694,16 +1136,39 @@ pub fn export_pixels(
         _ => (cur, cur_w, cur_h),
     };
 
+    // 2.5 Произвольный поворот (выравнивание горизонта) — билинейная
+    // выборка, размеры кадра сохраняются (как на GPU).
+    let owned_rot: Option<Pixels> = if straighten.abs() > 1e-4 {
+        Some(rotate_pixels(cur, cur_w, cur_h, straighten, straighten_auto))
+    } else {
+        None
+    };
+    let (cur, cur_w, cur_h) = match &owned_rot {
+        Some(rot) => (rot, cur_w, cur_h),
+        None => (cur, cur_w, cur_h),
+    };
+
+    // 2.7 Резкость (Unsharp Mask 3×3) — до цветокоррекции, как на GPU.
+    let owned_sharp: Option<Pixels> = if color.sharpen > 0.0 {
+        Some(sharpen_pixels(cur, cur_w, cur_h, color.sharpen))
+    } else {
+        None
+    };
+    let cur = match &owned_sharp {
+        Some(sharp) => sharp,
+        None => cur,
+    };
+
     // 3. Цветокоррекция в родном пространстве + приведение глубины.
     let final_pixels: Pixels = match cur {
         Pixels::U8(_) => {
             let mut p = cur.clone();
-            apply_color_to(&mut p, color);
+            apply_color_to(&mut p, color, cur_w, cur_h);
             p
         }
         Pixels::U16(v) => {
             let mut v = v.clone();
-            color.apply_u16(&mut v);
+            color.apply_u16(&mut v, cur_w, cur_h);
             if format == ExportFormat::Png {
                 Pixels::U16(v)
             } else {
@@ -712,7 +1177,7 @@ pub fn export_pixels(
         }
         Pixels::F32(v) => {
             let mut v = v.clone();
-            color.apply_f32(&mut v);
+            color.apply_f32(&mut v, cur_w, cur_h);
             Pixels::U8(v.iter().map(|&x| (x.clamp(0.0, 1.0) * 255.0).round() as u8).collect())
         }
     };
@@ -727,11 +1192,11 @@ pub fn export_pixels(
 }
 
 /// Диспетчер цветокоррекции по типу буфера.
-fn apply_color_to(pixels: &mut Pixels, color: ColorAdjustment) {
+fn apply_color_to(pixels: &mut Pixels, color: ColorAdjustment, w: u32, h: u32) {
     match pixels {
-        Pixels::U8(v) => color.apply_u8(v),
-        Pixels::U16(v) => color.apply_u16(v),
-        Pixels::F32(v) => color.apply_f32(v),
+        Pixels::U8(v) => color.apply_u8(v, w, h),
+        Pixels::U16(v) => color.apply_u16(v, w, h),
+        Pixels::F32(v) => color.apply_f32(v, w, h),
     }
 }
 
@@ -1149,7 +1614,7 @@ mod tests {
             px[3] = 255;
         }
         let before = v.clone();
-        ColorAdjustment::default().apply_u8(&mut v);
+        ColorAdjustment::default().apply_u8(&mut v, 8, 1);
         assert_eq!(v, before, "нейтральная коррекция не должна менять пиксели");
     }
 
@@ -1158,17 +1623,17 @@ mod tests {
         // Яркость +1 → сплошной белый, −1 → сплошной чёрный (документация
         // pl_color_adjustment).
         let mut v = vec![77u8; 4 * 4];
-        ColorAdjustment { brightness: 1.0, ..Default::default() }.apply_u8(&mut v);
+        ColorAdjustment { brightness: 1.0, ..Default::default() }.apply_u8(&mut v, 4, 4);
         assert!(v.iter().step_by(4).all(|&x| x == 255));
         let mut v = vec![77u8; 4 * 4];
-        ColorAdjustment { brightness: -1.0, ..Default::default() }.apply_u8(&mut v);
+        ColorAdjustment { brightness: -1.0, ..Default::default() }.apply_u8(&mut v, 4, 4);
         assert!(v.iter().step_by(4).all(|&x| x == 0));
     }
 
     #[test]
     fn color_contrast_zero_is_black() {
         let mut v = vec![128u8; 4 * 4];
-        ColorAdjustment { contrast: 0.0, ..Default::default() }.apply_u8(&mut v);
+        ColorAdjustment { contrast: 0.0, ..Default::default() }.apply_u8(&mut v, 4, 4);
         assert!(v.iter().step_by(4).all(|&x| x == 0));
     }
 
@@ -1177,7 +1642,7 @@ mod tests {
         // BT.709: Y = 0.2126R + 0.7152G + 0.0722B.
         let mut v = vec![0u8; 4];
         v.copy_from_slice(&[200, 100, 50, 255]);
-        ColorAdjustment { saturation: 0.0, ..Default::default() }.apply_u8(&mut v);
+        ColorAdjustment { saturation: 0.0, ..Default::default() }.apply_u8(&mut v, 1, 1);
         let y: f32 = 0.2126 * 200.0 + 0.7152 * 100.0 + 0.0722 * 50.0;
         let expected = y.round() as u8;
         assert_eq!(v[0], expected, "обесцвечивание даёт BT.709 люминанс");
@@ -1193,7 +1658,7 @@ mod tests {
         let mut v = vec![0u8; 4];
         v.copy_from_slice(&[120, 100, 90, 255]);
         let before = lum(&v);
-        ColorAdjustment { saturation: 1.7, ..Default::default() }.apply_u8(&mut v);
+        ColorAdjustment { saturation: 1.7, ..Default::default() }.apply_u8(&mut v, 1, 1);
         let after = lum(&v);
         assert!((before - after).abs() < 4.0, "люминанс сместился: {before} -> {after}");
     }
@@ -1203,23 +1668,261 @@ mod tests {
         // pow(c, 1/gamma): малая гамма → возведение в большую степень →
         // затемнение к чёрному; большая гамма → осветление.
         let mut v = vec![128u8; 4 * 4];
-        ColorAdjustment { gamma: 0.01, ..Default::default() }.apply_u8(&mut v);
+        ColorAdjustment { gamma: 0.01, ..Default::default() }.apply_u8(&mut v, 4, 4);
         assert!(v.iter().step_by(4).all(|&x| x < 4), "pow(c, 100) → 0 → чёрный");
         let mut v = vec![128u8; 4 * 4];
-        ColorAdjustment { gamma: 4.0, ..Default::default() }.apply_u8(&mut v);
-        // gamma > 1 → pow(c, 1/gamma) с меньшей степенью → осветление
-        // (libplacebo: gamma 0 = чёрный, gamma → ∞ = белый).
+        ColorAdjustment { gamma: 4.0, ..Default::default() }.apply_u8(&mut v, 4, 4);
+        // gamma > 1 → pow(c, 1/gamma) с меньшей степенью → осветление.
         assert!(v.iter().step_by(4).all(|&x| x > 128), "гамма > 1 осветляет");
         // gamma 2.0 на 50% сером: pow(0.502, 0.5) ≈ 0.709 → заметно светлее.
         let mut v = vec![128u8; 4];
-        ColorAdjustment { gamma: 2.0, ..Default::default() }.apply_u8(&mut v);
+        ColorAdjustment { gamma: 2.0, ..Default::default() }.apply_u8(&mut v, 1, 1);
         assert!(v[0] > 170 && v[0] < 190, "гамма 2.0 на средне-сером: {} != ~181", v[0]);
+    }
+
+    // ---------------- Новые параметры цветокоррекции (этап 2) --------
+
+    #[test]
+    fn color_exposure_doubles_per_stop() {
+        // +1 EV → удвоение линейного значения (в гамма-пространстве — тоже
+        // умножение, идентично шейдеру).
+        let mut v = vec![0u8; 4];
+        v.copy_from_slice(&[50, 100, 150, 255]);
+        ColorAdjustment { exposure: 1.0, ..Default::default() }.apply_u8(&mut v, 1, 1);
+        assert_eq!(v[0], 100);
+        assert_eq!(v[1], 200);
+        assert_eq!(v[2], 255, "кламп верхнего диапазона");
+        // −1 EV → половина.
+        let mut v = vec![0u8; 4];
+        v.copy_from_slice(&[50, 100, 150, 255]);
+        ColorAdjustment { exposure: -1.0, ..Default::default() }.apply_u8(&mut v, 1, 1);
+        assert_eq!(v[0], 25);
+        assert_eq!(v[1], 50);
+        assert_eq!(v[2], 75);
+    }
+
+    #[test]
+    fn color_shadows_lift_dark_only() {
+        // Тени +1: тёмный пиксель светлеет, белый не меняется.
+        let mut v = vec![0u8; 2 * 4];
+        v.copy_from_slice(&[30, 30, 30, 255, 250, 250, 250, 255]);
+        ColorAdjustment { shadows: 1.0, ..Default::default() }.apply_u8(&mut v, 2, 1);
+        assert!(v[0] > 30, "тёмный пиксель должен светлеть: {}", v[0]);
+        assert_eq!(v[4], 250, "света не должны затрагиваться тенями");
+        // Тени −1: тёмный темнеет.
+        let mut v = vec![0u8; 4];
+        v.copy_from_slice(&[60, 60, 60, 255]);
+        ColorAdjustment { shadows: -1.0, ..Default::default() }.apply_u8(&mut v, 1, 1);
+        assert!(v[0] < 60, "отрицательные тени затемняют: {}", v[0]);
+    }
+
+    #[test]
+    fn color_highlights_recover_bright_only() {
+        // Света −1: яркий пиксель темнеет, чёрный не меняется.
+        let mut v = vec![0u8; 2 * 4];
+        v.copy_from_slice(&[240, 240, 240, 255, 10, 10, 10, 255]);
+        ColorAdjustment { highlights: -1.0, ..Default::default() }.apply_u8(&mut v, 2, 1);
+        assert!(v[0] < 240, "яркий пиксель должен темнеть: {}", v[0]);
+        assert_eq!(v[4], 10, "тени не должны затрагиваться светами");
+        // Света +1: яркий светлеет.
+        let mut v = vec![0u8; 4];
+        v.copy_from_slice(&[200, 200, 200, 255]);
+        ColorAdjustment { highlights: 1.0, ..Default::default() }.apply_u8(&mut v, 1, 1);
+        assert!(v[0] > 200);
+    }
+
+    #[test]
+    fn color_temperature_warms_cools() {
+        // Тёплая (+): R растёт, B падает; холодная (−): наоборот.
+        let warm = |t: f32| {
+            let mut v = vec![0u8; 4];
+            v.copy_from_slice(&[128, 128, 128, 255]);
+            ColorAdjustment { temperature: t, ..Default::default() }.apply_u8(&mut v, 1, 1);
+            (v[0], v[2])
+        };
+        let (wr, wb) = warm(1.0);
+        assert!(wr > 128 && wb < 128, "тёплый: R={wr} B={wb}");
+        let (cr, cb) = warm(-1.0);
+        assert!(cr < 128 && cb > 128, "холодный: R={cr} B={cb}");
+    }
+
+    #[test]
+    fn color_tint_green_magenta() {
+        let mut v = vec![0u8; 4];
+        v.copy_from_slice(&[100, 100, 100, 255]);
+        ColorAdjustment { tint: 1.0, ..Default::default() }.apply_u8(&mut v, 1, 1);
+        assert!(v[1] < 100, "маджента (+тинт) уменьшает зелёный: {}", v[1]);
+        let mut v = vec![0u8; 4];
+        v.copy_from_slice(&[100, 100, 100, 255]);
+        ColorAdjustment { tint: -1.0, ..Default::default() }.apply_u8(&mut v, 1, 1);
+        assert!(v[1] > 100, "зелёный (−тинт) увеличивает зелёный: {}", v[1]);
+    }
+
+    #[test]
+    fn color_vignette_darkens_corners() {
+        // 11×11, тёмная виньетка −0.5: центр почти без изменений, угол темнее.
+        let (w, h) = (11u32, 11u32);
+        let mut v = vec![200u8; (w * h * 4) as usize];
+        ColorAdjustment { vignette: -0.5, ..Default::default() }.apply_u8(&mut v, w, h);
+        let at = |x: usize, y: usize| v[(y * w as usize + x) * 4];
+        assert!(at(5, 5) > 190, "центр почти не тронут: {}", at(5, 5));
+        assert!(at(0, 0) < 160, "угол затемнён: {}", at(0, 0));
+        // Светлая виньетка +0.5: угол светлеет (кламп на 255 может съесть).
+        let mut v = vec![100u8; (w * h * 4) as usize];
+        ColorAdjustment { vignette: 0.5, ..Default::default() }.apply_u8(&mut v, w, h);
+        assert!(at(0, 0) > 100, "светлая виньетка осветляет угол: {}", at(0, 0));
+    }
+
+    #[test]
+    fn color_filter_sepia_tones() {
+        // Сила фильтра 1.0 на сером даёт классический сепия-тон (R > G > B).
+        let mut v = vec![0u8; 4];
+        v.copy_from_slice(&[128, 128, 128, 255]);
+        let mut c = ColorAdjustment { filter: 1.0, ..Default::default() };
+        c.saturation = 0.0;
+        c.apply_u8(&mut v, 1, 1);
+        assert!(v[0] > v[1] && v[1] > v[2], "сепия: R={} G={} B={}", v[0], v[1], v[2]);
+        // Сила 0 — не меняет.
+        let mut v = vec![0u8; 4];
+        v.copy_from_slice(&[128, 100, 60, 255]);
+        ColorAdjustment { filter: 0.0, ..Default::default() }.apply_u8(&mut v, 1, 1);
+        assert_eq!(&v[..3], &[128, 100, 60]);
+    }
+
+    #[test]
+    fn sharpen_flat_is_identity_and_edge_pops() {
+        // Однородное поле резкость не меняет (c − blur = 0).
+        let flat = Pixels::U8(vec![90u8; 16 * 16 * 4]);
+        let sharpened = sharpen_pixels(&flat, 16, 16, 1.5);
+        let Pixels::U8(a) = &flat else { panic!() };
+        let Pixels::U8(b) = &sharpened else { panic!() };
+        assert_eq!(a, b, "однородное поле не меняется резкостью");
+        // Вертикальная граница 0/255: тёмная сторона темнеет, светлая светлеет.
+        let (w, h) = (8u32, 4u32);
+        let mut edge = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..h {
+            for x in 0..w {
+                let v = if x < 4 { 0u8 } else { 255u8 };
+                edge.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let sharpened = sharpen_pixels(&Pixels::U8(edge), w, h, 1.0);
+        let Pixels::U8(v) = &sharpened else { panic!() };
+        let at = |x: usize, y: usize| v[(y * w as usize + x) * 4];
+        assert!(at(3, 2) < 90, "тёмная сторона контрастнее: {}", at(3, 2));
+        assert!(at(4, 2) > 165, "светлая сторона контрастнее: {}", at(4, 2));
+    }
+
+    #[test]
+    fn rotate_zero_is_identity() {
+        let (pixels, w, h) = pattern(6, 4);
+        let rotated = rotate_pixels(&pixels, w, h, 0.0, false);
+        assert_eq!(rotated.pixel_count(), (w * h) as usize);
+        let Pixels::U8(a) = &pixels else { panic!() };
+        let Pixels::U8(b) = &rotated else { panic!() };
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn rotate_small_angle_keeps_center_and_covers_with_auto() {
+        // Центральный пиксель остаётся на месте при любом угле.
+        let (w, h) = (101u32, 51u32);
+        let mut v = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..w * h {
+            v.extend_from_slice(&[10, 20, 30, 255]);
+        }
+        let rotated = rotate_pixels(&Pixels::U8(v), w, h, 12.0, true);
+        let Pixels::U8(r) = &rotated else { panic!() };
+        let at = |x: usize, y: usize| r[(y * w as usize + x) * 4];
+        assert!(at(50, 25) > 8, "центр сохраняет цвет: {}", at(50, 25));
+        // Автообрезка: углы не прозрачные (покрытие источником).
+        for (x, y) in [(0, 0), (100, 0), (0, 50), (100, 50)] {
+            assert_eq!(r[(y * w as usize + x) * 4 + 3], 255, "угол ({x},{y}) не прозрачен при автообрезке");
+        }
+    }
+
+    #[test]
+    fn rotate_without_auto_makes_transparent_corners() {
+        // 45° без автообрезки: углы выхода за пределами источника прозрачны.
+        let (w, h) = (64u32, 64u32);
+        let mut v = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..w * h {
+            v.extend_from_slice(&[200, 200, 200, 255]);
+        }
+        let rotated = rotate_pixels(&Pixels::U8(v), w, h, 45.0, false);
+        let Pixels::U8(r) = &rotated else { panic!() };
+        let alpha = |x: usize, y: usize| r[(y * w as usize + x) * 4 + 3];
+        assert_eq!(alpha(0, 0), 0, "угол прозрачен без автообрезки");
+        assert_eq!(alpha(63, 63), 0, "угол прозрачен без автообрезки");
+        assert_eq!(alpha(32, 32), 255, "центр непрозрачен");
+    }
+
+    #[test]
+    fn rotate_cover_zoom_matches_math() {
+        // 45° на квадрате: зум покрытия √2.
+        assert!((rotate_cover_zoom_ext(100.0, 100.0, 45.0) - 2.0f32.sqrt()).abs() < 1e-4);
+        assert!((rotate_cover_zoom_ext(100.0, 100.0, 0.0) - 1.0).abs() < 1e-6);
+        // Зум растёт с углом и симметричен по знаку.
+        assert!(rotate_cover_zoom_ext(1920.0, 1080.0, 20.0) > 1.0);
+        assert!(
+            (rotate_cover_zoom_ext(1920.0, 1080.0, 30.0)
+                - rotate_cover_zoom_ext(1920.0, 1080.0, -30.0))
+            .abs()
+                < 1e-5
+        );
+    }
+
+    #[test]
+    fn histogram_sums_and_bins() {
+        let mut v = Vec::new();
+        for i in 0..256u32 {
+            let x = i as u8;
+            v.extend_from_slice(&[x, 0, 255 - x, 255]);
+        }
+        let h = compute_histogram(&v);
+        let sum: u32 = h.r.iter().sum();
+        assert_eq!(sum, 256, "каждый бин R — ровно один пиксель");
+        assert_eq!(h.r[0], 1);
+        assert_eq!(h.r[255], 1);
+        assert_eq!(h.g[0], 256, "G везде 0");
+        // Люминанс серого 128 попадает в бины ~126..131.
+        let hg = compute_histogram(&[128u8, 128, 128, 255]);
+        assert_eq!(hg.luma[126..=131].iter().sum::<u32>(), 1);
+    }
+
+    #[test]
+    fn histogram_render_dims_and_background() {
+        let h = compute_histogram(&[40, 80, 120, 255]);
+        let img = render_histogram(&h, 256, 68);
+        assert_eq!(img.len(), 256 * 68 * 4);
+        // Левый верхний пиксель — тёмный фон (данных в бине 0 нет).
+        assert!(img[0] < 40 && img[3] == 255);
+        // Столбец бина люминанса: верх колонки светлее фона.
+        let lmax = *h.luma.iter().max().unwrap();
+        let bin = h.luma.iter().position(|&x| x == lmax).unwrap();
+        let top = (bin) * 4; // строка y=0 (верх), колонка bin
+        assert!(img[top] > 100 || img[top + 1] > 100 || img[top + 2] > 100, "верх столбца данных не фон");
+    }
+
+    #[test]
+    fn sample_pixel_applies_color() {
+        // Пипетка: яркость +1 → белый пиксель; координаты вне кадра — None.
+        let (pixels, w, h) = pattern(4, 4);
+        let c = ColorAdjustment { brightness: 1.0, ..Default::default() };
+        let px = sample_pixel(&pixels, w, h, 1.0, 2.0, &c).unwrap();
+        assert_eq!([px[0], px[1], px[2]], [255, 255, 255]);
+        assert!(sample_pixel(&pixels, w, h, -0.5, 1.0, &c).is_none());
+        assert!(sample_pixel(&pixels, w, h, 1.0, 4.0, &c).is_none());
+        // Нейтральная коррекция — точное значение пикселя.
+        let px = sample_pixel(&pixels, w, h, 3.0, 0.0, &ColorAdjustment::default()).unwrap();
+        assert_eq!(px[0], 3);
+        assert_eq!(px[1], 3);
     }
 
     #[test]
     fn color_u16_range() {
         let mut v = vec![32768u16; 4 * 4];
-        ColorAdjustment { brightness: 1.0, ..Default::default() }.apply_u16(&mut v);
+        ColorAdjustment { brightness: 1.0, ..Default::default() }.apply_u16(&mut v, 4, 4);
         assert!(v.iter().step_by(4).all(|&x| x == 65535));
     }
 
@@ -1234,6 +1937,8 @@ mod tests {
             ColorAdjustment::default(),
             format,
             quality,
+            0.0,
+            false,
         )
         .unwrap();
         let path = std::env::temp_dir().join(format!("koma-export-test.{0}", format.extension()));
@@ -1280,9 +1985,9 @@ mod tests {
     fn export_jpeg_quality_changes_size() {
         let (pixels, w, h) = pattern(64, 64);
         let small = export_pixels(&pixels, w, h, Orientation::default(), None,
-            ColorAdjustment::default(), ExportFormat::Jpeg, 10).unwrap();
+            ColorAdjustment::default(), ExportFormat::Jpeg, 10, 0.0, false).unwrap();
         let large = export_pixels(&pixels, w, h, Orientation::default(), None,
-            ColorAdjustment::default(), ExportFormat::Jpeg, 100).unwrap();
+            ColorAdjustment::default(), ExportFormat::Jpeg, 100, 0.0, false).unwrap();
         assert!(small.len() < large.len(), "качество 10 ({}) должно давать файл меньше, чем 100 ({})", small.len(), large.len());
     }
 
@@ -1292,7 +1997,7 @@ mod tests {
         let (pixels, w, h) = pattern(4, 3);
         let Pixels::U8(src) = &pixels else { panic!() };
         let data = export_pixels(&pixels, w, h, Orientation::default(), None,
-            ColorAdjustment::default(), ExportFormat::Bmp, 0).unwrap();
+            ColorAdjustment::default(), ExportFormat::Bmp, 0, 0.0, false).unwrap();
         // Проверка сигнатуры и V5-заголовка.
         assert_eq!(&data[..2], b"BM");
         let header_size = u32::from_le_bytes(data[14..18].try_into().unwrap());
@@ -1322,7 +2027,7 @@ mod tests {
         let crop = Rect::new(1, 1, 3, 3);
         let data = export_pixels(&pixels, w, h, o, Some(crop),
             ColorAdjustment { brightness: 0.5, ..Default::default() },
-            ExportFormat::Png, 0).unwrap();
+            ExportFormat::Png, 0, 0.0, false).unwrap();
         let img = zune_image::image::Image::read(
             zune_core::bytestream::ZCursor::new(data),
             zune_core::options::DecoderOptions::default(),
@@ -1341,7 +2046,75 @@ mod tests {
         let (pixels, w, h) = pattern(5, 5);
         assert!(export_pixels(&pixels, w, h, Orientation::default(),
             Some(Rect::new(3, 3, 4, 4)), ColorAdjustment::default(),
-            ExportFormat::Png, 0).is_err());
+            ExportFormat::Png, 0, 0.0, false).is_err());
+    }
+
+    #[test]
+    fn export_straighten_keeps_dims_and_applies_color() {
+        // Поворот +10° с автообрезкой: размеры сохранены, цвет применён.
+        let (w, h) = (32u32, 24u32);
+        let (pixels, _, _) = pattern(w, h);
+        let data = export_pixels(&pixels, w, h, Orientation::default(), None,
+            ColorAdjustment { exposure: 1.0, ..Default::default() },
+            ExportFormat::Png, 0, 10.0, true).unwrap();
+        let img = zune_image::image::Image::read(
+            zune_core::bytestream::ZCursor::new(data),
+            zune_core::options::DecoderOptions::default(),
+        ).unwrap();
+        let (dw, dh) = img.metadata().dimensions();
+        assert_eq!((dw as u32, dh as u32), (w, h), "поворот сохраняет размеры кадра");
+        // Нулевой угол не меняет буфер (идентичный экспорт).
+        let a = export_pixels(&pixels, w, h, Orientation::default(), None,
+            ColorAdjustment::default(), ExportFormat::Png, 0, 0.0, false).unwrap();
+        assert_eq!(a, export_pixels(&pixels, w, h, Orientation::default(), None,
+            ColorAdjustment::default(), ExportFormat::Png, 0, 0.00001, false).unwrap());
+    }
+
+    // --------------------- Миниатюра фона (блюр) ---------------------
+
+    #[test]
+    fn blurred_thumb_fits_side_and_keeps_ratio() {
+        let (w, h) = (1920u32, 1080u32);
+        let rgba = vec![128u8; (w * h * 4) as usize];
+        let (px, tw, th) = blurred_thumbnail(&rgba, w, h, BG_THUMB_SIDE).unwrap();
+        assert_eq!(px.len(), (tw * th * 4) as usize);
+        assert!(tw <= BG_THUMB_SIDE && th <= BG_THUMB_SIDE);
+        // 16:9 сохраняется с точностью округления.
+        assert!((tw as f32 / th as f32 - 16.0 / 9.0).abs() < 0.05);
+        // Апскейл запрещён: маленькое изображение не растягивается.
+        let (_, sw, sh) = blurred_thumbnail(&[7u8; 4 * 4 * 4], 4, 4, BG_THUMB_SIDE).unwrap();
+        assert_eq!((sw, sh), (4, 4));
+    }
+
+    #[test]
+    fn blurred_thumb_uniform_stays_uniform() {
+        let (w, h) = (200u32, 150u32);
+        let rgba = vec![90u8; (w * h * 4) as usize];
+        let (px, _, _) = blurred_thumbnail(&rgba, w, h, 64).unwrap();
+        // Однородный кадр блюр не меняет (в пределах округления окна).
+        assert!(px.iter().step_by(4).all(|&v| (85..=95).contains(&v)));
+    }
+
+    #[test]
+    fn blurred_thumb_reduces_contrast() {
+        // Попиксельная шахматка после блюра сглаживается: размах канала
+        // падает с 255 до ~50 (окно усредняет чередующиеся пиксели).
+        let (w, h) = (64u32, 64u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let v = if (x + y) % 2 == 0 { 255u8 } else { 0u8 };
+                rgba.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let before: u16 = rgba.iter().step_by(4).map(|&v| v as u16).max().unwrap()
+            - rgba.iter().step_by(4).map(|&v| v as u16).min().unwrap();
+        let (px, _, _) = blurred_thumbnail(&rgba, w, h, 64).unwrap();
+        let after: u16 = px.iter().step_by(4).map(|&v| v as u16).max().unwrap()
+            - px.iter().step_by(4).map(|&v| v as u16).min().unwrap();
+        assert!(after < before, "блюр не сгладил контраст: {after} vs {before}");
+        assert!(after < 80, "шахматка должна уйти в полутон: {after}");
     }
 }
+
 
