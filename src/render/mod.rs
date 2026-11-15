@@ -5,6 +5,7 @@
 //! OpenGL), см. AGENT.md, инвариант 1.
 
 pub mod context;
+pub mod gfx;
 pub mod gl_state;
 pub mod image_edit;
 pub mod image_pass;
@@ -14,7 +15,7 @@ use core::ffi::CStr;
 use std::ffi::CString;
 
 use glow::HasContext;
-use slint::GraphicsAPI;
+use slint::{ComponentHandle, GraphicsAPI};
 
 /// Сгенерированные bindgen-биндинги libplacebo (единый `build.rs`).
 ///
@@ -30,6 +31,20 @@ pub mod placebo {
     include!(concat!(env!("OUT_DIR"), "/placebo_bindings.rs"));
 }
 
+/// Явный режим активного медиа: гарантирует, что при смене вида контента
+/// (видео → фото/аудио) старый пасс очищается — иначе после видео на экране
+/// оставался последний кадр (баг этапа 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActiveMediaMode {
+    /// Ничего не открыто (старт, неподдерживаемый файл).
+    #[default]
+    Empty,
+    /// Изображение или обложка аудио.
+    Image,
+    /// Видео-сессия подключена.
+    Video,
+}
+
 /// Рендерер underlay: владеет libplacebo-контекстом и пассами.
 ///
 /// Живёт в `Rc<RefCell<_>>` UI-потока и подключается через
@@ -39,11 +54,17 @@ pub struct Renderer {
     // ДО pl_renderer/pl_opengl/pl_log (инвариант AGENT.md №5).
     image_pass: image_pass::ImagePass,
     video_pass: video_pass::VideoPass,
+    mode: ActiveMediaMode,
     ctx: Option<context::PlaceboContext>,
     gl: Option<glow::Context>,
     first_underlay_logged: bool,
     /// Первый `AfterRendering` обработан (breakdown старта напечатан).
     first_frame_done: bool,
+    /// Слабая ссылка на окно: чтение геометрии стеклянных панелей и
+    /// обновление индикатора масштаба (UI-поток, BeforeRendering).
+    ui: Option<slint::Weak<crate::MainWindow>>,
+    /// Последний отправленный в UI процент масштаба (защита от перерисовок).
+    last_zoom_percent: i32,
     /// Диагностика KOMA_DUMP=путь.png: выгрузить underlay-кадр (без UI) в PNG.
     /// Cell — maybe_dump не требует &mut self (gl/ctx заимствуют Renderer).
     dump_path: std::cell::Cell<Option<std::path::PathBuf>>,
@@ -67,18 +88,53 @@ impl Renderer {
         Self {
             image_pass: image_pass::ImagePass::new(),
             video_pass: video_pass::VideoPass::new(),
+            mode: ActiveMediaMode::Empty,
             ctx: None,
             gl: None,
             first_underlay_logged: false,
             first_frame_done: false,
+            ui: None,
+            last_zoom_percent: -1,
             dump_path: std::cell::Cell::new(dump_path),
             dump_frames: std::cell::Cell::new(dump_frames),
         }
     }
 
+    /// Слабая ссылка на окно (геометрия стекла + индикатор масштаба).
+    pub fn set_ui(&mut self, ui: slint::Weak<crate::MainWindow>) {
+        self.ui = Some(ui);
+    }
+
     /// Пасс изображений: приём декодированных кадров и статус для UI.
     pub fn image_pass_mut(&mut self) -> &mut image_pass::ImagePass {
         &mut self.image_pass
+    }
+
+    /// Явная смена режима активного медиа (UI-поток, при открытии файла).
+    ///
+    /// Гарантирует чистый переход: оба пасса очищаются от «чужого» контента,
+    /// остаточный кадр предыдущего режима не остаётся на экране.
+    pub fn set_media_mode(&mut self, mode: ActiveMediaMode) {
+        if mode == self.mode {
+            return;
+        }
+        tracing::info!(target: "render", from = ?self.mode, to = ?mode, "смена режима медиа");
+        match mode {
+            ActiveMediaMode::Empty => {
+                self.image_pass.clear();
+                self.video_pass.clear();
+            }
+            ActiveMediaMode::Image => {
+                // Остаточный кадр видео обязан исчезнуть — иначе после
+                // открытия фото рендер продолжал показывать видео.
+                self.video_pass.clear();
+            }
+            ActiveMediaMode::Video => {
+                // Смена видео на видео: обложка/фото предыдущего трека.
+                self.image_pass.clear();
+            }
+        }
+        self.mode = mode;
     }
 
     /// Пасс изображений (только чтение: снимок характеристик для панели «ⓘ»).
@@ -106,6 +162,11 @@ impl Renderer {
         self.image_pass.clear();
     }
 
+    /// Остановить видео-пасс (остановка плеера без смены файла).
+    pub fn clear_video(&mut self) {
+        self.video_pass.clear();
+    }
+
     /// Плавный зум колесом к курсору (`cx`/`cy` — физические пиксели окна).
     pub fn zoom_at(&mut self, factor: f32, cx: f32, cy: f32) {
         self.image_pass.zoom_at(factor, cx, cy);
@@ -128,14 +189,12 @@ impl Renderer {
             slint::RenderingState::RenderingSetup => self.setup(api),
             slint::RenderingState::BeforeRendering => self.render_underlay(),
             slint::RenderingState::RenderingTeardown => self.teardown(),
-            slint::RenderingState::AfterRendering => {
-                // Первый завершённый кадр: печатаем breakdown холодного
-                // старта (профайлер сам гарантирует однократность).
-                if !self.first_frame_done {
-                    self.first_frame_done = true;
-                    crate::prof::mark("render: первый AfterRendering (кадр завершён)");
-                    crate::prof::print_summary_once();
-                }
+            // Первый завершённый кадр: печатаем breakdown холодного старта
+            // (профайлер сам гарантирует однократность).
+            slint::RenderingState::AfterRendering if !self.first_frame_done => {
+                self.first_frame_done = true;
+                crate::prof::mark("render: первый AfterRendering (кадр завершён)");
+                crate::prof::print_summary_once();
             }
             _ => {}
         }
@@ -192,6 +251,12 @@ impl Renderer {
         if !self.first_underlay_logged {
             crate::prof::mark_once("render: первый BeforeRendering (underlay)");
         }
+        // Стеклянные панели и индикатор масштаба — ДО разъёма gl/ctx (методы
+        // берут &mut self; индикатор отрисовывает масштаб предыдущего кадра —
+        // лаг в один кадр не виден).
+        self.sync_glass_rects();
+        self.sync_zoom_indicator();
+
         let (Some(gl), Some(ctx)) = (&self.gl, &self.ctx) else {
             if !self.first_underlay_logged {
                 self.first_underlay_logged = true;
@@ -235,6 +300,67 @@ impl Renderer {
 
         // Диагностическая выгрузка — после рендера (заимствований self нет).
         self.maybe_dump(gl);
+    }
+
+    /// Прямоугольники стеклянных панелей (тулбар + панель цвета) из UI-свойств
+    /// → `image_pass.set_glass_rects`. Читается до рендера каждого кадра;
+    /// когда тулбар скрыт — список пуст (рёндер идёт сразу на экран).
+    fn sync_glass_rects(&mut self) {
+        let Some(ui) = self.ui.as_ref().and_then(slint::Weak::upgrade) else {
+            self.image_pass.set_glass_rects(Vec::new());
+            return;
+        };
+        let visible = ui.get_has_image()
+            && ui.get_hud_visible()
+            && !ui.get_crop_open()
+            && !ui.get_resize_open()
+            && !ui.get_save_open()
+            && !ui.get_settings_open()
+            && !ui.get_info_open();
+        let mut rects = Vec::new();
+        if visible {
+            let sf = ui.window().scale_factor();
+            // Логические px → физические (y уже сверху вниз, как в UI).
+            let bar = ui.get_glass_bar_rect();
+            rects.push(gfx::GlassRect {
+                x: bar.x * sf,
+                y: bar.y * sf,
+                w: bar.w * sf,
+                h: bar.h * sf,
+            });
+            if ui.get_color_open() {
+                let c = ui.get_glass_color_rect();
+                rects.push(gfx::GlassRect {
+                    x: c.x * sf,
+                    y: c.y * sf,
+                    w: c.w * sf,
+                    h: c.h * sf,
+                });
+            }
+            if ui.get_bg_open() {
+                let b = ui.get_glass_bg_rect();
+                rects.push(gfx::GlassRect {
+                    x: b.x * sf,
+                    y: b.y * sf,
+                    w: b.w * sf,
+                    h: b.h * sf,
+                });
+            }
+        }
+        self.image_pass.set_glass_rects(rects);
+    }
+
+    /// Индикатор масштаба: физический масштаб отображения (пиксель окна на
+    /// пиксель изображения) в процентах, 100% в режиме 1:1. Обновляется
+    /// ТОЛЬКО при изменении значения (иначе каждый кадр просил перерисовку).
+    fn sync_zoom_indicator(&mut self) {
+        let Some(ui) = self.ui.as_ref().and_then(slint::Weak::upgrade) else { return };
+        let Some((_, _, scale)) = self.image_pass.display_mapping() else { return };
+        let percent = (scale * 100.0).round().clamp(1.0, 25_600.0) as i32;
+        if percent != self.last_zoom_percent {
+            self.last_zoom_percent = percent;
+            ui.set_zoom_percent(percent);
+        }
     }
 
     /// Диагностическая выгрузка underlay-кадра (KOMA_DUMP): glReadPixels
@@ -283,8 +409,14 @@ impl Renderer {
 
     fn teardown(&mut self) {
         // pl_tex -> pl_renderer -> pl_opengl -> pl_log (порядок полей + Drop).
+        // GL-ресурсы стекла (FBO/программы/VAO) — наши собственные объекты,
+        // не pl_tex: уничтожаются напрямую в контексте до pl_opengl_destroy.
+        if let Some(gl) = &self.gl {
+            self.image_pass.destroy_gfx(gl);
+        }
         self.image_pass.destroy_tex();
         self.video_pass.destroy_tex();
+        self.mode = ActiveMediaMode::Empty;
         self.ctx = None;
         self.gl = None;
         self.first_underlay_logged = false;

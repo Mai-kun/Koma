@@ -78,9 +78,14 @@ impl<'a> GlStateGuard<'a> {
             };
 
             // FemtoVG может оставить включённый scissor — libplacebo должен
-            // видеть весь target-фрейм, иначе кадр обрежется.
+            // видеть весь target-фрейм, иначе кадр обрежется. То же со
+            // stencil: FemtoVG клиппирует скруглённые пути через трафарет —
+            // оставленная маска обрезала фуллскрин-квады наших GL-пассов
+            // (gfx.rs) до формы последнего пути (круг/панель).
             gl.disable(glow::SCISSOR_TEST);
             gl.disable(glow::BLEND);
+            gl.disable(glow::STENCIL_TEST);
+            gl.disable(glow::DEPTH_TEST);
 
             Self { gl, saved }
         }
