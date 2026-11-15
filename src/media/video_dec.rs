@@ -2194,7 +2194,7 @@ mod tests {
         } else {
             // SAFETY: параметры валидного потока.
             let mut params = unsafe { ffi::AvCodecParams::copy_from_stream(
-                unsafe { (*stream).codecpar }) }.expect("params");
+                (*stream).codecpar) }.expect("params");
             let (c, setup) = hwaccel::open_decoder(params.as_mut_ptr()).expect("hw decoder");
             (c, setup.is_some())
         };

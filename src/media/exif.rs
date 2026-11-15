@@ -10,13 +10,15 @@
 /// Распознанные EXIF-теги (подпись на русском → значение).
 pub type ExifTags = Vec<(String, String)>;
 
-/// Извлечь EXIF из файла по расширению: JPEG — APP1, PNG — чанк `eXIf`.
-/// Остальные форматы: фото-EXIF обычно отсутствует — пустой список.
+/// Извлечь EXIF из файла по расширению: JPEG — APP1, PNG — чанк `eXIf`,
+/// WebP — RIFF-чанк `EXIF`. Остальные форматы: фото-EXIF обычно отсутствует —
+/// пустой список.
 pub fn parse(bytes: &[u8], ext: &str) -> ExifTags {
     let ext = ext.to_ascii_lowercase();
     let tiff: Option<&[u8]> = match ext.as_str() {
         "jpg" | "jpeg" => jpeg_exif_blob(bytes),
         "png" => png_exif_blob(bytes),
+        "webp" => webp_exif_blob(bytes),
         _ => None,
     };
     tiff.map(tiff_tags).unwrap_or_default()
@@ -86,9 +88,37 @@ fn png_exif_blob(bytes: &[u8]) -> Option<&[u8]> {
     }
 }
 
+/// Найти TIFF-блоб EXIF в WebP: RIFF-контейнер, чанк `EXIF`
+/// (данные целиком — TIFF; little-endian длины, выравнивание чанков 2 байта).
+fn webp_exif_blob(bytes: &[u8]) -> Option<&[u8]> {
+    // RIFF....WEBPVP8 ...
+    if bytes.len() < 16 || !bytes.starts_with(b"RIFF") || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    let riff_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let end = (8 + riff_len).min(bytes.len());
+    let mut i = 12usize;
+    while i + 8 <= end {
+        let kind = &bytes[i..i + 4];
+        let len = u32::from_le_bytes([
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]) as usize;
+        let data = bytes.get(i + 8..i + 8 + len)?;
+        if kind == b"EXIF" {
+            // Редкий вариант с префиксом «Exif\0\0» (как в JPEG APP1).
+            return Some(data.strip_prefix(b"Exif\0\0").unwrap_or(data));
+        }
+        // Чанки выровнены на 2 байта: нечётная длина дополняется байтом.
+        i += 8 + len + (len & 1);
+    }
+    None
+}
+
 /// Разобрать TIFF-блоб (IFD0 + SubIFD Exif) в список подписанных тегов.
-fn tiff_tags(tiff: &[u8]) -> ExifTags {
-    let little = match tiff.get(0..2) {
+fn tiff_tags(tiff: &[u8]) -> ExifTags {    let little = match tiff.get(0..2) {
         Some(b"II") => true,
         Some(b"MM") => false,
         _ => return Vec::new(),
@@ -460,9 +490,36 @@ mod tests {
     }
 
     #[test]
+    fn webp_exif_chunk_is_found() {
+        let tiff = synth_tiff();
+        // RIFF: «RIFF» + размер + «WEBP» + чанки. Перед EXIF — нечётный чанк
+        // (проверка байта-паддинга выравнивания), EXIF — с JPEG-подобным
+        // префиксом «Exif\0\0» (вариант некоторых энкодеров).
+        let mut webp = Vec::new();
+        webp.extend_from_slice(b"WEBP");
+        webp.extend_from_slice(b"ODD ");
+        webp.extend_from_slice(&3u32.to_le_bytes());
+        webp.extend_from_slice(b"abc");
+        webp.push(0); // паддинг выравнивания
+        let data = [b"Exif\0\0".as_slice(), tiff.as_slice()].concat();
+        webp.extend_from_slice(b"EXIF");
+        webp.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        webp.extend_from_slice(&data);
+        let riff_size = (webp.len()) as u32;
+        let mut riff = Vec::new();
+        riff.extend_from_slice(b"RIFF");
+        riff.extend_from_slice(&riff_size.to_le_bytes());
+        riff.extend_from_slice(&webp);
+        let blob = webp_exif_blob(&riff).expect("чанк EXIF найден");
+        assert_eq!(blob, tiff.as_slice());
+        assert_eq!(tiff_tags(blob).len(), 4);
+    }
+
+    #[test]
     fn garbage_is_empty() {
         assert!(parse(b"not an image", "jpg").is_empty());
         assert!(parse(&[0xFF, 0xD8, 0x00, 0x01], "jpg").is_empty());
         assert!(parse(b"\x89PNG\r\n\x1a\ntruncated", "png").is_empty());
+        assert!(parse(b"RIFF\x00\x00\x00\x00WEBP", "webp").is_empty());
     }
 }
