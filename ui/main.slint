@@ -17,7 +17,7 @@ import { TitleBar } from "titlebar.slint";
 import { Hud } from "hud.slint";
 import { SettingsOverlay } from "settings.slint";
 import { InfoPanel, InfoRow } from "info.slint";
-import { ImageToolbar, CropOverlay, ResizePanel, SavePanel } from "image_tools.slint";
+import { ImageToolbar, CropOverlay, ResizePanel, SavePanel, GlassRect } from "image_tools.slint";
 
 export component MainWindow inherits Window {
     background: transparent;
@@ -71,9 +71,19 @@ export component MainWindow inherits Window {
     // ---- Редактор изображений (image_editor.rs) ----
     // Тулбар виден только при загруженном изображении.
     in property <bool> can-undo: false;
+    in property <bool> can-redo: false;
     in property <bool> edited: false;
     in-out property <bool> edit-busy: false;
     in-out property <int> fit-state: 0;
+    // «До/После»: удержание клавиши \ или кнопки тулбара.
+    in-out property <bool> compare-active: false;
+    // Индикатор масштаба (обновляется из рендера) + ввод точного процента.
+    in property <int> zoom-percent: 100;
+    in-out property <bool> zoom-input-open: false;
+    // Фон вокруг изображения: индекс режима + hex своего цвета.
+    in-out property <bool> bg-open: false;
+    in-out property <int> bg-mode-index: 0;
+    in-out property <string> bg-custom-color: "#12121a";
     // Кроп-оверлей: геометрия в логических пикселях окна.
     in-out property <bool> crop-open: false;
     in property <float> crop-img-x: 0.0;
@@ -96,6 +106,43 @@ export component MainWindow inherits Window {
     in property <string> color-contrast-text: "1.00";
     in property <string> color-saturation-text: "1.00";
     in property <string> color-gamma-text: "1.00";
+    // Этап 2: дополнительные параметры + поворот + пресеты + гистограмма.
+    in property <float> color-exposure-slider: 0.5;
+    in property <float> color-shadows-slider: 0.5;
+    in property <float> color-highlights-slider: 0.5;
+    in property <float> color-temperature-slider: 0.5;
+    in property <float> color-tint-slider: 0.5;
+    in property <float> color-sharpen-slider: 0.0;
+    in property <float> color-vignette-slider: 0.5;
+    in property <float> color-filter-slider: 0.0;
+    in property <float> color-straighten-slider: 0.5;
+    in property <string> color-exposure-text: "0.00";
+    in property <string> color-shadows-text: "0.00";
+    in property <string> color-highlights-text: "0.00";
+    in property <string> color-temperature-text: "0.00";
+    in property <string> color-tint-text: "0.00";
+    in property <string> color-sharpen-text: "0.00";
+    in property <string> color-vignette-text: "0.00";
+    in property <string> color-filter-text: "0.00";
+    in property <string> color-straighten-text: "0.0°";
+    in-out property <bool> straighten-auto: true;
+    in property <float> straighten-angle: 0.0;
+    in-out property <bool> straighten-dragging: false;
+    in property <int> preset-index: 0;
+    in property <image> histogram-image;
+    // Пипетка (K): активный режим + данные под курсором.
+    in-out property <bool> eyedropper-active: false;
+    in-out property <float> eyedropper-x: 0.0;
+    in-out property <float> eyedropper-y: 0.0;
+    in property <string> eyedropper-hex: "";
+    in property <string> eyedropper-rgb: "";
+    in property <string> eyedropper-hsl: "";
+    in property <color> eyedropper-swatch: #ffffff;
+    // Повёрнутый контейнер кроп-оверлея (изображение с зумом автообрезки).
+    in property <float> crop-rot-x: 0.0;
+    in property <float> crop-rot-y: 0.0;
+    in property <float> crop-rot-w: 0.0;
+    in property <float> crop-rot-h: 0.0;
     // Ресайз.
     in-out property <bool> resize-open: false;
     in property <string> resize-w-text: "";
@@ -175,6 +222,22 @@ export component MainWindow inherits Window {
     callback color-toggle();
     callback color-changed(int, float);
     callback color-reset();
+    callback color-param-reset(int);   // двойной клик по слайдеру
+    callback color-value-entered(int, string); // ручной ввод значения
+    callback color-drag-start(int);    // начало жеста слайдера (undo-шаг)
+    callback color-drag-end(int);
+    callback preset-selected(int);
+    callback straighten-auto-changed(bool);
+    callback copy-correction();
+    callback paste-correction();
+    callback eyedropper-toggle();
+    callback eyedropper-move(float, float); // логические px окна
+    callback eyedropper-pick();
+    callback bg-toggle-requested();    // открыть/закрыть панель фона
+    callback redo-edit();
+    callback compare-hold(bool);       // true — нажали «До/После», false — отпустили
+    callback bg-mode-changed(int, string);
+    callback zoom-percent-entered(string);
 
     // Есть ли вообще контент (картинка или аудио): для заглушки HUD.
     property <bool> has-media: root.has-image || root.has-audio || root.has-video;
@@ -198,7 +261,11 @@ export component MainWindow inherits Window {
                 self.last-x = self.mouse-x;
                 self.last-y = self.mouse-y;
                 // В режиме кропа ввод поглощает оверлей — пан неактивен.
-                self.panning = root.has-image && !root.crop-open;
+                self.panning = root.has-image && !root.crop-open && !root.eyedropper-active;
+                // Пипетка: клик ЛКМ копирует цвет под курсором.
+                if root.eyedropper-active {
+                    root.eyedropper-pick();
+                }
                 root.titlebar-latched = false;
             }
             if ev.kind == PointerEventKind.up {
@@ -206,7 +273,11 @@ export component MainWindow inherits Window {
             }
         }
         moved => {
-            if self.panning {
+            if root.eyedropper-active {
+                root.eyedropper-move(self.mouse-x / 1px, self.mouse-y / 1px);
+                root.eyedropper-x = self.mouse-x / 1px;
+                root.eyedropper-y = self.mouse-y / 1px;
+            } else if self.panning {
                 root.pan-by(self.mouse-x - self.last-x, self.mouse-y - self.last-y);
                 self.last-x = self.mouse-x;
                 self.last-y = self.mouse-y;
@@ -365,17 +436,29 @@ export component MainWindow inherits Window {
     }
 
     // ---- Редактор изображений: тулбар (только для изображений) ----
-    if root.has-image && !root.crop-open && !root.resize-open && !root.save-open
-        && root.hud-visible && !root.settings-open && !root.info-open: ImageToolbar {
+    // Безусловный элемент с visible (а не `if`): геометрия стеклянных панелей
+    // ниже читается прямыми биндингами из Rust каждый кадр — условные
+    // элементы недоступны по имени, а changed-коллбэки не срабатывают для
+    // ленивых биндингов геометрии.
+    toolbar := ImageToolbar {
+        visible: root.has-image && !root.crop-open && !root.resize-open && !root.save-open
+            && root.hud-visible && !root.settings-open && !root.info-open;
         x: 0;
         y: parent.height - self.height - 12px;
         width: 100%;
 
         fit-state: root.fit-state;
         can-undo: root.can-undo;
+        can-redo: root.can-redo;
         edited: root.edited;
         busy: root.edit-busy;
         color-open: root.color-open;
+        compare-active: root.compare-active;
+        zoom-percent: root.zoom-percent;
+        zoom-input-open <=> root.zoom-input-open;
+        bg-open <=> root.bg-open;
+        bg-mode-index: root.bg-mode-index;
+        bg-custom-color <=> root.bg-custom-color;
         brightness-slider: root.color-brightness-slider;
         contrast-slider: root.color-contrast-slider;
         saturation-slider: root.color-saturation-slider;
@@ -384,21 +467,90 @@ export component MainWindow inherits Window {
         contrast-text: root.color-contrast-text;
         saturation-text: root.color-saturation-text;
         gamma-text: root.color-gamma-text;
+        exposure-slider: root.color-exposure-slider;
+        shadows-slider: root.color-shadows-slider;
+        highlights-slider: root.color-highlights-slider;
+        temperature-slider: root.color-temperature-slider;
+        tint-slider: root.color-tint-slider;
+        sharpen-slider: root.color-sharpen-slider;
+        vignette-slider: root.color-vignette-slider;
+        filter-slider: root.color-filter-slider;
+        straighten-slider: root.color-straighten-slider;
+        exposure-text: root.color-exposure-text;
+        shadows-text: root.color-shadows-text;
+        highlights-text: root.color-highlights-text;
+        temperature-text: root.color-temperature-text;
+        tint-text: root.color-tint-text;
+        sharpen-text: root.color-sharpen-text;
+        vignette-text: root.color-vignette-text;
+        filter-text: root.color-filter-text;
+        straighten-text: root.color-straighten-text;
+        straighten-auto <=> root.straighten-auto;
+        preset-index: root.preset-index;
+        histogram-img: root.histogram-image;
+        eyedropper-active: root.eyedropper-active;
 
         rotate-cw => root.rotate-image(true);
         rotate-ccw => root.rotate-image(false);
+        rotate-180 => { root.rotate-image(true); root.rotate-image(true); }
         flip-h => root.flip-image(true);
         flip-v => root.flip-image(false);
         fit-selected(i) => root.fit-selected(i);
         crop-requested => root.crop-toggle();
         resize-requested => root.resize-requested();
         color-toggle => root.color-toggle();
+        bg-toggle => root.bg-toggle-requested();
+        bg-mode-changed(i, hex) => { root.bg-mode-changed(i, hex); }
         undo-requested => root.undo-edit();
+        redo-requested => root.redo-edit();
+        compare-hold(on) => root.compare-hold(on);
         reset-requested => root.reset-edits();
         save-requested => root.save-requested();
+        zoom-input-requested => { root.zoom-input-open = !root.zoom-input-open; }
+        zoom-entered(t) => root.zoom-percent-entered(t);
+        info-requested => root.info-toggle();
         color-changed(i, v) => root.color-changed(i, v);
         color-reset => root.color-reset();
+        color-param-reset(f) => root.color-param-reset(f);
+        color-value-entered(f, t) => root.color-value-entered(f, t);
+        color-drag-start(f) => {
+            root.color-drag-start(f);
+            // Поворот: показывать сетку выравнивания горизонта при драге.
+            if f == 12 { root.straighten-dragging = true; }
+        }
+        color-drag-end(f) => {
+            root.color-drag-end(f);
+            if f == 12 { root.straighten-dragging = false; }
+        }
+        preset-selected(i) => root.preset-selected(i);
+        straighten-auto-changed(v) => root.straighten-auto-changed(v);
+        copy-correction => root.copy-correction();
+        paste-correction => root.paste-correction();
+        eyedropper-toggle => root.eyedropper-toggle();
     }
+
+    // Прямоугольники стеклянных панелей в координатах окна (лог. px; тулбар
+    // стоит на y = parent.height - toolbar.height - 12px). Читаются Rust'ом
+    // каждый кадр — биндинги пересчитываются сами; скрытый тулбар даёт нули
+    // (Rust дополнительно фильтрует по флагам видимости).
+    in property <GlassRect> glass-bar-rect: {
+        x: toolbar.bar-rect.x,
+        y: toolbar.bar-rect.y + (root.height - toolbar.height - 12px) / 1px,
+        w: toolbar.bar-rect.w,
+        h: toolbar.bar-rect.h,
+    };
+    in property <GlassRect> glass-color-rect: {
+        x: toolbar.color-rect.x,
+        y: toolbar.color-rect.y + (root.height - toolbar.height - 12px) / 1px,
+        w: toolbar.color-rect.w,
+        h: toolbar.color-rect.h,
+    };
+    in property <GlassRect> glass-bg-rect: {
+        x: toolbar.bg-rect.x,
+        y: toolbar.bg-rect.y + (root.height - toolbar.height - 12px) / 1px,
+        w: toolbar.bg-rect.w,
+        h: toolbar.bg-rect.h,
+    };
 
     // Режим кропа: оверлей затемнения + рамка (поверх тулбара — он скрыт).
     if root.crop-open: CropOverlay {
@@ -409,6 +561,11 @@ export component MainWindow inherits Window {
         img-y: root.crop-img-y;
         img-w: root.crop-img-w;
         img-h: root.crop-img-h;
+        rot-x: root.crop-rot-x;
+        rot-y: root.crop-rot-y;
+        rot-w: root.crop-rot-w;
+        rot-h: root.crop-rot-h;
+        straighten-angle: root.straighten-angle;
         rect-x: root.crop-rect-x;
         rect-y: root.crop-rect-y;
         rect-w: root.crop-rect-w;
@@ -458,6 +615,69 @@ export component MainWindow inherits Window {
         format-changed(i) => root.save-format-changed(i);
     }
 
+    // Сетка выравнивания горизонта: видна, пока тянется слайдер «Поворот»
+    // (тонкие полупрозрачные линии с шагом третей поверх всего кадра).
+    if root.straighten-dragging && root.has-image && !root.crop-open: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: transparent;
+        for i in [1, 2]: Rectangle {
+            x: parent.width * i / 3;
+            y: 0;
+            width: 1px;
+            height: parent.height;
+            background: #ffffff38;
+        }
+        for i in [1, 2]: Rectangle {
+            x: 0;
+            y: parent.height * i / 3;
+            width: parent.width;
+            height: 1px;
+            background: #ffffff38;
+        }
+    }
+
+    // Пипетка: мини-превью цвета рядом с курсором (увеличенный квадрат с
+    // прицелом) + точные значения #RRGGBB · RGB · HSL.
+    if root.eyedropper-active && root.has-image && root.eyedropper-hex != "": Rectangle {
+        x: Math.min(root.eyedropper-x * 1px + 18px, parent.width - self.width - 8px);
+        y: Math.min(root.eyedropper-y * 1px + 18px, parent.height - self.height - 8px);
+        width: eyedropper-text.preferred-width + 74px;
+        height: 64px;
+        border-radius: 8px;
+        background: #12141cf0;
+        border-width: 1px;
+        border-color: #ffffff2c;
+
+        // Мини-превью: увеличенный квадрат цвета с прицелом.
+        Rectangle {
+            x: 8px;
+            y: 8px;
+            width: 48px;
+            height: 48px;
+            border-radius: 5px;
+            background: root.eyedropper-swatch;
+            border-width: 1px;
+            border-color: #ffffff44;
+            Rectangle { x: parent.width / 2 - 6px; y: parent.height / 2; width: 12px; height: 1px; background: #ffffffaa; }
+            Rectangle { x: parent.width / 2; y: parent.height / 2 - 6px; width: 1px; height: 12px; background: #ffffffaa; }
+        }
+        VerticalLayout {
+            x: 64px;
+            y: 8px;
+            width: parent.width - 72px;
+            spacing: 2px;
+            eyedropper-text := Text {
+                text: root.eyedropper-hex;
+                font-size: 12px;
+                font-weight: 700;
+                color: #ffffff;
+            }
+            Text { text: root.eyedropper-rgb; font-size: 10px; color: #c0c0d0; }
+            Text { text: root.eyedropper-hsl; font-size: 10px; color: #c0c0d0; }
+        }
+    }
+
     // Горячие клавиши: O — открыть, Ctrl+V — файл из буфера, Space — play/pause, Left/Right — ±5 c,
     // Shift+Left/Right — ±30 c, Up/Down — громкость, F — полный экран,
     // M — mute, S — режим субтитров, PgUp/PgDn — трек, C — настройки, I — характеристики,
@@ -467,7 +687,9 @@ export component MainWindow inherits Window {
             // Esc: закрыть открытую панель/режим (кроп, ресайз, сохранение,
             // настройки, характеристики).
             if e.text == Key.Escape {
-                if root.crop-open {
+                if root.eyedropper-active {
+                    root.eyedropper-toggle();
+                } else if root.crop-open {
                     root.crop-cancel();
                 } else if root.resize-open {
                     root.resize-cancel();
@@ -475,11 +697,39 @@ export component MainWindow inherits Window {
                     root.save-cancel();
                 } else if root.color-open {
                     root.color-open = false;
+                } else if root.bg-open {
+                    root.bg-open = false;
+                } else if root.zoom-input-open {
+                    root.zoom-input-open = false;
                 } else if root.settings-open {
                     root.settings-open = false;
                 } else if root.info-open {
                     root.info-open = false;
                 }
+                return accept;
+            }
+            // Ctrl+Shift+C: копировать коррекцию (до Ctrl+V/обычных клавиш).
+            if root.has-image
+                && (e.modifiers.control || e.modifiers.meta)
+                && e.modifiers.shift
+                && (e.text == "c" || e.text == "C" || e.text == "с" || e.text == "С"
+                    || e.text == "\u{3}") {
+                root.copy-correction();
+                return accept;
+            }
+            // Ctrl+Shift+V: вставить коррекцию (до Ctrl+V вставки файла).
+            if root.has-image
+                && (e.modifiers.control || e.modifiers.meta)
+                && e.modifiers.shift
+                && (e.text == "v" || e.text == "V" || e.text == "м" || e.text == "М"
+                    || e.text == "\u{16}") {
+                root.paste-correction();
+                return accept;
+            }
+            // K: пипетка (и русская раскладка: K — «л»).
+            if root.has-image
+                && (e.text == "k" || e.text == "K" || e.text == "л" || e.text == "Л") {
+                root.eyedropper-toggle();
                 return accept;
             }
             // Ctrl+V: вставка файла/пути из буфера обмена. Slint с Ctrl
@@ -499,12 +749,40 @@ export component MainWindow inherits Window {
                 root.save-requested();
                 return accept;
             }
+            // Ctrl+Shift+Z: redo правок изображения (проверяется ДО Ctrl+Z).
+            if root.has-image
+                && (e.modifiers.control || e.modifiers.meta)
+                && e.modifiers.shift
+                && (e.text == "z" || e.text == "Z" || e.text == "я" || e.text == "Я") {
+                root.redo-edit();
+                return accept;
+            }
+            // Ctrl+Y: redo (в т.ч. русская раскладка: Y — «н»).
+            if root.has-image
+                && (e.modifiers.control || e.modifiers.meta)
+                && (e.text == "y" || e.text == "Y" || e.text == "н" || e.text == "Н"
+                    || e.text == "\u{19}") {
+                root.redo-edit();
+                return accept;
+            }
             // Ctrl+Z: undo правок изображения.
             if root.has-image
                 && (e.modifiers.control || e.modifiers.meta)
                 && (e.text == "z" || e.text == "Z" || e.text == "я" || e.text == "Я"
                     || e.text == "\u{1a}") {
                 root.undo-edit();
+                return accept;
+            }
+            // Enter: применить кроп (неразрушающий предпросмотр).
+            if root.crop-open && e.text == Key.Return {
+                root.crop-apply();
+                return accept;
+            }
+            // \ (удержание): временно показать оригинал («До/После»).
+            if root.has-image && e.text == "\\" {
+                if !root.compare-active {
+                    root.compare-hold(true);
+                }
                 return accept;
             }
             // ---- Редактор изображений: R/Shift+R, H, V, 1, X ----
@@ -586,6 +864,14 @@ export component MainWindow inherits Window {
             }
             if e.text == Key.PageDown {
                 root.next-track();
+                return accept;
+            }
+            return reject;
+        }
+        // Отпускание \: вернуть правки («До/После» выключается).
+        key-released(e) => {
+            if root.has-image && e.text == "\\" && root.compare-active {
+                root.compare-hold(false);
                 return accept;
             }
             return reject;

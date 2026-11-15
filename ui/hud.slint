@@ -157,12 +157,13 @@ export component Hud inherits Rectangle {
             mouse-cursor: pointer;
             clicked => root.info-requested();
         }
-        Text {
-            text: "ⓘ";
-            font-size: 15px;
-            color: img-info-ta.has-hover ? #ffffff : #d8d8e4;
-            horizontal-alignment: center;
-            vertical-alignment: center;
+        Image {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 18px;
+            height: 18px;
+            source: @image-url("icons/info.svg");
+            colorize: img-info-ta.has-hover ? #ffffff : #d8d8e4;
         }
     }
 
