@@ -141,31 +141,8 @@ export component Hud inherits Rectangle {
         }
     }
 
-    // Кнопка «Характеристики» для изображений (у них нет панели управления):
-    // маленький маркер снизу справа, виден пока HUD не скрылся.
-    if root.has-image && root.hud-visible: Rectangle {
-        x: parent.width - self.width - 12px;
-        y: parent.height - self.height - 12px;
-        width: 36px;
-        height: 36px;
-        border-radius: 9px;
-        background: #b3000000;
-        border-width: 1px;
-        border-color: #ffffff14;
-
-        img-info-ta := TouchArea {
-            mouse-cursor: pointer;
-            clicked => root.info-requested();
-        }
-        Image {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            width: 18px;
-            height: 18px;
-            source: @image-url("icons/info.svg");
-            colorize: img-info-ta.has-hover ? #ffffff : #d8d8e4;
-        }
-    }
+    // Кнопка «Характеристики» для изображений убрана: у тулбара изображений
+    // есть собственная кнопка ⓘ (раньше рисовались две рядом — дубликат).
 
     // Плавающая панель управления снизу поверх рендера libplacebo.
     if root.has-audio && root.hud-visible: Rectangle {
@@ -309,15 +286,25 @@ export component Hud inherits Rectangle {
         }
     }
 
-    // Строка статуса/ошибок внизу HUD (выше панели управления).
-    Text {
-        y: parent.height - self.height - (root.has-audio && root.hud-visible ? 84px : 10px);
+    // Строка статуса/ошибок внизу HUD: плотная почти непрозрачная плашка —
+    // текст читаем поверх любого кадра (трава/небо/снег).
+    if root.status-text != "": Rectangle {
         x: 12px;
-        width: parent.width - 24px;
-        text: root.status-text;
-        font-size: 11px;
-        color: #b06a6a;
-        overflow: elide;
-        visible: root.status-text != "";
+        y: parent.height - self.height - (root.has-audio && root.hud-visible ? 84px : 10px);
+        width: status-text.preferred-width + 20px;
+        height: status-text.preferred-height + 12px;
+        border-radius: 7px;
+        background: #0e1017f0;
+        border-width: 1px;
+        border-color: #ff8a8a55;
+
+        status-text := Text {
+            x: 10px;
+            y: 6px;
+            text: root.status-text;
+            font-size: 11px;
+            color: #ffdada;
+            overflow: elide;
+        }
     }
 }

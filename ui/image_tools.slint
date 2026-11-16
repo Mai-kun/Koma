@@ -66,23 +66,24 @@ component ToolButton inherits Rectangle {
             : root.active ? #a8c4ff : btn-ta.pressed ? #ffffff : #d8d8e4;
     }
     // Тултип: название действия + горячая клавиша (рисуется над кнопкой,
-    // выходит за границы панели — clip по умолчанию выключен).
+    // выходит за границы панели — clip по умолчанию выключен). Плотная
+    // почти непрозрачная плашка: читаемость поверх светлого кадра.
     if btn-ta.has-hover && root.tooltip != "": Rectangle {
         x: (parent.width - self.width) / 2;
         y: -self.height - 6px;
         width: tooltip-text.preferred-width + 16px;
         height: tooltip-text.preferred-height + 10px;
         border-radius: 6px;
-        background: #f014141c;
+        background: #0e1017f0;
         border-width: 1px;
-        border-color: #ffffff2c;
+        border-color: #ffffff29;
 
         tooltip-text := Text {
             x: 8px;
             y: 5px;
             text: root.tooltip;
             font-size: 11px;
-            color: #e8e8f0;
+            color: #f3f5fa;
         }
     }
 }
@@ -109,7 +110,7 @@ component ToolTextButton inherits Rectangle {
     label-text := Text {
         text: root.label;
         font-size: 12px;
-        color: root.active ? #a8c4ff : btn-ta.pressed ? #ffffff : #d8d8e4;
+        color: root.active ? #a8c4ff : btn-ta.pressed ? #ffffff : #f3f5fa;
     }
     if btn-ta.has-hover && root.tooltip != "": Rectangle {
         x: (parent.width - self.width) / 2;
@@ -117,16 +118,16 @@ component ToolTextButton inherits Rectangle {
         width: tooltip-text.preferred-width + 16px;
         height: tooltip-text.preferred-height + 10px;
         border-radius: 6px;
-        background: #f014141c;
+        background: #0e1017f0;
         border-width: 1px;
-        border-color: #ffffff2c;
+        border-color: #ffffff29;
 
         tooltip-text := Text {
             x: 8px;
             y: 5px;
             text: root.tooltip;
             font-size: 11px;
-            color: #e8e8f0;
+            color: #f3f5fa;
         }
     }
 }
@@ -152,6 +153,9 @@ component ColorSlider inherits Rectangle {
     callback drag-end();
 
     height: 28px;
+    // Дорожка не схлопывается в узких панелях: минимум — чёткая полоска
+    // с риской, удобно нажимается.
+    min-width: 110px;
     border-radius: 7px;
     background: #ffffff14;
     clip: true;
@@ -234,7 +238,7 @@ component ValueBox inherits Rectangle {
     in-out property <string> edit-text;
     callback committed(string);
 
-    width: 60px;
+    width: 52px;
     height: 28px;
     border-radius: 5px;
     background: value-ta.has-hover || root.editing ? #ffffff1c : transparent;
@@ -253,7 +257,7 @@ component ValueBox inherits Rectangle {
         visible: !root.editing;
         text: root.text;
         font-size: 11px;
-        color: #e8e8f0;
+        color: #f3f5fa;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -284,10 +288,10 @@ component ColorRow inherits HorizontalLayout {
 
     spacing: 8px;
     Text {
-        width: 96px;
+        width: 84px;
         text: root.label;
         font-size: 12px;
-        color: #9a9aa8;
+        color: #b8bfce;
         vertical-alignment: center;
     }
     ColorSlider {
@@ -325,9 +329,50 @@ component PresetChip inherits Rectangle {
     chip-text := Text {
         text: root.label;
         font-size: 11px;
-        color: root.active ? #a8c4ff : #c0c0d0;
+        color: root.active ? #a8c4ff : #f3f5fa;
         horizontal-alignment: center;
         vertical-alignment: center;
+    }
+}
+
+// Строка поповера (Трансформация / Вид / Файл): подпись слева, подсказка
+// хоткея справа. Плотная тёмная плашка поповера — контраст поверх кадра.
+component PopoverItem inherits Rectangle {
+    in property <string> label;
+    in property <string> hint;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 7px;
+    background: root.active ? #7aa2ff2e : item-ta.has-hover ? #ffffff1c : transparent;
+    border-width: root.active ? 1px : 0px;
+    border-color: #7aa2ff66;
+
+    item-ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => root.clicked();
+    }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+        Text {
+            text: root.label;
+            font-size: 12px;
+            color: root.enabled ? #f3f5fa : #6a6a78;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        if root.hint != "": Text {
+            text: root.hint;
+            font-size: 10px;
+            color: #8a92a8;
+            vertical-alignment: center;
+        }
     }
 }
 
@@ -362,8 +407,14 @@ component ActionButton inherits Rectangle {
     }
 }
 
-// Тулбар изображений: 4 группы с разделителями + раскрывающиеся панели
-// (цветокоррекция в 2 колонки, фон) над ним.
+// Тулбар изображений: компактная панель (Трансформация ▾ / Вид ▾ / Лента /
+// Кроп / Ресайз / Цвет / Пипетка / Отмена·Повтор·До-После·Сброс / Файл ▾ / ⓘ)
+// с выпадающими поповерами и раскрывающимися панелями над ним (цветокоррекция
+// в 2 колонки, фон с пикером «Свой цвет», слайдшоу). Панели выровнены строго
+// по центру экрана по горизонтали. Прямоугольники стекла (GlassRect) берутся
+// НАПРЯМУЮ из absolute-position элементов — блюр физически не может
+// разъехаться со своей панелью. В узком окне панель тулбара прокручивается
+// (Flickable) — ни одна кнопка не обрезается.
 export component ImageToolbar inherits Rectangle {
     in property <int> fit-state: 0;
     in property <bool> can-undo: false;
@@ -372,13 +423,20 @@ export component ImageToolbar inherits Rectangle {
     in property <bool> busy: false;
     in property <bool> color-open: false;
     in property <bool> compare-active: false;
-    // Индикатор масштаба и его ввод.
+    // Индикатор масштаба (в подписи поповера «Вид»).
     in property <int> zoom-percent: 100;
-    in-out property <bool> zoom-input-open: false;
-    // Фон: индекс режима 0..3 + hex своего цвета.
+    // Фон: индекс режима 0..3 + hex своего цвета + каналы пикера.
     in property <int> bg-mode-index: 0;
     in-out property <string> bg-custom-color: "#12121a";
+    in property <int> bg-r: 18;
+    in property <int> bg-g: 18;
+    in property <int> bg-b: 26;
+    in property <color> bg-preview: #12121a;
     in-out property <bool> bg-open: false;
+    // Поповеры тулбара (открыт максимум один; Esc закрывает в main.slint).
+    in-out property <bool> trans-popover-open: false;
+    in-out property <bool> view-popover-open: false;
+    in-out property <bool> file-popover-open: false;
     // Позиции слайдеров (0..1) и числовые подписи (формат 0.00).
     in property <float> brightness-slider: 0.5;
     in property <float> contrast-slider: 0.5;
@@ -416,6 +474,12 @@ export component ImageToolbar inherits Rectangle {
     in property <bool> slideshow-running: false;
     in property <int> slideshow-interval: 1;
     in property <bool> filmstrip-open: false;
+    // Диагностика (KOMA_DIAG=narrow): форсировать узкую компоновку цвета.
+    in property <bool> force-narrow: false;
+    // Курсор над тулбаром/панелями/поповерами — Rust не скрывает HUD.
+    in-out property <bool> ui-hover: bar-ta.has-hover || color-ta.has-hover
+        || bg-ta.has-hover || slide-ta.has-hover || trans-ta.has-hover
+        || view-ta.has-hover || file-ta.has-hover;
 
     callback rotate-ccw();
     callback rotate-cw();
@@ -428,12 +492,17 @@ export component ImageToolbar inherits Rectangle {
     callback color-toggle();
     callback bg-toggle();
     callback bg-mode-changed(int, string);
+    callback bg-color-input(string);   // пикер: готовый hex (чип/поле)
+    callback bg-slider-changed(int, float); // пикер: канал 0..2, 0..1
     callback undo-requested();
     callback redo-requested();
     callback compare-hold(bool);
     callback reset-requested();
     callback save-requested();
-    callback zoom-input-requested();
+    callback save-direct-requested();  // Файл → Сохранить (Ctrl+S)
+    callback rename-requested();       // Файл → Переименовать
+    callback delete-file();            // Файл → Корзина
+    callback show-in-folder();         // Файл → Показать в папке
     callback zoom-entered(string);
     callback color-changed(int, float); // 0..11 — параметры, 12 — поворот
     callback color-reset();
@@ -452,643 +521,1101 @@ export component ImageToolbar inherits Rectangle {
     callback filmstrip-toggle();
     callback batch-requested();
 
-    // Прямоугольники стеклянных панелей (логические px, относительно тулбара;
-    // в MainWindow конвертируются в координаты окна для Rust).
-    in-out property <GlassRect> bar-rect: {
-        x: (self.width - bar-panel.width) / 2 / 1px,
-        y: (self.height - bar-panel.height) / 1px,
+    // Ширина панели цветокоррекции и режим её компоновки: в узком окне
+    // гистограмма и пресеты уходят строкой под параметрами.
+    property <length> color-panel-w: Math.min(820px, root.width - 32px);
+    property <bool> color-wide: root.color-panel-w >= 820px && !root.force-narrow;
+
+    // Стопка панелей над тулбаром (снизу вверх: фон → слайдшоу → цвет).
+    property <length> bar-h: 52px;
+    property <length> slide-h: 54px;
+    property <length> bg-panel-h: 54px + (root.bg-mode-index == 3 ? 100px : 0px);
+    property <length> stack-h: (root.bg-open ? 8px + bg-panel-h : 0px)
+        + (root.slideshow-running ? 8px + slide-h : 0px)
+        + (root.color-open ? 8px + color-panel.height : 0px);
+    height: root.bar-h + root.stack-h;
+
+    // Прямоугольники стеклянных панелей в координатах ОКНА: absolute-position
+    // элементов (логические px). Панель скрыта — нулевой прямоугольник,
+    // Rust такой отбрасывает. Читается рендером каждый кадр.
+    in-out property <GlassRect> bar-rect: root.visible ? {
+        x: bar-panel.absolute-position.x / 1px,
+        y: bar-panel.absolute-position.y / 1px,
         w: bar-panel.width / 1px,
         h: bar-panel.height / 1px,
-    };
-    in-out property <GlassRect> color-rect: {
-        x: (self.width - color-panel.width) / 2 / 1px,
-        // Панели над тулбаром: цвет выше фона, если открыты обе.
-        y: (self.height - bar-panel.height - 8px
-            - (root.bg-open ? bg-panel.height + 8px : 0px)
-            - color-panel.height) / 1px,
+    } : { x: 0, y: 0, w: 0, h: 0 };
+    in-out property <GlassRect> color-rect: root.visible && root.color-open ? {
+        x: color-panel.absolute-position.x / 1px,
+        y: color-panel.absolute-position.y / 1px,
         w: color-panel.width / 1px,
         h: color-panel.height / 1px,
-    };
-    in-out property <GlassRect> bg-rect: {
-        x: (self.width - bg-panel.width) / 2 / 1px,
-        y: (self.height - bar-panel.height - 8px
-            - (root.color-open ? color-panel.height + 8px : 0px)
-            - bg-panel.height) / 1px,
+    } : { x: 0, y: 0, w: 0, h: 0 };
+    in-out property <GlassRect> bg-rect: root.visible && root.bg-open ? {
+        x: bg-panel.absolute-position.x / 1px,
+        y: bg-panel.absolute-position.y / 1px,
         w: bg-panel.width / 1px,
         h: bg-panel.height / 1px,
-    };
+    } : { x: 0, y: 0, w: 0, h: 0 };
+    in-out property <GlassRect> slide-rect: root.visible && root.slideshow-running ? {
+        x: slide-panel.absolute-position.x / 1px,
+        y: slide-panel.absolute-position.y / 1px,
+        w: slide-panel.width / 1px,
+        h: slide-panel.height / 1px,
+    } : { x: 0, y: 0, w: 0, h: 0 };
+    // Поповер (Трансформация/Вид/Файл — максимум один открыт).
+    in-out property <GlassRect> pop-rect: root.visible
+        && (root.trans-popover-open || root.view-popover-open || root.file-popover-open) ? {
+        x: (root.trans-popover-open ? trans-pop.absolute-position.x
+            : root.view-popover-open ? view-pop.absolute-position.x
+            : file-pop.absolute-position.x) / 1px,
+        y: (root.trans-popover-open ? trans-pop.absolute-position.y
+            : root.view-popover-open ? view-pop.absolute-position.y
+            : file-pop.absolute-position.y) / 1px,
+        w: (root.trans-popover-open ? trans-pop.width
+            : root.view-popover-open ? view-pop.width
+            : file-pop.width) / 1px,
+        h: (root.trans-popover-open ? trans-pop.height
+            : root.view-popover-open ? view-pop.height
+            : file-pop.height) / 1px,
+    } : { x: 0, y: 0, w: 0, h: 0 };
 
-    VerticalLayout {
-        spacing: 8px;
-        alignment: end;
+    // X поповера: по центру кнопки-якоря, кламп внутрь панели тулбара.
+    function pop-x(btn: length, btn-w: length, pop-w: length) -> length {
+        Math.clamp(btn + btn-w / 2 - pop-w / 2, 8px, bar-panel.width - pop-w - 8px);
+    }
 
-        // ---- Цветокоррекция: 2 колонки × 2 строки ----
-        // (visible, а не условный элемент: id панелей читает GlassRect-геометрия)
-        Rectangle {
-            visible: root.color-open;
-            height: color-grid.preferred-height + 24px;
-            width: min(root.width - 16px, color-grid.preferred-width + 32px);
-            border-radius: 12px;
-            background: #b3000000;
-            border-width: 1px;
-            border-color: #ffffff14;
+    // ---- Панели: тулбар внизу, стопка панелей над ним (фон → слайдшоу →
+    // цвет), поповеры поверх. Все по центру экрана по горизонтали. ----
 
-            TouchArea {}
+    // ---- Основная панель тулбара ----
+    bar-panel := Rectangle {
+        y: root.height - root.bar-h;
+        x: (root.width - self.width) / 2;
+        width: Math.min(root.width - 24px, bar-content.preferred-width + 20px);
+        height: root.bar-h;
+        border-radius: 12px;
+        background: #0e1017c7;
+        border-width: 1px;
+        border-color: #ffffff29;
 
-            color-panel := Rectangle {
-                x: 0;
-                y: 0;
-                width: 100%;
-                height: 100%;
+        // Клик по фону панели закрывает поповеры.
+        bar-ta := TouchArea {
+            clicked => {
+                root.trans-popover-open = false;
+                root.view-popover-open = false;
+                root.file-popover-open = false;
+            }
+        }
 
-                color-grid := VerticalLayout {
-                    padding: 12px;
-                    padding-left: 16px;
-                    padding-right: 16px;
-                    spacing: 8px;
+        // Узкое окно: панель уже суммы кнопок — горизонтальная прокрутка
+        // (ни одна кнопка не обрезается за границей окна).
+        bar-flick := Flickable {
+            x: 10px;
+            y: 8px;
+            width: parent.width - 20px;
+            height: 36px;
 
+            bar-content := HorizontalLayout {
+                spacing: 4px;
+
+                // Группа 1: Трансформация (поповер).
+                trans-btn := ToolTextButton {
+                    label: "Трансформация ▾";
+                    tooltip: "Повороты и отражения";
+                    active: root.trans-popover-open;
+                    clicked => {
+                        root.trans-popover-open = !root.trans-popover-open;
+                        root.view-popover-open = false;
+                        root.file-popover-open = false;
+                    }
+                }
+                // Группа 2: Вид (поповер) — масштаб, вписывание, фон, слайдшоу.
+                view-btn := ToolTextButton {
+                    label: "Вид (\{root.zoom-percent}%) ▾";
+                    tooltip: "Масштаб, вписывание, фон, слайдшоу";
+                    active: root.view-popover-open;
+                    clicked => {
+                        root.view-popover-open = !root.view-popover-open;
+                        root.trans-popover-open = false;
+                        root.file-popover-open = false;
+                    }
+                }
+                Sep {}
+
+                // Группа 3: просмотр и инструменты.
+                ToolButton {
+                    icon: @image-url("icons/filmstrip.svg");
+                    tooltip: "Лента миниатюр (T)";
+                    active: root.filmstrip-open;
+                    clicked => root.filmstrip-toggle();
+                }
+                ToolButton {
+                    icon: @image-url("icons/crop.svg");
+                    tooltip: "Кроп (X)";
+                    enabled: !root.busy;
+                    clicked => root.crop-requested();
+                }
+                ToolButton {
+                    icon: @image-url("icons/resize.svg");
+                    tooltip: "Ресайз";
+                    enabled: !root.busy;
+                    clicked => root.resize-requested();
+                }
+                ToolButton {
+                    icon: @image-url("icons/palette.svg");
+                    tooltip: "Цветокоррекция";
+                    active: root.color-open;
+                    clicked => root.color-toggle();
+                }
+                ToolButton {
+                    icon: @image-url("icons/eyedropper.svg");
+                    tooltip: "Пипетка (K) — клик по кадру открывает выбор формата";
+                    active: root.eyedropper-active;
+                    clicked => root.eyedropper-toggle();
+                }
+                Sep {}
+
+                // Группа 4: действия правки.
+                ToolButton {
+                    icon: @image-url("icons/undo.svg");
+                    tooltip: "Отмена (Ctrl+Z)";
+                    enabled: root.can-undo && !root.busy;
+                    clicked => root.undo-requested();
+                }
+                ToolButton {
+                    icon: @image-url("icons/redo.svg");
+                    tooltip: "Повтор (Ctrl+Y)";
+                    enabled: root.can-redo && !root.busy;
+                    clicked => root.redo-requested();
+                }
+                // До/После: удержание (или клавиша \).
+                ToolButton {
+                    icon: @image-url("icons/compare.svg");
+                    tooltip: "До/После (удержание \\)";
+                    active: root.compare-active;
+                    holdable: true;
+                    hold-changed(on) => root.compare-hold(on);
+                }
+                ToolButton {
+                    icon: @image-url("icons/reset.svg");
+                    tooltip: "Сбросить всё (кроп, поворот, цвет)";
+                    enabled: root.edited && !root.busy;
+                    clicked => root.reset-requested();
+                }
+                Sep {}
+
+                // Группа 5: файловые операции (поповер) + характеристики.
+                file-btn := ToolTextButton {
+                    label: "Файл ▾";
+                    tooltip: "Сохранение, пакет, переименование, корзина";
+                    active: root.file-popover-open;
+                    clicked => {
+                        root.file-popover-open = !root.file-popover-open;
+                        root.trans-popover-open = false;
+                        root.view-popover-open = false;
+                    }
+                }
+                ToolButton {
+                    icon: @image-url("icons/info.svg");
+                    tooltip: "Характеристики (I)";
+                    clicked => root.info-requested();
+                }
+            }
+        }
+    }
+
+    // ---- Фон вокруг изображения (+ пикер «Свой цвет») ----
+    bg-panel := Rectangle {
+        visible: root.bg-open;
+        x: (root.width - self.width) / 2;
+        y: bar-panel.y - self.height - 8px;
+        height: root.bg-panel-h;
+        width: Math.min(root.width - 16px, bg-col.preferred-width + 32px);
+        border-radius: 12px;
+        background: #0e1017c7;
+        border-width: 1px;
+        border-color: #ffffff29;
+
+        bg-ta := TouchArea {}
+
+        bg-col := VerticalLayout {
+            padding: 12px;
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 8px;
+
+            bg-row := HorizontalLayout {
+                spacing: 8px;
+                alignment: center;
+
+                Text {
+                    text: "Фон";
+                    font-size: 12px;
+                    font-weight: 700;
+                    color: #7aa2ff;
+                    vertical-alignment: center;
+                }
+                PresetChip {
+                    label: "Размытый";
+                    active: root.bg-mode-index == 0;
+                    clicked => root.bg-mode-changed(0, root.bg-custom-color);
+                }
+                PresetChip {
+                    label: "Тёмный";
+                    active: root.bg-mode-index == 1;
+                    clicked => root.bg-mode-changed(1, root.bg-custom-color);
+                }
+                PresetChip {
+                    label: "Шахматный";
+                    active: root.bg-mode-index == 2;
+                    clicked => root.bg-mode-changed(2, root.bg-custom-color);
+                }
+                PresetChip {
+                    label: "Свой цвет";
+                    active: root.bg-mode-index == 3;
+                    clicked => root.bg-mode-changed(3, root.bg-custom-color);
+                }
+            }
+
+            // Пикер «Свой цвет»: быстрые цвета, поле #RRGGBB, слайдеры R/G/B
+            // с предпросмотром — цвет фона обновляется мгновенно.
+            if root.bg-mode-index == 3: HorizontalLayout {
+                spacing: 10px;
+                // Быстрые цвета: 2 строки по 3 квадрата.
+                VerticalLayout {
+                    spacing: 4px;
                     HorizontalLayout {
-                        spacing: 8px;
-                        Text {
-                            text: "Цветокоррекция";
-                            font-size: 12px;
-                            font-weight: 700;
-                            color: #7aa2ff;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                        }
-                        ToolTextButton {
-                            label: "Копировать";
-                            tooltip: "Копировать коррекцию (Ctrl+Shift+C)";
-                            clicked => root.copy-correction();
-                        }
-                        ToolTextButton {
-                            label: "Вставить";
-                            tooltip: "Вставить коррекцию (Ctrl+Shift+V)";
-                            clicked => root.paste-correction();
-                        }
-                        ToolButton {
-                            icon: @image-url("icons/reset.svg");
-                            tooltip: "Сбросить цвет";
-                            clicked => root.color-reset();
+                        spacing: 4px;
+                        for sw in [
+                            {hex: "#000000", col: #000000},
+                            {hex: "#1e1e24", col: #1e1e24},
+                            {hex: "#3a3a44", col: #3a3a44},
+                        ]: Rectangle {
+                            width: 22px;
+                            height: 22px;
+                            border-radius: 5px;
+                            background: sw.col;
+                            border-width: 1px;
+                            border-color: #ffffff44;
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => root.bg-color-input(sw.hex);
+                            }
                         }
                     }
                     HorizontalLayout {
-                        spacing: 16px;
-                        // ---- Левая колонка: 7 строк параметров ----
-                        VerticalLayout {
-                            spacing: 8px;
-                            HorizontalLayout {
-                                spacing: 20px;
-                                ColorRow {
-                                    horizontal-stretch: 1;
-                                    label: "Яркость";
-                                    tooltip: "−1.00 … 1.00, двойной клик — сброс";
-                                    value: root.brightness-slider;
-                                    value-text: root.brightness-text;
-                                    changed(v) => root.color-changed(0, v);
-                                    reset-requested => root.color-param-reset(0);
-                                    value-committed(t) => root.color-value-entered(0, t);
-                                    drag-start => root.color-drag-start(0);
-                                    drag-end => root.color-drag-end(0);
-                                }
-                                ColorRow {
-                                    horizontal-stretch: 1;
-                                    label: "Контраст";
-                                    tooltip: "0.00 … 2.00, двойной клик — сброс";
-                                    value: root.contrast-slider;
-                                    value-text: root.contrast-text;
-                                    changed(v) => root.color-changed(1, v);
-                                    reset-requested => root.color-param-reset(1);
-                                    value-committed(t) => root.color-value-entered(1, t);
-                                    drag-start => root.color-drag-start(1);
-                                    drag-end => root.color-drag-end(1);
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 20px;
-                                ColorRow {
-                                    horizontal-stretch: 1;
-                                    label: "Насыщенность";
-                                    tooltip: "0.00 … 2.00, двойной клик — сброс";
-                                    value: root.saturation-slider;
-                                    value-text: root.saturation-text;
-                                    changed(v) => root.color-changed(2, v);
-                                    reset-requested => root.color-param-reset(2);
-                                    value-committed(t) => root.color-value-entered(2, t);
-                                    drag-start => root.color-drag-start(2);
-                                    drag-end => root.color-drag-end(2);
-                                }
-                                ColorRow {
-                                    horizontal-stretch: 1;
-                                    label: "Гамма";
-                                    tooltip: "0.20 … 1.80, двойной клик — сброс";
-                                    value: root.gamma-slider;
-                                    value-text: root.gamma-text;
-                                    changed(v) => root.color-changed(3, v);
-                                    reset-requested => root.color-param-reset(3);
-                                    value-committed(t) => root.color-value-entered(3, t);
-                                    drag-start => root.color-drag-start(3);
-                                    drag-end => root.color-drag-end(3);
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 20px;
-                                ColorRow {
-                                    horizontal-stretch: 1;
-                                    label: "Экспозиция";
-                                    tooltip: "−3.00 … +3.00 EV, двойной клик — сброс";
-                                    value: root.exposure-slider;
-                                    value-text: root.exposure-text;
-                                    changed(v) => root.color-changed(4, v);
-                                    reset-requested => root.color-param-reset(4);
-                                    value-committed(t) => root.color-value-entered(4, t);
-                                    drag-start => root.color-drag-start(4);
-                                    drag-end => root.color-drag-end(4);
-                                }
-                                ColorRow {
-                                    horizontal-stretch: 1;
-                                    label: "Тени";
-                                    tooltip: "−1.00 … 1.00, двойной клик — сброс";
-                                    value: root.shadows-slider;
-                                    value-text: root.shadows-text;
-                                    changed(v) => root.color-changed(5, v);
-                                    reset-requested => root.color-param-reset(5);
-                                    value-committed(t) => root.color-value-entered(5, t);
-                                    drag-start => root.color-drag-start(5);
-                                    drag-end => root.color-drag-end(5);
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 20px;
-                                ColorRow {
-                                    horizontal-stretch: 1;
-                                    label: "Света";
-                                    tooltip: "−1.00 … 1.00, двойной клик — сброс";
-                                    value: root.highlights-slider;
-                                    value-text: root.highlights-text;
-                                    changed(v) => root.color-changed(6, v);
-                                    reset-requested => root.color-param-reset(6);
-                                    value-committed(t) => root.color-value-entered(6, t);
-                                    drag-start => root.color-drag-start(6);
-                                    drag-end => root.color-drag-end(6);
-                                }
-                                ColorRow {
-                                    horizontal-stretch: 1;
-                                    label: "Температура";
-                                    tooltip: "−1.00 … 1.00 (холодный ↔ тёплый), двойной клик — сброс";
-                                    value: root.temperature-slider;
-                                    value-text: root.temperature-text;
-                                    changed(v) => root.color-changed(7, v);
-                                    reset-requested => root.color-param-reset(7);
-                                    value-committed(t) => root.color-value-entered(7, t);
-                                    drag-start => root.color-drag-start(7);
-                                    drag-end => root.color-drag-end(7);
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 20px;
-                                ColorRow {
-                                    horizontal-stretch: 1;
-                                    label: "Тинт";
-                                    tooltip: "−1.00 … 1.00 (зелёный ↔ маджента), двойной клик — сброс";
-                                    value: root.tint-slider;
-                                    value-text: root.tint-text;
-                                    changed(v) => root.color-changed(8, v);
-                                    reset-requested => root.color-param-reset(8);
-                                    value-committed(t) => root.color-value-entered(8, t);
-                                    drag-start => root.color-drag-start(8);
-                                    drag-end => root.color-drag-end(8);
-                                }
-                                ColorRow {
-                                    horizontal-stretch: 1;
-                                    label: "Резкость";
-                                    tooltip: "0.00 … 2.00 (Unsharp Mask), двойной клик — сброс";
-                                    value: root.sharpen-slider;
-                                    value-text: root.sharpen-text;
-                                    center-x: -1.0;
-                                    changed(v) => root.color-changed(9, v);
-                                    reset-requested => root.color-param-reset(9);
-                                    value-committed(t) => root.color-value-entered(9, t);
-                                    drag-start => root.color-drag-start(9);
-                                    drag-end => root.color-drag-end(9);
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 20px;
-                                ColorRow {
-                                    horizontal-stretch: 1;
-                                    label: "Виньетка";
-                                    tooltip: "−1.00 … 1.00 (тёмная ↔ светлая), двойной клик — сброс";
-                                    value: root.vignette-slider;
-                                    value-text: root.vignette-text;
-                                    changed(v) => root.color-changed(10, v);
-                                    reset-requested => root.color-param-reset(10);
-                                    value-committed(t) => root.color-value-entered(10, t);
-                                    drag-start => root.color-drag-start(10);
-                                    drag-end => root.color-drag-end(10);
-                                }
-                                ColorRow {
-                                    horizontal-stretch: 1;
-                                    label: "Фильтр";
-                                    tooltip: "0.00 … 1.00 (сила тонального фильтра), двойной клик — сброс";
-                                    value: root.filter-slider;
-                                    value-text: root.filter-text;
-                                    center-x: -1.0;
-                                    changed(v) => root.color-changed(11, v);
-                                    reset-requested => root.color-param-reset(11);
-                                    value-committed(t) => root.color-value-entered(11, t);
-                                    drag-start => root.color-drag-start(11);
-                                    drag-end => root.color-drag-end(11);
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 12px;
-                                ColorRow {
-                                    horizontal-stretch: 1;
-                                    label: "Поворот";
-                                    tooltip: "−45.0° … +45.0°, шаг 0.1°, двойной клик — сброс";
-                                    value: root.straighten-slider;
-                                    value-text: root.straighten-text;
-                                    changed(v) => root.color-changed(12, v);
-                                    reset-requested => root.color-param-reset(12);
-                                    value-committed(t) => root.color-value-entered(12, t);
-                                    drag-start => root.color-drag-start(12);
-                                    drag-end => root.color-drag-end(12);
-                                }
-                                CheckBox {
-                                    text: "Автообрезка углов";
-                                    checked <=> root.straighten-auto;
-                                    toggled => { root.straighten-auto-changed(self.checked); }
-                                }
+                        spacing: 4px;
+                        for sw in [
+                            {hex: "#808080", col: #808080},
+                            {hex: "#d8d8dc", col: #d8d8dc},
+                            {hex: "#b0a184", col: #b0a184},
+                        ]: Rectangle {
+                            width: 22px;
+                            height: 22px;
+                            border-radius: 5px;
+                            background: sw.col;
+                            border-width: 1px;
+                            border-color: #ffffff44;
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => root.bg-color-input(sw.hex);
                             }
                         }
-                        // ---- Правая колонка: гистограмма + пресеты ----
-                        VerticalLayout {
-                            width: 244px;
-                            spacing: 8px;
-                            Rectangle {
-                                height: 68px;
-                                border-radius: 7px;
-                                background: #ffffff0a;
-                                border-width: 1px;
-                                border-color: #ffffff14;
-                                clip: true;
-                                Image {
-                                    width: 100%;
-                                    height: 68px;
-                                    source: root.histogram-img;
-                                }
+                    }
+                }
+                // Предпросмотр текущего цвета.
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 26px;
+                        height: 26px;
+                        border-radius: 6px;
+                        background: root.bg-preview;
+                        border-width: 1px;
+                        border-color: #ffffff44;
+                    }
+                }
+                // Редактируемое поле #RRGGBB.
+                VerticalLayout {
+                    alignment: center;
+                    LineEdit {
+                        width: 96px;
+                        height: 28px;
+                        font-size: 11px;
+                        text <=> root.bg-custom-color;
+                        accepted => root.bg-color-input(self.text);
+                    }
+                }
+                // Слайдеры каналов R / G / B.
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { width: 14px; text: "R"; font-size: 11px; color: #b8bfce; vertical-alignment: center; }
+                        ColorSlider {
+                            horizontal-stretch: 1;
+                            value: root.bg-r / 255.0;
+                            changed(v) => root.bg-slider-changed(0, v);
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { width: 14px; text: "G"; font-size: 11px; color: #b8bfce; vertical-alignment: center; }
+                        ColorSlider {
+                            horizontal-stretch: 1;
+                            value: root.bg-g / 255.0;
+                            changed(v) => root.bg-slider-changed(1, v);
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { width: 14px; text: "B"; font-size: 11px; color: #b8bfce; vertical-alignment: center; }
+                        ColorSlider {
+                            horizontal-stretch: 1;
+                            value: root.bg-b / 255.0;
+                            changed(v) => root.bg-slider-changed(2, v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Слайдшоу: интервал 2/3/5/10 с (появляется при запуске) ----
+    slide-panel := Rectangle {
+        visible: root.slideshow-running;
+        x: (root.width - self.width) / 2;
+        y: (root.bg-open ? bg-panel.y : bar-panel.y) - self.height - 8px;
+        height: root.slide-h;
+        width: Math.min(root.width - 16px, slide-row.preferred-width + 32px);
+        border-radius: 12px;
+        background: #0e1017c7;
+        border-width: 1px;
+        border-color: #ffffff29;
+
+        slide-ta := TouchArea {}
+
+        slide-row := HorizontalLayout {
+            padding: 12px;
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 8px;
+            alignment: center;
+
+            Text {
+                text: "Слайдшоу";
+                font-size: 12px;
+                font-weight: 700;
+                color: #7aa2ff;
+                vertical-alignment: center;
+            }
+            PresetChip {
+                label: "2 с";
+                active: root.slideshow-interval == 0;
+                clicked => root.slideshow-interval-changed(0);
+            }
+            PresetChip {
+                label: "3 с";
+                active: root.slideshow-interval == 1;
+                clicked => root.slideshow-interval-changed(1);
+            }
+            PresetChip {
+                label: "5 с";
+                active: root.slideshow-interval == 2;
+                clicked => root.slideshow-interval-changed(2);
+            }
+            PresetChip {
+                label: "10 с";
+                active: root.slideshow-interval == 3;
+                clicked => root.slideshow-interval-changed(3);
+            }
+            PresetChip {
+                label: "Пауза";
+                clicked => root.slideshow-toggle();
+            }
+        }
+    }
+
+    // ---- Цветокоррекция: 2 колонки × 2 строки (широкое окно) либо
+    // параметры + полоса «гистограмма + пресеты» (узкое окно) ----
+    color-panel := Rectangle {
+        visible: root.color-open;
+        x: (root.width - self.width) / 2;
+        y: (root.slideshow-running ? slide-panel.y
+            : root.bg-open ? bg-panel.y : bar-panel.y) - self.height - 8px;
+        height: color-grid.preferred-height + 24px;
+        width: root.color-panel-w;
+        border-radius: 12px;
+        background: #0e1017c7;
+        border-width: 1px;
+        border-color: #ffffff29;
+
+        color-ta := TouchArea {}
+
+        color-grid := VerticalLayout {
+            padding: 12px;
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 8px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Цветокоррекция";
+                    font-size: 12px;
+                    font-weight: 700;
+                    color: #7aa2ff;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                ToolTextButton {
+                    label: "Копировать";
+                    tooltip: "Копировать коррекцию (Ctrl+Shift+C)";
+                    clicked => root.copy-correction();
+                }
+                ToolTextButton {
+                    label: "Вставить";
+                    tooltip: "Вставить коррекцию (Ctrl+Shift+V)";
+                    clicked => root.paste-correction();
+                }
+                ToolButton {
+                    icon: @image-url("icons/reset.svg");
+                    tooltip: "Сбросить цвет";
+                    clicked => root.color-reset();
+                }
+            }
+
+            // Широкое окно: параметры слева, гистограмма и пресеты справа.
+            // (if, а не visible: невидимые элементы продолжают занимать место
+            // в layout — обе ветки удваивали высоту панели и стекло под ней.)
+            if root.color-wide: VerticalLayout {
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 20px;
+                            ColorRow {
+                                horizontal-stretch: 1;
+                                label: "Яркость";
+                                tooltip: "−1.00 … 1.00, двойной клик — сброс";
+                                value: root.brightness-slider;
+                                value-text: root.brightness-text;
+                                changed(v) => root.color-changed(0, v);
+                                reset-requested => root.color-param-reset(0);
+                                value-committed(t) => root.color-value-entered(0, t);
+                                drag-start => root.color-drag-start(0);
+                                drag-end => root.color-drag-end(0);
                             }
+                            ColorRow {
+                                horizontal-stretch: 1;
+                                label: "Контраст";
+                                tooltip: "0.00 … 2.00, двойной клик — сброс";
+                                value: root.contrast-slider;
+                                value-text: root.contrast-text;
+                                changed(v) => root.color-changed(1, v);
+                                reset-requested => root.color-param-reset(1);
+                                value-committed(t) => root.color-value-entered(1, t);
+                                drag-start => root.color-drag-start(1);
+                                drag-end => root.color-drag-end(1);
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 20px;
+                            ColorRow {
+                                horizontal-stretch: 1;
+                                label: "Насыщенность";
+                                tooltip: "0.00 … 2.00, двойной клик — сброс";
+                                value: root.saturation-slider;
+                                value-text: root.saturation-text;
+                                changed(v) => root.color-changed(2, v);
+                                reset-requested => root.color-param-reset(2);
+                                value-committed(t) => root.color-value-entered(2, t);
+                                drag-start => root.color-drag-start(2);
+                                drag-end => root.color-drag-end(2);
+                            }
+                            ColorRow {
+                                horizontal-stretch: 1;
+                                label: "Гамма";
+                                tooltip: "0.20 … 1.80, двойной клик — сброс";
+                                value: root.gamma-slider;
+                                value-text: root.gamma-text;
+                                changed(v) => root.color-changed(3, v);
+                                reset-requested => root.color-param-reset(3);
+                                value-committed(t) => root.color-value-entered(3, t);
+                                drag-start => root.color-drag-start(3);
+                                drag-end => root.color-drag-end(3);
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 20px;
+                            ColorRow {
+                                horizontal-stretch: 1;
+                                label: "Экспозиция";
+                                tooltip: "−3.00 … +3.00 EV, двойной клик — сброс";
+                                value: root.exposure-slider;
+                                value-text: root.exposure-text;
+                                changed(v) => root.color-changed(4, v);
+                                reset-requested => root.color-param-reset(4);
+                                value-committed(t) => root.color-value-entered(4, t);
+                                drag-start => root.color-drag-start(4);
+                                drag-end => root.color-drag-end(4);
+                            }
+                            ColorRow {
+                                horizontal-stretch: 1;
+                                label: "Тени";
+                                tooltip: "−1.00 … 1.00, двойной клик — сброс";
+                                value: root.shadows-slider;
+                                value-text: root.shadows-text;
+                                changed(v) => root.color-changed(5, v);
+                                reset-requested => root.color-param-reset(5);
+                                value-committed(t) => root.color-value-entered(5, t);
+                                drag-start => root.color-drag-start(5);
+                                drag-end => root.color-drag-end(5);
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 20px;
+                            ColorRow {
+                                horizontal-stretch: 1;
+                                label: "Света";
+                                tooltip: "−1.00 … 1.00, двойной клик — сброс";
+                                value: root.highlights-slider;
+                                value-text: root.highlights-text;
+                                changed(v) => root.color-changed(6, v);
+                                reset-requested => root.color-param-reset(6);
+                                value-committed(t) => root.color-value-entered(6, t);
+                                drag-start => root.color-drag-start(6);
+                                drag-end => root.color-drag-end(6);
+                            }
+                            ColorRow {
+                                horizontal-stretch: 1;
+                                label: "Температура";
+                                tooltip: "−1.00 … 1.00 (холодный ↔ тёплый), двойной клик — сброс";
+                                value: root.temperature-slider;
+                                value-text: root.temperature-text;
+                                changed(v) => root.color-changed(7, v);
+                                reset-requested => root.color-param-reset(7);
+                                value-committed(t) => root.color-value-entered(7, t);
+                                drag-start => root.color-drag-start(7);
+                                drag-end => root.color-drag-end(7);
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 20px;
+                            ColorRow {
+                                horizontal-stretch: 1;
+                                label: "Тинт";
+                                tooltip: "−1.00 … 1.00 (зелёный ↔ маджента), двойной клик — сброс";
+                                value: root.tint-slider;
+                                value-text: root.tint-text;
+                                changed(v) => root.color-changed(8, v);
+                                reset-requested => root.color-param-reset(8);
+                                value-committed(t) => root.color-value-entered(8, t);
+                                drag-start => root.color-drag-start(8);
+                                drag-end => root.color-drag-end(8);
+                            }
+                            ColorRow {
+                                horizontal-stretch: 1;
+                                label: "Резкость";
+                                tooltip: "0.00 … 2.00 (Unsharp Mask), двойной клик — сброс";
+                                value: root.sharpen-slider;
+                                value-text: root.sharpen-text;
+                                center-x: -1.0;
+                                changed(v) => root.color-changed(9, v);
+                                reset-requested => root.color-param-reset(9);
+                                value-committed(t) => root.color-value-entered(9, t);
+                                drag-start => root.color-drag-start(9);
+                                drag-end => root.color-drag-end(9);
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 20px;
+                            ColorRow {
+                                horizontal-stretch: 1;
+                                label: "Виньетка";
+                                tooltip: "−1.00 … 1.00 (тёмная ↔ светлая), двойной клик — сброс";
+                                value: root.vignette-slider;
+                                value-text: root.vignette-text;
+                                changed(v) => root.color-changed(10, v);
+                                reset-requested => root.color-param-reset(10);
+                                value-committed(t) => root.color-value-entered(10, t);
+                                drag-start => root.color-drag-start(10);
+                                drag-end => root.color-drag-end(10);
+                            }
+                            ColorRow {
+                                horizontal-stretch: 1;
+                                label: "Фильтр";
+                                tooltip: "0.00 … 1.00 (сила тонального фильтра), двойной клик — сброс";
+                                value: root.filter-slider;
+                                value-text: root.filter-text;
+                                center-x: -1.0;
+                                changed(v) => root.color-changed(11, v);
+                                reset-requested => root.color-param-reset(11);
+                                value-committed(t) => root.color-value-entered(11, t);
+                                drag-start => root.color-drag-start(11);
+                                drag-end => root.color-drag-end(11);
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            ColorRow {
+                                horizontal-stretch: 1;
+                                label: "Поворот";
+                                tooltip: "−45.0° … +45.0°, шаг 0.1°, двойной клик — сброс";
+                                value: root.straighten-slider;
+                                value-text: root.straighten-text;
+                                changed(v) => root.color-changed(12, v);
+                                reset-requested => root.color-param-reset(12);
+                                value-committed(t) => root.color-value-entered(12, t);
+                                drag-start => root.color-drag-start(12);
+                                drag-end => root.color-drag-end(12);
+                            }
+                            CheckBox {
+                                text: "Автообрезка углов";
+                                checked <=> root.straighten-auto;
+                                toggled => { root.straighten-auto-changed(self.checked); }
+                            }
+                        }
+                    }
+                    // Правая колонка: гистограмма + пресеты (3 строки —
+                    // чипы никогда не наезжают друг на друга).
+                    VerticalLayout {
+                        min-width: 232px;
+                        spacing: 8px;
+                        Rectangle {
+                            height: 68px;
+                            border-radius: 7px;
+                            background: #ffffff0a;
+                            border-width: 1px;
+                            border-color: #ffffff14;
+                            clip: true;
+                            Image {
+                                width: 100%;
+                                height: 68px;
+                                source: root.histogram-img;
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 6px;
                             HorizontalLayout {
-                                spacing: 4px;
+                                spacing: 6px;
                                 PresetChip { label: "Оригинал"; active: root.preset-index == 0; clicked => root.preset-selected(0); }
                                 PresetChip { label: "Ч/Б"; active: root.preset-index == 1; clicked => root.preset-selected(1); }
                                 PresetChip { label: "Сепия"; active: root.preset-index == 2; clicked => root.preset-selected(2); }
-                                PresetChip { label: "Контраст"; active: root.preset-index == 3; clicked => root.preset-selected(3); }
                             }
                             HorizontalLayout {
-                                spacing: 4px;
+                                spacing: 6px;
+                                PresetChip { label: "Контраст"; active: root.preset-index == 3; clicked => root.preset-selected(3); }
                                 PresetChip { label: "Тёплая плёнка"; active: root.preset-index == 4; clicked => root.preset-selected(4); }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
                                 PresetChip { label: "Холодный тон"; active: root.preset-index == 5; clicked => root.preset-selected(5); }
                                 PresetChip { label: "Мягкий"; active: root.preset-index == 6; clicked => root.preset-selected(6); }
                             }
-                            Rectangle { vertical-stretch: 1; }
                         }
                     }
                 }
             }
-        }
 
-        // ---- Слайдшоу: интервал 2/3/5/10 с (появляется при запуске) ----
-        Rectangle {
-            visible: root.slideshow-running;
-            height: 54px;
-            width: min(root.width - 16px, slide-row.preferred-width + 32px);
-            border-radius: 12px;
-            background: #b3000000;
-            border-width: 1px;
-            border-color: #ffffff14;
-
-            TouchArea {}
-
-            slide-panel := Rectangle {
-                x: 0;
-                y: 0;
-                width: 100%;
-                height: 100%;
-
-                slide-row := HorizontalLayout {
-                    padding: 12px;
-                    padding-left: 16px;
-                    padding-right: 16px;
+            // Узкое окно: параметры + полоса «гистограмма + пресеты».
+            if !root.color-wide: VerticalLayout {
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 20px;
+                    ColorRow {
+                        horizontal-stretch: 1;
+                        label: "Яркость";
+                        tooltip: "−1.00 … 1.00, двойной клик — сброс";
+                        value: root.brightness-slider;
+                        value-text: root.brightness-text;
+                        changed(v) => root.color-changed(0, v);
+                        reset-requested => root.color-param-reset(0);
+                        value-committed(t) => root.color-value-entered(0, t);
+                        drag-start => root.color-drag-start(0);
+                        drag-end => root.color-drag-end(0);
+                    }
+                    ColorRow {
+                        horizontal-stretch: 1;
+                        label: "Контраст";
+                        tooltip: "0.00 … 2.00, двойной клик — сброс";
+                        value: root.contrast-slider;
+                        value-text: root.contrast-text;
+                        changed(v) => root.color-changed(1, v);
+                        reset-requested => root.color-param-reset(1);
+                        value-committed(t) => root.color-value-entered(1, t);
+                        drag-start => root.color-drag-start(1);
+                        drag-end => root.color-drag-end(1);
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 20px;
+                    ColorRow {
+                        horizontal-stretch: 1;
+                        label: "Насыщенность";
+                        tooltip: "0.00 … 2.00, двойной клик — сброс";
+                        value: root.saturation-slider;
+                        value-text: root.saturation-text;
+                        changed(v) => root.color-changed(2, v);
+                        reset-requested => root.color-param-reset(2);
+                        value-committed(t) => root.color-value-entered(2, t);
+                        drag-start => root.color-drag-start(2);
+                        drag-end => root.color-drag-end(2);
+                    }
+                    ColorRow {
+                        horizontal-stretch: 1;
+                        label: "Гамма";
+                        tooltip: "0.20 … 1.80, двойной клик — сброс";
+                        value: root.gamma-slider;
+                        value-text: root.gamma-text;
+                        changed(v) => root.color-changed(3, v);
+                        reset-requested => root.color-param-reset(3);
+                        value-committed(t) => root.color-value-entered(3, t);
+                        drag-start => root.color-drag-start(3);
+                        drag-end => root.color-drag-end(3);
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 20px;
+                    ColorRow {
+                        horizontal-stretch: 1;
+                        label: "Экспозиция";
+                        tooltip: "−3.00 … +3.00 EV, двойной клик — сброс";
+                        value: root.exposure-slider;
+                        value-text: root.exposure-text;
+                        changed(v) => root.color-changed(4, v);
+                        reset-requested => root.color-param-reset(4);
+                        value-committed(t) => root.color-value-entered(4, t);
+                        drag-start => root.color-drag-start(4);
+                        drag-end => root.color-drag-end(4);
+                    }
+                    ColorRow {
+                        horizontal-stretch: 1;
+                        label: "Тени";
+                        tooltip: "−1.00 … 1.00, двойной клик — сброс";
+                        value: root.shadows-slider;
+                        value-text: root.shadows-text;
+                        changed(v) => root.color-changed(5, v);
+                        reset-requested => root.color-param-reset(5);
+                        value-committed(t) => root.color-value-entered(5, t);
+                        drag-start => root.color-drag-start(5);
+                        drag-end => root.color-drag-end(5);
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 20px;
+                    ColorRow {
+                        horizontal-stretch: 1;
+                        label: "Света";
+                        tooltip: "−1.00 … 1.00, двойной клик — сброс";
+                        value: root.highlights-slider;
+                        value-text: root.highlights-text;
+                        changed(v) => root.color-changed(6, v);
+                        reset-requested => root.color-param-reset(6);
+                        value-committed(t) => root.color-value-entered(6, t);
+                        drag-start => root.color-drag-start(6);
+                        drag-end => root.color-drag-end(6);
+                    }
+                    ColorRow {
+                        horizontal-stretch: 1;
+                        label: "Температура";
+                        tooltip: "−1.00 … 1.00 (холодный ↔ тёплый), двойной клик — сброс";
+                        value: root.temperature-slider;
+                        value-text: root.temperature-text;
+                        changed(v) => root.color-changed(7, v);
+                        reset-requested => root.color-param-reset(7);
+                        value-committed(t) => root.color-value-entered(7, t);
+                        drag-start => root.color-drag-start(7);
+                        drag-end => root.color-drag-end(7);
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 20px;
+                    ColorRow {
+                        horizontal-stretch: 1;
+                        label: "Тинт";
+                        tooltip: "−1.00 … 1.00 (зелёный ↔ маджента), двойной клик — сброс";
+                        value: root.tint-slider;
+                        value-text: root.tint-text;
+                        changed(v) => root.color-changed(8, v);
+                        reset-requested => root.color-param-reset(8);
+                        value-committed(t) => root.color-value-entered(8, t);
+                        drag-start => root.color-drag-start(8);
+                        drag-end => root.color-drag-end(8);
+                    }
+                    ColorRow {
+                        horizontal-stretch: 1;
+                        label: "Резкость";
+                        tooltip: "0.00 … 2.00 (Unsharp Mask), двойной клик — сброс";
+                        value: root.sharpen-slider;
+                        value-text: root.sharpen-text;
+                        center-x: -1.0;
+                        changed(v) => root.color-changed(9, v);
+                        reset-requested => root.color-param-reset(9);
+                        value-committed(t) => root.color-value-entered(9, t);
+                        drag-start => root.color-drag-start(9);
+                        drag-end => root.color-drag-end(9);
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 20px;
+                    ColorRow {
+                        horizontal-stretch: 1;
+                        label: "Виньетка";
+                        tooltip: "−1.00 … 1.00 (тёмная ↔ светлая), двойной клик — сброс";
+                        value: root.vignette-slider;
+                        value-text: root.vignette-text;
+                        changed(v) => root.color-changed(10, v);
+                        reset-requested => root.color-param-reset(10);
+                        value-committed(t) => root.color-value-entered(10, t);
+                        drag-start => root.color-drag-start(10);
+                        drag-end => root.color-drag-end(10);
+                    }
+                    ColorRow {
+                        horizontal-stretch: 1;
+                        label: "Фильтр";
+                        tooltip: "0.00 … 1.00 (сила тонального фильтра), двойной клик — сброс";
+                        value: root.filter-slider;
+                        value-text: root.filter-text;
+                        center-x: -1.0;
+                        changed(v) => root.color-changed(11, v);
+                        reset-requested => root.color-param-reset(11);
+                        value-committed(t) => root.color-value-entered(11, t);
+                        drag-start => root.color-drag-start(11);
+                        drag-end => root.color-drag-end(11);
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    ColorRow {
+                        horizontal-stretch: 1;
+                        label: "Поворот";
+                        tooltip: "−45.0° … +45.0°, шаг 0.1°, двойной клик — сброс";
+                        value: root.straighten-slider;
+                        value-text: root.straighten-text;
+                        changed(v) => root.color-changed(12, v);
+                        reset-requested => root.color-param-reset(12);
+                        value-committed(t) => root.color-value-entered(12, t);
+                        drag-start => root.color-drag-start(12);
+                        drag-end => root.color-drag-end(12);
+                    }
+                    CheckBox {
+                        text: "Автообрезка углов";
+                        checked <=> root.straighten-auto;
+                        toggled => { root.straighten-auto-changed(self.checked); }
+                    }
+                }
+                // Полоса: гистограмма растягивается, пресеты — по контенту.
+                HorizontalLayout {
                     spacing: 8px;
-                    alignment: center;
-
-                    Text {
-                        text: "Слайдшоу";
-                        font-size: 12px;
-                        font-weight: 700;
-                        color: #7aa2ff;
-                        vertical-alignment: center;
+                    Rectangle {
+                        height: 68px;
+                        horizontal-stretch: 1;
+                        border-radius: 7px;
+                        background: #ffffff0a;
+                        border-width: 1px;
+                        border-color: #ffffff14;
+                        clip: true;
+                        Image {
+                            width: 100%;
+                            height: 68px;
+                            source: root.histogram-img;
+                        }
                     }
-                    PresetChip {
-                        label: "2 с";
-                        active: root.slideshow-interval == 0;
-                        clicked => root.slideshow-interval-changed(0);
-                    }
-                    PresetChip {
-                        label: "3 с";
-                        active: root.slideshow-interval == 1;
-                        clicked => root.slideshow-interval-changed(1);
-                    }
-                    PresetChip {
-                        label: "5 с";
-                        active: root.slideshow-interval == 2;
-                        clicked => root.slideshow-interval-changed(2);
-                    }
-                    PresetChip {
-                        label: "10 с";
-                        active: root.slideshow-interval == 3;
-                        clicked => root.slideshow-interval-changed(3);
-                    }
-                    PresetChip {
-                        label: "Пауза";
-                        clicked => root.slideshow-toggle();
+                    VerticalLayout {
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            PresetChip { label: "Оригинал"; active: root.preset-index == 0; clicked => root.preset-selected(0); }
+                            PresetChip { label: "Ч/Б"; active: root.preset-index == 1; clicked => root.preset-selected(1); }
+                            PresetChip { label: "Сепия"; active: root.preset-index == 2; clicked => root.preset-selected(2); }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            PresetChip { label: "Контраст"; active: root.preset-index == 3; clicked => root.preset-selected(3); }
+                            PresetChip { label: "Тёплая плёнка"; active: root.preset-index == 4; clicked => root.preset-selected(4); }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            PresetChip { label: "Холодный тон"; active: root.preset-index == 5; clicked => root.preset-selected(5); }
+                            PresetChip { label: "Мягкий"; active: root.preset-index == 6; clicked => root.preset-selected(6); }
+                        }
                     }
                 }
             }
         }
+    }
 
-        // ---- Фон вокруг изображения ----
-        Rectangle {
-            visible: root.bg-open;
-            height: 54px;
-            width: min(root.width - 16px, bg-row.preferred-width + 32px);
-            border-radius: 12px;
-            background: #b3000000;
-            border-width: 1px;
-            border-color: #ffffff14;
+    // ---- Поповер «Трансформация» (над своей кнопкой) ----
+    trans-pop := Rectangle {
+        visible: root.trans-popover-open;
+        width: trans-col.preferred-width + 16px;
+        height: trans-col.preferred-height + 16px;
+        x: root.pop-x(trans-btn.absolute-position.x - bar-panel.absolute-position.x,
+            trans-btn.width, self.width);
+        y: bar-panel.y - self.height - 8px;
+        border-radius: 10px;
+        background: #0e1017c7;
+        border-width: 1px;
+        border-color: #ffffff29;
 
-            TouchArea {}
+        trans-ta := TouchArea {}
 
-            bg-panel := Rectangle {
-                x: 0;
-                y: 0;
-                width: 100%;
-                height: 100%;
+        trans-col := VerticalLayout {
+            padding: 8px;
+            spacing: 2px;
+            PopoverItem {
+                label: "−90°";
+                hint: "Shift+R";
+                clicked => { root.rotate-ccw(); root.trans-popover-open = false; }
+            }
+            PopoverItem {
+                label: "+90°";
+                hint: "R";
+                clicked => { root.rotate-cw(); root.trans-popover-open = false; }
+            }
+            PopoverItem {
+                label: "180°";
+                clicked => { root.rotate-180(); root.trans-popover-open = false; }
+            }
+            PopoverItem {
+                label: "Отразить Г";
+                hint: "H";
+                clicked => { root.flip-h(); root.trans-popover-open = false; }
+            }
+            PopoverItem {
+                label: "Отразить В";
+                hint: "V";
+                clicked => { root.flip-v(); root.trans-popover-open = false; }
+            }
+        }
+    }
 
-                bg-row := HorizontalLayout {
-                    padding: 12px;
-                    padding-left: 16px;
-                    padding-right: 16px;
-                    spacing: 8px;
-                    alignment: center;
+    // ---- Поповер «Вид» (масштаб, вписывание, фон, слайдшоу) ----
+    view-pop := Rectangle {
+        visible: root.view-popover-open;
+        width: 224px;
+        height: view-col.preferred-height + 16px;
+        x: root.pop-x(view-btn.absolute-position.x - bar-panel.absolute-position.x,
+            view-btn.width, self.width);
+        y: bar-panel.y - self.height - 8px;
+        border-radius: 10px;
+        background: #0e1017c7;
+        border-width: 1px;
+        border-color: #ffffff29;
 
-                    Text {
-                        text: "Фон";
-                        font-size: 12px;
-                        font-weight: 700;
-                        color: #7aa2ff;
-                        vertical-alignment: center;
-                    }
-                    PresetChip {
-                        label: "Размытый";
-                        active: root.bg-mode-index == 0;
-                        clicked => root.bg-mode-changed(0, root.bg-custom-color);
-                    }
-                    PresetChip {
-                        label: "Тёмный";
-                        active: root.bg-mode-index == 1;
-                        clicked => root.bg-mode-changed(1, root.bg-custom-color);
-                    }
-                    PresetChip {
-                        label: "Шахматный";
-                        active: root.bg-mode-index == 2;
-                        clicked => root.bg-mode-changed(2, root.bg-custom-color);
-                    }
-                    PresetChip {
-                        label: "Свой цвет";
-                        active: root.bg-mode-index == 3;
-                        clicked => root.bg-mode-changed(3, root.bg-custom-color);
-                    }
-                    LineEdit {
-                        visible: root.bg-mode-index == 3;
-                        width: 92px;
-                        height: 26px;
-                        font-size: 11px;
-                        text <=> root.bg-custom-color;
-                        accepted => root.bg-mode-changed(3, self.text);
+        view-ta := TouchArea {}
+
+        view-col := VerticalLayout {
+            padding: 8px;
+            spacing: 2px;
+            PopoverItem {
+                label: "Вписать";
+                hint: "двойной клик";
+                active: root.fit-state == 0;
+                clicked => { root.fit-selected(0); root.view-popover-open = false; }
+            }
+            PopoverItem {
+                label: "Заполнить";
+                active: root.fit-state == 1;
+                clicked => { root.fit-selected(1); root.view-popover-open = false; }
+            }
+            PopoverItem {
+                label: "1:1";
+                hint: "1";
+                active: root.fit-state == 2;
+                clicked => { root.fit-selected(2); root.view-popover-open = false; }
+            }
+            // Точный ввод масштаба: заголовок внутри рамки поповера.
+            HorizontalLayout {
+                spacing: 8px;
+                padding-left: 6px;
+                padding-right: 6px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                Text {
+                    text: "Масштаб %";
+                    font-size: 12px;
+                    color: #f3f5fa;
+                    vertical-alignment: center;
+                }
+                LineEdit {
+                    height: 30px;
+                    horizontal-stretch: 1;
+                    font-size: 12px;
+                    input-type: InputType.number;
+                    placeholder-text: "100";
+                    accepted => {
+                        root.zoom-entered(self.text);
+                        root.view-popover-open = false;
                     }
                 }
             }
+            PopoverItem {
+                label: "Фон";
+                active: root.bg-open;
+                clicked => { root.bg-toggle(); root.view-popover-open = false; }
+            }
+            PopoverItem {
+                label: "Слайдшоу";
+                active: root.slideshow-running;
+                clicked => { root.slideshow-toggle(); root.view-popover-open = false; }
+            }
         }
+    }
 
-        // ---- Основная панель: 4 группы ----
-        HorizontalLayout {
-            alignment: center;
+    // ---- Поповер «Файл» ----
+    file-pop := Rectangle {
+        visible: root.file-popover-open;
+        width: 240px;
+        height: file-col.preferred-height + 16px;
+        x: root.pop-x(file-btn.absolute-position.x - bar-panel.absolute-position.x,
+            file-btn.width, self.width);
+        y: bar-panel.y - self.height - 8px;
+        border-radius: 10px;
+        background: #0e1017c7;
+        border-width: 1px;
+        border-color: #ffffff29;
 
-            bar-panel := Rectangle {
-                width: min(root.width - 8px, bar-row.preferred-width + 20px);
-                height: 52px;
-                border-radius: 12px;
-                background: #b3000000;
-                border-width: 1px;
-                border-color: #ffffff14;
+        file-ta := TouchArea {}
 
-                TouchArea {}
-
-                bar-row := HorizontalLayout {
-                    padding: 8px;
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    spacing: 4px;
-                    alignment: center;
-
-                    // Группа 1: Трансформация.
-                    ToolButton {
-                        icon: @image-url("icons/rotate-ccw.svg");
-                        tooltip: "Поворот −90° (Shift+R)";
-                        enabled: !root.busy;
-                        clicked => root.rotate-ccw();
-                    }
-                    ToolButton {
-                        icon: @image-url("icons/rotate-cw.svg");
-                        tooltip: "Поворот +90° (R)";
-                        enabled: !root.busy;
-                        clicked => root.rotate-cw();
-                    }
-                    ToolButton {
-                        icon: @image-url("icons/rotate-180.svg");
-                        tooltip: "Поворот 180°";
-                        enabled: !root.busy;
-                        clicked => root.rotate-180();
-                    }
-                    ToolButton {
-                        icon: @image-url("icons/flip-h.svg");
-                        tooltip: "Отразить по горизонтали (H)";
-                        enabled: !root.busy;
-                        clicked => root.flip-h();
-                    }
-                    ToolButton {
-                        icon: @image-url("icons/flip-v.svg");
-                        tooltip: "Отразить по вертикали (V)";
-                        enabled: !root.busy;
-                        clicked => root.flip-v();
-                    }
-                    Sep {}
-
-                    // Группа 2: Вид.
-                    ToolTextButton {
-                        label: "Вписать";
-                        tooltip: "Вписать (двойной клик по кадру)";
-                        active: root.fit-state == 0;
-                        clicked => root.fit-selected(0);
-                    }
-                    ToolTextButton {
-                        label: "Заполнить";
-                        tooltip: "Заполнить окно";
-                        active: root.fit-state == 1;
-                        clicked => root.fit-selected(1);
-                    }
-                    ToolTextButton {
-                        label: "1:1";
-                        tooltip: "Масштаб 1:1 (100%)";
-                        active: root.fit-state == 2;
-                        clicked => root.fit-selected(2);
-                    }
-                    // Индикатор масштаба: клик — точный ввод процента.
-                    zoom-ind := Rectangle {
-                        width: 56px;
-                        height: 36px;
-                        border-radius: 9px;
-                        background: zoom-ta.has-hover ? #ffffff1c : transparent;
-
-                        zoom-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => root.zoom-input-requested();
-                        }
-                        Text {
-                            text: root.zoom-percent + "%";
-                            font-size: 12px;
-                            color: #a8c4ff;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                    }
-                    // Слайдшоу: запуск/пауза (интервалы — в панели выше).
-                    ToolButton {
-                        icon: @image-url("icons/slideshow.svg");
-                        tooltip: root.slideshow-running ? "Пауза слайдшоу" : "Слайдшоу (клик по кадру — пауза)";
-                        active: root.slideshow-running;
-                        clicked => root.slideshow-toggle();
-                    }
-                    // Лента миниатюр (клавиша T).
-                    ToolButton {
-                        icon: @image-url("icons/filmstrip.svg");
-                        tooltip: "Лента миниатюр (T)";
-                        active: root.filmstrip-open;
-                        clicked => root.filmstrip-toggle();
-                    }
-                    Sep {}
-
-                    // Группа 3: Инструменты.
-                    ToolButton {
-                        icon: @image-url("icons/crop.svg");
-                        tooltip: "Кроп (X)";
-                        enabled: !root.busy;
-                        clicked => root.crop-requested();
-                    }
-                    ToolButton {
-                        icon: @image-url("icons/resize.svg");
-                        tooltip: "Ресайз";
-                        enabled: !root.busy;
-                        clicked => root.resize-requested();
-                    }
-                    ToolButton {
-                        icon: @image-url("icons/palette.svg");
-                        tooltip: "Цветокоррекция";
-                        active: root.color-open;
-                        clicked => root.color-toggle();
-                    }
-                    ToolButton {
-                        icon: @image-url("icons/bg.svg");
-                        tooltip: "Фон вокруг изображения";
-                        active: root.bg-open;
-                        clicked => root.bg-toggle();
-                    }
-                    ToolButton {
-                        icon: @image-url("icons/eyedropper.svg");
-                        tooltip: "Пипетка (K) — клик копирует #RRGGBB";
-                        active: root.eyedropper-active;
-                        clicked => root.eyedropper-toggle();
-                    }
-                    Sep {}
-
-                    // Группа 4: Действия.
-                    ToolButton {
-                        icon: @image-url("icons/undo.svg");
-                        tooltip: "Отмена (Ctrl+Z)";
-                        enabled: root.can-undo && !root.busy;
-                        clicked => root.undo-requested();
-                    }
-                    ToolButton {
-                        icon: @image-url("icons/redo.svg");
-                        tooltip: "Повтор (Ctrl+Y)";
-                        enabled: root.can-redo && !root.busy;
-                        clicked => root.redo-requested();
-                    }
-                    // До/После: удержание (или клавиша \).
-                    ToolButton {
-                        icon: @image-url("icons/compare.svg");
-                        tooltip: "До/После (удержание \\)";
-                        active: root.compare-active;
-                        holdable: true;
-                        hold-changed(on) => root.compare-hold(on);
-                    }
-                    ToolButton {
-                        icon: @image-url("icons/reset.svg");
-                        tooltip: "Сбросить всё (кроп, поворот, цвет)";
-                        enabled: root.edited && !root.busy;
-                        clicked => root.reset-requested();
-                    }
-                    ToolButton {
-                        icon: @image-url("icons/save.svg");
-                        tooltip: "Сохранить как… (Ctrl+Shift+S)";
-                        enabled: !root.busy;
-                        clicked => root.save-requested();
-                    }
-                    // Пакетная обработка (экспорт папки/выбора файлов).
-                    ToolButton {
-                        icon: @image-url("icons/batch.svg");
-                        tooltip: "Пакетная обработка";
-                        enabled: !root.busy;
-                        clicked => root.batch-requested();
-                    }
-                    ToolButton {
-                        icon: @image-url("icons/info.svg");
-                        tooltip: "Характеристики (I)";
-                        clicked => root.info-requested();
-                    }
-                }
-
-                // Ввод точного масштаба: над индикатором, Enter — применить.
-                if root.zoom-input-open: Rectangle {
-                    x: Math.clamp(zoom-ind.x + zoom-ind.width / 2 - 60px, 8px, parent.width - 128px);
-                    y: -40px;
-                    width: 120px;
-                    height: 32px;
-                    border-radius: 8px;
-                    background: #12141cf5;
-                    border-width: 1px;
-                    border-color: #7aa2ff;
-
-                    LineEdit {
-                        font-size: 12px;
-                        placeholder-text: "Масштаб %";
-                        accepted => root.zoom-entered(self.text);
-                    }
-                }
+        file-col := VerticalLayout {
+            padding: 8px;
+            spacing: 2px;
+            PopoverItem {
+                label: "Сохранить";
+                hint: "Ctrl+S";
+                enabled: !root.busy;
+                clicked => { root.save-direct-requested(); root.file-popover-open = false; }
+            }
+            PopoverItem {
+                label: "Сохранить как…";
+                hint: "Ctrl+Shift+S";
+                enabled: !root.busy;
+                clicked => { root.save-requested(); root.file-popover-open = false; }
+            }
+            PopoverItem {
+                label: "Пакетная обработка";
+                enabled: !root.busy;
+                clicked => { root.batch-requested(); root.file-popover-open = false; }
+            }
+            PopoverItem {
+                label: "Переименовать";
+                hint: "F2";
+                clicked => { root.rename-requested(); root.file-popover-open = false; }
+            }
+            PopoverItem {
+                label: "Корзина";
+                hint: "Del";
+                clicked => { root.delete-file(); root.file-popover-open = false; }
+            }
+            PopoverItem {
+                label: "Показать в папке";
+                clicked => { root.show-in-folder(); root.file-popover-open = false; }
             }
         }
     }
@@ -1232,9 +1759,9 @@ export component CropOverlay inherits Rectangle {
         width: crop-controls.preferred-width + 20px;
         height: 44px;
         border-radius: 12px;
-        background: #b3000000;
+        background: #0e1017c7;
         border-width: 1px;
-        border-color: #ffffff14;
+        border-color: #ffffff29;
 
         TouchArea {}
 

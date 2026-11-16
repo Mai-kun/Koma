@@ -21,10 +21,19 @@ export struct FilmstripItem {
 export component Filmstrip inherits Rectangle {
     in property <[FilmstripItem]> items: [];
     in property <int> current-index: 0;
+    // Курсор над лентой: Rust не скрывает HUD (тулбар с лентой не исчезает
+    // из-под пользователя).
+    in-out property <bool> strip-hover: false;
     callback item-clicked(string); // путь выбранного файла
 
     background: transparent;
     clip: true;
+
+    // Нижний слой: отслеживание курсора над лентой (клики не перехватывает —
+    // элементы выше).
+    strip-ta := TouchArea {
+        changed has-hover => { root.strip-hover = self.has-hover; }
+    }
 
     // Шаг сетки миниатюр: 120 px превью + зазор.
     property <length> item-w: 124px;

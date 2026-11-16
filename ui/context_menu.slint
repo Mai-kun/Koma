@@ -1,0 +1,119 @@
+// Контекстное меню по правой кнопке мыши (режим просмотра изображений):
+// компактное тёмное меню у курсора (с коррекцией, чтобы не вылезало за край
+// окна). Пункты вызывают те же коллбэки, что тулбар и горячие клавиши.
+//
+// Тонировка — плотная rgba(14, 16, 23, 0.94) с рамкой: читаемость поверх
+// любого кадра. Клик мимо / Esc (в main.slint) закрывают меню.
+
+// Строка меню: подпись + хоткей (тот же стиль, что поповеры тулбара).
+component CtxItem inherits Rectangle {
+    in property <string> label;
+    in property <string> hint;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 28px;
+    border-radius: 6px;
+    background: root.active ? #7aa2ff2e : item-ta.has-hover ? #ffffff1c : transparent;
+    border-width: root.active ? 1px : 0px;
+    border-color: #7aa2ff66;
+
+    item-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => root.clicked();
+    }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+        Text {
+            text: root.label;
+            font-size: 12px;
+            color: #f3f5fa;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        if root.hint != "": Text {
+            text: root.hint;
+            font-size: 10px;
+            color: #8a92a8;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component ContextMenu inherits Rectangle {
+    in property <float> cursor-x: 0.0; // логические px окна
+    in property <float> cursor-y: 0.0;
+    in property <bool> filmstrip-open: false;
+    in property <bool> slideshow-running: false;
+    in property <bool> edited: false;
+
+    callback close-requested();
+    callback open-file();
+    callback copy-image();
+    callback rotate-cw();
+    callback rotate-ccw();
+    callback fit();
+    callback zoom-100();
+    callback crop();
+    callback resize();
+    callback color-requested();
+    callback eyedropper();
+    callback filmstrip();
+    callback slideshow();
+    callback rename();
+    callback show-folder();
+    callback delete-file();
+    callback info();
+    callback settings();
+
+    background: transparent;
+
+    // Прозрачный поглотитель кликов мимо меню (весь экран).
+    TouchArea {
+        clicked => { root.close-requested(); }
+    }
+
+    property <length> menu-w: 248px;
+    property <length> menu-h: menu-col.preferred-height + 16px;
+
+    menu := Rectangle {
+        x: Math.clamp(root.cursor-x * 1px, 8px, parent.width - self.width - 8px);
+        y: Math.clamp(root.cursor-y * 1px, 8px, parent.height - self.height - 8px);
+        width: root.menu-w;
+        height: root.menu-h;
+        border-radius: 10px;
+        background: #0e1017f0;
+        border-width: 1px;
+        border-color: #ffffff29;
+
+        menu-col := VerticalLayout {
+            padding: 8px;
+            spacing: 2px;
+
+            CtxItem { label: "Открыть файл…"; hint: "O"; clicked => { root.open-file(); root.close-requested(); } }
+            CtxItem { label: "Копировать изображение"; hint: "Ctrl+C"; clicked => { root.copy-image(); root.close-requested(); } }
+            Rectangle { height: 1px; background: #ffffff24; }
+            CtxItem { label: "Поворот +90°"; hint: "R"; clicked => { root.rotate-cw(); root.close-requested(); } }
+            CtxItem { label: "Поворот −90°"; hint: "Shift+R"; clicked => { root.rotate-ccw(); root.close-requested(); } }
+            CtxItem { label: "Вписать"; hint: "двойной клик"; clicked => { root.fit(); root.close-requested(); } }
+            CtxItem { label: "Масштаб 1:1"; hint: "1"; clicked => { root.zoom-100(); root.close-requested(); } }
+            Rectangle { height: 1px; background: #ffffff24; }
+            CtxItem { label: "Кроп"; hint: "X"; clicked => { root.crop(); root.close-requested(); } }
+            CtxItem { label: "Ресайз"; clicked => { root.resize(); root.close-requested(); } }
+            CtxItem { label: "Цветокоррекция"; clicked => { root.color-requested(); root.close-requested(); } }
+            CtxItem { label: "Пипетка"; hint: "K"; clicked => { root.eyedropper(); root.close-requested(); } }
+            CtxItem { label: "Лента миниатюр"; hint: "T"; active: root.filmstrip-open; clicked => { root.filmstrip(); root.close-requested(); } }
+            CtxItem { label: "Слайдшоу"; active: root.slideshow-running; clicked => { root.slideshow(); root.close-requested(); } }
+            Rectangle { height: 1px; background: #ffffff24; }
+            CtxItem { label: "Переименовать"; hint: "F2"; clicked => { root.rename(); root.close-requested(); } }
+            CtxItem { label: "Показать в папке"; clicked => { root.show-folder(); root.close-requested(); } }
+            CtxItem { label: "Удалить в корзину"; hint: "Del"; clicked => { root.delete-file(); root.close-requested(); } }
+            Rectangle { height: 1px; background: #ffffff24; }
+            CtxItem { label: "Характеристики"; hint: "I"; clicked => { root.info(); root.close-requested(); } }
+            CtxItem { label: "Настройки"; hint: "C"; clicked => { root.settings(); root.close-requested(); } }
+        }
+    }
+}
