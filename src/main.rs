@@ -1,13 +1,13 @@
 //! Точка входа media-player (Этап 2: аудио, роутер медиа, HUD).
 //!
-//! Поднимает окно Slint (`background: transparent` — инвариант AGENT.md №1),
+//! Поднимает окно Slint (`background: transparent` - инвариант AGENT.md №1),
 //! подключает underlay-рендер libplacebo через `set_rendering_notifier`
 //! (RenderingState::BeforeRendering). Роутер классифицирует открытые файлы
 //! (Image/Audio/Video) и строит смешанный плейлист по родительской папке;
 //! аудио декодируется symphonia в выделенном потоке и выводится через cpal
-//! (изображения и symphonia-аудио FFmpeg НЕ инициализируют — инвариант №2).
+//! (изображения и symphonia-аудио FFmpeg НЕ инициализируют - инвариант №2).
 //!
-//! Энергосбережение: постоянных таймеров нет — таймеры живут только пока
+//! Энергосбережение: постоянных таймеров нет - таймеры живут только пока
 //! есть работа (декодирование, играющий трек); HUD скрывается одним
 //! SingleShot-таймером через 2.5 с неактивности мыши, а таймлайн обновляется
 //! только при видимом HUD и играющем треке.
@@ -16,6 +16,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -44,7 +45,7 @@ use winit::window::{Cursor, CursorIcon};
 type DecodeResult = anyhow::Result<render::image_pass::DecodedImage>;
 
 /// Позднее связывание замыканий запуска (open_path нужен до определения
-/// audio_poll, а тот — до заполнения слота).
+/// audio_poll, а тот - до заполнения слота).
 type LateFnSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 
 /// Слот с аргументом: позднее связывание open_image(PathBuf) для слайдшоу.
@@ -52,9 +53,9 @@ type LatePathFnSlot = Rc<RefCell<Option<Rc<dyn Fn(PathBuf)>>>>;
 
 /// Открыть файл через диалог (кнопка HUD / клавиша O).
 ///
-/// Первый фильтр — объединённый «Все медиафайлы»: он выбирается в проводнике
-/// по умолчанию (первый в списке у всех бэкендов — zenity/kdialog/GTK/rfd),
-/// чтобы сразу были видны и видео, и аудио, и картинки. Расширения — те же
+/// Первый фильтр - объединённый «Все медиафайлы»: он выбирается в проводнике
+/// по умолчанию (первый в списке у всех бэкендов - zenity/kdialog/GTK/rfd),
+/// чтобы сразу были видны и видео, и аудио, и картинки. Расширения - те же
 /// константы, что и в `router::classify` (единый источник истины).
 fn pick_file() -> Option<PathBuf> {
     let all_exts: Vec<&str> = router::VIDEO_EXTS
@@ -106,7 +107,7 @@ enum SubSelection {
 /// Предпочтения воспроизведения видео (дорожки + состояние контейнера).
 #[derive(Debug, Clone, Default)]
 struct VideoPrefs {
-    /// Выбранная аудиодорожка (индекс потока; None — лучшая).
+    /// Выбранная аудиодорожка (индекс потока; None - лучшая).
     audio: Option<usize>,
     /// Выбранные субтитры.
     sub: SubSelection,
@@ -153,7 +154,7 @@ impl VideoPrefs {
     }
 }
 
-/// Текущий медиафайл (путь + вид) — источник характеристик для панели «ⓘ».
+/// Текущий медиафайл (путь + вид) - источник характеристик для панели «ⓘ».
 type CurrentMedia = Rc<RefCell<Option<(PathBuf, router::MediaKind)>>>;
 
 /// Характеристики аудиодорожки из события `Started` (аудио-файлы и аудио
@@ -173,7 +174,7 @@ fn fmt_size(bytes: u64) -> String {
     }
 }
 
-/// Битрейт в человекочитаемом виде (None — «неизвестно»).
+/// Битрейт в человекочитаемом виде (None - «неизвестно»).
 fn fmt_bitrate(bps: Option<u64>) -> String {
     match bps {
         Some(b) if b > 0 => {
@@ -189,7 +190,7 @@ fn fmt_bitrate(bps: Option<u64>) -> String {
     }
 }
 
-/// Описание каналов аудио (1 — моно, 2 — стерео, N — «N кан.»).
+/// Описание каналов аудио (1 - моно, 2 - стерео, N - «N кан.»).
 fn fmt_channels(ch: u16) -> String {
     match ch {
         0 => "неизвестно".to_string(),
@@ -199,7 +200,7 @@ fn fmt_channels(ch: u16) -> String {
     }
 }
 
-/// Строка строки панели «ⓘ» (пара «подпись — значение»).
+/// Строка строки панели «ⓘ» (пара «подпись - значение»).
 fn info_row(label: impl Into<SharedString>, value: impl Into<SharedString>) -> InfoRow {
     InfoRow {
         label: label.into(),
@@ -217,7 +218,7 @@ fn info_header(label: &str) -> InfoRow {
     }
 }
 
-/// Статус аппаратного декодирования — ФАКТ активного режима: флаг сессии
+/// Статус аппаратного декодирования - ФАКТ активного режима: флаг сессии
 /// сбрасывается при бесшовном откате HW->SW, поэтому панель всегда честна.
 fn hw_status(hw_flag: bool) -> String {
     if hw_flag {
@@ -236,7 +237,7 @@ fn hw_status(hw_flag: bool) -> String {
 /// иначе десятичное «1.74:1».
 fn aspect_ratio_str(w: u32, h: u32) -> String {
     if w == 0 || h == 0 {
-        return "—".to_string();
+        return "-".to_string();
     }
     let (a, b) = (w as u64, h as u64);
     let gcd = |mut x: u64, mut y: u64| {
@@ -272,7 +273,7 @@ fn build_info_rows(
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or_else(|| path.to_str().unwrap_or("—"));
+        .unwrap_or_else(|| path.to_str().unwrap_or("-"));
 
     match kind {
         router::MediaKind::Image => {
@@ -321,7 +322,7 @@ fn build_info_rows(
                 if !img.mtime.is_empty() {
                     rows.push(info_row("Дата изменения файла", img.mtime.clone()));
                 }
-                // Расширение/имя против реальной сигнатуры — только если
+                // Расширение/имя против реальной сигнатуры - только если
                 // расходятся (файл с «неправильным» расширением).
                 if !img.signature.is_empty()
                     && !img.signature.contains("неизвестн")
@@ -352,7 +353,7 @@ fn build_info_rows(
                 let mut file_color = false;
                 for (label, value) in &img.exif {
                     if label == "Координаты" {
-                        continue; // Геометка — отдельной секцией ниже
+                        continue; // Геометка - отдельной секцией ниже
                     }
                     let section = if SHOOTING.contains(&label.as_str()) {
                         "Съёмка"
@@ -374,7 +375,7 @@ fn build_info_rows(
                     }
                     rows.push(info_row(label, value.clone()));
                 }
-                // Явная строка при пустом EXIF (заголовок секции — как при
+                // Явная строка при пустом EXIF (заголовок секции - как при
                 // наличии данных).
                 if !img.exif.iter().any(|(l, _)| l == "Камера" || l == "Модель камеры") {
                     rows.push(info_header("Съёмка"));
@@ -538,7 +539,7 @@ fn info_rows_to_text(rows: &[InfoRow]) -> String {
 
 /// Обновить строки панели «Характеристики медиа» из текущего состояния
 /// рендера/плеера. Все данные уже прочитаны рабочими потоками (инвариант
-/// №3) — UI-поток диска не касается. GPS-геометка — в отдельный слот для
+/// №3) - UI-поток диска не касается. GPS-геометка - в отдельный слот для
 /// кнопок «Открыть на карте» / «Копировать координаты».
 fn refresh_info_panel(
     ui: &MainWindow,
@@ -644,9 +645,26 @@ fn refresh_settings_panel(ui: &MainWindow, prefs: &VideoPrefs) {
     );
 }
 
-/// Готовый кэш миниатюр ленты: путь → slint-изображение (декод — рабочий
-/// поток, UI-поток только оборачивает буфер).
-type ThumbCache = Rc<RefCell<HashMap<PathBuf, slint::Image>>>;
+/// Готовый кэш миниатюр ленты: путь → (slint-изображение, raw RGBA thumbnail для быстрого предпросмотра при удержании стрелки).
+pub struct CachedThumb {
+    pub image: slint::Image,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Arc<render::image_edit::Pixels>,
+}
+type ThumbCache = Rc<RefCell<HashMap<PathBuf, CachedThumb>>>;
+
+#[derive(Default, Clone)]
+struct NavProfile {
+    start: Option<Instant>,
+    path: PathBuf,
+    cached: bool,
+    miss_reason: Option<&'static str>,
+    cache_lookup_us: u64,
+    ui_sync_us: u64,
+    decode_ms: Option<f64>,
+    bg_thumb_ms: Option<f64>,
+}
 
 /// Пересобрать модель ленты миниатюр из плейлиста (дёшево: пути + готовые
 /// изображения; декодирования в UI-потоке нет).
@@ -675,7 +693,7 @@ fn sync_filmstrip(
                 router::MediaKind::Audio => 1,
                 router::MediaKind::Video => 2,
             },
-            thumb: thumbs.get(&m.path).cloned().unwrap_or_default(),
+            thumb: thumbs.get(&m.path).map(|t| t.image.clone()).unwrap_or_default(),
             current: i == pl.position(),
         })
         .collect();
@@ -684,8 +702,8 @@ fn sync_filmstrip(
 }
 
 /// Запросить декод миниатюр видимого окна ленты (±40 вокруг текущего
-/// индекса, только изображения). Возвращает число НОВЫХ запросов —
-/// вызывающий взводит aux-таймер. Декод — в фоне ПОСЛЕ первого кадра
+/// индекса, только изображения). Возвращает число НОВЫХ запросов -
+/// вызывающий взводит aux-таймер. Декод - в фоне ПОСЛЕ первого кадра
 /// (инвариант холодного старта); UI-поток диска не касается.
 fn request_thumbs(
     playlist: &Rc<RefCell<router::Playlist>>,
@@ -725,7 +743,7 @@ fn request_thumbs(
 
 /// Фоновая предзагрузка соседних фото (±2, LRU на 5): генерация отменяет
 /// неактуальные задачи при быстром листании. Вызывается из poll-цикла
-/// ПОСЛЕ применения декода (первый кадр уже показан — инвариант старта).
+/// ПОСЛЕ применения декода (первый кадр уже показан - инвариант старта).
 fn spawn_prefetch(
     cache: &Arc<gallery::PrefetchCache>,
     playlist: &Rc<RefCell<router::Playlist>>,
@@ -751,23 +769,23 @@ fn spawn_prefetch(
             .map(|m| m.path.clone())
             .collect()
     };
-    // Новое поколение: задачи прошлых переключений перестают быть нужными.
-    cache.bump_generation();
+    // Новое поколение: задачи прошлых переключений перестают быть нужными при смене фото.
+    cache.prepare_for_target(&cur);
     let neighbors = cache.missing_neighbors(&paths, &cur, 2);
     if !neighbors.is_empty() {
-        tracing::debug!(target: "app", count = neighbors.len(), current = %cur.display(), "предзагрузка: задачи соседей ±2");
+        tracing::debug!(target: "app", count = neighbors.len(), current = %cur.display(), "предзагрузка: задачи соседей (+1, +2, -1, -2)");
     }
     for p in neighbors {
         if !cache.mark_in_flight(&p) {
             continue;
         }
         let cache = Arc::clone(cache);
-        let gen_counter = cache.generation();
+        let stamp = cache.generation().load(std::sync::atomic::Ordering::Relaxed);
         std::thread::spawn(move || {
-            match crate::render::image_pass::decode_image_file(&p) {
+            match crate::render::image_pass::decode_image_proxy(&p) {
                 Ok(img) => {
                     // put отбрасывает результат устаревшей генерации.
-                    cache.put(img, gen_counter.load(std::sync::atomic::Ordering::Relaxed));
+                    cache.put(img, stamp);
                 }
                 Err(err) => {
                     tracing::warn!(target: "app", path = %p.display(), error = %err, "предзагрузка не удалась");
@@ -777,20 +795,41 @@ fn spawn_prefetch(
     }
 }
 
-/// Мгновенное открытие изображения из кэша предзагрузки: попадание —
-/// готовый декод уходит в общий канал (без чтения диска), промах —
-/// штатный спавн воркера.
+/// Замер VmRSS текущего процесса из /proc/self/status.
+fn log_vm_rss(tag: &str) {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if line.starts_with("VmRSS:") {
+                tracing::info!(target: "app", "[RAM] {tag}: {line}");
+                eprintln!("[RAM] {tag}: {line}");
+                break;
+            }
+        }
+    }
+}
+
+/// 1-слотовый mailbox для фонового декодирования изображений.
+struct ImageMailbox {
+    request: std::sync::Mutex<Option<(PathBuf, u64)>>,
+    cond: std::sync::Condvar,
+    generation: Arc<AtomicU64>,
+    last_shown_gen: Arc<AtomicU64>,
+}
+
+/// Синхронное открытие изображения из кэша предзагрузки: попадание -
+/// мгновенный показ в том же тике (без ожидания фонового потока),
+/// промах - передача в 1-слотовый фоновый mailbox.
 fn open_image_cached(
     path: PathBuf,
     cache: &Arc<gallery::PrefetchCache>,
-    decode_tx: &crossbeam_channel::Sender<DecodeResult>,
-    start_poll: impl FnOnce(),
+    generation: &Arc<AtomicU64>,
+    apply_image: &dyn Fn(u64, render::image_pass::DecodedImage),
     spawn_decode: &dyn Fn(PathBuf),
 ) {
     if let Some(img) = cache.get(&path) {
-        tracing::info!(target: "app", path = %path.display(), "навигация: декод из кэша предзагрузки (мгновенно)");
-        start_poll();
-        let _ = decode_tx.send(Ok(img));
+        let gen_id = generation.fetch_add(1, Ordering::SeqCst) + 1;
+        tracing::info!(target: "app", path = %path.display(), gen = gen_id, "навигация: декод из кэша предзагрузки (синхронно)");
+        apply_image(gen_id, img);
     } else {
         spawn_decode(path);
     }
@@ -839,7 +878,7 @@ static DIAG_KEEP_UI: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
 });
 
 /// Взвести SingleShot-таймер автоскрытия HUD (2.5 с без движения мыши).
-/// Если курсор стоит над панелью управления — скрытие откладывается
+/// Если курсор стоит над панелью управления - скрытие откладывается
 /// (перевзводим таймер).
 fn arm_hud_hide(timer: &Rc<slint::Timer>, weak: &slint::Weak<MainWindow>) {    let cb_timer = Rc::clone(timer);
     let cb_weak = weak.clone();
@@ -864,7 +903,7 @@ fn arm_hud_hide(timer: &Rc<slint::Timer>, weak: &slint::Weak<MainWindow>) {    l
                 || ui.get_view_popover_open()
                 || ui.get_file_popover_open()
             {
-                // Курсор на панели управления или активная панель — отложить скрытие.
+                // Курсор на панели управления или активная панель - отложить скрытие.
                 arm_hud_hide(&cb_timer, &cb_weak);
             } else {
                 ui.set_hud_visible(false);
@@ -879,7 +918,7 @@ fn arm_hud_hide(timer: &Rc<slint::Timer>, weak: &slint::Weak<MainWindow>) {    l
 ///
 /// Тик не владеет планированием (без перевзвода цепочки): нестабильность
 /// SingleShot-цепочки давала дыры в BeforeRendering до 0.5-0.7 с. На
-/// паузе/конце `redraw_delay` возвращает `None` — redraw не запрашивается.
+/// паузе/конце `redraw_delay` возвращает `None` - redraw не запрашивается.
 fn video_tick(
     renderer: &Rc<RefCell<render::Renderer>>,
     player: &Rc<RefCell<player::Player>>,
@@ -887,7 +926,7 @@ fn video_tick(
     hud_last: &Rc<Cell<Option<Instant>>>,
 ) {
     let Some(ui) = weak.upgrade() else { return };
-    // Чистый текст субтитров (Plain Text) — опрос в UI.
+    // Чистый текст субтитров (Plain Text) - опрос в UI.
     let text = renderer
         .borrow()
         .video_pass()
@@ -896,7 +935,7 @@ fn video_tick(
     if ui.get_subtitle_text() != text {
         ui.set_subtitle_text(text.into());
     }
-    // HUD-таймлайн при активном видео: ~30 Гц (аудио-poll даёт лишь ~12 Гц —
+    // HUD-таймлайн при активном видео: ~30 Гц (аудио-poll даёт лишь ~12 Гц -
     // бегунок прогресса прыгал рывками).
     if ui.get_hud_visible() && ui.get_playing() {
         let now = Instant::now();
@@ -911,8 +950,8 @@ fn video_tick(
             hud_last.set(Some(now));
         }
     }
-    // Перерисовка под момент показа следующего кадра: ZERO — кадр «на время»
-    // или гейт старта; положительная — ждём (следующий тик проверит снова).
+    // Перерисовка под момент показа следующего кадра: ZERO - кадр «на время»
+    // или гейт старта; положительная - ждём (следующий тик проверит снова).
     let delay = renderer.borrow_mut().video_pass_mut().redraw_delay();
     if let Some(delay) = delay
         && delay.is_zero()
@@ -924,7 +963,7 @@ fn video_tick(
 fn main() -> anyhow::Result<()> {
     // Условный ноль времени старта: первая строка main(). Далее все фазы
     // старта фиксируются лёгкими метками prof::mark (breakdown печатается
-    // после первого завершённого кадра — см. Renderer::notify).
+    // после первого завершённого кадра - см. Renderer::notify).
     prof::init();
 
     tracing_subscriber::fmt()
@@ -935,11 +974,12 @@ fn main() -> anyhow::Result<()> {
         .init();
     prof::mark("main: трассировка инициализирована");
 
-    // ---- Ранний декод CLI-изображения (t = 0) ----
+    // ---- Ранний декод CLI-изображения (t = 0) и 1-слотовый mailbox декодера ----
     // Канал декодирования создаётся до окна: если в CLI передано изображение,
     // zune-image декодирует его ПАРАЛЛЕЛЬНО созданию окна и OpenGL-контекста
     // (результат уходит в общий канал, UI заберёт его первым poll-тиком).
-    let (decode_tx, decode_rx) = crossbeam_channel::bounded::<DecodeResult>(4);
+    let image_generation = Arc::new(AtomicU64::new(0));
+    let (decode_tx, decode_rx) = crossbeam_channel::bounded::<(u64, DecodeResult)>(4);
     let cli_arg = std::env::args().nth(1).map(PathBuf::from);
     let early_decode = cli_arg
         .as_ref()
@@ -951,12 +991,57 @@ fn main() -> anyhow::Result<()> {
             tracing::info!(target: "app", path = %path.display(), "ранний декод изображения (до окна)");
             let result = render::image_pass::decode_image_file(&path);
             prof::mark_once("decode: изображение декодировано (zune-image, ранний старт)");
-            // Отправляем даже при ошибке — UI покажет статус.
-            let _ = tx.send(result);
+            // Отправляем даже при ошибке - UI покажет статус (поколение 0).
+            let _ = tx.send((0, result));
         });
     }
 
+    // Счётчик последнего реально показанного поколения изображения на экране.
+    // Позволяет фоновому декодеру не выбрасывать готовый кадр при зажатой стрелке,
+    // пока не показан более новый кадр (живое плавное листание).
+    let last_shown_gen = Arc::new(AtomicU64::new(0));
+
+    // Выделенный фоновый воркер с 1-слотовым mailbox и atomic generation.
+    // При быстром листании новые запросы перезаписывают unstarted,
+    // а результат отправляется, пока не показан более новый кадр.
+    let image_mailbox = Arc::new(ImageMailbox {
+        request: std::sync::Mutex::new(None),
+        cond: std::sync::Condvar::new(),
+        generation: Arc::clone(&image_generation),
+        last_shown_gen: Arc::clone(&last_shown_gen),
+    });
+    {
+        let mailbox = Arc::clone(&image_mailbox);
+        let tx = decode_tx.clone();
+        std::thread::Builder::new()
+            .name("image-decoder".into())
+            .spawn(move || {
+                loop {
+                    let (path, gen_id) = {
+                        let mut req = mailbox.request.lock().unwrap();
+                        while req.is_none() {
+                            req = mailbox.cond.wait(req).unwrap();
+                        }
+                        req.take().unwrap()
+                    };
+                    if gen_id <= mailbox.last_shown_gen.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    tracing::info!(target: "app", path = %path.display(), gen = gen_id, "декодирование изображения (mailbox)");
+                    let result = render::image_pass::decode_image_file(&path);
+                    prof::mark_once("decode: изображение декодировано (zune-image)");
+                    if gen_id <= mailbox.last_shown_gen.load(Ordering::SeqCst) {
+                        tracing::info!(target: "app", gen = gen_id, "кадр устарел во время декода, отбрасываем");
+                        continue;
+                    }
+                    let _ = tx.send((gen_id, result));
+                }
+            })
+            .expect("spawn image-decoder");
+    }
+
     let ui = MainWindow::new()?;
+    log_vm_rss("пустое окно");
     prof::mark("ui: окно Slint создано (включая компиляцию UI)");
 
     let audio_device = audio::output::AudioOutput::default_device_name();
@@ -975,23 +1060,66 @@ fn main() -> anyhow::Result<()> {
     // Плейлист объявлен до poll-цикла: готовые сканы из фонового потока
     // применяются в poll/audio_poll (см. spawn_playlist_scan).
     let playlist: Rc<RefCell<router::Playlist>> = Rc::new(RefCell::new(router::Playlist::default()));
+    let nav_profile: Rc<RefCell<Option<NavProfile>>> = Rc::new(RefCell::new(None));
     ui.window().set_rendering_notifier({
         let renderer = Rc::clone(&renderer);
-        move |state, api| renderer.borrow_mut().notify(state, api)
+        let nav_prof = Rc::clone(&nav_profile);
+        move |state, api| {
+            let is_after_rendering = matches!(state, slint::RenderingState::AfterRendering);
+            renderer.borrow_mut().notify(state, api);
+            if is_after_rendering
+                && let Some(prof) = nav_prof.borrow_mut().take()
+            {
+                    let total_dur = prof.start.map_or(Duration::ZERO, |s| s.elapsed());
+                    let upload_dur = renderer.borrow().image_pass().last_upload_duration().unwrap_or(Duration::ZERO);
+                    let total_ms = total_dur.as_secs_f64() * 1000.0;
+                    let cache_ms = prof.cache_lookup_us as f64 / 1000.0;
+                    let ui_ms = prof.ui_sync_us as f64 / 1000.0;
+                    let upload_ms = upload_dur.as_secs_f64() * 1000.0;
+                    if prof.cached {
+                        let render_frame_ms = (total_ms - (cache_ms + ui_ms + upload_ms)).max(0.0);
+                        tracing::info!(
+                            target: "app",
+                            "[NAV_TIMING] target: {}, cached: true, TOTAL: {:.2} ms (cache_get: {:.3} ms, ui_sync: {:.3} ms, pl_tex_upload: {:.2} ms, render_frame: {:.2} ms)",
+                            prof.path.display(), total_ms, cache_ms, ui_ms, upload_ms, render_frame_ms
+                        );
+                        eprintln!(
+                            "[NAV_TIMING] target: {}, cached: true, TOTAL: {:.2} ms (cache_get: {:.3} ms, ui_sync: {:.3} ms, pl_tex_upload: {:.2} ms, render_frame: {:.2} ms)",
+                            prof.path.display(), total_ms, cache_ms, ui_ms, upload_ms, render_frame_ms
+                        );
+                    } else {
+                        let dec_ms = prof.decode_ms.unwrap_or(0.0);
+                        let bg_ms = prof.bg_thumb_ms.unwrap_or(0.0);
+                        let render_frame_ms = (total_ms - (cache_ms + ui_ms + dec_ms + bg_ms + upload_ms)).max(0.0);
+                        let reason = prof.miss_reason.unwrap_or("not_cached");
+                        tracing::info!(
+                            target: "app",
+                            "[NAV_TIMING] target: {}, cached: false [miss: {}], TOTAL: {:.2} ms (cache_get: {:.3} ms, ui_sync: {:.3} ms, bg_decode_exif: {:.2} ms, bg_blur: {:.2} ms, pl_tex_upload: {:.2} ms, render_frame: {:.2} ms)",
+                            prof.path.display(), reason, total_ms, cache_ms, ui_ms, dec_ms, bg_ms, upload_ms, render_frame_ms
+                        );
+                        eprintln!(
+                            "[NAV_TIMING] target: {}, cached: false [miss: {}], TOTAL: {:.2} ms (cache_get: {:.3} ms, ui_sync: {:.3} ms, bg_decode_exif: {:.2} ms, bg_blur: {:.2} ms, pl_tex_upload: {:.2} ms, render_frame: {:.2} ms)",
+                            prof.path.display(), reason, total_ms, cache_ms, ui_ms, dec_ms, bg_ms, upload_ms, render_frame_ms
+                        );
+                    }
+                }
+            }
     })?;
 
     // ---- Опрос результатов декодирования ----
-    // (сам канал создан выше — до окна, ради раннего декода CLI-изображения).
+    // (сам канал создан выше - до окна, ради раннего декода CLI-изображения).
     // Таймер живёт только пока есть незавершённые декодирования: poll()
     // останавливает его, когда результаты забраны и задач больше нет.
     let decode_pending = Rc::new(Cell::new(0usize));
     let poll_timer = Rc::new(slint::Timer::default());
 
-    // ---- Плеер (объявлен до poll-цикла — там снимок для панели «ⓘ») ----
+    // ---- Плеер (объявлен до poll-цикла - там снимок для панели «ⓘ») ----
     let player = Rc::new(RefCell::new(player::Player::new()));
     // Текущий медиафайл + характеристики аудио: источники панели
     // «Характеристики медиа» (клавиша I / ⓘ).
-    let current_media: CurrentMedia = Rc::new(RefCell::new(None));
+    let current_media: CurrentMedia = Rc::new(RefCell::new(
+        cli_arg.as_ref().map(|p| (p.clone(), router::MediaKind::Image)),
+    ));
     let audio_info: AudioInfoSlot = Rc::new(RefCell::new(None));
     // GPS-геометка изображения (кнопки «Открыть на карте» / «Копировать
     // координаты» панели «ⓘ»).
@@ -1001,11 +1129,11 @@ fn main() -> anyhow::Result<()> {
 
     // ---- Скан плейлиста в фоновом потоке ----
     // Сканирование родительской папки (read_dir + классификация каждого
-    // файла, для расширений без соответствия — чтение magic bytes с диска)
+    // файла, для расширений без соответствия - чтение magic bytes с диска)
     // выполняется ПОСЛЕ показа первого кадра: `open_path` лишь ставит задачу
     // в поток, готовый плейлист приходит каналом и применяется в poll-циклах.
     // До его прихода действует предыдущий плейлист (Next/Prev могут на
-    // мгновение переключить по устаревшему списку — для холодного старта это
+    // мгновение переключить по устаревшему списку - для холодного старта это
     // десятки мс выигрыша на папках с тысячами файлов).
     let (playlist_tx, playlist_rx) = crossbeam_channel::bounded::<router::Playlist>(2);
     let spawn_playlist_scan = {
@@ -1016,27 +1144,27 @@ fn main() -> anyhow::Result<()> {
                 let pl = router::Playlist::new_around(&path);
                 tracing::info!(target: "app", items = pl.len(), path = %path.display(), "фон. поток: плейлист собран");
                 // Отправляем всегда; при переполнении канала (быстрое
-                // переключение треков) последний скан важнее — но ёмкость 2
+                // переключение треков) последний скан важнее - но ёмкость 2
                 // и опрос в каждом кадре переполнение практически исключают.
                 let _ = tx.send(pl);
             });
         })
     };
 
-    // ---- Этап 3: примитивы просмотра (до poll-цикла — он их использует) ----
+    // ---- Этап 3: примитивы просмотра (до poll-цикла - он их использует) ----
     // Первый отрисованный кадр: гейт фоновых дисковых задач (предзагрузка и
-    // миниатюры стартуют строго ПОСЛЕ показа первого кадра — инвариант
+    // миниатюры стартуют строго ПОСЛЕ показа первого кадра - инвариант
     // холодного старта). Ставится в RedrawRequested ниже.
     let first_frame = Rc::new(Cell::new(false));
     // Лента миниатюр: кэш готовых slint-изображений + запросы декодирования
-    // (декод — в единственном воркере, результаты — каналом).
+    // (декод - в единственном воркере, результаты - каналом).
     let thumbs: ThumbCache = Rc::new(RefCell::new(HashMap::new()));
     let thumb_pending = Rc::new(Cell::new(0usize));
     let thumb_in_flight: Rc<RefCell<HashSet<PathBuf>>> = Rc::new(RefCell::new(HashSet::new()));
     let (thumb_jobs_tx, thumb_jobs_rx) = crossbeam_channel::unbounded::<PathBuf>();
     let (thumb_tx, thumb_rx) = crossbeam_channel::bounded::<(PathBuf, Option<gallery::Thumb>)>(64);
-    // Предзагрузка соседей (±2) в LRU-кэш на 5 декодированных изображений
-    // (генерации отменяют неактуальные задачи при быстром листании).
+    // Предзагрузка соседей (±2) в LRU-кэш на 5 экранных прокси
+    // (генерации отменяют неактуальные задачи при быстром листании; лимит 160 МБ).
     let prefetch_cache = Arc::new(gallery::PrefetchCache::new(5));
     // Вспомогательный таймер этапа 3 (миниатюры/файловые операции/пакет):
     // живёт только пока есть работа; тик подключается позднее через слот.
@@ -1065,28 +1193,129 @@ fn main() -> anyhow::Result<()> {
     let poll_playlist_rx = playlist_rx.clone();
     let poll_cursor = Rc::new(Cell::new(false));
     // Редактор изображений: диагностические env-хуки (KOMA_EDIT/KOMA_EXPORT).
-    let poll_editor = Rc::clone(&editor);
     // Диагностика KOMA_EDIT="rot90;crop=...;...": цепочка правок после декода.
     let diag_edit_spec: Option<String> = std::env::var("KOMA_EDIT").ok().filter(|s| !s.is_empty());
-    // Источники панели «ⓘ» + флаг диагностики KOMA_PANEL=info: изображение
-    // декодируется ПОСЛЕ старта — панель открывается из poll-цикла один раз.
-    let poll_player = Rc::clone(&player);
-    let poll_current_media = Rc::clone(&current_media);
-    let poll_audio_info = Rc::clone(&audio_info);
-    let poll_gps = Rc::clone(&gps_slot);
-    let poll_diag = Rc::clone(&diag_info_pending);
     // Этап 3: предзагрузка соседей и лента миниатюр (см. примитивы выше).
-    let poll_prefetch = Arc::clone(&prefetch_cache);
     let poll_thumbs = Rc::clone(&thumbs);
     let poll_thumb_pending = Rc::clone(&thumb_pending);
     let poll_thumb_in_flight = Rc::clone(&thumb_in_flight);
     let poll_thumb_jobs = thumb_jobs_tx.clone();
     let poll_first_frame = Rc::clone(&first_frame);
     let poll_start_aux = Rc::clone(&start_aux);
+    let poll_last_shown_gen = Arc::clone(&last_shown_gen);
+    let poll_prefetch = Arc::clone(&prefetch_cache);
+    let poll_current_media = Rc::clone(&current_media);
+
+    // Таймер и воркер бесшовного апгрейда экранного прокси (≤2560px) до полного разрешения.
+    // Если пользователь задержался на фото ≥150 мс (или приблизил зумом / включил инструмент),
+    // в фоне декодируется оригинал и подменяет текстуры без сброса зума/пана/кропа.
+    let (upgrade_tx, upgrade_rx) = crossbeam_channel::unbounded::<render::image_pass::DecodedImage>();
+    let upgrade_timer = Rc::new(slint::Timer::default());
+    let start_poll_slot: LateFnSlot = Rc::new(RefCell::new(None));
+    let schedule_upgrade: Rc<dyn Fn(u64)> = {
+        let upgrade_timer = Rc::clone(&upgrade_timer);
+        let renderer = Rc::clone(&renderer);
+        let start_poll_slot = Rc::clone(&start_poll_slot);
+        let upgrade_tx = upgrade_tx.clone();
+        Rc::new(move |delay_ms: u64| {
+            let path = match renderer.borrow().image_pass().active_path() {
+                Some(p) => PathBuf::from(p),
+                None => return,
+            };
+            let tx = upgrade_tx.clone();
+            let start_poll_slot = Rc::clone(&start_poll_slot);
+            let do_upgrade = move || {
+                if let Some(sp) = start_poll_slot.borrow().as_ref() {
+                    sp();
+                }
+                let p = path.clone();
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    if let Ok(full) = render::image_pass::decode_image_file(&p) {
+                        let _ = tx.send(full);
+                        let _ = slint::invoke_from_event_loop(|| ());
+                    }
+                });
+            };
+            if delay_ms == 0 {
+                upgrade_timer.stop();
+                do_upgrade();
+            } else {
+                upgrade_timer.start(
+                    slint::TimerMode::SingleShot,
+                    Duration::from_millis(delay_ms),
+                    do_upgrade,
+                );
+            }
+        })
+    };
+
+    // Функция синхронного применения декодированного кадра: переиспользуется
+    // и при попадании в LRU-кэш предзагрузки, и при приходе результата из воркера.
+    let apply_image = {
+        let ui = ui.as_weak();
+        let renderer = Rc::clone(&renderer);
+        let editor = Rc::clone(&editor);
+        let prefetch_cache = Arc::clone(&prefetch_cache);
+        let playlist = Rc::clone(&playlist);
+        let current_media = Rc::clone(&current_media);
+        let first_frame = Rc::clone(&first_frame);
+        let player = Rc::clone(&player);
+        let audio_info = Rc::clone(&audio_info);
+        let gps_slot = Rc::clone(&gps_slot);
+        let diag = Rc::clone(&diag_info_pending);
+        let diag_edit_spec = diag_edit_spec.clone();
+        let last_shown_gen = Arc::clone(&last_shown_gen);
+        let nav_prof = Rc::clone(&nav_profile);
+        let schedule_upgrade = Rc::clone(&schedule_upgrade);
+        let upgrade_timer = Rc::clone(&upgrade_timer);
+        Rc::new(move |gen_id: u64, img: render::image_pass::DecodedImage| {
+            if gen_id > 0 {
+                last_shown_gen.store(gen_id, Ordering::SeqCst);
+            }
+            if let Some(prof) = nav_prof.borrow_mut().as_mut()
+                && prof.path.file_name() == Path::new(&img.path).file_name()
+            {
+                prof.decode_ms = img.decode_duration.map(|d| d.as_secs_f64() * 1000.0);
+                prof.bg_thumb_ms = img.bg_thumb_duration.map(|d| d.as_secs_f64() * 1000.0);
+            }
+            let Some(ui) = ui.upgrade() else { return };
+            let is_cover = img.path == "cover-art";
+            let is_proxy = img.is_proxy;
+            ui.set_has_image(true);
+            if !is_cover {
+                *current_media.borrow_mut() = Some((PathBuf::from(&img.path), router::MediaKind::Image));
+                ui.set_file_title(img.path.clone().into());
+            }
+            ui.set_status_text(String::new().into());
+            renderer.borrow_mut().image_pass_mut().set_decoded(img);
+            if !is_cover {
+                editor.borrow_mut().on_image_loaded();
+                spawn_prefetch(&prefetch_cache, &playlist, &current_media, &first_frame);
+                log_vm_rss("кадр загружен");
+                if is_proxy {
+                    schedule_upgrade(150);
+                } else {
+                    upgrade_timer.stop();
+                }
+            }
+            if !is_cover && let Some(spec) = diag_edit_spec.as_deref() {
+                editor.borrow_mut().apply_diag_edits(spec);
+            }
+            if diag.get() && !is_cover {
+                diag.set(false);
+                refresh_info_panel(&ui, &renderer, &player, &current_media, &audio_info, &gps_slot);
+                ui.set_info_open(true);
+            }
+            ui.window().request_redraw();
+        })
+    };
+
     let poll = {
         let pending = Rc::clone(&decode_pending);
         let timer = Rc::clone(&poll_timer);
-        let diag = Rc::clone(&poll_diag);
+        let apply = Rc::clone(&apply_image);
+        let upgrade_rx = upgrade_rx.clone();
         move || {
             let Some(ui) = poll_ui.upgrade() else { return };
 
@@ -1106,46 +1335,23 @@ fn main() -> anyhow::Result<()> {
                 {
                     poll_start_aux();
                 }
+                spawn_prefetch(
+                    &poll_prefetch,
+                    &poll_playlist,
+                    &poll_current_media,
+                    &poll_first_frame,
+                );
             }
 
-            while let Ok(result) = decode_rx.try_recv() {
+            while let Ok((gen_id, result)) = decode_rx.try_recv() {
                 pending.set(pending.get().saturating_sub(1));
+                if gen_id > 0 && gen_id <= poll_last_shown_gen.load(Ordering::SeqCst) {
+                    tracing::info!(target: "app", gen = gen_id, last = poll_last_shown_gen.load(Ordering::SeqCst), "результат декода отброшен (уже показан более новый кадр)");
+                    continue;
+                }
                 match result {
                     Ok(img) => {
-                        let is_cover = img.path == "cover-art";
-                        ui.set_has_image(true);
-                        // Обложка аудиотрека не перебивает заголовок файла.
-                        if !is_cover {
-                            ui.set_file_title(img.path.clone().into());
-                        }
-                        ui.set_status_text(String::new().into());
-                        poll_renderer.borrow_mut().image_pass_mut().set_decoded(img);
-                        // Геометрия оверлеев редактора под новый кадр.
-                        if !is_cover {
-                            poll_editor.borrow_mut().on_image_loaded();
-                            // Предзагрузка соседей — строго ПОСЛЕ показа
-                            // первого кадра (гейт внутри).
-                            spawn_prefetch(
-                                &poll_prefetch,
-                                &poll_playlist,
-                                &poll_current_media,
-                                &poll_first_frame,
-                            );
-                        }
-                        // KOMA_EDIT (диагностика): цепочка правок после декода.
-                        if !is_cover
-                            && let Some(spec) = diag_edit_spec.as_deref()
-                        {
-                            poll_editor.borrow_mut().apply_diag_edits(spec);
-                        }
-                        // KOMA_PANEL=info (CLI-изображение): характеристики
-                        // готовы — открыть панель один раз.
-                        if diag.get() && !is_cover {
-                            diag.set(false);
-                            refresh_info_panel(&ui, &poll_renderer, &poll_player, &poll_current_media, &poll_audio_info, &poll_gps);
-                            ui.set_info_open(true);
-                        }
-                        ui.window().request_redraw();
+                        apply(gen_id, img);
                     }
                     Err(err) => {
                         ui.set_status_text(format!("Ошибка: {err}").into());
@@ -1153,7 +1359,19 @@ fn main() -> anyhow::Result<()> {
                 }
             }
 
-            // Курсор grab/grabbing — только при загруженном изображении.
+            while let Ok(full_img) = upgrade_rx.try_recv() {
+                let pass = poll_renderer.borrow();
+                let is_current = pass.image_pass().active_path() == Some(&full_img.path);
+                let is_proxy = pass.image_pass().is_proxy();
+                drop(pass);
+                if is_current && is_proxy {
+                    tracing::info!(target: "app", path = %full_img.path, "апгрейд прокси до полного разрешения завершён");
+                    poll_renderer.borrow_mut().image_pass_mut().upgrade_to_full(full_img);
+                    ui.window().request_redraw();
+                }
+            }
+
+            // Курсор grab/grabbing - только при загруженном изображении.
             let grab = poll_renderer.borrow().has_image();
             if grab != poll_cursor.get() {
                 poll_cursor.set(grab);
@@ -1165,8 +1383,8 @@ fn main() -> anyhow::Result<()> {
                 ui.window().with_winit_window(|w| w.set_cursor(cursor));
             }
 
-            // Статика: задач нет и результаты забраны — таймер не нужен.
-            if pending.get() == 0 && decode_rx.try_recv().is_err() {
+            // Статика: задач нет и результаты забраны - таймер не нужен.
+            if pending.get() == 0 && decode_rx.try_recv().is_err() && upgrade_rx.is_empty() {
                 timer.stop();
             }
         }
@@ -1190,24 +1408,20 @@ fn main() -> anyhow::Result<()> {
             );
         }
     };
+    *start_poll_slot.borrow_mut() = Some(Rc::new(start_poll.clone()));
 
-    // Запуск декода в рабочем потоке (UI-поток не читает диск).
+    // Запуск декода через 1-слотовый mailbox (новейший запрос отменяет старые).
     let spawn_decode = {
-        let tx = decode_tx.clone();
+        let mailbox = Arc::clone(&image_mailbox);
         let start_poll = start_poll.clone();
         Rc::new(move |path: PathBuf| {
+            let gen_id = mailbox.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            {
+                let mut req = mailbox.request.lock().unwrap();
+                *req = Some((path, gen_id));
+                mailbox.cond.notify_one();
+            }
             start_poll();
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                tracing::info!(target: "app", path = %path.display(), "рабочий поток: декодирование изображения");
-                let result = render::image_pass::decode_image_file(&path);
-                prof::mark_once("decode: изображение декодировано (zune-image)");
-                if let Err(err) = &result {
-                    tracing::error!(target: "app", path = %path.display(), error = %err, "декодирование не удалось");
-                }
-                // Отправляем даже при ошибке — UI покажет статус.
-                let _ = tx.send(result);
-            });
         })
     };
 
@@ -1215,7 +1429,9 @@ fn main() -> anyhow::Result<()> {
     let spawn_cover_decode = {
         let tx = decode_tx.clone();
         let start_poll = start_poll.clone();
+        let gen_counter = Arc::clone(&image_generation);
         Rc::new(move |cover: Vec<u8>| {
+            let gen_id = gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
             start_poll();
             let tx = tx.clone();
             std::thread::spawn(move || {
@@ -1224,31 +1440,30 @@ fn main() -> anyhow::Result<()> {
                 if let Err(err) = &result {
                     tracing::warn!(target: "audio", error = %err, "декодирование обложки не удалось");
                 }
-                let _ = tx.send(result);
+                let _ = tx.send((gen_id, result));
             });
         })
     };
 
     // ---- Этап 3: открытие изображения с кэшем предзагрузки ----
-    // Попадание в LRU (сосед ±2 уже декодирован) — мгновенный показ без
-    // чтения диска; промах — штатный воркер декодирования.
+    // Попадание в LRU (сосед ±1 уже декодирован) - мгновенный показ без
+    // ожидания фонового воркера; промах - передача в 1-слотовый mailbox.
     let open_image: Rc<dyn Fn(PathBuf)> = {
         let cache = Arc::clone(&prefetch_cache);
         let spawn_decode = Rc::clone(&spawn_decode);
-        let start_poll = start_poll.clone();
-        let decode_tx = decode_tx.clone();
+        let apply_image = Rc::clone(&apply_image);
+        let gen_counter = Arc::clone(&image_generation);
         let playlist = Rc::clone(&playlist);
-        let thumbs = Rc::clone(&thumbs);
         let ui = ui.as_weak();
         Rc::new(move |path: PathBuf| {
             if let Some(pl_ui) = ui.upgrade() {
-                sync_filmstrip(&pl_ui, &playlist, &thumbs);
+                pl_ui.set_filmstrip_current(playlist.borrow().position() as i32);
             }
             open_image_cached(
                 path,
                 &cache,
-                &decode_tx,
-                start_poll.clone(),
+                &gen_counter,
+                apply_image.as_ref(),
                 spawn_decode.as_ref(),
             );
         })
@@ -1266,15 +1481,30 @@ fn main() -> anyhow::Result<()> {
         let thumb_jobs = thumb_jobs_tx.clone();
         let first_frame = Rc::clone(&first_frame);
         let start_aux = Rc::clone(&start_aux);
+        let prefetch_cache = Arc::clone(&prefetch_cache);
+        let renderer = Rc::clone(&renderer);
+        let nav_prof = Rc::clone(&nav_profile);
+        let apply_image = Rc::clone(&apply_image);
+        let image_generation = Arc::clone(&image_generation);
         let ui = ui.as_weak();
+        let last_nav_time = Rc::new(Cell::new(Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now)));
+        let repeat_timer = Rc::new(slint::Timer::default());
         Rc::new(move |dir: isize| {
+            let t0 = Instant::now();
             let next = {
                 let mut pl = playlist.borrow_mut();
                 pl.step_kind(dir, router::MediaKind::Image).cloned()
             };
             if let Some(f) = next {
+                let now = Instant::now();
+                let is_rapid = now.duration_since(last_nav_time.get()) < Duration::from_millis(80);
+                last_nav_time.set(now);
+
+                let t_ui0 = Instant::now();
                 if let Some(pl_ui) = ui.upgrade() {
-                    sync_filmstrip(&pl_ui, &playlist, &thumbs);
+                    // При каждом повторе/нажатии сразу обновляем заголовок и подсветку ленты в O(1):
+                    pl_ui.set_file_title(f.path.display().to_string().into());
+                    pl_ui.set_filmstrip_current(playlist.borrow().position() as i32);
                     if request_thumbs(
                         &playlist,
                         &thumbs,
@@ -1287,7 +1517,67 @@ fn main() -> anyhow::Result<()> {
                         start_aux();
                     }
                 }
-                open_image(f.path);
+                let ui_sync_us = t_ui0.elapsed().as_micros() as u64;
+
+                let t_cache0 = Instant::now();
+                let cached_img = prefetch_cache.get(&f.path);
+                let cache_lookup_us = t_cache0.elapsed().as_micros() as u64;
+                let is_cached = cached_img.is_some();
+                let miss_reason = if !is_cached {
+                    Some(prefetch_cache.miss_reason(&f.path))
+                } else {
+                    None
+                };
+
+                *nav_prof.borrow_mut() = Some(NavProfile {
+                    start: Some(t0),
+                    path: f.path.clone(),
+                    cached: is_cached,
+                    miss_reason,
+                    cache_lookup_us,
+                    ui_sync_us,
+                    decode_ms: None,
+                    bg_thumb_ms: None,
+                });
+
+                // Если изображение уже в кэше предзагрузки - показываем мгновенно!
+                if let Some(img) = cached_img {
+                    repeat_timer.stop();
+                    let gen_id = image_generation.fetch_add(1, Ordering::SeqCst) + 1;
+                    apply_image(gen_id, img);
+                    return;
+                }
+
+                // Кэш-промах: немедленно показываем миниатюру ленты (<1 мс), чтобы не висеть на старом кадре!
+                if let Some(thumb) = thumbs.borrow().get(&f.path) {
+                    let preview = render::image_pass::DecodedImage::preview_from_thumb(
+                        &f.path.display().to_string(),
+                        thumb.width,
+                        thumb.height,
+                        Arc::clone(&thumb.pixels),
+                    );
+                    renderer.borrow_mut().image_pass_mut().set_decoded(preview);
+                    if let Some(pl_ui) = ui.upgrade() {
+                        pl_ui.window().request_redraw();
+                    }
+                }
+
+                // Быстрый автоповтор при удержании клавиши:
+                if is_rapid {
+                    // Дебаунс фонового декодирования до остановки удержания (80 мс):
+                    let target_path = f.path.clone();
+                    let open = Rc::clone(&open_image);
+                    repeat_timer.start(
+                        slint::TimerMode::SingleShot,
+                        Duration::from_millis(80),
+                        move || {
+                            open(target_path.clone());
+                        },
+                    );
+                } else {
+                    repeat_timer.stop();
+                    open_image(f.path);
+                }
             }
         })
     };
@@ -1310,11 +1600,11 @@ fn main() -> anyhow::Result<()> {
     // ---- Плеер, плейлист, таймеры ----
     let audio_timer = Rc::new(slint::Timer::default());
     let hud_hide_timer = Rc::new(slint::Timer::default());
-    // Таймер перерисовки видео: живёт только пока видео играет (энергия —
+    // Таймер перерисовки видео: живёт только пока видео играет (энергия -
     // AGENT.md, инвариант про постоянные таймеры). Стабильный Repeating-тик
     // `video_tick` (8 мс): перерисовка запрашивается, когда кадр «на время»
     // (`VideoPass::redraw_delay`), на паузе/конце тик не запрашивает redraw.
-    // Раньше была SingleShot-цепочка — при пропуске перевзвода (гонка
+    // Раньше была SingleShot-цепочка - при пропуске перевзвода (гонка
     // request_redraw/Wayland, состояние между BeforeRendering/AfterRendering)
     // цепочка обрывалась, и BeforeRendering пропадал на 0.5-0.7 с (дыры в
     // отрисовке); Repeating-тик дыр не даёт по построению.
@@ -1325,12 +1615,12 @@ fn main() -> anyhow::Result<()> {
     let fullscreen = Rc::new(Cell::new(false));
 
     // ---- Этап 3: контроллеры просмотра ----
-    // Примитивы (кэши, каналы, aux-таймер) объявлены выше — до poll-цикла.
+    // Примитивы (кэши, каналы, aux-таймер) объявлены выше - до poll-цикла.
     let slideshow_timer = Rc::new(slint::Timer::default());
     let toast_timer = Rc::new(slint::Timer::default());
     {
         // Один воркер миниатюр: последовательно декодирует запросы
-        // (zune-image, только рабочий поток), результаты — в канал.
+        // (zune-image, только рабочий поток), результаты - в канал.
         let tx = thumb_tx.clone();
         std::thread::spawn(move || {
             while let Ok(path) = thumb_jobs_rx.recv() {
@@ -1369,7 +1659,7 @@ fn main() -> anyhow::Result<()> {
 
     // Слайдшоу: тик листает следующее изображение; открытые панели
     // редактора/диалоги или уход из режима фото ставят на паузу.
-    // `open_image` определяется раньше контроллеров — через слот выше.
+    // `open_image` определяется раньше контроллеров - через слот выше.
     let start_slideshow: Rc<dyn Fn()> = {
         let timer = Rc::clone(&slideshow_timer);
         let weak = ui.as_weak();
@@ -1459,7 +1749,7 @@ fn main() -> anyhow::Result<()> {
     // `video_tick` запрашивает перерисовку под момент показа кадра
     // (`redraw_delay`); HUD-таймлайн обновляется ~30 Гц при видимом HUD.
     // На паузе/конце тик не запрашивает redraw (таймер останавливается
-    // toggle-play/паузой/открытием — см. вызовы video_timer.stop()).
+    // toggle-play/паузой/открытием - см. вызовы video_timer.stop()).
     let start_video_timer: Rc<dyn Fn()> = {
         let timer = Rc::clone(&video_timer);
         let renderer = Rc::clone(&renderer);
@@ -1503,9 +1793,9 @@ fn main() -> anyhow::Result<()> {
             // (баг «фото не появляется после видео»), image-пасс тоже пуст до
             // прихода декода.
             renderer.borrow_mut().set_media_mode(render::ActiveMediaMode::Image);
-            // Редактор: новый файл — сброс undo/режимов.
+            // Редактор: новый файл - сброс undo/режимов.
             editor.borrow_mut().reset_for_new_file();
-            // Панель «ⓘ»: источник — изображение, аудио-характеристик нет.
+            // Панель «ⓘ»: источник - изображение, аудио-характеристик нет.
             *current_media.borrow_mut() = Some((path.to_path_buf(), router::MediaKind::Image));
             *audio_info.borrow_mut() = None;
             spawn_playlist_scan(path.to_path_buf());
@@ -1589,17 +1879,17 @@ fn main() -> anyhow::Result<()> {
                     // Явная смена режима: старая картинка/обложка очищена.
                     renderer.borrow_mut().set_media_mode(render::ActiveMediaMode::Video);
                     renderer.borrow_mut().clear_image();
-                    // Панель «ⓘ»: источник — видео (характеристики из сессии).
+                    // Панель «ⓘ»: источник - видео (характеристики из сессии).
                     *current_media.borrow_mut() = Some((path.clone(), router::MediaKind::Video));
                     *audio_info.borrow_mut() = None;
                     // Смешанный плейлист (как для картинок/аудио): Next/Prev
-                    // и авто-переключение по концу трека. Скан папки — в
+                    // и авто-переключение по концу трека. Скан папки - в
                     // фоновом потоке (первый кадр не ждёт read_dir).
                     spawn_playlist_scan(path.clone());
 
                     // Единый demux-поток открывает файл; аудиопоток (если
                     // есть) декодируется в общий AudioOutput/AudioClock.
-                    // Выбор дорожек и HWAccel — из настроек.
+                    // Выбор дорожек и HWAccel - из настроек.
                     {
                         let mut prefs = video_prefs.borrow_mut();
                         prefs.path = Some(path.clone());
@@ -1622,7 +1912,7 @@ fn main() -> anyhow::Result<()> {
                                             clock,
                                             // ВАЖНО: по наличию аудиопотока в контейнере (audio_decoder уже
                                             // забран take() в play_video: проверка по нему давала
-                                            // false, VideoPass вёл часы сам поверх аудио-часов —
+                                            // false, VideoPass вёл часы сам поверх аудио-часов -
                                             // видео шло вдвое быстрее).
                                             has_audio_stream: info.has_audio,
                                             info: info.clone(),
@@ -1642,7 +1932,7 @@ fn main() -> anyhow::Result<()> {
                                         info.width,
                                         info.height,
                                     );
-                                    // Дорожки контейнера — в состояние prefs.
+                                    // Дорожки контейнера - в состояние prefs.
                                     let mut prefs = video_prefs.borrow_mut();
                                     prefs.audio_streams = session.streams.audio.clone();
                                     prefs.sub_streams = session.streams.subs.clone();
@@ -1687,8 +1977,8 @@ fn main() -> anyhow::Result<()> {
         })
     };
 
-    // Смена трека плейлиста (Next/Prev/окончание трека). Изображения —
-    // через кэш предзагрузки (мгновенно), аудио/видео — штатное открытие.
+    // Смена трека плейлиста (Next/Prev/окончание трека). Изображения -
+    // через кэш предзагрузки (мгновенно), аудио/видео - штатное открытие.
     let advance_track: Rc<dyn Fn(isize)> = {
         let playlist = Rc::clone(&playlist);
         let open_path = Rc::clone(&open_path);
@@ -1708,7 +1998,7 @@ fn main() -> anyhow::Result<()> {
     };
 
     // Переоткрытие видео на текущей позиции (смена дорожек/HWAccel):
-    // конвейер пересоздаётся — дорожка меняется корректно для всех потоков.
+    // конвейер пересоздаётся - дорожка меняется корректно для всех потоков.
     let reopen_video: Rc<dyn Fn()> = {
         let player = Rc::clone(&player);
         let renderer = Rc::clone(&renderer);
@@ -1745,7 +2035,7 @@ fn main() -> anyhow::Result<()> {
             tracing::debug!(target: "app", items = playlist.borrow().len(), "трек закончился: авто-переключение");
             if playlist.borrow().len() <= 1 {
                 player.borrow_mut().stop();
-                // Видео кончилось: последний кадр больше не нужен (экран — фон).
+                // Видео кончилось: последний кадр больше не нужен (экран - фон).
                 renderer.borrow_mut().clear_video();
                 ui.set_playing(false);
                 ui.set_has_video(false);
@@ -1781,7 +2071,7 @@ fn main() -> anyhow::Result<()> {
             // Видео без аудиопотока: конец по EOF + близости позиции к концу
             // (с аудио конец приходит через AudioEvent::Ended). EOF demux
             // означает «файл прочитан»: короткий файл целиком влезает в
-            // очереди пакетов, и флаг взводится за секунды до конца показа —
+            // очереди пакетов, и флаг взводится за секунды до конца показа -
             // авто-переключение только когда часы почти дошли до конца
             // (приостановленный рендер не переключает трек).
             {
@@ -1802,7 +2092,7 @@ fn main() -> anyhow::Result<()> {
             }
 
             // События собираем под коротким borrow: обработка (track_ended →
-            // advance → open_path) сама берёт player.borrow_mut() — RefCell
+            // advance → open_path) сама берёт player.borrow_mut() - RefCell
             // не должен быть занят.
             let events: Vec<player::AudioEvent> =
                 player.borrow().events().try_iter().collect();
@@ -1812,7 +2102,7 @@ fn main() -> anyhow::Result<()> {
                         let dur = duration_us.unwrap_or(0);
                         ui.set_duration_sec(dur as f32 / 1.0e6);
                         ui.set_duration_text(fmt_time(dur).into());
-                        // Характеристики дорожки — панель «ⓘ» (аудио и
+                        // Характеристики дорожки - панель «ⓘ» (аудио и
                         // аудиодорожка видео-контейнера).
                         *audio_info.borrow_mut() = Some(info);
                         tracing::debug!(
@@ -1837,7 +2127,7 @@ fn main() -> anyhow::Result<()> {
             }
 
             // Телеметрия: недогрузы аудиокольца (RT-колбэки с тишиной при
-            // играющем треке) — конвейер не успевает за аудио. Рост во время
+            // играющем треке) - конвейер не успевает за аудио. Рост во время
             // видео = demux/декодер заблокированы (диагностика фризов).
             let underruns = player.borrow().audio_underruns();
             if underruns != underruns_last.get() {
@@ -1849,7 +2139,7 @@ fn main() -> anyhow::Result<()> {
                 underruns_last.set(underruns);
             }
 
-            // Таймлайн — только когда HUD видим и трек играет.
+            // Таймлайн - только когда HUD видим и трек играет.
             if ui.get_playing() && ui.get_hud_visible()
                 && let Some(us) = player.borrow().position_us()
             {
@@ -1879,7 +2169,7 @@ fn main() -> anyhow::Result<()> {
 
     // ---- Aux-цикл этапа 3: миниатюры, файловые операции, пакет ----
     // Тик 100 мс; останавливается, когда вся фоновая работа этапа завершена
-    // (энергосбережение — постоянных таймеров нет).
+    // (энергосбережение - постоянных таймеров нет).
     {
         let ui = ui.as_weak();
         let playlist = Rc::clone(&playlist);
@@ -1911,12 +2201,18 @@ fn main() -> anyhow::Result<()> {
                 thumb_pending.set(thumb_pending.get().saturating_sub(1));
                 thumb_in_flight.borrow_mut().remove(&path);
                 if let Some(t) = res {
+                    let pixels = Arc::new(render::image_edit::Pixels::U8(t.rgba.clone()));
                     let img = slint::Image::from_rgba8(
                         slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
                             &t.rgba, t.width, t.height,
                         ),
                     );
-                    thumbs.borrow_mut().insert(path, img);
+                    thumbs.borrow_mut().insert(path, CachedThumb {
+                        image: img,
+                        width: t.width,
+                        height: t.height,
+                        pixels,
+                    });
                     filmstrip_dirty = true;
                 }
             }
@@ -1962,7 +2258,7 @@ fn main() -> anyhow::Result<()> {
                         match result {
                             Ok(()) => {
                                 playlist.borrow_mut().replace_path(&old, new.clone());
-                                // Миниатюра не менялась — переименовать ключ
+                                // Миниатюра не менялась - переименовать ключ
                                 // (borrow снят до вставки: RefCell не должен
                                 // быть занят дважды).
                                 let moved = thumbs.borrow_mut().remove(&old);
@@ -2032,7 +2328,7 @@ fn main() -> anyhow::Result<()> {
             if filmstrip_dirty {
                 sync_filmstrip(&ui, &playlist, &thumbs);
             }
-            // Статика: фоновых задач нет — таймер не нужен.
+            // Статика: фоновых задач нет - таймер не нужен.
             if thumb_pending.get() == 0 && !fs_busy.get() && !batch_busy.get() {
                 aux_timer.stop();
             }
@@ -2051,7 +2347,7 @@ fn main() -> anyhow::Result<()> {
     }
     {
         // Ctrl+V: путь/файл из буфера обмена (резерв открытия наравне с
-        // drag-and-drop — см. модуль `clipboard`).
+        // drag-and-drop - см. модуль `clipboard`).
         let open_path = Rc::clone(&open_path);
         let weak = ui.as_weak();
         ui.on_paste_file(move || {
@@ -2111,11 +2407,12 @@ fn main() -> anyhow::Result<()> {
     }
 
     // ---- Ввод: зум / панорамирование / сброс вида ----
-    // Координаты из Slint — логические пиксели; рендер работает в физических,
-    // поэтому умножаем на scale_factor окна. Каждый ввод — один request_redraw.
+    // Координаты из Slint - логические пиксели; рендер работает в физических,
+    // поэтому умножаем на scale_factor окна. Каждый ввод - один request_redraw.
     {
         let renderer = Rc::clone(&renderer);
         let editor = Rc::clone(&editor);
+        let schedule_up = Rc::clone(&schedule_upgrade);
         let weak = ui.as_weak();
         ui.on_zoom_at(move |factor, x, y| {
             let Some(ui) = weak.upgrade() else { return };
@@ -2123,6 +2420,9 @@ fn main() -> anyhow::Result<()> {
             renderer.borrow_mut().zoom_at(factor, x * scale, y * scale);
             // Ручной зум сбивает подсветку режима вписывания в тулбаре.
             editor.borrow_mut().note_manual_zoom();
+            if factor > 1.0 {
+                schedule_up(0);
+            }
             ui.window().request_redraw();
         });
     }
@@ -2171,23 +2471,29 @@ fn main() -> anyhow::Result<()> {
     }
     {
         let editor = Rc::clone(&editor);
+        let schedule_up = Rc::clone(&schedule_upgrade);
         ui.on_fit_selected(move |mode| {
             let mode = match mode.clamp(0, 2) {
                 0 => render::image_pass::FitMode::Fit,
                 1 => render::image_pass::FitMode::Fill,
                 _ => render::image_pass::FitMode::Percent,
             };
+            if matches!(mode, render::image_pass::FitMode::Percent) {
+                schedule_up(0);
+            }
             editor.borrow_mut().set_fit_mode(mode);
         });
     }
     {
         let editor = Rc::clone(&editor);
+        let schedule_up = Rc::clone(&schedule_upgrade);
         let weak = ui.as_weak();
         ui.on_crop_toggle(move || {
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_crop_open() {
                 editor.borrow_mut().crop_cancel();
             } else {
+                schedule_up(0);
                 editor.borrow_mut().crop_begin();
             }
         });
@@ -2226,12 +2532,16 @@ fn main() -> anyhow::Result<()> {
     }
     {
         let editor = Rc::clone(&editor);
-        ui.on_resize_requested(move || editor.borrow_mut().resize_begin());
+        let schedule_up = Rc::clone(&schedule_upgrade);
+        ui.on_resize_requested(move || {
+            schedule_up(0);
+            editor.borrow_mut().resize_begin();
+        });
     }
     {
         let editor = Rc::clone(&editor);
         ui.on_resize_apply(move |_w, _h, _m| {
-            // Поля читаются из UI-свойств (двусторонние) — аргументы игнорируются.
+            // Поля читаются из UI-свойств (двусторонние) - аргументы игнорируются.
             editor.borrow_mut().resize_apply();
         });
     }
@@ -2251,7 +2561,11 @@ fn main() -> anyhow::Result<()> {
     }
     {
         let editor = Rc::clone(&editor);
-        ui.on_save_requested(move || editor.borrow_mut().save_begin());
+        let schedule_up = Rc::clone(&schedule_upgrade);
+        ui.on_save_requested(move || {
+            schedule_up(0);
+            editor.borrow_mut().save_begin();
+        });
     }
     {
         let editor = Rc::clone(&editor);
@@ -2279,7 +2593,7 @@ fn main() -> anyhow::Result<()> {
         });
     }
     {
-        // Слайдеры коррекции: единая таблица полей 0..12 (12 — поворот).
+        // Слайдеры коррекции: единая таблица полей 0..12 (12 - поворот).
         let editor = Rc::clone(&editor);
         ui.on_color_changed(move |field, v| {
             editor.borrow_mut().set_color_field(field, v.clamp(0.0, 1.0));
@@ -2311,7 +2625,7 @@ fn main() -> anyhow::Result<()> {
         ui.on_color_drag_end(move |_| {});
     }
     {
-        // Пресеты цветокоррекции (0..6), один пресет — один шаг undo.
+        // Пресеты цветокоррекции (0..6), один пресет - один шаг undo.
         let editor = Rc::clone(&editor);
         ui.on_preset_selected(move |i| editor.borrow_mut().apply_preset(i));
     }
@@ -2332,9 +2646,24 @@ fn main() -> anyhow::Result<()> {
     {
         // Пипетка: тумблер (K), движение мыши, клик = копирование цвета.
         let editor = Rc::clone(&editor);
+        let schedule_up = Rc::clone(&schedule_upgrade);
+        let weak_ui = ui.as_weak();
         ui.on_eyedropper_toggle(move || {
-            let active = editor.borrow().eyedropper_active();
-            editor.borrow_mut().set_eyedropper(!active);
+            let mut ed = editor.borrow_mut();
+            let active = ed.eyedropper_active();
+            ed.set_eyedropper(!active);
+            if !active {
+                schedule_up(0);
+                if let Some(ui) = weak_ui.upgrade() {
+                    let mx = ui.get_last_mouse_x();
+                    let my = ui.get_last_mouse_y();
+                    if mx > 0.0 || my > 0.0 {
+                        ui.set_eyedropper_x(mx);
+                        ui.set_eyedropper_y(my);
+                        ed.eyedropper_move(mx, my);
+                    }
+                }
+            }
         });
     }
     {
@@ -2373,6 +2702,29 @@ fn main() -> anyhow::Result<()> {
         ui.on_eyedropper_picker_close(move || {
             if let Some(ui) = weak.upgrade() {
                 ui.set_eyedropper_picked(false);
+            }
+        });
+    }
+    {
+        // Автозакрытие поповеров тулбара (Трансформация, Вид, Файл) при уходе курсора (1000мс дебаунс).
+        let popover_timer = Rc::new(slint::Timer::default());
+        let weak = ui.as_weak();
+        ui.on_popover_hover_changed(move |hovered| {
+            if hovered {
+                popover_timer.stop();
+            } else {
+                let weak = weak.clone();
+                popover_timer.start(
+                    slint::TimerMode::SingleShot,
+                    Duration::from_millis(1000),
+                    move || {
+                        if let Some(ui) = weak.upgrade() {
+                            ui.set_trans_popover_open(false);
+                            ui.set_view_popover_open(false);
+                            ui.set_file_popover_open(false);
+                        }
+                    },
+                );
             }
         });
     }
@@ -2442,7 +2794,7 @@ fn main() -> anyhow::Result<()> {
         let editor = Rc::clone(&editor);
         let weak = ui.as_weak();
         ui.on_compare_hold(move |on| {
-            // Подсветка — по факту переключения (без правок сравнивать нечего).
+            // Подсветка - по факту переключения (без правок сравнивать нечего).
             let active = editor.borrow_mut().set_compare(on);
             if let Some(ui) = weak.upgrade() {
                 ui.set_compare_active(active);
@@ -2450,7 +2802,7 @@ fn main() -> anyhow::Result<()> {
         });
     }
     {
-        // Индикатор масштаба: «150» + Enter — точный зум в процентах.
+        // Индикатор масштаба: «150» + Enter - точный зум в процентах.
         let editor = Rc::clone(&editor);
         ui.on_zoom_percent_entered(move |text| {
             editor.borrow_mut().set_zoom_percent(text.trim().parse().unwrap_or(100.0));
@@ -2472,7 +2824,7 @@ fn main() -> anyhow::Result<()> {
             if ui.get_playing() {
                 player.pause();
                 ui.set_playing(false);
-                timer.stop(); // пауза — таймер таймлайна не нужен
+                timer.stop(); // пауза - таймер таймлайна не нужен
                 // Видео: перерисовки на паузе не запрашиваются (сон);
                 // VideoPass отличает нарочитую паузу от гейта старта
                 // (снятие гейта не расталкивает паузу пользователя).
@@ -2481,7 +2833,7 @@ fn main() -> anyhow::Result<()> {
                     video_timer.stop();
                 }
             } else {
-                // Трек на конце — начать с нуля.
+                // Трек на конце - начать с нуля.
                 let dur_us = (ui.get_duration_sec() * 1.0e6) as u64;
                 let pos = player.position_us().unwrap_or(0);
                 if dur_us > 0 && pos.saturating_add(500_000) >= dur_us {
@@ -2513,7 +2865,7 @@ fn main() -> anyhow::Result<()> {
         ui.on_seek_to(move |sec| {
             let Some(ui) = weak.upgrade() else { return };
             // Не перематывать ЗА конец потока: клик по таймлайну у самой
-            // границы (и Right-arrow до упора) давал pos_us > duration_us —
+            // границы (и Right-arrow до упора) давал pos_us > duration_us -
             // av_seek_frame/symphonia ругались в консоль и сыпали warn'ы
             // декодера. Точная граница = последняя микросекунда потока.
             let dur_us = (ui.get_duration_sec() * 1.0e6) as u64;
@@ -2689,7 +3041,7 @@ fn main() -> anyhow::Result<()> {
             let base = g.shader_paths().len();
             ui.set_shader_count((base + picked) as i32);
             // Чтение файлов в рабочем потоке (UI-поток не читает диск).
-            // `settings::global()` — &'static, живёт весь процесс.
+            // `settings::global()` - &'static, живёт весь процесс.
             std::thread::spawn(move || {
                 let mut loaded = 0;
                 for p in paths {
@@ -2908,7 +3260,7 @@ fn main() -> anyhow::Result<()> {
         ui.on_copy_image(move || editor.borrow_mut().copy_image_to_clipboard());
     }
     // Delete: удалить текущий файл в корзину (механизм корзины обратим;
-    // воркер → событие → aux-цикл → UI). Отдельное замыкание — им же
+    // воркер → событие → aux-цикл → UI). Отдельное замыкание - им же
     // пользуется диагностический хук KOMA_FS=trash.
     let delete_current: Rc<dyn Fn()> = {
         let current_media = Rc::clone(&current_media);
@@ -2956,20 +3308,22 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or_default()
                 .to_string();
             ui.set_rename_base(base.clone().into());
-            ui.set_rename_ext(ext.into());
+            ui.set_rename_ext(ext.clone().into());
+            ui.set_rename_new_ext(ext.into());
             ui.set_rename_text(base.into());
             ui.set_rename_open(true);
         });
     }
     // Применение переименования: валидация + воркер + событие (замыкание
     // переиспользуется диагностическим хуком KOMA_FS=rename).
-    let apply_rename: Rc<dyn Fn(&str)> = {
+    #[allow(clippy::type_complexity)]
+    let apply_rename: Rc<dyn Fn(&str, &str)> = {
         let current_media = Rc::clone(&current_media);
         let fs_tx = fs_tx.clone();
         let fs_busy = Rc::clone(&fs_busy);
         let start_aux = Rc::clone(&start_aux);
         let weak = ui.as_weak();
-        Rc::new(move |name| {
+        Rc::new(move |name, new_ext| {
             let Some(ui) = weak.upgrade() else { return };
             ui.set_rename_open(false);
             let Some((path, kind)) = current_media.borrow().clone() else { return };
@@ -2977,30 +3331,62 @@ fn main() -> anyhow::Result<()> {
                 return;
             }
             let name = name.trim().to_string();
-            if name.is_empty() || name == path.file_stem().and_then(|s| s.to_str()).unwrap_or("") {
-                return; // пустое имя или без изменений
+            if name.is_empty() {
+                return;
             }
-            let ext = path
+            let old_ext = path
                 .extension()
                 .and_then(|s| s.to_str())
-                .unwrap_or_default();
-            let new_path = path.with_file_name(format!("{name}.{ext}"));
-            if new_path.exists() {
+                .unwrap_or_default()
+                .to_lowercase();
+            let target_ext = {
+                let s = new_ext.trim().trim_start_matches('.').to_lowercase();
+                if s.is_empty() { old_ext.clone() } else { s }
+            };
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if name == stem && target_ext == old_ext {
+                return; // без изменений
+            }
+            let new_path = path.with_file_name(format!("{name}.{target_ext}"));
+            if new_path.exists() && new_path != path {
                 ui.set_status_text(format!("Файл уже существует: {}", new_path.display()).into());
                 return;
             }
             fs_busy.set(true);
             let tx = fs_tx.clone();
             start_aux();
+            let export_fmt = render::image_edit::ExportFormat::from_extension(&target_ext);
             std::thread::spawn(move || {
-                let result = std::fs::rename(&path, &new_path).map_err(anyhow::Error::from);
+                let result = if let Some(fmt) = export_fmt && target_ext != old_ext {
+                    (|| -> anyhow::Result<()> {
+                        let decoded = render::image_pass::decode_image_file(&path)?;
+                        let pixels = decoded.pixels;
+                        let data = render::image_edit::export_pixels(
+                            &pixels,
+                            decoded.width,
+                            decoded.height,
+                            render::image_edit::Orientation::default(),
+                            None,
+                            render::image_edit::ColorAdjustment::default(),
+                            fmt,
+                            92,
+                            0.0,
+                            false,
+                        )?;
+                        std::fs::write(&new_path, &data)?;
+                        let _ = std::fs::remove_file(&path);
+                        Ok(())
+                    })()
+                } else {
+                    std::fs::rename(&path, &new_path).map_err(anyhow::Error::from)
+                };
                 let _ = tx.send(FsEvent::Renamed { old: path, new: new_path, result });
             });
         })
     };
     ui.on_rename_apply({
         let apply_rename = Rc::clone(&apply_rename);
-        move |name| apply_rename(&name)
+        move |name, ext| apply_rename(&name, &ext)
     });
     {
         let weak = ui.as_weak();
@@ -3011,7 +3397,7 @@ fn main() -> anyhow::Result<()> {
         });
     }
     {
-        // Ctrl+S: «Сохранить» в текущий файл — подтверждение перезаписи,
+        // Ctrl+S: «Сохранить» в текущий файл - подтверждение перезаписи,
         // если не выбрано «Больше не спрашивать в сессии».
         let current_media = Rc::clone(&current_media);
         let editor = Rc::clone(&editor);
@@ -3038,7 +3424,7 @@ fn main() -> anyhow::Result<()> {
         });
     }
     {
-        // Подтверждение перезаписи: сохраняем; отметка чекбокса — на сессию.
+        // Подтверждение перезаписи: сохраняем; отметка чекбокса - на сессию.
         let editor = Rc::clone(&editor);
         let prefetch_cache = Arc::clone(&prefetch_cache);
         let thumbs = Rc::clone(&thumbs);
@@ -3183,7 +3569,7 @@ fn main() -> anyhow::Result<()> {
                 let out_dir = {
                     let dir = ui.get_batch_out_dir().to_string();
                     if dir.trim().is_empty() {
-                        // По умолчанию — папка текущего файла (суффикс
+                        // По умолчанию - папка текущего файла (суффикс
                         // _edited не даёт перезаписать исходники).
                         current_media
                             .borrow()
@@ -3268,7 +3654,7 @@ fn main() -> anyhow::Result<()> {
 
     // Первый отрисованный кадр: RedrawRequested из winit event loop;
     // там же перехват drag-and-drop (до обработки Slint'ом) и мышь для HUD.
-    // (first_frame объявлен в примитивах этапа 3 — гейт фоновых задач.)
+    // (first_frame объявлен в примитивах этапа 3 - гейт фоновых задач.)
     let flag = Rc::clone(&first_frame);
     // После первого кадра: предзагрузка соседей и миниатюры ленты стартуют
     // ровно здесь (гейт пройден; декод первого фото мог примениться раньше).
@@ -3282,6 +3668,8 @@ fn main() -> anyhow::Result<()> {
     let post_aux = Rc::clone(&start_aux);
     let open_path_drop = Rc::clone(&open_path);
     let wake_hud_mouse = Rc::clone(&wake_hud);
+    let eyedropper_ui = ui.as_weak();
+    let eyedropper_editor = Rc::clone(&editor);
     ui.window().on_winit_window_event(move |slint_window, event| {
         match event {
             winit::event::WindowEvent::RedrawRequested => {
@@ -3304,8 +3692,8 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             winit::event::WindowEvent::DroppedFile(path) => {
-                // Настоящий drag-and-drop: X11/XWayland/Windows — апстримный
-                // winit; нативный Wayland — локальный патч winit
+                // Настоящий drag-and-drop: X11/XWayland/Windows - апстримный
+                // winit; нативный Wayland - локальный патч winit
                 // (patches/winit: wl_data_device_manager, строгий Copy,
                 // асинхронное чтение pipe, отложенный DroppedFile до EOF).
                 // Ctrl+V (`paste-file`) остаётся резервом на всех платформах.
@@ -3315,8 +3703,23 @@ fn main() -> anyhow::Result<()> {
                 return EventResult::PreventDefault;
             }
             // Любая активность мыши: показать HUD и перевзвести автоскрытие.
-            winit::event::WindowEvent::CursorMoved { .. }
-            | winit::event::WindowEvent::MouseInput { .. } => {
+            winit::event::WindowEvent::CursorMoved { position, .. } => {
+                wake_hud_mouse();
+                if let Some(ui) = eyedropper_ui.upgrade()
+                    && ui.get_eyedropper_active()
+                    && !ui.get_eyedropper_picked()
+                {
+                    let scale = slint_window.scale_factor();
+                    let lx = (position.x / scale as f64) as f32;
+                    let ly = (position.y / scale as f64) as f32;
+                    ui.set_last_mouse_x(lx);
+                    ui.set_last_mouse_y(ly);
+                    ui.set_eyedropper_x(lx);
+                    ui.set_eyedropper_y(ly);
+                    eyedropper_editor.borrow_mut().eyedropper_move(lx, ly);
+                }
+            }
+            winit::event::WindowEvent::MouseInput { .. } => {
                 wake_hud_mouse();
             }
             _ => {}
@@ -3325,14 +3728,18 @@ fn main() -> anyhow::Result<()> {
     });
 
     // ---- Диагностические env-хуки (Этап 4) ----
-    // KOMA_SUB_MODE=0..3 — стартовый режим субтитров (full/simplified/text/off);
-    // KOMA_SHADERS="a.hook:b.glsl" — пользовательские шейдеры libplacebo
+    // KOMA_SUB_MODE=0..3 - стартовый режим субтитров (full/simplified/text/off);
+    // KOMA_SHADERS="a.hook:b.glsl" - пользовательские шейдеры libplacebo
     // (читаются в рабочем потоке; UI-поток не читает диск).
     if let Ok(mode) = std::env::var("KOMA_SUB_MODE")
         && let Ok(v) = mode.trim().parse::<u8>()
     {
         settings::global().set_sub_mode(settings::SubMode::from_u8(v.clamp(0, 3)));
         tracing::info!(target: "app", mode = v, "KOMA_SUB_MODE");
+    }
+    if std::env::var("KOMA_HUD").as_deref() == Ok("fixed") {
+        ui.set_overlay_hud(false);
+        tracing::info!(target: "app", "KOMA_HUD=fixed: закреплённый титлбар");
     }
     if let Ok(list) = std::env::var("KOMA_SHADERS") {
         let paths: Vec<PathBuf> = list
@@ -3370,7 +3777,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(path) = cli_arg.clone() {
         if early_decode {
             // Изображение уже декодируется с t=0 (параллельно окну/GL):
-            // повторный spawn_decode не нужен — только UI-состояние и взвод
+            // повторный spawn_decode не нужен - только UI-состояние и взвод
             // таймера опроса результата.
             start_poll();
             show_image_ui(&path);
@@ -3381,10 +3788,10 @@ fn main() -> anyhow::Result<()> {
 
     // ---- Диагностический env-хук: KOMA_PANEL=settings|info ----
     // (как KOMA_SUB_MODE/KOMA_SHADERS выше). Открывает указанную панель на
-    // старте (проверка вёрстки поверх живого кадра; закрытие — Esc или клик
+    // старте (проверка вёрстки поверх живого кадра; закрытие - Esc или клик
     // по занавесу). Для CLI-изображения панель «ⓘ» откроется в poll-цикле,
     // когда декод завершится (`diag_info_pending`).
-    // Несколько панелей — через запятую: KOMA_PANEL=color,bg.
+    // Несколько панелей - через запятую: KOMA_PANEL=color,bg.
     for panel in std::env::var("KOMA_PANEL")
         .unwrap_or_default()
         .split(',')
@@ -3421,7 +3828,7 @@ fn main() -> anyhow::Result<()> {
         }
         "menu" => {
             // Контекстное меню ПКМ по центру-трети окна (проверка вёрстки);
-            // координаты — после map (окно до него нулевого размера).
+            // координаты - после map (окно до него нулевого размера).
             ui.set_ctx_open(true);
             let weak = ui.as_weak();
             Box::leak(Box::new(slint::Timer::default())).start(
@@ -3451,7 +3858,7 @@ fn main() -> anyhow::Result<()> {
         }
         "rename" => {
             // Диалог переименования с реальным именем открытого файла
-            // (клик по панели не нужен — проверка вёрстки).
+            // (клик по панели не нужен - проверка вёрстки).
             if early_decode
                 && let Some(path) = cli_arg.as_ref()
             {
@@ -3466,7 +3873,8 @@ fn main() -> anyhow::Result<()> {
                     .unwrap_or_default()
                     .to_string();
                 ui.set_rename_base(base.clone().into());
-                ui.set_rename_ext(ext.into());
+                ui.set_rename_ext(ext.clone().into());
+                ui.set_rename_new_ext(ext.into());
                 ui.set_rename_text(base.into());
             }
             ui.set_rename_open(true);
@@ -3491,7 +3899,7 @@ fn main() -> anyhow::Result<()> {
                 diag_info_pending.set(true);
             } else {
                 // Аудио/видео: характеристики приходят асинхронно (событие
-                // Started / первый кадр) — открыть с задержкой, имитируя
+                // Started / первый кадр) - открыть с задержкой, имитируя
                 // реальное нажатие I после старта воспроизведения.
                 let weak = ui.as_weak();
                 let renderer = Rc::clone(&renderer);
@@ -3517,13 +3925,13 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    // ---- Диагностический env-хук: KOMA_DIAG=narrow — узкая компоновка ----
+    // ---- Диагностический env-хук: KOMA_DIAG=narrow - узкая компоновка ----
     if std::env::var("KOMA_DIAG").as_deref() == Ok("narrow") {
         ui.set_diag_narrow(true);
         tracing::info!(target: "app", "KOMA_DIAG=narrow: узкая компоновка цвета");
     }
 
-    // ---- Диагностический env-хук: KOMA_WIN=WxH — размер окна (лог. px) ----
+    // ---- Диагностический env-хук: KOMA_WIN=WxH - размер окна (лог. px) ----
     // Применяется дважды: до показа и после (часть композиторов игнорирует
     // размер до map). Часть композиторов (тайлинг) может не применяет вообще.
     if let Ok(spec) = std::env::var("KOMA_WIN")
@@ -3577,7 +3985,7 @@ fn main() -> anyhow::Result<()> {
         let quality = parts.get(2).and_then(|q| q.parse::<u8>().ok()).unwrap_or(90);
         // Экспорт после декода и применения KOMA_EDIT: опрос готовности
         // (снапшот есть, bake-воркеры завершились) вместо фиксированной
-        // задержки — декод/выпекание крупных изображений непредсказуемы
+        // задержки - декод/выпекание крупных изображений непредсказуемы
         // (под strace первая загрузка заняла >1.2 c и SingleShot сработал
         // на пустом редакторе).
         let editor = Rc::clone(&editor);
@@ -3612,15 +4020,32 @@ fn main() -> anyhow::Result<()> {
         let timer = Box::leak(Box::new(slint::Timer::default()));
         let tick_timer = &*timer;
         let done = Cell::new(0u32);
+        let interval_ms: u64 = std::env::var("KOMA_NAV_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(400);
+        let exit_on_done = std::env::var("KOMA_NAV_EXIT").as_deref() == Ok("1");
         timer.start(
             slint::TimerMode::Repeated,
-            Duration::from_millis(400),
+            Duration::from_millis(interval_ms),
             move || {
                 if !first.get() {
                     return;
                 }
                 if done.get() >= steps {
                     tick_timer.stop();
+                    log_vm_rss("KOMA_NAV серия завершена");
+                    if exit_on_done {
+                        let quit_timer = Box::leak(Box::new(slint::Timer::default()));
+                        quit_timer.start(
+                            slint::TimerMode::SingleShot,
+                            Duration::from_millis(600),
+                            move || {
+                                log_vm_rss("KOMA_NAV после стабилизации");
+                                let _ = slint::quit_event_loop();
+                            },
+                        );
+                    }
                     return;
                 }
                 done.set(done.get() + 1);
@@ -3668,7 +4093,7 @@ fn main() -> anyhow::Result<()> {
                         return;
                     }
                     tick_timer.stop();
-                    apply_rename(&new_name);
+                    apply_rename(&new_name, "");
                 },
             );
             tracing::info!(target: "app", name = %spec, "KOMA_FS=rename: переименование текущего файла после первого кадра");
