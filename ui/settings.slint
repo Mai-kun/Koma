@@ -9,10 +9,10 @@
 //
 // Вёрстка: затемнённая полупрозрачная подложка-занавес на весь экран (клик по
 // ней или Esc закрывают) и почти непрозрачная карточка rgba(18, 20, 28, 0.96)
-// с рамкой 1px #2f364a — видео под окном не просвечивает и не мешает читать
+// с рамкой 1px #2f364a - видео под окном не просвечивает и не мешает читать
 // текст. Карточка адаптивная (min(560px, окно - 48px) / min(640px, окно -
 // 48px)), содержимое прокручивается (clip: true); в каждой строке подпись
-// слева, контрол ограниченной ширины справа — ничего не выходит за границы.
+// слева, контрол ограниченной ширины справа - ничего не выходит за границы.
 //
 // Значения приходят из Rust (глобальные настройки), изменения уходят
 // коллбэками обратно.
@@ -57,7 +57,7 @@ component ActionButton inherits Rectangle {
 }
 
 // Строка настроек: подпись слева (переносится при нехватке места), контрол
-// справа в ячейке ограниченной ширины (240px) — за правую стенку карточки
+// справа в ячейке ограниченной ширины (240px) - за правую стенку карточки
 // ничего не выходит.
 component Row inherits HorizontalLayout {
     in property <string> label;
@@ -105,6 +105,11 @@ component HotkeyRow inherits HorizontalLayout {
 }
 
 export component SettingsOverlay inherits Rectangle {
+    in property <bool> open: false;
+    visible: self.opacity > 0.01;
+    opacity: root.open ? 1.0 : 0.0;
+    animate opacity { duration: 150ms; easing: ease-out; }
+
     // Затемнённая полупрозрачная подложка-занавес на весь экран.
     background: #c0000000;
 
@@ -145,11 +150,12 @@ export component SettingsOverlay inherits Rectangle {
         clicked => { root.close(); }
     }
 
-    // Карточка: адаптивные размеры — при любом размере окна ничего не
+    // Карточка: адаптивные размеры - при любом размере окна ничего не
     // вылезает за границы.
     Rectangle {
         x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
+        y: (parent.height - self.height) / 2 + (root.open ? 0px : 10px);
+        animate y { duration: 150ms; easing: ease-out; }
         width: min(560px, parent.width - 48px);
         height: min(640px, parent.height - 48px);
         border-radius: 14px;
@@ -207,6 +213,7 @@ export component SettingsOverlay inherits Rectangle {
 
                 VerticalLayout {
                     spacing: 10px;
+                    padding-right: 16px;
 
                     SectionTitle { text: "Окно"; }
                     Row {
@@ -372,7 +379,7 @@ export component SettingsOverlay inherits Rectangle {
                             spacing: 4px;
 
                             HotkeyRow { keys: "Space"; action: "пауза / продолжить"; }
-                            HotkeyRow { keys: "← / →"; action: "±5 с (Shift — ±30 с)"; }
+                            HotkeyRow { keys: "← / →"; action: "±5 с (Shift: ±30 с)"; }
                             HotkeyRow { keys: "↑ / ↓"; action: "громкость"; }
                             HotkeyRow { keys: "F · M"; action: "полный экран · звук"; }
                             HotkeyRow { keys: "I · O"; action: "характеристики · открыть файл"; }

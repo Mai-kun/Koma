@@ -1,6 +1,6 @@
 // Панель «Характеристики медиа» (клавиша I / кнопка ⓘ в HUD).
 //
-// Единая карточка для изображений, аудио и видео: строки «подпись —
+// Единая карточка для изображений, аудио и видео: строки «подпись -
 // значение» приходят из Rust (ModelRc<InfoRow>), секции выделяются заголов-
 // ками. Тот же дизайн, что у настроек: занавес на весь экран + почти
 // непрозрачная карточка rgba(18, 20, 28, 0.96), прокручиваемое содержимое,
@@ -9,7 +9,7 @@
 import { ScrollView } from "std-widgets.slint";
 
 // Одна строка панели: либо заголовок секции (header: true), либо пара
-// «подпись — значение».
+// «подпись - значение».
 export struct InfoRow {
     label: string,
     value: string,
@@ -51,6 +51,11 @@ component InfoLine inherits HorizontalLayout {
 }
 
 export component InfoPanel inherits Rectangle {
+    in property <bool> open: false;
+    visible: self.opacity > 0.01;
+    opacity: root.open ? 1.0 : 0.0;
+    animate opacity { duration: 150ms; easing: ease-out; }
+
     // Затемнённая полупрозрачная подложка-занавес на весь экран.
     background: #c0000000;
 
@@ -73,7 +78,8 @@ export component InfoPanel inherits Rectangle {
 
     Rectangle {
         x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
+        y: (parent.height - self.height) / 2 + (root.open ? 0px : 10px);
+        animate y { duration: 150ms; easing: ease-out; }
         width: min(560px, parent.width - 48px);
         height: min(640px, parent.height - 48px);
         border-radius: 14px;
@@ -142,10 +148,10 @@ export component InfoPanel inherits Rectangle {
                             value: row.value;
                         }
                         // Пара без значения не отрисовывается (пустые поля
-                        // метаданных из Rust отфильтрованы — страховка UI).
+                        // метаданных из Rust отфильтрованы - страховка UI).
                     }
 
-                    // Распорка: забирает остаток высоты viewport — контент
+                    // Распорка: забирает остаток высоты viewport - контент
                     // не разъезжается по всей карточке.
                     Rectangle {
                         vertical-stretch: 1;

@@ -1,7 +1,7 @@
-// HUD: оверлей поверх кадра libplacebo. При пустом состоянии — заглушка
-// «Перетащите медиафайл…» и кнопка «Открыть файл»; при аудио — плавающая
+// HUD: оверлей поверх кадра libplacebo. При пустом состоянии - заглушка
+// «Перетащите медиафайл…» и кнопка «Открыть файл»; при аудио - плавающая
 // панель управления снизу (Play/Pause, Prev/Next, таймлайн с перемоткой,
-// громкость + mute), автоскрытие — по `hud-visible` из Rust (мышь).
+// громкость + mute), автоскрытие - по `hud-visible` из Rust (мышь).
 // Прозрачный фон обязателен в overlay-режиме (кадр рисуется на BeforeRendering).
 
 // Кнопка панели управления.
@@ -42,7 +42,7 @@ export component Hud inherits Rectangle {
     in property <string> status-text: "";
     in-out property <bool> overlay-hud: true;
     // Курсор над панелью управления: Rust не скрывает HUD, пока true.
-    // Ставится из TouchArea панели (условный элемент — недоступен по имени).
+    // Ставится из TouchArea панели (условный элемент - недоступен по имени).
     in-out property <bool> hud-hover: false;
 
     callback open-requested();
@@ -56,13 +56,13 @@ export component Hud inherits Rectangle {
     // Панель «Характеристики медиа» (клавиша I дублирует).
     callback info-requested();
 
-    // fixed-режим: панель занимает своё место с непрозрачным фоном;
-    // overlay-режим: полностью прозрачный оверлей.
-    background: root.overlay-hud ? #00000000 : #e60f0f14;
+    // HUD: прозрачный контейнер элементов управления поверх рендера libplacebo.
+    background: transparent;
 
     if !root.has-image && !root.has-audio: Rectangle {
         width: 100%;
         height: 100%;
+        background: #14161f;
 
         VerticalLayout {
             alignment: center;
@@ -78,7 +78,7 @@ export component Hud inherits Rectangle {
             }
 
             Text {
-                text: "Перетащите изображение, аудио или видеофайл в окно\nCtrl+V — файл/путь из буфера обмена, O — диалог открытия\nили передайте путь аргументом CLI";
+                text: "Перетащите изображение, аудио или видеофайл в окно\nCtrl+V: файл/путь из буфера обмена, O: диалог открытия\nили передайте путь аргументом CLI";
                 font-size: 14px;
                 color: #9a9aa8;
                 horizontal-alignment: center;
@@ -113,7 +113,7 @@ export component Hud inherits Rectangle {
             }
 
             Text {
-                text: "или нажмите клавишу O · Ctrl+V — вставить файл из буфера обмена";
+                text: "или нажмите клавишу O · Ctrl+V: вставить файл из буфера обмена";
                 font-size: 11px;
                 color: #6a6a78;
                 horizontal-alignment: center;
@@ -142,7 +142,7 @@ export component Hud inherits Rectangle {
     }
 
     // Кнопка «Характеристики» для изображений убрана: у тулбара изображений
-    // есть собственная кнопка ⓘ (раньше рисовались две рядом — дубликат).
+    // есть собственная кнопка ⓘ (раньше рисовались две рядом - дубликат).
 
     // Плавающая панель управления снизу поверх рендера libplacebo.
     if root.has-audio && root.hud-visible: Rectangle {
@@ -189,7 +189,7 @@ export component Hud inherits Rectangle {
                 vertical-alignment: center;
             }
 
-            // Таймлайн: клик/отпускание в любом месте — перемотка на позицию.
+            // Таймлайн: клик/отпускание в любом месте - перемотка на позицию.
             // Доля клика строго в [0, 1]: без clamp'а mouse-x у краёв даёт
             // seek за границы потока (ошибки ffmpeg/symphonia в консоли).
             timeline := Rectangle {
@@ -272,7 +272,7 @@ export component Hud inherits Rectangle {
                     border-radius: 2px;
                     background: #ffffff2c;
 
-                    // x: 0px — заливка громкости растёт слева направо.
+                    // x: 0px - заливка громкости растёт слева направо.
                     Rectangle {
                         x: 0px;
                         y: 0px;
@@ -286,7 +286,7 @@ export component Hud inherits Rectangle {
         }
     }
 
-    // Строка статуса/ошибок внизу HUD: плотная почти непрозрачная плашка —
+    // Строка статуса/ошибок внизу HUD: плотная почти непрозрачная плашка -
     // текст читаем поверх любого кадра (трава/небо/снег).
     if root.status-text != "": Rectangle {
         x: 12px;

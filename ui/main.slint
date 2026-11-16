@@ -1,17 +1,17 @@
 // Корневое окно приложения.
 //
-// Инвариант (AGENT.md №1): `background: transparent` обязателен — Slint
+// Инвариант (AGENT.md №1): `background: transparent` обязателен - Slint
 // очищает backbuffer прозрачным до RenderingState::BeforeRendering, где
 // libplacebo рисует кадр (или непрозрачный фон пустого состояния).
 //
 // TitleBar живёт в двух режимах:
 // - `overlay`: полупрозрачная шапка поверх контента (absolute, поверх кадра),
 //   скрывается вместе с HUD при загрузке изображения; показывается при
-//   наведении курсора на верхнюю кромку окна (без таймеров — по has-hover).
+//   наведении курсора на верхнюю кромку окна (без таймеров - по has-hover).
 // - `fixed`: закреплённая панель сверху, контент начинается ниже неё.
 //
-// HUD (hud.slint) — плавающая панель плеера снизу: автоскрытие по
-// `hud-visible` (мышь, таймер в Rust), таймлайн/громкость — аудио.
+// HUD (hud.slint) - плавающая панель плеера снизу: автоскрытие по
+// `hud-visible` (мышь, таймер в Rust), таймлайн/громкость - аудио.
 
 import { TitleBar } from "titlebar.slint";
 import { Hud } from "hud.slint";
@@ -22,7 +22,7 @@ import { Filmstrip, FilmstripItem } from "filmstrip.slint";
 import { ContextMenu } from "context_menu.slint";
 
 // Строка окна форматов пипетки: название формата + готовое значение,
-// клик — копирование в буфер.
+// клик - копирование в буфер.
 component PickerFormatRow inherits Rectangle {
     in property <string> label;
     in property <string> value;
@@ -62,7 +62,7 @@ component PickerFormatRow inherits Rectangle {
 export component MainWindow inherits Window {
     background: transparent;
     title: "media-player";
-    // Кастомное имя: `no-frame` — встроенное свойство Window.
+    // Кастомное имя: `no-frame` - встроенное свойство Window.
     in-out property <bool> frameless: false;
     no-frame: root.frameless;
 
@@ -85,7 +85,7 @@ export component MainWindow inherits Window {
     in property <bool> muted: false;
     // Чистый текст субтитров (режим Plain Text).
     in property <string> subtitle-text: "";
-    // Автоскрытие HUD: true — панель управления видна.
+    // Автоскрытие HUD: true - панель управления видна.
     in-out property <bool> hud-visible: true;
     // Курсор над панелью управления, тулбаром/панелями редактора или лентой
     // миниатюр (не скрывать HUD, пока true).
@@ -199,7 +199,7 @@ export component MainWindow inherits Window {
     in-out property <float> picked-y: 0.0;
     // Диагностика: форсировать узкую компоновку панели цвета (KOMA_DIAG).
     in-out property <bool> diag-narrow: false;
-    // Контекстное меню ПКМ (позиция курсора — логические px окна).
+    // Контекстное меню ПКМ (позиция курсора - логические px окна).
     in-out property <bool> ctx-open: false;
     in-out property <float> ctx-x: 0.0;
     in-out property <float> ctx-y: 0.0;
@@ -223,7 +223,7 @@ export component MainWindow inherits Window {
     in property <string> save-size-text: "";
 
     // ---- Этап 3: просмотр ----
-    // Полноэкранный режим (F/F11, выход — Esc, если нет кропа/диалогов).
+    // Полноэкранный режим (F/F11, выход - Esc, если нет кропа/диалогов).
     in-out property <bool> fullscreen: false;
     // Слайдшоу: состояние и индекс интервала (0..3 → 2/3/5/10 с).
     in-out property <bool> slideshow-running: false;
@@ -238,6 +238,7 @@ export component MainWindow inherits Window {
     in-out property <bool> rename-open: false;
     in property <string> rename-base: "";
     in property <string> rename-ext: "";
+    in-out property <string> rename-new-ext: "";
     in-out property <string> rename-text: "";
     // Подтверждение перезаписи оригинала («Сохранить», Ctrl+S).
     in-out property <bool> overwrite-open: false;
@@ -274,7 +275,7 @@ export component MainWindow inherits Window {
     callback close-requested();
     callback no-frame-changed(bool);
     callback start-drag();
-    // Ввод изображения: factor — множитель зума, координаты — логические px.
+    // Ввод изображения: factor - множитель зума, координаты - логические px.
     callback zoom-at(float, length, length);
     callback pan-by(length, length);
     callback reset-view();
@@ -306,8 +307,8 @@ export component MainWindow inherits Window {
     callback settings-remove-icc();
 
     // ---- Коллбэки редактора изображений ----
-    callback rotate-image(bool);       // true — по часовой (R), false — против
-    callback flip-image(bool);         // true — по горизонтали (H), false — по вертикали
+    callback rotate-image(bool);       // true - по часовой (R), false - против
+    callback flip-image(bool);         // true - по горизонтали (H), false - по вертикали
     callback fit-selected(int);        // 0 Fit, 1 Fill, 2 1:1
     callback crop-toggle();
     callback crop-apply();
@@ -321,7 +322,7 @@ export component MainWindow inherits Window {
     callback resize-requested();
     callback resize-apply(string, string, int);
     callback resize-cancel();
-    callback resize-field-changed(bool); // true — редактировалась ширина
+    callback resize-field-changed(bool); // true - редактировалась ширина
     callback resize-percent(int);
     callback resize-lock-changed(bool);
     callback save-requested();
@@ -348,7 +349,7 @@ export component MainWindow inherits Window {
     callback bg-slider-changed(int, float);  // пикер фона: канал 0..2, 0..1
     callback bg-toggle-requested();    // открыть/закрыть панель фона
     callback redo-edit();
-    callback compare-hold(bool);       // true — нажали «До/После», false — отпустили
+    callback compare-hold(bool);       // true - нажали «До/После», false - отпустили
     callback bg-mode-changed(int, string);
     callback zoom-percent-entered(string);
 
@@ -362,10 +363,11 @@ export component MainWindow inherits Window {
     callback copy-image();             // Ctrl+C: изображение с правками
     callback delete-file();            // Delete: в корзину
     callback rename-requested();       // F2: открыть диалог
-    callback rename-apply(string);
+    callback rename-apply(string, string);
+    callback popover-hover-changed(bool);
     callback rename-cancel();
     callback save-direct-requested();  // Ctrl+S: открыть подтверждение/сохранить
-    callback overwrite-confirm(bool);  // true — «Больше не спрашивать»
+    callback overwrite-confirm(bool);  // true - «Больше не спрашивать»
     callback overwrite-cancel();
     callback show-in-folder();
     callback open-map();
@@ -379,18 +381,21 @@ export component MainWindow inherits Window {
     property <bool> has-media: root.has-image || root.has-audio || root.has-video;
 
     // Панель видна всегда в fixed-режиме и в overlay при пустом HUD; поверх
-    // загруженного изображения — после наведения на верхнюю кромку, до клика
+    // загруженного изображения - после наведения на верхнюю кромку, до клика
     // по изображению (защёлка: без неё панель мигает при уходе с полоски).
     property <bool> titlebar-latched: false;
     property <bool> titlebar-visible: !root.overlay-hud || !root.has-media || root.titlebar-latched;
 
-    // Курсор grab — только когда изображение реально загружено.
+    in-out property <float> last-mouse-x: 0.0;
+    in-out property <float> last-mouse-y: 0.0;
+
+    // Курсор grab - только когда изображение реально загружено.
     // Первый ребёнок => нижний слой: элементы UI остаются кликабельными.
     ta := TouchArea {
         property <length> last-x;
         property <length> last-y;
         property <bool> panning: false;
-        // Пипетка — прицел; изображение — grab; остальное — системный.
+        // Пипетка - прицел; изображение - grab; остальное - системный.
         mouse-cursor: root.eyedropper-active ? MouseCursor.crosshair
             : root.has-image ? (self.panning ? MouseCursor.grabbing : MouseCursor.grab)
             : MouseCursor.default;
@@ -399,6 +404,8 @@ export component MainWindow inherits Window {
             if ev.kind == PointerEventKind.down {
                 self.last-x = self.mouse-x;
                 self.last-y = self.mouse-y;
+                root.last-mouse-x = self.mouse-x / 1px;
+                root.last-mouse-y = self.mouse-y / 1px;
                 // ПКМ в режиме просмотра: контекстное меню у курсора
                 // (не в кропе, пипетке и открытых модальных панелях).
                 if ev.button == PointerEventButton.right && root.has-image
@@ -411,13 +418,14 @@ export component MainWindow inherits Window {
                     root.ctx-y = self.mouse-y / 1px;
                     root.ctx-open = true;
                 }
-                // В режиме кропа ввод поглощает оверлей — пан неактивен.
+                // В режиме кропа ввод поглощает оверлей - пан неактивен.
                 self.panning = root.has-image && !root.crop-open && !root.eyedropper-active
                     && ev.button == PointerEventButton.left;
                 // Пипетка: клик ЛКМ фиксирует пиксель и открывает окно форматов.
                 if root.eyedropper-active && ev.button == PointerEventButton.left {
                     root.picked-x = self.mouse-x / 1px;
                     root.picked-y = self.mouse-y / 1px;
+                    root.eyedropper-move(self.mouse-x / 1px, self.mouse-y / 1px);
                     root.eyedropper-pick();
                 }
                 // Клик по кадру ставит слайдшоу на паузу.
@@ -429,6 +437,8 @@ export component MainWindow inherits Window {
             }
         }
         moved => {
+            root.last-mouse-x = self.mouse-x / 1px;
+            root.last-mouse-y = self.mouse-y / 1px;
             if root.eyedropper-active {
                 root.eyedropper-move(self.mouse-x / 1px, self.mouse-y / 1px);
                 root.eyedropper-x = self.mouse-x / 1px;
@@ -442,7 +452,7 @@ export component MainWindow inherits Window {
         scroll-event(ev) => {
             if root.has-image && !root.crop-open {
                 // Плавный зум: линейный отклик на дельту колеса/тачпада
-                // (delta — length, приводим к безразмерной через 1px).
+                // (delta - length, приводим к безразмерной через 1px).
                 root.zoom-at(1.0 + (ev.delta-y / 1px) * 0.0015, self.mouse-x, self.mouse-y);
                 accept
             } else {
@@ -459,7 +469,7 @@ export component MainWindow inherits Window {
     }
 
     // Контент: в overlay-режиме занимает всё окно (шапка поверх кадра),
-    // в fixed — оставляет место под закреплённую панель.
+    // в fixed - оставляет место под закреплённую панель.
     VerticalLayout {
         padding-top: root.overlay-hud ? 0 : 36px;
         hud := Hud {
@@ -531,7 +541,7 @@ export component MainWindow inherits Window {
         width: 100%;
         height: 36px;
         visible: root.titlebar-visible;
-        // `*` у имени — есть несохранённые правки.
+        // `*` у имени - есть несохранённые правки.
         file-title: root.edited ? "* " + root.file-title : root.file-title;
         no-frame <=> root.frameless;
         overlay-hud <=> root.overlay-hud;
@@ -549,7 +559,7 @@ export component MainWindow inherits Window {
 
     // Панель настроек (оверлей поверх всего).
     SettingsOverlay {
-        visible: root.settings-open;
+        open: root.settings-open;
         frameless <=> root.frameless;
         overlay-hud <=> root.overlay-hud;
         audio-tracks <=> root.audio-tracks;
@@ -585,7 +595,7 @@ export component MainWindow inherits Window {
 
     // Панель «Характеристики медиа» (оверлей поверх всего; клавиша I / ⓘ).
     InfoPanel {
-        visible: root.info-open;
+        open: root.info-open;
         rows: root.info-rows;
         has-gps: root.has-gps;
         has-path: root.has-media;
@@ -607,23 +617,44 @@ export component MainWindow inherits Window {
         && !root.crop-open && !root.resize-open && !root.save-open
         && !root.rename-open && !root.overwrite-open && !root.batch-open;
     property <length> strip-height: 92px;
-    property <length> strip-offset: root.strip-shown ? root.strip-height + 8px : 0px;
+    property <length> strip-cur-height: root.strip-shown ? root.strip-height : 0px;
+    animate strip-cur-height { duration: 160ms; easing: ease-out; }
+    property <float> strip-cur-opacity: root.strip-shown ? 1.0 : 0.0;
+    animate strip-cur-opacity { duration: 160ms; easing: ease-out; }
+    property <length> strip-offset: root.strip-cur-height > 0px ? root.strip-cur-height + 8px : 0px;
 
     filmstrip := Filmstrip {
-        visible: root.strip-shown;
+        visible: self.height > 1px && self.opacity > 0.01;
+        opacity: root.strip-cur-opacity;
         x: 12px;
         y: parent.height - self.height - 4px;
         width: parent.width - 24px;
-        height: root.strip-height;
+        height: root.strip-cur-height;
         items: root.filmstrip-items;
         current-index: root.filmstrip-current;
 
         item-clicked(path) => { root.filmstrip-clicked(path); }
     }
 
+    // Режим пипетки: верхний перехватчик клика для открытия окна выбора формата.
+    // Перемещение курсора без зажатия кнопок отслеживается через CursorMoved в main.rs.
+    if root.eyedropper-active && root.has-image && !root.eyedropper-picked: TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: MouseCursor.crosshair;
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                root.picked-x = self.mouse-x / 1px;
+                root.picked-y = self.mouse-y / 1px;
+                root.eyedropper-move(self.mouse-x / 1px, self.mouse-y / 1px);
+                root.eyedropper-pick();
+            }
+        }
+    }
+
     // ---- Редактор изображений: тулбар (только для изображений) ----
     // Безусловный элемент с visible (а не `if`): геометрия стеклянных панелей
-    // ниже читается прямыми биндингами из Rust каждый кадр — условные
+    // ниже читается прямыми биндингами из Rust каждый кадр - условные
     // элементы недоступны по имени, а changed-коллбэки не срабатывают для
     // ленивых биндингов геометрии.
     toolbar := ImageToolbar {
@@ -733,12 +764,13 @@ export component MainWindow inherits Window {
         slideshow-interval-changed(i) => { root.slideshow-interval = i; root.slideshow-interval-changed(i); }
         filmstrip-toggle => root.filmstrip-toggle();
         batch-requested => { root.batch-open = true; }
+        popover-hover-changed(h) => root.popover-hover-changed(h);
     }
 
-    // Прямоугольники стеклянных панелей в координатах ОКНА — напрямую из
+    // Прямоугольники стеклянных панелей в координатах ОКНА - напрямую из
     // absolute-position реальных элементов (панели/поповеры тулбара, лента).
     // Биндинги читаются Rust'ом каждый кадр; скрытая панель даёт нулевой
-    // прямоугольник (Rust его отбрасывает) — блюр физически не может
+    // прямоугольник (Rust его отбрасывает) - блюр физически не может
     // разъехаться со своей панелью.
     in property <GlassRect> glass-bar-rect: toolbar.bar-rect;
     in property <GlassRect> glass-color-rect: toolbar.color-rect;
@@ -750,11 +782,12 @@ export component MainWindow inherits Window {
         x: filmstrip.absolute-position.x / 1px,
         y: filmstrip.absolute-position.y / 1px,
         w: filmstrip.width / 1px,
-        h: root.strip-shown ? filmstrip.height / 1px : 0,
+        h: filmstrip.height > 1px && filmstrip.opacity > 0.05 ? filmstrip.height / 1px : 0,
     };
 
-    // Режим кропа: оверлей затемнения + рамка (поверх тулбара — он скрыт).
-    if root.crop-open: CropOverlay {
+    // Режим кропа: оверлей затемнения + рамка (поверх тулбара - он скрыт).
+    CropOverlay {
+        open: root.crop-open;
         width: 100%;
         height: 100%;
 
@@ -784,7 +817,8 @@ export component MainWindow inherits Window {
     }
 
     // Панель ресайза (модальная).
-    if root.resize-open: ResizePanel {
+    ResizePanel {
+        open: root.resize-open;
         width: 100%;
         height: 100%;
 
@@ -802,8 +836,9 @@ export component MainWindow inherits Window {
         lock-changed(v) => { root.resize-lock = v; root.resize-lock-changed(v); }
     }
 
-    // Панель сохранения (модальная) — «Сохранить как…» (Ctrl+Shift+S).
-    if root.save-open: SavePanel {
+    // Панель сохранения (модальная) - «Сохранить как…» (Ctrl+Shift+S).
+    SavePanel {
+        open: root.save-open;
         width: 100%;
         height: 100%;
 
@@ -818,7 +853,8 @@ export component MainWindow inherits Window {
     }
 
     // Подтверждение перезаписи оригинала («Сохранить», Ctrl+S).
-    if root.overwrite-open: OverwritePanel {
+    OverwritePanel {
+        open: root.overwrite-open;
         width: 100%;
         height: 100%;
 
@@ -830,20 +866,23 @@ export component MainWindow inherits Window {
     }
 
     // Диалог переименования (F2).
-    if root.rename-open: RenamePanel {
+    RenamePanel {
+        open: root.rename-open;
         width: 100%;
         height: 100%;
 
         base-name: root.rename-base;
         extension: root.rename-ext;
         name-text <=> root.rename-text;
+        selected-ext <=> root.rename-new-ext;
 
-        apply(t) => root.rename-apply(t);
+        apply(name, ext) => root.rename-apply(name, ext);
         cancel => root.rename-cancel();
     }
 
     // Панель пакетной обработки.
-    if root.batch-open: BatchPanel {
+    BatchPanel {
+        open: root.batch-open;
         width: 100%;
         height: 100%;
 
@@ -914,47 +953,73 @@ export component MainWindow inherits Window {
     // Пипетка: живая лупа 7×7 рядом с курсором (прицел на центральный
     // пиксель) + точные значения #RRGGBB · RGB · HSL.
     if root.eyedropper-active && root.has-image && root.eyedropper-hex != "": Rectangle {
-        x: Math.min(root.eyedropper-x * 1px + 18px, parent.width - self.width - 8px);
-        y: Math.min(root.eyedropper-y * 1px + 18px, parent.height - self.height - 8px);
-        width: 128px;
-        height: 64px;
+        x: Math.clamp(root.eyedropper-x * 1px + 18px, 8px, Math.max(8px, parent.width - self.width - 8px));
+        y: Math.clamp(root.eyedropper-y * 1px + 18px, 8px, Math.max(8px, parent.height - self.height - 8px));
+        width: Math.max(245px, card-layout.preferred-width);
+        height: Math.max(78px, card-layout.preferred-height);
         border-radius: 8px;
         background: #0e1017f0;
         border-width: 1px;
         border-color: #ffffff29;
 
-        // Лупа 7×7: увеличенный фрагмент с прицелом на центральный пиксель.
-        Rectangle {
-            x: 8px;
-            y: 8px;
-            width: 48px;
-            height: 48px;
-            border-radius: 5px;
-            clip: true;
-            border-width: 1px;
-            border-color: #ffffff44;
-            Image {
-                width: 100%;
-                height: 100%;
-                source: root.eyedropper-magnifier;
-                image-rendering: pixelated;
+        card-layout := HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 12px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 10px;
+            alignment: center;
+
+            // Лупа 7×7: увеличенный фрагмент с прицелом на центральный пиксель.
+            Rectangle {
+                width: 52px;
+                height: 52px;
+                border-radius: 5px;
+                clip: true;
+                border-width: 1px;
+                border-color: #ffffff44;
+                Image {
+                    width: 100%;
+                    height: 100%;
+                    source: root.eyedropper-magnifier;
+                    image-rendering: pixelated;
+                }
+                Rectangle { x: 0; y: parent.height / 2 - 0.5px; width: parent.width; height: 1px; background: #ffffff66; }
+                Rectangle { x: parent.width / 2 - 0.5px; y: 0; width: 1px; height: parent.height; background: #ffffff66; }
             }
-            Rectangle { x: 0; y: parent.height / 2 - 0.5px; width: parent.width; height: 1px; background: #ffffff66; }
-            Rectangle { x: parent.width / 2 - 0.5px; y: 0; width: 1px; height: parent.height; background: #ffffff66; }
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 3px;
+
+                Text {
+                    text: root.eyedropper-hex;
+                    font-size: 12px;
+                    font-weight: 700;
+                    color: #f3f5fa;
+                }
+                Text {
+                    text: root.eyedropper-rgb;
+                    font-size: 11px;
+                    color: #c9cfdb;
+                }
+                Text {
+                    text: root.eyedropper-hsl;
+                    font-size: 11px;
+                    color: #c9cfdb;
+                }
+            }
         }
-        VerticalLayout {
-            x: 64px;
-            y: 8px;
-            width: parent.width - 72px;
-            spacing: 2px;
-            eyedropper-text := Text {
-                text: root.eyedropper-hex;
-                font-size: 12px;
-                font-weight: 700;
-                color: #f3f5fa;
+    }
+
+    // Подложка для закрытия окна форматов пипетки кликом мимо или ПКМ
+    if root.eyedropper-picked && root.has-image: TouchArea {
+        width: 100%;
+        height: 100%;
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down {
+                root.eyedropper-picker-close();
             }
-            Text { text: root.eyedropper-rgb; font-size: 10px; color: #c9cfdb; }
-            Text { text: root.eyedropper-hsl; font-size: 10px; color: #c9cfdb; }
         }
     }
 
@@ -974,6 +1039,11 @@ export component MainWindow inherits Window {
         picker-ta := TouchArea {
             // Клик по фону окна (мимо кнопок) закрывает без копирования.
             clicked => { root.eyedropper-picker-close(); }
+            pointer-event(ev) => {
+                if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right {
+                    root.eyedropper-picker-close();
+                }
+            }
         }
 
         picker-col := VerticalLayout {
@@ -1000,7 +1070,7 @@ export component MainWindow inherits Window {
                         vertical-alignment: center;
                     }
                     Text {
-                        text: "Клик по формату — копировать";
+                        text: "Клик по формату: копировать";
                         font-size: 10px;
                         color: #8a92a8;
                         vertical-alignment: center;
@@ -1013,7 +1083,7 @@ export component MainWindow inherits Window {
             PickerFormatRow { label: "HSL"; value: root.picked-hsl; clicked => root.eyedropper-format-copy("hsl"); }
             PickerFormatRow { label: "GLSL (vec3)"; value: root.picked-glsl; clicked => root.eyedropper-format-copy("glsl"); }
             Text {
-                text: "Esc — закрыть без копирования";
+                text: "Esc: закрыть без копирования";
                 font-size: 10px;
                 color: #8a92a8;
                 horizontal-alignment: center;
@@ -1031,6 +1101,7 @@ export component MainWindow inherits Window {
         slideshow-running: root.slideshow-running;
 
         close-requested => { root.ctx-open = false; }
+        reposition(x, y) => { root.ctx-x = x; root.ctx-y = y; }
         open-file => root.open-file();
         copy-image => root.copy-image();
         rotate-cw => root.rotate-image(true);
@@ -1050,10 +1121,10 @@ export component MainWindow inherits Window {
         settings => { root.ctx-open = false; root.settings-toggle(); }
     }
 
-    // Горячие клавиши: O — открыть, Ctrl+V — файл из буфера, Space — play/pause, Left/Right — ±5 c,
-    // Shift+Left/Right — ±30 c, Up/Down — громкость, F — полный экран,
-    // M — mute, S — режим субтитров, PgUp/PgDn — трек, C — настройки, I — характеристики,
-    // Esc — закрыть открытую панель.
+    // Горячие клавиши: O - открыть, Ctrl+V - файл из буфера, Space - play/pause, Left/Right - ±5 c,
+    // Shift+Left/Right - ±30 c, Up/Down - громкость, F - полный экран,
+    // M - mute, S - режим субтитров, PgUp/PgDn - трек, C - настройки, I - характеристики,
+    // Esc - закрыть открытую панель.
     FocusScope {
         key-pressed(e) => {
             // Esc: закрыть открытую панель/режим (контекстное меню, окно
@@ -1141,22 +1212,22 @@ export component MainWindow inherits Window {
                 root.paste-correction();
                 return accept;
             }
-            // K: пипетка (и русская раскладка: K — «л»).
+            // K: пипетка (и русская раскладка: K - «л»).
             if root.has-image
                 && (e.text == "k" || e.text == "K" || e.text == "л" || e.text == "Л") {
                 root.eyedropper-toggle();
                 return accept;
             }
             // Ctrl+V: вставка файла/пути из буфера обмена. Slint с Ctrl
-            // отдаёт и букву, и control-символ — матчим оба варианта
-            // (в т.ч. русскую раскладку: V — это «м»).
+            // отдаёт и букву, и control-символ - матчим оба варианта
+            // (в т.ч. русскую раскладку: V - это «м»).
             if (e.modifiers.control || e.modifiers.meta)
                 && (e.text == "v" || e.text == "V" || e.text == "м" || e.text == "М"
                     || e.text == "\u{16}") {
                 root.paste-file();
                 return accept;
             }
-            // Ctrl+S: сохранить изображение (\"\\u{13}\" — control-символ).
+            // Ctrl+S: сохранить изображение (\"\\u{13}\" - control-символ).
             if root.has-image
                 && (e.modifiers.control || e.modifiers.meta)
                 && (e.text == "s" || e.text == "S" || e.text == "ы" || e.text == "Ы"
@@ -1172,7 +1243,7 @@ export component MainWindow inherits Window {
                 root.redo-edit();
                 return accept;
             }
-            // Ctrl+Y: redo (в т.ч. русская раскладка: Y — «н»).
+            // Ctrl+Y: redo (в т.ч. русская раскладка: Y - «н»).
             if root.has-image
                 && (e.modifiers.control || e.modifiers.meta)
                 && (e.text == "y" || e.text == "Y" || e.text == "н" || e.text == "Н"
@@ -1203,7 +1274,7 @@ export component MainWindow inherits Window {
             // ---- Редактор изображений: R/Shift+R, H, V, 1, X ----
             if root.has-image {
                 if (e.text == "r" || e.text == "R" || e.text == "к" || e.text == "К") {
-                    // Shift+R — против часовой стрелки.
+                    // Shift+R - против часовой стрелки.
                     root.rotate-image(!e.modifiers.shift);
                     return accept;
                 }
@@ -1232,7 +1303,7 @@ export component MainWindow inherits Window {
                 root.settings-toggle();
                 return accept;
             }
-            // I: панель «Характеристики медиа» (и русская раскладка: I — «ш»).
+            // I: панель «Характеристики медиа» (и русская раскладка: I - «ш»).
             if e.text == "i" || e.text == "I" || e.text == "ш" || e.text == "Ш" {
                 root.info-toggle();
                 return accept;
@@ -1247,7 +1318,7 @@ export component MainWindow inherits Window {
                 return accept;
             }
             // ←/→ в режиме фото: предыдущее/следующее изображение папки.
-            // В аудио/видео — перемотка ±5 с (±30 с с Shift).
+            // В аудио/видео - перемотка ±5 с (±30 с с Shift).
             if e.text == Key.LeftArrow && root.has-image {
                 root.nav-image(-1);
                 return accept;
@@ -1282,7 +1353,7 @@ export component MainWindow inherits Window {
                 root.toggle-fullscreen();
                 return accept;
             }
-            // T: лента миниатюр (и русская раскладка: T — «е»).
+            // T: лента миниатюр (и русская раскладка: T - «е»).
             if root.has-image
                 && (e.text == "t" || e.text == "T" || e.text == "е" || e.text == "Е") {
                 root.filmstrip-toggle();

@@ -1,6 +1,6 @@
 // Титульная панель: заголовок файла, режим HUD (overlay/fixed), переключатель
 // no-frame, кнопки окна и перетаскивание окна.
-// Прозрачный фон — панель лежит поверх кадра libplacebo.
+// Прозрачный фон - панель лежит поверх кадра libplacebo.
 
 component WindowButton inherits Rectangle {
     in property <string> label;
@@ -70,7 +70,7 @@ export component TitleBar inherits Rectangle {
     // overlay: полупрозрачная шапка поверх кадра; fixed: закреплённая панель
     // с лёгким тёмным фоном, чтобы не сливаться с контентом.
     Rectangle {
-        background: root.overlay-hud ? #a0000000 : #e60f0f14;
+        background: root.overlay-hud ? #a0000000 : #14161f;
     }
 
     // Перетаскивание окна за свободную часть панели (важно при no-frame).

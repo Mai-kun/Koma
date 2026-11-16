@@ -2,7 +2,7 @@
 // компактное тёмное меню у курсора (с коррекцией, чтобы не вылезало за край
 // окна). Пункты вызывают те же коллбэки, что тулбар и горячие клавиши.
 //
-// Тонировка — плотная rgba(14, 16, 23, 0.94) с рамкой: читаемость поверх
+// Тонировка - плотная rgba(14, 16, 23, 0.94) с рамкой: читаемость поверх
 // любого кадра. Клик мимо / Esc (в main.slint) закрывают меню.
 
 // Строка меню: подпись + хоткей (тот же стиль, что поповеры тулбара).
@@ -51,6 +51,7 @@ export component ContextMenu inherits Rectangle {
     in property <bool> edited: false;
 
     callback close-requested();
+    callback reposition(float, float);
     callback open-file();
     callback copy-image();
     callback rotate-cw();
@@ -71,9 +72,18 @@ export component ContextMenu inherits Rectangle {
 
     background: transparent;
 
-    // Прозрачный поглотитель кликов мимо меню (весь экран).
+    // Прозрачный поглотитель кликов мимо меню (весь экран):
+    // повторный ПКМ перемещает меню в новую точку клика, ЛКМ закрывает.
     TouchArea {
-        clicked => { root.close-requested(); }
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down {
+                if ev.button == PointerEventButton.right {
+                    root.reposition(self.mouse-x / 1px, self.mouse-y / 1px);
+                } else if ev.button == PointerEventButton.left {
+                    root.close-requested();
+                }
+            }
+        }
     }
 
     property <length> menu-w: 248px;

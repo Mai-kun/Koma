@@ -1,18 +1,18 @@
 // Инструменты редактора изображений: тулбар из векторных SVG-иконок с
 // тултипами (4 группы с разделителями), панель цветокоррекции в 2 колонки
-// (линейные шкалы с центральной риской, редактируемые числа, двойной клик —
+// (линейные шкалы с центральной риской, редактируемые числа, двойной клик -
 // сброс параметра), панель фона, интерактивный кроп (рамка + 8 ручек + сетка
 // третей, неразрушающий предпросмотр), панель ресайза и панель сохранения.
 //
 // Геометрия crop-оверлея приходит из Rust (image_editor.rs): координаты
-// отображаемой области изображения и рамки кропа — в логических пикселях
+// отображаемой области изображения и рамки кропа - в логических пикселях
 // окна. Перетаскивание рамки/ручек идёт в Rust (единая математика + тесты),
-// применённый кроп рендерится GPU (image_pass.rs) — пиксели не пересчитываются.
+// применённый кроп рендерится GPU (image_pass.rs) - пиксели не пересчитываются.
 
 import { Slider, ComboBox, CheckBox, LineEdit } from "std-widgets.slint";
 
 // Прямоугольник стеклянной панели в логических пикселях окна (читает Rust
-// для подложки размытия в BeforeRendering — src/render/gfx.rs).
+// для подложки размытия в BeforeRendering - src/render/gfx.rs).
 export struct GlassRect {
     x: float,
     y: float,
@@ -21,12 +21,13 @@ export struct GlassRect {
 }
 
 // Кнопка тулбара: векторная SVG-иконка (толщина штриха задана в файле,
-// цвет — через colorize) + тултип с названием действия и горячей клавишей.
+// цвет - через colorize) + тултип с названием действия и горячей клавишей.
 component ToolButton inherits Rectangle {
     in property <image> icon;
     in property <string> tooltip;
     in property <bool> active: false;
     in property <bool> enabled: true;
+    out property <bool> has-hover: btn-ta.has-hover;
     // Кнопка-удержание («До/После»): вниз/вверх сообщают наружу состояние.
     in property <bool> holdable: false;
     callback clicked();
@@ -65,35 +66,15 @@ component ToolButton inherits Rectangle {
         colorize: !root.enabled ? #6a6a78
             : root.active ? #a8c4ff : btn-ta.pressed ? #ffffff : #d8d8e4;
     }
-    // Тултип: название действия + горячая клавиша (рисуется над кнопкой,
-    // выходит за границы панели — clip по умолчанию выключен). Плотная
-    // почти непрозрачная плашка: читаемость поверх светлого кадра.
-    if btn-ta.has-hover && root.tooltip != "": Rectangle {
-        x: (parent.width - self.width) / 2;
-        y: -self.height - 6px;
-        width: tooltip-text.preferred-width + 16px;
-        height: tooltip-text.preferred-height + 10px;
-        border-radius: 6px;
-        background: #0e1017f0;
-        border-width: 1px;
-        border-color: #ffffff29;
-
-        tooltip-text := Text {
-            x: 8px;
-            y: 5px;
-            text: root.tooltip;
-            font-size: 11px;
-            color: #f3f5fa;
-        }
-    }
 }
 
-// Кнопка тулбара с текстовой подписью (Вписать / Заполнить / 1:1) —
+// Кнопка тулбара с текстовой подписью (Вписать / Заполнить / 1:1) -
 // тот же стиль, тултип и подсветка активного режима.
 component ToolTextButton inherits Rectangle {
     in property <string> label;
     in property <string> tooltip;
     in property <bool> active: false;
+    out property <bool> has-hover: btn-ta.has-hover;
     callback clicked();
 
     height: 36px;
@@ -112,24 +93,6 @@ component ToolTextButton inherits Rectangle {
         font-size: 12px;
         color: root.active ? #a8c4ff : btn-ta.pressed ? #ffffff : #f3f5fa;
     }
-    if btn-ta.has-hover && root.tooltip != "": Rectangle {
-        x: (parent.width - self.width) / 2;
-        y: -self.height - 6px;
-        width: tooltip-text.preferred-width + 16px;
-        height: tooltip-text.preferred-height + 10px;
-        border-radius: 6px;
-        background: #0e1017f0;
-        border-width: 1px;
-        border-color: #ffffff29;
-
-        tooltip-text := Text {
-            x: 8px;
-            y: 5px;
-            text: root.tooltip;
-            font-size: 11px;
-            color: #f3f5fa;
-        }
-    }
 }
 
 // Разделитель групп тулбара.
@@ -141,11 +104,11 @@ component Sep inherits Rectangle {
 }
 
 // Кастомный слайдер цветокоррекции: зона клика 28px, бегунок 16px,
-// вертикальная риска-метка нейтрали (центр шкалы), двойной клик — сброс
+// вертикальная риска-метка нейтрали (центр шкалы), двойной клик: сброс
 // ОДНОГО параметра.
 component ColorSlider inherits Rectangle {
     in property <float> value;        // позиция 0..1
-    in property <float> center: -1.0; // позиция риски нейтрали; <0 — нет
+    in property <float> center: -1.0; // позиция риски нейтрали; <0 - нет
     callback changed(float);
     callback reset-requested();
     // Границы жеста: Rust ставит undo-шаг на начало (состояние ДО движения).
@@ -153,7 +116,7 @@ component ColorSlider inherits Rectangle {
     callback drag-end();
 
     height: 28px;
-    // Дорожка не схлопывается в узких панелях: минимум — чёткая полоска
+    // Дорожка не схлопывается в узких панелях: минимум - чёткая полоска
     // с риской, удобно нажимается.
     min-width: 110px;
     border-radius: 7px;
@@ -178,7 +141,7 @@ component ColorSlider inherits Rectangle {
             background: #7aa2ff;
         }
     }
-    // Риска-метка центра (дефолт параметра — строго по центру шкалы).
+    // Риска-метка центра (дефолт параметра - строго по центру шкалы).
     if root.center >= 0: Rectangle {
         x: 8px + (parent.width - 16px) * root.center - 1px;
         y: 7px;
@@ -187,7 +150,7 @@ component ColorSlider inherits Rectangle {
         border-radius: 1px;
         background: #c8d4ff88;
     }
-    // Бегунок 16px — удобно для захвата.
+    // Бегунок 16px - удобно для захвата.
     Rectangle {
         x: 8px + (parent.width - 16px) * Math.clamp(root.value, 0, 1) - 8px;
         y: 6px;
@@ -231,7 +194,7 @@ component ColorSlider inherits Rectangle {
 }
 
 // Редактируемое числовое значение: клик открывает компактный LineEdit
-// (Enter — применить, Esc/клик мимо — закрыть).
+// (Enter - применить, Esc/клик мимо - закрыть).
 component ValueBox inherits Rectangle {
     in property <string> text;
     in-out property <bool> editing: false;
@@ -279,7 +242,7 @@ component ColorRow inherits HorizontalLayout {
     in property <float> value;      // позиция слайдера 0..1
     in property <string> value-text;
     in property <string> tooltip;
-    in property <float> center-x: 0.5; // позиция риски нейтрали (<0 — нет)
+    in property <float> center-x: 0.5; // позиция риски нейтрали (<0 - нет)
     callback changed(float);
     callback reset-requested();
     callback value-committed(string);
@@ -313,6 +276,7 @@ component ColorRow inherits HorizontalLayout {
 component PresetChip inherits Rectangle {
     in property <string> label;
     in property <bool> active: false;
+    out property <bool> has-hover: chip-ta.has-hover;
     callback clicked();
 
     height: 26px;
@@ -336,12 +300,13 @@ component PresetChip inherits Rectangle {
 }
 
 // Строка поповера (Трансформация / Вид / Файл): подпись слева, подсказка
-// хоткея справа. Плотная тёмная плашка поповера — контраст поверх кадра.
+// хоткея справа. Плотная тёмная плашка поповера - контраст поверх кадра.
 component PopoverItem inherits Rectangle {
     in property <string> label;
     in property <string> hint;
     in property <bool> active: false;
     in property <bool> enabled: true;
+    out property <bool> has-hover: item-ta.has-hover;
     callback clicked();
 
     height: 30px;
@@ -381,6 +346,7 @@ component ActionButton inherits Rectangle {
     in property <string> label;
     in property <bool> primary: false;
     in property <bool> enabled: true;
+    out property <bool> has-hover: action-ta.has-hover;
     callback clicked();
 
     height: 30px;
@@ -412,9 +378,9 @@ component ActionButton inherits Rectangle {
 // с выпадающими поповерами и раскрывающимися панелями над ним (цветокоррекция
 // в 2 колонки, фон с пикером «Свой цвет», слайдшоу). Панели выровнены строго
 // по центру экрана по горизонтали. Прямоугольники стекла (GlassRect) берутся
-// НАПРЯМУЮ из absolute-position элементов — блюр физически не может
+// НАПРЯМУЮ из absolute-position элементов - блюр физически не может
 // разъехаться со своей панелью. В узком окне панель тулбара прокручивается
-// (Flickable) — ни одна кнопка не обрезается.
+// (Flickable) - ни одна кнопка не обрезается.
 export component ImageToolbar inherits Rectangle {
     in property <int> fit-state: 0;
     in property <bool> can-undo: false;
@@ -476,10 +442,6 @@ export component ImageToolbar inherits Rectangle {
     in property <bool> filmstrip-open: false;
     // Диагностика (KOMA_DIAG=narrow): форсировать узкую компоновку цвета.
     in property <bool> force-narrow: false;
-    // Курсор над тулбаром/панелями/поповерами — Rust не скрывает HUD.
-    in-out property <bool> ui-hover: bar-ta.has-hover || color-ta.has-hover
-        || bg-ta.has-hover || slide-ta.has-hover || trans-ta.has-hover
-        || view-ta.has-hover || file-ta.has-hover;
 
     callback rotate-ccw();
     callback rotate-cw();
@@ -504,7 +466,7 @@ export component ImageToolbar inherits Rectangle {
     callback delete-file();            // Файл → Корзина
     callback show-in-folder();         // Файл → Показать в папке
     callback zoom-entered(string);
-    callback color-changed(int, float); // 0..11 — параметры, 12 — поворот
+    callback color-changed(int, float); // 0..11 - параметры, 12 - поворот
     callback color-reset();
     callback color-param-reset(int);
     callback color-value-entered(int, string);
@@ -520,6 +482,72 @@ export component ImageToolbar inherits Rectangle {
     callback slideshow-interval-changed(int);
     callback filmstrip-toggle();
     callback batch-requested();
+    callback popover-hover-changed(bool);
+
+    // Наведение на кнопки поповеров и сами поповеры с дочерними элементами (не сбрасывается вложенными TouchArea)
+    property <bool> trans-pop-hovered: trans-ta.has-hover
+        || t1.has-hover || t2.has-hover || t3.has-hover || t4.has-hover || t5.has-hover;
+    property <bool> view-pop-hovered: view-ta.has-hover
+        || v1.has-hover || v2.has-hover || v3.has-hover || v4.has-hover || v5.has-hover || zoom-edit.has-focus;
+    property <bool> file-pop-hovered: file-ta.has-hover
+        || f1.has-hover || f2.has-hover || f3.has-hover || f4.has-hover || f5.has-hover || f6.has-hover;
+
+    // Наведение на любую кнопку тулбара (учитываем дочерние кнопки TouchArea)
+    property <bool> bar-hovered: bar-ta.has-hover
+        || trans-btn.has-hover || view-btn.has-hover || film-btn.has-hover
+        || crop-btn.has-hover || resize-btn.has-hover || color-btn.has-hover
+        || pipette-btn.has-hover || undo-btn.has-hover || redo-btn.has-hover
+        || compare-btn.has-hover || reset-btn.has-hover || file-btn.has-hover
+        || info-btn.has-hover;
+
+    // Активный тултип для не обрезанного оверлея
+    property <string> active-tooltip:
+        trans-btn.has-hover ? trans-btn.tooltip :
+        view-btn.has-hover ? view-btn.tooltip :
+        film-btn.has-hover ? film-btn.tooltip :
+        crop-btn.has-hover ? crop-btn.tooltip :
+        resize-btn.has-hover ? resize-btn.tooltip :
+        color-btn.has-hover ? color-btn.tooltip :
+        pipette-btn.has-hover ? pipette-btn.tooltip :
+        undo-btn.has-hover ? undo-btn.tooltip :
+        redo-btn.has-hover ? redo-btn.tooltip :
+        compare-btn.has-hover ? compare-btn.tooltip :
+        reset-btn.has-hover ? reset-btn.tooltip :
+        file-btn.has-hover ? file-btn.tooltip :
+        info-btn.has-hover ? info-btn.tooltip : "";
+
+    property <length> active-tooltip-center-x:
+        trans-btn.has-hover ? (bar-flick.x + bar-flick.content-x + trans-btn.x + trans-btn.width / 2) :
+        view-btn.has-hover ? (bar-flick.x + bar-flick.content-x + view-btn.x + view-btn.width / 2) :
+        film-btn.has-hover ? (bar-flick.x + bar-flick.content-x + film-btn.x + film-btn.width / 2) :
+        crop-btn.has-hover ? (bar-flick.x + bar-flick.content-x + crop-btn.x + crop-btn.width / 2) :
+        resize-btn.has-hover ? (bar-flick.x + bar-flick.content-x + resize-btn.x + resize-btn.width / 2) :
+        color-btn.has-hover ? (bar-flick.x + bar-flick.content-x + color-btn.x + color-btn.width / 2) :
+        pipette-btn.has-hover ? (bar-flick.x + bar-flick.content-x + pipette-btn.x + pipette-btn.width / 2) :
+        undo-btn.has-hover ? (bar-flick.x + bar-flick.content-x + undo-btn.x + undo-btn.width / 2) :
+        redo-btn.has-hover ? (bar-flick.x + bar-flick.content-x + redo-btn.x + redo-btn.width / 2) :
+        compare-btn.has-hover ? (bar-flick.x + bar-flick.content-x + compare-btn.x + compare-btn.width / 2) :
+        reset-btn.has-hover ? (bar-flick.x + bar-flick.content-x + reset-btn.x + reset-btn.width / 2) :
+        file-btn.has-hover ? (bar-flick.x + bar-flick.content-x + file-btn.x + file-btn.width / 2) :
+        info-btn.has-hover ? (bar-flick.x + bar-flick.content-x + info-btn.x + info-btn.width / 2) : 0px;
+
+    // Автозакрытие поповеров: отслеживание наведения на активный поповер и его кнопку
+    property <bool> any-popover-open: root.trans-popover-open || root.view-popover-open || root.file-popover-open;
+    property <bool> any-popover-hovered:
+        (root.trans-popover-open && (trans-btn.has-hover || root.trans-pop-hovered))
+        || (root.view-popover-open && (view-btn.has-hover || root.view-pop-hovered))
+        || (root.file-popover-open && (file-btn.has-hover || root.file-pop-hovered));
+
+    changed any-popover-hovered => {
+        if root.any-popover-open {
+            root.popover-hover-changed(root.any-popover-hovered);
+        }
+    }
+
+    // Курсор над тулбаром/панелями/поповерами: Rust не скрывает HUD
+    in-out property <bool> ui-hover: root.bar-hovered
+        || color-ta.has-hover || bg-ta.has-hover || slide-ta.has-hover
+        || root.trans-pop-hovered || root.view-pop-hovered || root.file-pop-hovered;
 
     // Ширина панели цветокоррекции и режим её компоновки: в узком окне
     // гистограмма и пресеты уходят строкой под параметрами.
@@ -536,7 +564,7 @@ export component ImageToolbar inherits Rectangle {
     height: root.bar-h + root.stack-h;
 
     // Прямоугольники стеклянных панелей в координатах ОКНА: absolute-position
-    // элементов (логические px). Панель скрыта — нулевой прямоугольник,
+    // элементов (логические px). Панель скрыта - нулевой прямоугольник,
     // Rust такой отбрасывает. Читается рендером каждый кадр.
     in-out property <GlassRect> bar-rect: root.visible ? {
         x: bar-panel.absolute-position.x / 1px,
@@ -562,7 +590,7 @@ export component ImageToolbar inherits Rectangle {
         w: slide-panel.width / 1px,
         h: slide-panel.height / 1px,
     } : { x: 0, y: 0, w: 0, h: 0 };
-    // Поповер (Трансформация/Вид/Файл — максимум один открыт).
+    // Поповер (Трансформация/Вид/Файл - максимум один открыт).
     in-out property <GlassRect> pop-rect: root.visible
         && (root.trans-popover-open || root.view-popover-open || root.file-popover-open) ? {
         x: (root.trans-popover-open ? trans-pop.absolute-position.x
@@ -579,9 +607,9 @@ export component ImageToolbar inherits Rectangle {
             : file-pop.height) / 1px,
     } : { x: 0, y: 0, w: 0, h: 0 };
 
-    // X поповера: по центру кнопки-якоря, кламп внутрь панели тулбара.
-    function pop-x(btn: length, btn-w: length, pop-w: length) -> length {
-        Math.clamp(btn + btn-w / 2 - pop-w / 2, 8px, bar-panel.width - pop-w - 8px);
+    // X поповера: строго по центру кнопки-якоря (absolute-position) с клампом по краям окна.
+    function pop-x(btn-abs-x: length, btn-w: length, pop-w: length) -> length {
+        Math.clamp(btn-abs-x + btn-w / 2 - pop-w / 2, 12px, root.width - pop-w - 12px);
     }
 
     // ---- Панели: тулбар внизу, стопка панелей над ним (фон → слайдшоу →
@@ -607,7 +635,10 @@ export component ImageToolbar inherits Rectangle {
             }
         }
 
-        // Узкое окно: панель уже суммы кнопок — горизонтальная прокрутка
+        property <bool> can-scroll-left: bar-flick.content-x < -4px;
+        property <bool> can-scroll-right: bar-flick.content-x > bar-flick.width - bar-content.preferred-width + 4px;
+
+        // Узкое окно: панель уже суммы кнопок - горизонтальная прокрутка
         // (ни одна кнопка не обрезается за границей окна).
         bar-flick := Flickable {
             x: 10px;
@@ -621,7 +652,7 @@ export component ImageToolbar inherits Rectangle {
                 // Группа 1: Трансформация (поповер).
                 trans-btn := ToolTextButton {
                     label: "Трансформация ▾";
-                    tooltip: "Повороты и отражения";
+                    tooltip: "Повороты и отражения (R / H / V)";
                     active: root.trans-popover-open;
                     clicked => {
                         root.trans-popover-open = !root.trans-popover-open;
@@ -629,10 +660,10 @@ export component ImageToolbar inherits Rectangle {
                         root.file-popover-open = false;
                     }
                 }
-                // Группа 2: Вид (поповер) — масштаб, вписывание, фон, слайдшоу.
+                // Группа 2: Вид (поповер) - масштаб, вписывание, фон, слайдшоу.
                 view-btn := ToolTextButton {
                     label: "Вид (\{root.zoom-percent}%) ▾";
-                    tooltip: "Масштаб, вписывание, фон, слайдшоу";
+                    tooltip: "Масштаб и режим отображения";
                     active: root.view-popover-open;
                     clicked => {
                         root.view-popover-open = !root.view-popover-open;
@@ -643,62 +674,62 @@ export component ImageToolbar inherits Rectangle {
                 Sep {}
 
                 // Группа 3: просмотр и инструменты.
-                ToolButton {
+                film-btn := ToolButton {
                     icon: @image-url("icons/filmstrip.svg");
-                    tooltip: "Лента миниатюр (T)";
+                    tooltip: "Показать ленту миниатюр (T)";
                     active: root.filmstrip-open;
                     clicked => root.filmstrip-toggle();
                 }
-                ToolButton {
+                crop-btn := ToolButton {
                     icon: @image-url("icons/crop.svg");
-                    tooltip: "Кроп (X)";
+                    tooltip: "Кадрирование и рамка (X)";
                     enabled: !root.busy;
                     clicked => root.crop-requested();
                 }
-                ToolButton {
+                resize-btn := ToolButton {
                     icon: @image-url("icons/resize.svg");
-                    tooltip: "Ресайз";
+                    tooltip: "Изменить размер изображения";
                     enabled: !root.busy;
                     clicked => root.resize-requested();
                 }
-                ToolButton {
+                color-btn := ToolButton {
                     icon: @image-url("icons/palette.svg");
-                    tooltip: "Цветокоррекция";
+                    tooltip: "Панель цветокоррекции";
                     active: root.color-open;
                     clicked => root.color-toggle();
                 }
-                ToolButton {
+                pipette-btn := ToolButton {
                     icon: @image-url("icons/eyedropper.svg");
-                    tooltip: "Пипетка (K) — клик по кадру открывает выбор формата";
+                    tooltip: "Цвет пикселя под курсором (K)";
                     active: root.eyedropper-active;
                     clicked => root.eyedropper-toggle();
                 }
                 Sep {}
 
                 // Группа 4: действия правки.
-                ToolButton {
+                undo-btn := ToolButton {
                     icon: @image-url("icons/undo.svg");
-                    tooltip: "Отмена (Ctrl+Z)";
+                    tooltip: "Отменить действие (Ctrl+Z)";
                     enabled: root.can-undo && !root.busy;
                     clicked => root.undo-requested();
                 }
-                ToolButton {
+                redo-btn := ToolButton {
                     icon: @image-url("icons/redo.svg");
-                    tooltip: "Повтор (Ctrl+Y)";
+                    tooltip: "Повторить действие (Ctrl+Y)";
                     enabled: root.can-redo && !root.busy;
                     clicked => root.redo-requested();
                 }
                 // До/После: удержание (или клавиша \).
-                ToolButton {
+                compare-btn := ToolButton {
                     icon: @image-url("icons/compare.svg");
-                    tooltip: "До/После (удержание \\)";
+                    tooltip: "Сравнить с оригиналом (\\)";
                     active: root.compare-active;
                     holdable: true;
                     hold-changed(on) => root.compare-hold(on);
                 }
-                ToolButton {
+                reset-btn := ToolButton {
                     icon: @image-url("icons/reset.svg");
-                    tooltip: "Сбросить всё (кроп, поворот, цвет)";
+                    tooltip: "Сбросить все правки к оригиналу";
                     enabled: root.edited && !root.busy;
                     clicked => root.reset-requested();
                 }
@@ -707,7 +738,7 @@ export component ImageToolbar inherits Rectangle {
                 // Группа 5: файловые операции (поповер) + характеристики.
                 file-btn := ToolTextButton {
                     label: "Файл ▾";
-                    tooltip: "Сохранение, пакет, переименование, корзина";
+                    tooltip: "Операции с файлом (Ctrl+S, F2, Del)";
                     active: root.file-popover-open;
                     clicked => {
                         root.file-popover-open = !root.file-popover-open;
@@ -715,19 +746,89 @@ export component ImageToolbar inherits Rectangle {
                         root.view-popover-open = false;
                     }
                 }
-                ToolButton {
+                info-btn := ToolButton {
                     icon: @image-url("icons/info.svg");
-                    tooltip: "Характеристики (I)";
+                    tooltip: "Характеристики изображения (I)";
                     clicked => root.info-requested();
                 }
             }
+        }
+
+        // Индикаторы прокрутки узкого тулбара со стрелками и мягким затемнением
+        if bar-panel.can-scroll-left: Rectangle {
+            x: 2px;
+            y: 8px;
+            width: 22px;
+            height: 36px;
+            border-radius: 6px;
+            background: #0e1017eb;
+            scroll-left-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    bar-flick.content-x = Math.min(bar-flick.content-x + 120px, 0px);
+                }
+            }
+            Text {
+                text: "‹";
+                font-size: 16px;
+                font-weight: 700;
+                color: scroll-left-ta.has-hover ? #ffffff : #a8c4ff;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        if bar-panel.can-scroll-right: Rectangle {
+            x: parent.width - self.width - 2px;
+            y: 8px;
+            width: 22px;
+            height: 36px;
+            border-radius: 6px;
+            background: #0e1017eb;
+            scroll-right-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    bar-flick.content-x = Math.max(bar-flick.content-x - 120px, bar-flick.width - bar-content.preferred-width);
+                }
+            }
+            Text {
+                text: "›";
+                font-size: 16px;
+                font-weight: 700;
+                color: scroll-right-ta.has-hover ? #ffffff : #a8c4ff;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    // Тултип кнопки тулбара: поверх всех элементов тулбара, не обрезается Flickable
+    if root.active-tooltip != "" && !root.any-popover-open: Rectangle {
+        z: 100;
+        x: Math.clamp(bar-panel.x + root.active-tooltip-center-x - self.width / 2, 8px, root.width - self.width - 8px);
+        y: bar-panel.y - self.height - 6px;
+        width: tooltip-label.preferred-width + 16px;
+        height: tooltip-label.preferred-height + 10px;
+        border-radius: 6px;
+        background: #0e1017f0;
+        border-width: 1px;
+        border-color: #ffffff29;
+
+        tooltip-label := Text {
+            x: 8px;
+            y: 5px;
+            text: root.active-tooltip;
+            font-size: 11px;
+            color: #f3f5fa;
         }
     }
 
     // ---- Фон вокруг изображения (+ пикер «Свой цвет») ----
     bg-panel := Rectangle {
-        visible: root.bg-open;
-        x: (root.width - self.width) / 2;
+        visible: self.opacity > 0.01;
+        opacity: root.bg-open ? 1.0 : 0.0;
+        animate opacity { duration: 140ms; easing: ease-out; }
+        x: root.pop-x(view-btn.absolute-position.x, view-btn.width, self.width);
         y: bar-panel.y - self.height - 8px;
         height: root.bg-panel-h;
         width: Math.min(root.width - 16px, bg-col.preferred-width + 32px);
@@ -778,7 +879,7 @@ export component ImageToolbar inherits Rectangle {
             }
 
             // Пикер «Свой цвет»: быстрые цвета, поле #RRGGBB, слайдеры R/G/B
-            // с предпросмотром — цвет фона обновляется мгновенно.
+            // с предпросмотром - цвет фона обновляется мгновенно.
             if root.bg-mode-index == 3: HorizontalLayout {
                 spacing: 10px;
                 // Быстрые цвета: 2 строки по 3 квадрата.
@@ -884,8 +985,10 @@ export component ImageToolbar inherits Rectangle {
 
     // ---- Слайдшоу: интервал 2/3/5/10 с (появляется при запуске) ----
     slide-panel := Rectangle {
-        visible: root.slideshow-running;
-        x: (root.width - self.width) / 2;
+        visible: self.opacity > 0.01;
+        opacity: root.slideshow-running ? 1.0 : 0.0;
+        animate opacity { duration: 140ms; easing: ease-out; }
+        x: root.pop-x(view-btn.absolute-position.x, view-btn.width, self.width);
         y: (root.bg-open ? bg-panel.y : bar-panel.y) - self.height - 8px;
         height: root.slide-h;
         width: Math.min(root.width - 16px, slide-row.preferred-width + 32px);
@@ -940,7 +1043,9 @@ export component ImageToolbar inherits Rectangle {
     // ---- Цветокоррекция: 2 колонки × 2 строки (широкое окно) либо
     // параметры + полоса «гистограмма + пресеты» (узкое окно) ----
     color-panel := Rectangle {
-        visible: root.color-open;
+        visible: self.opacity > 0.01;
+        opacity: root.color-open ? 1.0 : 0.0;
+        animate opacity { duration: 150ms; easing: ease-out; }
         x: (root.width - self.width) / 2;
         y: (root.slideshow-running ? slide-panel.y
             : root.bg-open ? bg-panel.y : bar-panel.y) - self.height - 8px;
@@ -953,7 +1058,13 @@ export component ImageToolbar inherits Rectangle {
 
         color-ta := TouchArea {}
 
-        color-grid := VerticalLayout {
+        color-content := Rectangle {
+            width: 100%;
+            height: 100%;
+            y: root.color-open ? 0px : 8px;
+            animate y { duration: 150ms; easing: ease-out; }
+
+            color-grid := VerticalLayout {
             padding: 12px;
             padding-left: 16px;
             padding-right: 16px;
@@ -988,7 +1099,7 @@ export component ImageToolbar inherits Rectangle {
 
             // Широкое окно: параметры слева, гистограмма и пресеты справа.
             // (if, а не visible: невидимые элементы продолжают занимать место
-            // в layout — обе ветки удваивали высоту панели и стекло под ней.)
+            // в layout - обе ветки удваивали высоту панели и стекло под ней.)
             if root.color-wide: VerticalLayout {
                 spacing: 8px;
                 HorizontalLayout {
@@ -1001,7 +1112,7 @@ export component ImageToolbar inherits Rectangle {
                             ColorRow {
                                 horizontal-stretch: 1;
                                 label: "Яркость";
-                                tooltip: "−1.00 … 1.00, двойной клик — сброс";
+                                tooltip: "−1.00 … 1.00, двойной клик: сброс";
                                 value: root.brightness-slider;
                                 value-text: root.brightness-text;
                                 changed(v) => root.color-changed(0, v);
@@ -1013,7 +1124,7 @@ export component ImageToolbar inherits Rectangle {
                             ColorRow {
                                 horizontal-stretch: 1;
                                 label: "Контраст";
-                                tooltip: "0.00 … 2.00, двойной клик — сброс";
+                                tooltip: "0.00 … 2.00, двойной клик: сброс";
                                 value: root.contrast-slider;
                                 value-text: root.contrast-text;
                                 changed(v) => root.color-changed(1, v);
@@ -1028,7 +1139,7 @@ export component ImageToolbar inherits Rectangle {
                             ColorRow {
                                 horizontal-stretch: 1;
                                 label: "Насыщенность";
-                                tooltip: "0.00 … 2.00, двойной клик — сброс";
+                                tooltip: "0.00 … 2.00, двойной клик: сброс";
                                 value: root.saturation-slider;
                                 value-text: root.saturation-text;
                                 changed(v) => root.color-changed(2, v);
@@ -1040,7 +1151,7 @@ export component ImageToolbar inherits Rectangle {
                             ColorRow {
                                 horizontal-stretch: 1;
                                 label: "Гамма";
-                                tooltip: "0.20 … 1.80, двойной клик — сброс";
+                                tooltip: "0.20 … 1.80, двойной клик: сброс";
                                 value: root.gamma-slider;
                                 value-text: root.gamma-text;
                                 changed(v) => root.color-changed(3, v);
@@ -1055,7 +1166,7 @@ export component ImageToolbar inherits Rectangle {
                             ColorRow {
                                 horizontal-stretch: 1;
                                 label: "Экспозиция";
-                                tooltip: "−3.00 … +3.00 EV, двойной клик — сброс";
+                                tooltip: "−3.00 … +3.00 EV, двойной клик: сброс";
                                 value: root.exposure-slider;
                                 value-text: root.exposure-text;
                                 changed(v) => root.color-changed(4, v);
@@ -1067,7 +1178,7 @@ export component ImageToolbar inherits Rectangle {
                             ColorRow {
                                 horizontal-stretch: 1;
                                 label: "Тени";
-                                tooltip: "−1.00 … 1.00, двойной клик — сброс";
+                                tooltip: "−1.00 … 1.00, двойной клик: сброс";
                                 value: root.shadows-slider;
                                 value-text: root.shadows-text;
                                 changed(v) => root.color-changed(5, v);
@@ -1082,7 +1193,7 @@ export component ImageToolbar inherits Rectangle {
                             ColorRow {
                                 horizontal-stretch: 1;
                                 label: "Света";
-                                tooltip: "−1.00 … 1.00, двойной клик — сброс";
+                                tooltip: "−1.00 … 1.00, двойной клик: сброс";
                                 value: root.highlights-slider;
                                 value-text: root.highlights-text;
                                 changed(v) => root.color-changed(6, v);
@@ -1094,7 +1205,7 @@ export component ImageToolbar inherits Rectangle {
                             ColorRow {
                                 horizontal-stretch: 1;
                                 label: "Температура";
-                                tooltip: "−1.00 … 1.00 (холодный ↔ тёплый), двойной клик — сброс";
+                                tooltip: "−1.00 … 1.00 (холодный ↔ тёплый), двойной клик: сброс";
                                 value: root.temperature-slider;
                                 value-text: root.temperature-text;
                                 changed(v) => root.color-changed(7, v);
@@ -1109,7 +1220,7 @@ export component ImageToolbar inherits Rectangle {
                             ColorRow {
                                 horizontal-stretch: 1;
                                 label: "Тинт";
-                                tooltip: "−1.00 … 1.00 (зелёный ↔ маджента), двойной клик — сброс";
+                                tooltip: "−1.00 … 1.00 (зелёный ↔ маджента), двойной клик: сброс";
                                 value: root.tint-slider;
                                 value-text: root.tint-text;
                                 changed(v) => root.color-changed(8, v);
@@ -1121,7 +1232,7 @@ export component ImageToolbar inherits Rectangle {
                             ColorRow {
                                 horizontal-stretch: 1;
                                 label: "Резкость";
-                                tooltip: "0.00 … 2.00 (Unsharp Mask), двойной клик — сброс";
+                                tooltip: "0.00 … 2.00 (Unsharp Mask), двойной клик: сброс";
                                 value: root.sharpen-slider;
                                 value-text: root.sharpen-text;
                                 center-x: -1.0;
@@ -1137,7 +1248,7 @@ export component ImageToolbar inherits Rectangle {
                             ColorRow {
                                 horizontal-stretch: 1;
                                 label: "Виньетка";
-                                tooltip: "−1.00 … 1.00 (тёмная ↔ светлая), двойной клик — сброс";
+                                tooltip: "−1.00 … 1.00 (тёмная ↔ светлая), двойной клик: сброс";
                                 value: root.vignette-slider;
                                 value-text: root.vignette-text;
                                 changed(v) => root.color-changed(10, v);
@@ -1149,7 +1260,7 @@ export component ImageToolbar inherits Rectangle {
                             ColorRow {
                                 horizontal-stretch: 1;
                                 label: "Фильтр";
-                                tooltip: "0.00 … 1.00 (сила тонального фильтра), двойной клик — сброс";
+                                tooltip: "0.00 … 1.00 (сила тонального фильтра), двойной клик: сброс";
                                 value: root.filter-slider;
                                 value-text: root.filter-text;
                                 center-x: -1.0;
@@ -1165,7 +1276,7 @@ export component ImageToolbar inherits Rectangle {
                             ColorRow {
                                 horizontal-stretch: 1;
                                 label: "Поворот";
-                                tooltip: "−45.0° … +45.0°, шаг 0.1°, двойной клик — сброс";
+                                tooltip: "−45.0° … +45.0°, шаг 0.1°, двойной клик: сброс";
                                 value: root.straighten-slider;
                                 value-text: root.straighten-text;
                                 changed(v) => root.color-changed(12, v);
@@ -1181,7 +1292,7 @@ export component ImageToolbar inherits Rectangle {
                             }
                         }
                     }
-                    // Правая колонка: гистограмма + пресеты (3 строки —
+                    // Правая колонка: гистограмма + пресеты (3 строки -
                     // чипы никогда не наезжают друг на друга).
                     VerticalLayout {
                         min-width: 232px;
@@ -1230,7 +1341,7 @@ export component ImageToolbar inherits Rectangle {
                     ColorRow {
                         horizontal-stretch: 1;
                         label: "Яркость";
-                        tooltip: "−1.00 … 1.00, двойной клик — сброс";
+                        tooltip: "−1.00 … 1.00, двойной клик: сброс";
                         value: root.brightness-slider;
                         value-text: root.brightness-text;
                         changed(v) => root.color-changed(0, v);
@@ -1242,7 +1353,7 @@ export component ImageToolbar inherits Rectangle {
                     ColorRow {
                         horizontal-stretch: 1;
                         label: "Контраст";
-                        tooltip: "0.00 … 2.00, двойной клик — сброс";
+                        tooltip: "0.00 … 2.00, двойной клик: сброс";
                         value: root.contrast-slider;
                         value-text: root.contrast-text;
                         changed(v) => root.color-changed(1, v);
@@ -1257,7 +1368,7 @@ export component ImageToolbar inherits Rectangle {
                     ColorRow {
                         horizontal-stretch: 1;
                         label: "Насыщенность";
-                        tooltip: "0.00 … 2.00, двойной клик — сброс";
+                        tooltip: "0.00 … 2.00, двойной клик: сброс";
                         value: root.saturation-slider;
                         value-text: root.saturation-text;
                         changed(v) => root.color-changed(2, v);
@@ -1269,7 +1380,7 @@ export component ImageToolbar inherits Rectangle {
                     ColorRow {
                         horizontal-stretch: 1;
                         label: "Гамма";
-                        tooltip: "0.20 … 1.80, двойной клик — сброс";
+                        tooltip: "0.20 … 1.80, двойной клик: сброс";
                         value: root.gamma-slider;
                         value-text: root.gamma-text;
                         changed(v) => root.color-changed(3, v);
@@ -1284,7 +1395,7 @@ export component ImageToolbar inherits Rectangle {
                     ColorRow {
                         horizontal-stretch: 1;
                         label: "Экспозиция";
-                        tooltip: "−3.00 … +3.00 EV, двойной клик — сброс";
+                        tooltip: "−3.00 … +3.00 EV, двойной клик: сброс";
                         value: root.exposure-slider;
                         value-text: root.exposure-text;
                         changed(v) => root.color-changed(4, v);
@@ -1296,7 +1407,7 @@ export component ImageToolbar inherits Rectangle {
                     ColorRow {
                         horizontal-stretch: 1;
                         label: "Тени";
-                        tooltip: "−1.00 … 1.00, двойной клик — сброс";
+                        tooltip: "−1.00 … 1.00, двойной клик: сброс";
                         value: root.shadows-slider;
                         value-text: root.shadows-text;
                         changed(v) => root.color-changed(5, v);
@@ -1311,7 +1422,7 @@ export component ImageToolbar inherits Rectangle {
                     ColorRow {
                         horizontal-stretch: 1;
                         label: "Света";
-                        tooltip: "−1.00 … 1.00, двойной клик — сброс";
+                        tooltip: "−1.00 … 1.00, двойной клик: сброс";
                         value: root.highlights-slider;
                         value-text: root.highlights-text;
                         changed(v) => root.color-changed(6, v);
@@ -1323,7 +1434,7 @@ export component ImageToolbar inherits Rectangle {
                     ColorRow {
                         horizontal-stretch: 1;
                         label: "Температура";
-                        tooltip: "−1.00 … 1.00 (холодный ↔ тёплый), двойной клик — сброс";
+                        tooltip: "−1.00 … 1.00 (холодный ↔ тёплый), двойной клик: сброс";
                         value: root.temperature-slider;
                         value-text: root.temperature-text;
                         changed(v) => root.color-changed(7, v);
@@ -1338,7 +1449,7 @@ export component ImageToolbar inherits Rectangle {
                     ColorRow {
                         horizontal-stretch: 1;
                         label: "Тинт";
-                        tooltip: "−1.00 … 1.00 (зелёный ↔ маджента), двойной клик — сброс";
+                        tooltip: "−1.00 … 1.00 (зелёный ↔ маджента), двойной клик: сброс";
                         value: root.tint-slider;
                         value-text: root.tint-text;
                         changed(v) => root.color-changed(8, v);
@@ -1350,7 +1461,7 @@ export component ImageToolbar inherits Rectangle {
                     ColorRow {
                         horizontal-stretch: 1;
                         label: "Резкость";
-                        tooltip: "0.00 … 2.00 (Unsharp Mask), двойной клик — сброс";
+                        tooltip: "0.00 … 2.00 (Unsharp Mask), двойной клик: сброс";
                         value: root.sharpen-slider;
                         value-text: root.sharpen-text;
                         center-x: -1.0;
@@ -1366,7 +1477,7 @@ export component ImageToolbar inherits Rectangle {
                     ColorRow {
                         horizontal-stretch: 1;
                         label: "Виньетка";
-                        tooltip: "−1.00 … 1.00 (тёмная ↔ светлая), двойной клик — сброс";
+                        tooltip: "−1.00 … 1.00 (тёмная ↔ светлая), двойной клик: сброс";
                         value: root.vignette-slider;
                         value-text: root.vignette-text;
                         changed(v) => root.color-changed(10, v);
@@ -1378,7 +1489,7 @@ export component ImageToolbar inherits Rectangle {
                     ColorRow {
                         horizontal-stretch: 1;
                         label: "Фильтр";
-                        tooltip: "0.00 … 1.00 (сила тонального фильтра), двойной клик — сброс";
+                        tooltip: "0.00 … 1.00 (сила тонального фильтра), двойной клик: сброс";
                         value: root.filter-slider;
                         value-text: root.filter-text;
                         center-x: -1.0;
@@ -1394,7 +1505,7 @@ export component ImageToolbar inherits Rectangle {
                     ColorRow {
                         horizontal-stretch: 1;
                         label: "Поворот";
-                        tooltip: "−45.0° … +45.0°, шаг 0.1°, двойной клик — сброс";
+                        tooltip: "−45.0° … +45.0°, шаг 0.1°, двойной клик: сброс";
                         value: root.straighten-slider;
                         value-text: root.straighten-text;
                         changed(v) => root.color-changed(12, v);
@@ -1409,7 +1520,7 @@ export component ImageToolbar inherits Rectangle {
                         toggled => { root.straighten-auto-changed(self.checked); }
                     }
                 }
-                // Полоса: гистограмма растягивается, пресеты — по контенту.
+                // Полоса: гистограмма растягивается, пресеты - по контенту.
                 HorizontalLayout {
                     spacing: 8px;
                     Rectangle {
@@ -1449,15 +1560,18 @@ export component ImageToolbar inherits Rectangle {
             }
         }
     }
+}
 
     // ---- Поповер «Трансформация» (над своей кнопкой) ----
     trans-pop := Rectangle {
-        visible: root.trans-popover-open;
+        visible: self.opacity > 0.01;
+        opacity: root.trans-popover-open ? 1.0 : 0.0;
+        animate opacity { duration: 140ms; easing: ease-out; }
         width: trans-col.preferred-width + 16px;
         height: trans-col.preferred-height + 16px;
-        x: root.pop-x(trans-btn.absolute-position.x - bar-panel.absolute-position.x,
-            trans-btn.width, self.width);
-        y: bar-panel.y - self.height - 8px;
+        x: root.pop-x(trans-btn.absolute-position.x, trans-btn.width, self.width);
+        y: bar-panel.y - self.height - (root.trans-popover-open ? 8px : 0px);
+        animate y { duration: 140ms; easing: ease-out; }
         border-radius: 10px;
         background: #0e1017c7;
         border-width: 1px;
@@ -1468,27 +1582,28 @@ export component ImageToolbar inherits Rectangle {
         trans-col := VerticalLayout {
             padding: 8px;
             spacing: 2px;
-            PopoverItem {
-                label: "−90°";
+            t1 := PopoverItem {
+                label: "Повернуть влево (−90°)";
                 hint: "Shift+R";
                 clicked => { root.rotate-ccw(); root.trans-popover-open = false; }
             }
-            PopoverItem {
-                label: "+90°";
+            t2 := PopoverItem {
+                label: "Повернуть вправо (+90°)";
                 hint: "R";
                 clicked => { root.rotate-cw(); root.trans-popover-open = false; }
             }
-            PopoverItem {
-                label: "180°";
+            t3 := PopoverItem {
+                label: "Развернуть на 180°";
+                hint: "Shift+Down";
                 clicked => { root.rotate-180(); root.trans-popover-open = false; }
             }
-            PopoverItem {
-                label: "Отразить Г";
+            t4 := PopoverItem {
+                label: "Отразить по горизонтали";
                 hint: "H";
                 clicked => { root.flip-h(); root.trans-popover-open = false; }
             }
-            PopoverItem {
-                label: "Отразить В";
+            t5 := PopoverItem {
+                label: "Отразить по вертикали";
                 hint: "V";
                 clicked => { root.flip-v(); root.trans-popover-open = false; }
             }
@@ -1497,12 +1612,14 @@ export component ImageToolbar inherits Rectangle {
 
     // ---- Поповер «Вид» (масштаб, вписывание, фон, слайдшоу) ----
     view-pop := Rectangle {
-        visible: root.view-popover-open;
+        visible: self.opacity > 0.01;
+        opacity: root.view-popover-open ? 1.0 : 0.0;
+        animate opacity { duration: 140ms; easing: ease-out; }
         width: 224px;
         height: view-col.preferred-height + 16px;
-        x: root.pop-x(view-btn.absolute-position.x - bar-panel.absolute-position.x,
-            view-btn.width, self.width);
-        y: bar-panel.y - self.height - 8px;
+        x: root.pop-x(view-btn.absolute-position.x, view-btn.width, self.width);
+        y: bar-panel.y - self.height - (root.view-popover-open ? 8px : 0px);
+        animate y { duration: 140ms; easing: ease-out; }
         border-radius: 10px;
         background: #0e1017c7;
         border-width: 1px;
@@ -1513,24 +1630,24 @@ export component ImageToolbar inherits Rectangle {
         view-col := VerticalLayout {
             padding: 8px;
             spacing: 2px;
-            PopoverItem {
-                label: "Вписать";
-                hint: "двойной клик";
+            v1 := PopoverItem {
+                label: "Вписать в окно";
+                hint: "2× клик";
                 active: root.fit-state == 0;
                 clicked => { root.fit-selected(0); root.view-popover-open = false; }
             }
-            PopoverItem {
-                label: "Заполнить";
+            v2 := PopoverItem {
+                label: "Заполнить экран";
                 active: root.fit-state == 1;
                 clicked => { root.fit-selected(1); root.view-popover-open = false; }
             }
-            PopoverItem {
-                label: "1:1";
+            v3 := PopoverItem {
+                label: "Масштаб 1:1";
                 hint: "1";
                 active: root.fit-state == 2;
                 clicked => { root.fit-selected(2); root.view-popover-open = false; }
             }
-            // Точный ввод масштаба: заголовок внутри рамки поповера.
+            // Точный ввод масштаба: заголовок внутри рамки поповера, синхронизирован
             HorizontalLayout {
                 spacing: 8px;
                 padding-left: 6px;
@@ -1543,11 +1660,13 @@ export component ImageToolbar inherits Rectangle {
                     color: #f3f5fa;
                     vertical-alignment: center;
                 }
-                LineEdit {
-                    height: 30px;
-                    horizontal-stretch: 1;
+                Rectangle { horizontal-stretch: 1; }
+                zoom-edit := LineEdit {
+                    height: 28px;
+                    width: 72px;
                     font-size: 12px;
                     input-type: InputType.number;
+                    text: root.zoom-percent;
                     placeholder-text: "100";
                     accepted => {
                         root.zoom-entered(self.text);
@@ -1555,13 +1674,14 @@ export component ImageToolbar inherits Rectangle {
                     }
                 }
             }
-            PopoverItem {
-                label: "Фон";
+            v4 := PopoverItem {
+                label: "Цвет фона вокруг кадра";
                 active: root.bg-open;
                 clicked => { root.bg-toggle(); root.view-popover-open = false; }
             }
-            PopoverItem {
-                label: "Слайдшоу";
+            v5 := PopoverItem {
+                label: "Запустить слайдшоу";
+                hint: "Space";
                 active: root.slideshow-running;
                 clicked => { root.slideshow-toggle(); root.view-popover-open = false; }
             }
@@ -1570,12 +1690,14 @@ export component ImageToolbar inherits Rectangle {
 
     // ---- Поповер «Файл» ----
     file-pop := Rectangle {
-        visible: root.file-popover-open;
+        visible: self.opacity > 0.01;
+        opacity: root.file-popover-open ? 1.0 : 0.0;
+        animate opacity { duration: 140ms; easing: ease-out; }
         width: 240px;
         height: file-col.preferred-height + 16px;
-        x: root.pop-x(file-btn.absolute-position.x - bar-panel.absolute-position.x,
-            file-btn.width, self.width);
-        y: bar-panel.y - self.height - 8px;
+        x: root.pop-x(file-btn.absolute-position.x, file-btn.width, self.width);
+        y: bar-panel.y - self.height - (root.file-popover-open ? 8px : 0px);
+        animate y { duration: 140ms; easing: ease-out; }
         border-radius: 10px;
         background: #0e1017c7;
         border-width: 1px;
@@ -1586,34 +1708,34 @@ export component ImageToolbar inherits Rectangle {
         file-col := VerticalLayout {
             padding: 8px;
             spacing: 2px;
-            PopoverItem {
+            f1 := PopoverItem {
                 label: "Сохранить";
                 hint: "Ctrl+S";
                 enabled: !root.busy;
                 clicked => { root.save-direct-requested(); root.file-popover-open = false; }
             }
-            PopoverItem {
+            f2 := PopoverItem {
                 label: "Сохранить как…";
                 hint: "Ctrl+Shift+S";
                 enabled: !root.busy;
                 clicked => { root.save-requested(); root.file-popover-open = false; }
             }
-            PopoverItem {
+            f3 := PopoverItem {
                 label: "Пакетная обработка";
                 enabled: !root.busy;
                 clicked => { root.batch-requested(); root.file-popover-open = false; }
             }
-            PopoverItem {
+            f4 := PopoverItem {
                 label: "Переименовать";
                 hint: "F2";
                 clicked => { root.rename-requested(); root.file-popover-open = false; }
             }
-            PopoverItem {
+            f5 := PopoverItem {
                 label: "Корзина";
                 hint: "Del";
                 clicked => { root.delete-file(); root.file-popover-open = false; }
             }
-            PopoverItem {
+            f6 := PopoverItem {
                 label: "Показать в папке";
                 clicked => { root.show-in-folder(); root.file-popover-open = false; }
             }
@@ -1626,14 +1748,19 @@ export component ImageToolbar inherits Rectangle {
 // Оверлей режима кропа: затемнение вне рамки, рамка с 8 ручками (углы +
 // середины сторон), сетка третей, пресеты пропорций, итоговый размер,
 // Применить (Enter) / Отмена (Esc). Картинка под оверлеем НЕ меняется
-// (неразрушающий предпросмотр — применяется только по «Применить»).
+// (неразрушающий предпросмотр - применяется только по «Применить»).
 export component CropOverlay inherits Rectangle {
+    in property <bool> open: false;
+    visible: self.opacity > 0.01;
+    opacity: root.open ? 1.0 : 0.0;
+    animate opacity { duration: 150ms; easing: ease-out; }
+
     in property <float> img-x;
     in property <float> img-y;
     in property <float> img-w;
     in property <float> img-h;
     // Повёрнутый контейнер группы (изображение с зумом автообрезки):
-    // координаты рамки ниже — ОТНОСИТЕЛЬНО него (Rust, sync_crop_ui).
+    // координаты рамки ниже - ОТНОСИТЕЛЬНО него (Rust, sync_crop_ui).
     in property <float> rot-x: 0.0;
     in property <float> rot-y: 0.0;
     in property <float> rot-w: 0.0;
@@ -1735,7 +1862,7 @@ export component CropOverlay inherits Rectangle {
             background: transparent;
         }
 
-        // 8 ручек: 4 угла + 4 середины сторон (хит-тест — в Rust по тем же
+        // 8 ручек: 4 угла + 4 середины сторон (хит-тест - в Rust по тем же
         // координатам).
         for c in [
             {x: 0, y: 0}, {x: 1, y: 0}, {x: 0, y: 1}, {x: 1, y: 1},
@@ -1755,7 +1882,8 @@ export component CropOverlay inherits Rectangle {
     // Панель режима кропа: пресеты + размер + действия (внизу по центру).
     Rectangle {
         x: (root.width - self.width) / 2;
-        y: root.height - self.height - 12px;
+        y: root.height - self.height - (root.open ? 12px : 4px);
+        animate y { duration: 150ms; easing: ease-out; }
         width: crop-controls.preferred-width + 20px;
         height: 44px;
         border-radius: 12px;
@@ -1793,6 +1921,11 @@ export component CropOverlay inherits Rectangle {
 
 // Модальная панель ресайза.
 export component ResizePanel inherits Rectangle {
+    in property <bool> open: false;
+    visible: self.opacity > 0.01;
+    opacity: root.open ? 1.0 : 0.0;
+    animate opacity { duration: 150ms; easing: ease-out; }
+
     in-out property <string> w-text <=> w-field.text;
     in-out property <string> h-text <=> h-field.text;
     in-out property <int> method-index: 2;
@@ -1813,7 +1946,8 @@ export component ResizePanel inherits Rectangle {
 
     Rectangle {
         x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
+        y: (parent.height - self.height) / 2 + (root.open ? 0px : 10px);
+        animate y { duration: 150ms; easing: ease-out; }
         width: min(380px, parent.width - 48px);
         height: 296px;
         border-radius: 14px;
@@ -1906,6 +2040,11 @@ export component ResizePanel inherits Rectangle {
 // Модальная панель сохранения: формат + качество (JPEG/WebP) + итоговое
 // разрешение; подтверждение открывает системный диалог сохранения файла.
 export component SavePanel inherits Rectangle {
+    in property <bool> open: false;
+    visible: self.opacity > 0.01;
+    opacity: root.open ? 1.0 : 0.0;
+    animate opacity { duration: 150ms; easing: ease-out; }
+
     in-out property <int> format-index: 0;
     in-out property <int> quality: 90;
     in property <string> file-name;
@@ -1926,7 +2065,8 @@ export component SavePanel inherits Rectangle {
 
     Rectangle {
         x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
+        y: (parent.height - self.height) / 2 + (root.open ? 0px : 10px);
+        animate y { duration: 150ms; easing: ease-out; }
         width: min(380px, parent.width - 48px);
         // Строка качества + превью разрешения требуют больше места.
         height: 264px;
@@ -1974,7 +2114,7 @@ export component SavePanel inherits Rectangle {
                 }
             }
 
-            // Качество — JPEG и WebP (с потерями).
+            // Качество - JPEG и WebP (с потерями).
             if root.quality-active: HorizontalLayout {
                 spacing: 10px;
                 Text {
@@ -2010,9 +2150,14 @@ export component SavePanel inherits Rectangle {
 
 // Компактное подтверждение перезаписи оригинала («Сохранить», Ctrl+S).
 export component OverwritePanel inherits Rectangle {
+    in property <bool> open: false;
+    visible: self.opacity > 0.01;
+    opacity: root.open ? 1.0 : 0.0;
+    animate opacity { duration: 150ms; easing: ease-out; }
+
     in property <string> file-name;
     in-out property <bool> dont-ask: false;
-    callback confirmed(bool); // true — «Сохранить» (+ не спрашивать)
+    callback confirmed(bool); // true - «Сохранить» (+ не спрашивать)
     callback cancel();
 
     background: #c0000000;
@@ -2023,7 +2168,8 @@ export component OverwritePanel inherits Rectangle {
 
     Rectangle {
         x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
+        y: (parent.height - self.height) / 2 + (root.open ? 0px : 10px);
+        animate y { duration: 150ms; easing: ease-out; }
         width: min(400px, parent.width - 48px);
         height: 190px;
         border-radius: 14px;
@@ -2071,12 +2217,21 @@ export component OverwritePanel inherits Rectangle {
 }
 
 // Компактный диалог переименования (F2): поле предзаполнено именем БЕЗ
-// расширения (оно показано рядом — «выделение имени до расширения»).
+// расширения (оно показано рядом - «выделение имени до расширения»).
 export component RenamePanel inherits Rectangle {
+    in property <bool> open: false;
+    visible: self.opacity > 0.01;
+    opacity: root.open ? 1.0 : 0.0;
+    animate opacity { duration: 150ms; easing: ease-out; }
+
     in property <string> base-name;
     in property <string> extension;
     in-out property <string> name-text <=> name-field.text;
-    callback apply(string);
+    in-out property <string> selected-ext: root.extension;
+    property <bool> is-supported: root.selected-ext == "png" || root.selected-ext == "jpg"
+        || root.selected-ext == "jpeg" || root.selected-ext == "webp" || root.selected-ext == "bmp";
+    property <bool> is-reencode: root.is-supported && root.selected-ext != root.extension;
+    callback apply(string, string);
     callback cancel();
 
     background: #c0000000;
@@ -2087,9 +2242,10 @@ export component RenamePanel inherits Rectangle {
 
     Rectangle {
         x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        width: min(400px, parent.width - 48px);
-        height: 150px;
+        y: (parent.height - self.height) / 2 + (root.open ? 0px : 10px);
+        animate y { duration: 150ms; easing: ease-out; }
+        width: min(420px, parent.width - 48px);
+        height: 220px;
         border-radius: 14px;
         background: #12141cf5;
         border-width: 1px;
@@ -2099,7 +2255,7 @@ export component RenamePanel inherits Rectangle {
 
         VerticalLayout {
             padding: 18px;
-            spacing: 12px;
+            spacing: 10px;
 
             Text {
                 text: "Переименовать";
@@ -2109,26 +2265,101 @@ export component RenamePanel inherits Rectangle {
             }
 
             HorizontalLayout {
-                spacing: 2px;
-                // Поле содержит только имя (без точки): расширение — суффикс.
+                spacing: 6px;
                 name-field := LineEdit {
                     height: 32px;
                     horizontal-stretch: 1;
-                    accepted => { root.apply(root.name-text); }
+                    accepted => { root.apply(root.name-text, root.selected-ext); }
                 }
-                if root.extension != "": Rectangle {
+                Text {
+                    text: ".";
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: #8a8a9a;
+                    vertical-alignment: center;
+                }
+                ext-field := LineEdit {
                     height: 32px;
-                    width: ext-text.preferred-width + 12px;
-                    border-radius: 5px;
-                    background: #ffffff0f;
-                    ext-text := Text {
-                        x: 6px;
-                        text: "." + root.extension;
-                        font-size: 12px;
-                        color: #8a8a9a;
-                        vertical-alignment: center;
-                    }
+                    width: 68px;
+                    text <=> root.selected-ext;
+                    accepted => { root.apply(root.name-text, root.selected-ext); }
                 }
+            }
+
+            // Быстрые чипы форматов
+            HorizontalLayout {
+                spacing: 6px;
+                Text {
+                    text: "Формат:";
+                    font-size: 11px;
+                    color: #8a8a9a;
+                    vertical-alignment: center;
+                }
+                Rectangle {
+                    width: 44px;
+                    height: 24px;
+                    border-radius: 4px;
+                    background: root.selected-ext == "png" ? #7aa2ff2e : chip-png.has-hover ? #ffffff14 : #ffffff08;
+                    border-width: root.selected-ext == "png" ? 1px : 0px;
+                    border-color: #7aa2ff;
+                    chip-png := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.selected-ext = "png"; }
+                    }
+                    Text { text: ".png"; font-size: 11px; color: root.selected-ext == "png" ? #a8c4ff : #d8d8e4; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                Rectangle {
+                    width: 44px;
+                    height: 24px;
+                    border-radius: 4px;
+                    background: root.selected-ext == "jpg" || root.selected-ext == "jpeg" ? #7aa2ff2e : chip-jpg.has-hover ? #ffffff14 : #ffffff08;
+                    border-width: root.selected-ext == "jpg" || root.selected-ext == "jpeg" ? 1px : 0px;
+                    border-color: #7aa2ff;
+                    chip-jpg := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.selected-ext = "jpg"; }
+                    }
+                    Text { text: ".jpg"; font-size: 11px; color: root.selected-ext == "jpg" || root.selected-ext == "jpeg" ? #a8c4ff : #d8d8e4; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                Rectangle {
+                    width: 48px;
+                    height: 24px;
+                    border-radius: 4px;
+                    background: root.selected-ext == "webp" ? #7aa2ff2e : chip-webp.has-hover ? #ffffff14 : #ffffff08;
+                    border-width: root.selected-ext == "webp" ? 1px : 0px;
+                    border-color: #7aa2ff;
+                    chip-webp := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.selected-ext = "webp"; }
+                    }
+                    Text { text: ".webp"; font-size: 11px; color: root.selected-ext == "webp" ? #a8c4ff : #d8d8e4; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                Rectangle {
+                    width: 44px;
+                    height: 24px;
+                    border-radius: 4px;
+                    background: root.selected-ext == "bmp" ? #7aa2ff2e : chip-bmp.has-hover ? #ffffff14 : #ffffff08;
+                    border-width: root.selected-ext == "bmp" ? 1px : 0px;
+                    border-color: #7aa2ff;
+                    chip-bmp := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.selected-ext = "bmp"; }
+                    }
+                    Text { text: ".bmp"; font-size: 11px; color: root.selected-ext == "bmp" ? #a8c4ff : #d8d8e4; horizontal-alignment: center; vertical-alignment: center; }
+                }
+            }
+
+            // Динамическая подсказка
+            property <bool> is-supported: root.selected-ext == "png" || root.selected-ext == "jpg"
+                || root.selected-ext == "jpeg" || root.selected-ext == "webp" || root.selected-ext == "bmp";
+            property <bool> is-reencode: root.is-supported && root.selected-ext != root.extension;
+
+            Text {
+                text: root.is-reencode
+                    ? "Расширение изменено: файл будет перекодирован в " + (root.selected-ext == "jpg" ? "JPEG" : root.selected-ext == "jpeg" ? "JPEG" : root.selected-ext == "png" ? "PNG" : root.selected-ext == "webp" ? "WEBP" : "BMP")
+                    : "Обычное переименование файла без перекодирования";
+                font-size: 11px;
+                color: root.is-reencode ? #93c5fd : #8a8a9a;
             }
 
             HorizontalLayout {
@@ -2138,7 +2369,7 @@ export component RenamePanel inherits Rectangle {
                 ActionButton {
                     label: "Переименовать";
                     primary: true;
-                    clicked => root.apply(root.name-text);
+                    clicked => root.apply(root.name-text, root.selected-ext);
                 }
                 ActionButton { label: "Отмена"; clicked => root.cancel(); }
             }
@@ -2149,10 +2380,15 @@ export component RenamePanel inherits Rectangle {
 // Панель пакетной обработки (Batch Export): источник, коррекция, ресайз,
 // формат/качество, целевая папка; прогресс с отменой.
 export component BatchPanel inherits Rectangle {
-    // 0 — текущая папка, 1 — выбранные файлы.
+    in property <bool> open: false;
+    visible: self.opacity > 0.01;
+    opacity: root.open ? 1.0 : 0.0;
+    animate opacity { duration: 150ms; easing: ease-out; }
+
+    // 0 - текущая папка, 1 - выбранные файлы.
     in-out property <int> source-index: 0;
     in-out property <bool> apply-edits: true;
-    // 0 — без ресайза, 1 — длинная сторона, 2 — фиксированный размер.
+    // 0 - без ресайза, 1 - длинная сторона, 2 - фиксированный размер.
     in-out property <int> resize-mode: 0;
     in-out property <string> resize-long: "2000";
     in-out property <string> resize-w: "1920";
@@ -2161,7 +2397,7 @@ export component BatchPanel inherits Rectangle {
     in-out property <int> quality: 90;
     in property <string> out-dir;
     in property <int> file-count: 0;
-    // Прогресс: running=false — панель настроек, true — полоса с отменой.
+    // Прогресс: running=false - панель настроек, true - полоса с отменой.
     in-out property <bool> running: false;
     in property <int> progress-done: 0;
     in property <int> progress-total: 0;
@@ -2186,7 +2422,8 @@ export component BatchPanel inherits Rectangle {
 
     Rectangle {
         x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
+        y: (parent.height - self.height) / 2 + (root.open ? 0px : 10px);
+        animate y { duration: 150ms; easing: ease-out; }
         width: min(430px, parent.width - 48px);
         height: 430px;
         border-radius: 14px;

@@ -5,11 +5,11 @@
 // Клик по миниатюре переключает файл; лента прокручивается перетаскиванием,
 // при смене текущего файла автоматически подскроллится к нему.
 //
-// Стекло (blur подложка) рисуется рендером по `glass-strip-rect` окна —
+// Стекло (blur подложка) рисуется рендером по `glass-strip-rect` окна -
 // здесь только прозрачный фон (инвариант №1: кадр рисуется до UI).
 
 // Элемент ленты: путь (клик → открытие), имя, тип (0 изо / 1 аудио / 2 видео),
-// готовая миниатюра (пустая — глиф), признак текущего файла.
+// готовая миниатюра (пустая - глиф), признак текущего файла.
 export struct FilmstripItem {
     path: string,
     name: string,
@@ -21,19 +21,18 @@ export struct FilmstripItem {
 export component Filmstrip inherits Rectangle {
     in property <[FilmstripItem]> items: [];
     in property <int> current-index: 0;
+    property <int> items-hovered: 0;
     // Курсор над лентой: Rust не скрывает HUD (тулбар с лентой не исчезает
     // из-под пользователя).
-    in-out property <bool> strip-hover: false;
+    in-out property <bool> strip-hover: strip-ta.has-hover || root.items-hovered > 0;
     callback item-clicked(string); // путь выбранного файла
 
     background: transparent;
     clip: true;
 
-    // Нижний слой: отслеживание курсора над лентой (клики не перехватывает —
+    // Нижний слой: отслеживание курсора над лентой (клики не перехватывает -
     // элементы выше).
-    strip-ta := TouchArea {
-        changed has-hover => { root.strip-hover = self.has-hover; }
-    }
+    strip-ta := TouchArea {}
 
     // Шаг сетки миниатюр: 120 px превью + зазор.
     property <length> item-w: 124px;
@@ -74,13 +73,20 @@ export component Filmstrip inherits Rectangle {
                 y: 4px;
                 border-radius: 6px;
                 background: #ffffff0f;
-                border-width: it.current ? 2px : 1px;
-                border-color: it.current ? #7aa2ff
+                border-width: idx == root.current-index ? 2px : 1px;
+                border-color: idx == root.current-index ? #7aa2ff
                     : item-ta.has-hover ? #ffffff44 : #ffffff14;
 
                 item-ta := TouchArea {
                     mouse-cursor: pointer;
                     clicked => { root.item-clicked(it.path); }
+                    changed has-hover => {
+                        if self.has-hover {
+                            root.items-hovered += 1;
+                        } else {
+                            root.items-hovered -= 1;
+                        }
+                    }
                 }
 
                 // Миниатюра изображения или глиф аудио/видео.
@@ -93,22 +99,24 @@ export component Filmstrip inherits Rectangle {
                     image-fit: ImageFit.contain;
                 }
                 if it.kind == 1: Text {
-                    text: "♪";
-                    font-size: 26px;
+                    text: "AUDIO";
+                    font-size: 11px;
+                    font-weight: 700;
                     color: item-ta.has-hover ? #d8d8e4 : #8a8a9a;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
                 if it.kind == 2: Text {
-                    text: "▶";
-                    font-size: 24px;
+                    text: "VIDEO";
+                    font-size: 11px;
+                    font-weight: 700;
                     color: item-ta.has-hover ? #d8d8e4 : #8a8a9a;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
 
                 // Подпись файла: только у текущего (не мельтешит).
-                if it.current: Rectangle {
+                if idx == root.current-index: Rectangle {
                     x: 0;
                     y: parent.height - self.height;
                     width: parent.width;
