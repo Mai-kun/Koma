@@ -121,6 +121,23 @@ fn interleave_rgba<T: Copy>(planes: &[Vec<T>], fill: T) -> Vec<T> {
 
 /// Готовое к загрузке в GPU изображение (транспорт UI-поток ↔ воркер).
 /// Пиксели — `Arc`: снапшоты редактора и undo-стек клонируют их дёшево.
+/// Метаданные изображения для панели «ⓘ» (заполняет декодер-воркер, правки
+/// не меняют). Всё, что требует чтения диска/байт — только здесь: UI-поток
+/// диска не касается.
+#[derive(Debug, Clone, Default)]
+pub struct ImageMeta {
+    /// Цветовая модель источника: «RGB», «RGBA», «Grayscale», …
+    pub channels: String,
+    /// Есть ли альфа-канал у источника.
+    pub alpha: bool,
+    /// Имя встроенного ICC-профиля (None — не встроен).
+    pub icc_name: Option<String>,
+    /// Дата изменения файла, «ГГГГ-ММ-ДД ЧЧ:ММ» (пусто — неизвестна).
+    pub mtime: String,
+    /// Формат по сигнатуре файла (magic bytes), например «PNG».
+    pub signature: String,
+}
+
 pub struct DecodedImage {
     pub path: String,
     pub width: u32,
@@ -136,6 +153,8 @@ pub struct DecodedImage {
     pub bit_depth: u32,
     /// EXIF-теги съёмки (камера/объектив/выдержка/…) — рабочий поток.
     pub exif: Vec<(String, String)>,
+    /// Метаданные для панели «ⓘ» (каналы, ICC, дата файла, сигнатура).
+    pub meta: ImageMeta,
     /// Размытая миниатюра фона (режим «Размытый»); воркер готовит её вместе
     /// с декодированием, редакторские операции (bake/resize) поле несут как
     /// None — миниатюра живёт отдельно в `ImagePass::bg_thumb`.
@@ -157,6 +176,7 @@ impl Clone for DecodedImage {
             format: self.format.clone(),
             bit_depth: self.bit_depth,
             exif: self.exif.clone(),
+            meta: self.meta.clone(),
             bg_thumb: self.bg_thumb.clone(),
             hist_thumb: self.hist_thumb.clone(),
         }
@@ -196,6 +216,13 @@ pub fn decode_image_file(path: &Path) -> anyhow::Result<DecodedImage> {
         .unwrap_or_default()
         .to_string();
     let exif = crate::media::exif::parse(&bytes, &ext);
+    // Метаданные панели «ⓘ»: сигнатура (magic bytes) и дата изменения — из
+    // уже прочитанных байт/метаданных (UI-поток диск не трогает).
+    let signature = sniff_signature(&bytes).to_string();
+    let mtime = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(format_mtime)
+        .unwrap_or_default();
     let options = decode_options();
     let img = zune_image::image::Image::read(zune_core::bytestream::ZCursor::new(bytes), options)?;
     let bit_depth = source_depth_bits(img.depth());
@@ -204,6 +231,8 @@ pub fn decode_image_file(path: &Path) -> anyhow::Result<DecodedImage> {
     decoded.format = format_name(&ext);
     decoded.bit_depth = bit_depth;
     decoded.exif = exif;
+    decoded.meta.signature = signature;
+    decoded.meta.mtime = mtime;
     // Миниатюра фона (режим «Размытый»): даунскейл + блюр в этом же воркере
     // — рендер получает готовую текстуру, 0% CPU в кадре.
     decoded.bg_thumb = make_bg_thumb(decoded.pixels.as_ref(), decoded.width, decoded.height);
@@ -312,11 +341,18 @@ fn image_to_decoded(mut img: zune_image::image::Image, label: &str) -> anyhow::R
         width,
         height,
         src_colorspace = ?src_colorspace,
-        src_depth = ?src_depth,
-        out_format = ?out_depth,
+        src_depth = ?out_depth,
         hdr,
         "изображение декодировано (zune-image)"
     );
+
+    // Метаданные панели «ⓘ»: цветовая модель по исходному пространству,
+    // имя встроенного ICC-профиля (чанк уже в памяти — разбирается без диска).
+    let (channels, alpha) = colorspace_channels(src_colorspace);
+    let icc_name = img
+        .metadata()
+        .icc_chunk()
+        .and_then(|icc| crate::media::exif::icc_profile_name(icc));
 
     Ok(DecodedImage {
         path: label.to_string(),
@@ -328,9 +364,90 @@ fn image_to_decoded(mut img: zune_image::image::Image, label: &str) -> anyhow::R
         format: String::new(),
         bit_depth: 0,
         exif: Vec::new(),
+        meta: ImageMeta {
+            channels: channels.to_string(),
+            alpha,
+            icc_name,
+            mtime: String::new(),
+            signature: String::new(),
+        },
         bg_thumb: None,
         hist_thumb: None,
     })
+}
+
+/// Цветовая модель источника: человекочитаемое имя + признак альфы.
+fn colorspace_channels(cs: zune_core::colorspace::ColorSpace) -> (&'static str, bool) {
+    use zune_core::colorspace::ColorSpace as Cs;
+    match cs {
+        Cs::RGB | Cs::BGR | Cs::ARGB => ("RGB", false),
+        Cs::RGBA | Cs::BGRA => ("RGBA", true),
+        Cs::Luma => ("Grayscale", false),
+        Cs::LumaA => ("Grayscale + альфа", true),
+        Cs::YCbCr => ("YCbCr", false),
+        Cs::HSL => ("HSL", false),
+        Cs::HSV => ("HSV", false),
+        Cs::CMYK => ("CMYK", false),
+        Cs::YCCK => ("YCCK", false),
+        _ => ("неизвестна", false),
+    }
+}
+
+/// Дата изменения: «ГГГГ-ММ-ДД ЧЧ:ММ» (без chrono — алгоритм гражданского
+/// календаря по дням от эпохи).
+fn format_mtime(t: std::time::SystemTime) -> String {
+    let secs = t
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    // civil_from_days (Howard Hinnant) — дни от 1970-01-01 → (y, m, d).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
+        rem / 3600,
+        rem % 3600 / 60
+    )
+}
+
+/// Формат по сигнатуре файла (magic bytes) — для сверки с расширением.
+fn sniff_signature(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "PNG"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "JPEG"
+    } else if bytes.len() >= 12
+        && &bytes[0..4] == b"RIFF"
+        && &bytes[8..12] == b"WEBP"
+    {
+        "WebP"
+    } else if bytes.starts_with(b"\x00\x00\x00\x0CJXL") || bytes.starts_with(&[0xFF, 0x0A]) {
+        "JPEG XL"
+    } else if bytes.starts_with(b"BM") {
+        "BMP"
+    } else if bytes.starts_with(b"qoif") {
+        "QOI"
+    } else if bytes.starts_with(b"#?RADIANCE") || bytes.starts_with(b"#?RGBE") {
+        "Radiance HDR"
+    } else if bytes.starts_with(b"farbfeld") {
+        "Farbfeld"
+    } else if bytes.first() == Some(&b'P')
+        && bytes.get(1).is_some_and(|c| (b'1'..=b'7').contains(c))
+    {
+        "Netpbm"
+    } else {
+        "неизвестна"
+    }
 }
 
 /// Размытая миниатюра фона из декодированных пикселей (рабочий поток).
@@ -414,6 +531,16 @@ pub struct ImageInfoSnapshot {
     pub tiles: u32,
     /// EXIF-теги съёмки.
     pub exif: Vec<(String, String)>,
+    /// Цветовая модель и каналы источника («RGB», «RGBA», «Grayscale», …).
+    pub channels: String,
+    /// Альфа-канал есть.
+    pub alpha: bool,
+    /// Имя встроенного ICC-профиля (None — не встроен).
+    pub icc_name: Option<String>,
+    /// Дата изменения файла («ГГГГ-ММ-ДД ЧЧ:ММ»).
+    pub mtime: String,
+    /// Формат по сигнатуре файла (magic bytes).
+    pub signature: String,
 }
 
 /// Нарезка изображения размера `width x height` на сетку тайлов со стороной
@@ -688,6 +815,11 @@ impl ImagePass {
             format: a.format.clone(),
             tiles: tiles as u32,
             exif: a.exif.clone(),
+            channels: a.meta.channels.clone(),
+            alpha: a.meta.alpha,
+            icc_name: a.meta.icc_name.clone(),
+            mtime: a.meta.mtime.clone(),
+            signature: a.meta.signature.clone(),
         })
     }
 
@@ -776,6 +908,37 @@ impl ImagePass {
         let a = self.active_or_pending()?;
         let (ix, iy) = self.window_to_image(win_x, win_y)?;
         super::image_edit::sample_pixel(&a.pixels, a.width, a.height, ix, iy, &self.color)
+    }
+
+    /// Фрагмент 7×7 отображаемого изображения вокруг курсора — живая лупа
+    /// пипетки. Пиксели с применённой цветокоррекцией (как на экране);
+    /// клетки вне кадра прозрачны.
+    pub fn magnifier_at(
+        &self,
+        win_x: f32,
+        win_y: f32,
+    ) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
+        const SIDE: i32 = 7;
+        let a = self.active_or_pending()?;
+        let (ix, iy) = self.window_to_image(win_x, win_y)?;
+        let mut buf = slint::SharedPixelBuffer::new(SIDE as u32, SIDE as u32);
+        let cells = buf.make_mut_slice();
+        for j in 0..SIDE {
+            for i in 0..SIDE {
+                let px = super::image_edit::sample_pixel(
+                    &a.pixels,
+                    a.width,
+                    a.height,
+                    ix + (i - SIDE / 2) as f32,
+                    iy + (j - SIDE / 2) as f32,
+                    &self.color,
+                )
+                .map(|[r, g, b, a]| slint::Rgba8Pixel::new(r, g, b, a))
+                .unwrap_or_default();
+                cells[(j * SIDE + i) as usize] = px;
+            }
+        }
+        Some(buf)
     }
 
     pub fn fit_mode(&self) -> FitMode {
@@ -1883,6 +2046,7 @@ mod tests {
             format: "PNG".into(),
             bit_depth: 8,
             exif: Vec::new(),
+            meta: Default::default(),
             bg_thumb: None,
             hist_thumb: None,
         };
@@ -1919,6 +2083,7 @@ mod tests {
             format: String::new(),
             bit_depth: 8,
             exif: Vec::new(),
+            meta: Default::default(),
             bg_thumb: None,
             hist_thumb: None,
         });

@@ -214,6 +214,7 @@ mod tests {
             format: "PNG".into(),
             bit_depth: 8,
             exif: Vec::new(),
+            meta: Default::default(),
             bg_thumb: None,
             hist_thumb: None,
         }
