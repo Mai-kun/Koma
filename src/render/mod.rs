@@ -348,6 +348,26 @@ impl Renderer {
                     h: b.h * sf,
                 });
             }
+            if ui.get_slideshow_running() {
+                let s = ui.get_glass_slide_rect();
+                rects.push(gfx::GlassRect {
+                    x: s.x * sf,
+                    y: s.y * sf,
+                    w: s.w * sf,
+                    h: s.h * sf,
+                });
+            }
+            // Поповер (Трансформация/Вид/Файл): нулевой прямоугольник, когда
+            // закрыт, — биндинг в main.slint ставит нули.
+            let p = ui.get_glass_pop_rect();
+            if p.w > 0.0 && p.h > 0.0 {
+                rects.push(gfx::GlassRect {
+                    x: p.x * sf,
+                    y: p.y * sf,
+                    w: p.w * sf,
+                    h: p.h * sf,
+                });
+            }
         }
         // Лента миниатюр: размытие под ней — независимо от тулбара.
         if ui.get_has_image() && ui.get_filmstrip_open() && !ui.get_crop_open() {

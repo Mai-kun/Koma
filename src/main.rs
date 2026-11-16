@@ -232,6 +232,28 @@ fn hw_status(hw_flag: bool) -> String {
     }
 }
 
+/// Соотношение сторон: «16:9» при «красивых» числах (НОД, знаменатель ≤ 20),
+/// иначе десятичное «1.74:1».
+fn aspect_ratio_str(w: u32, h: u32) -> String {
+    if w == 0 || h == 0 {
+        return "—".to_string();
+    }
+    let (a, b) = (w as u64, h as u64);
+    let gcd = |mut x: u64, mut y: u64| {
+        while y != 0 {
+            (x, y) = (y, x % y);
+        }
+        x
+    };
+    let g = gcd(a, b).max(1);
+    let (ra, rb) = (a / g, b / g);
+    if rb <= 20 && ra <= 64 {
+        format!("{ra}:{rb}")
+    } else {
+        format!("{:.2}:1", a as f64 / b as f64)
+    }
+}
+
 /// Собрать строки панели «Характеристики медиа» по типу открытого файла.
 /// Все данные уже прочитаны рабочими потоками (инвариант №3): UI-поток
 /// диска не касается.
@@ -277,6 +299,39 @@ fn build_info_rows(
                 if img.file_size > 0 {
                     rows.push(info_row("Размер на диске", fmt_size(img.file_size)));
                 }
+                // Всегда доступные характеристики (даже без EXIF).
+                rows.push(info_row(
+                    "Соотношение сторон",
+                    aspect_ratio_str(img.width, img.height),
+                ));
+                let model = if img.channels.is_empty() { "неизвестна" } else { &img.channels };
+                rows.push(info_row(
+                    "Цветовая модель",
+                    format!("{model}, альфа-канал: {}", if img.alpha { "есть" } else { "нет" }),
+                ));
+                rows.push(info_row(
+                    "Встроенный ICC-профиль",
+                    img.icc_name
+                        .clone()
+                        .unwrap_or_else(|| "Не встроен (sRGB)".to_string()),
+                ));
+                if let Some(parent) = path.parent() {
+                    rows.push(info_row("Папка", parent.display().to_string()));
+                }
+                if !img.mtime.is_empty() {
+                    rows.push(info_row("Дата изменения файла", img.mtime.clone()));
+                }
+                // Расширение/имя против реальной сигнатуры — только если
+                // расходятся (файл с «неправильным» расширением).
+                if !img.signature.is_empty()
+                    && !img.signature.contains("неизвестн")
+                    && img.signature != img.format
+                {
+                    rows.push(info_row(
+                        "Расширение / сигнатура",
+                        format!("{} ≠ {} (не совпадают)", img.format, img.signature),
+                    ));
+                }
                 // EXIF: секции «Съёмка» / «Файл и цвет» / «Геометка».
                 const SHOOTING: &[&str] = &[
                     "Камера",
@@ -318,6 +373,12 @@ fn build_info_rows(
                         _ => {}
                     }
                     rows.push(info_row(label, value.clone()));
+                }
+                // Явная строка при пустом EXIF (заголовок секции — как при
+                // наличии данных).
+                if !img.exif.iter().any(|(l, _)| l == "Камера" || l == "Модель камеры") {
+                    rows.push(info_header("Съёмка"));
+                    rows.push(info_row("EXIF-данные камеры", "отсутствуют"));
                 }
                 if let Some(gps) = media::exif::gps_coords(&img.exif) {
                     rows.push(info_header("Геометка"));
@@ -743,6 +804,40 @@ fn osm_url(gps: &media::exif::GpsCoords) -> String {
     )
 }
 
+/// Синхронизация пикера «Свой цвет» (панель «Фон»): каналы, hex-поле и
+/// предпросмотр из RGB.
+fn sync_bg_picker(ui: &MainWindow, r: u8, g: u8, b: u8) {
+    ui.set_bg_r(r as i32);
+    ui.set_bg_g(g as i32);
+    ui.set_bg_b(b as i32);
+    ui.set_bg_custom_color(format!("#{r:02X}{g:02X}{b:02X}").into());
+    ui.set_bg_preview(slint::Color::from_rgb_u8(r, g, b));
+}
+
+/// Применить «свой цвет» фона из готового hex (пикер): каналы + предпросмотр
+/// + немедленное применение к рендеру (режим 3).
+fn apply_bg_custom(
+    ui: &MainWindow,
+    editor: &Rc<RefCell<image_editor::ImageEditor>>,
+    hex: &str,
+) {
+    let Some((r, g, b)) = image_editor::parse_hex_color(hex) else { return };
+    let (r, g, b) = (
+        (r * 255.0).round().clamp(0.0, 255.0) as u8,
+        (g * 255.0).round().clamp(0.0, 255.0) as u8,
+        (b * 255.0).round().clamp(0.0, 255.0) as u8,
+    );
+    sync_bg_picker(ui, r, g, b);
+    editor.borrow_mut().set_bg_mode(3, hex);
+    ui.set_bg_mode_index(3);
+}
+
+/// Диагностика KOMA_DIAG=keep-ui: автоскрытие HUD отключено (дампы UI
+/// поверх живого кадра без имитации движения мыши).
+static DIAG_KEEP_UI: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    std::env::var("KOMA_DIAG").as_deref() == Ok("keep-ui")
+});
+
 /// Взвести SingleShot-таймер автоскрытия HUD (2.5 с без движения мыши).
 /// Если курсор стоит над панелью управления — скрытие откладывается
 /// (перевзводим таймер).
@@ -753,13 +848,21 @@ fn arm_hud_hide(timer: &Rc<slint::Timer>, weak: &slint::Weak<MainWindow>) {    l
         Duration::from_millis(2500),
         move || {
             let Some(ui) = cb_weak.upgrade() else { return };
-            // Открытая панель редактора (кроп/цвет/ресайз/сохранение) удерживает
-            // HUD: панель нельзя скрыть из-под взаимодействующего пользователя.
-            if ui.get_hud_hover()
+            // Открытая панель редактора/тулбара/поповер/контекстное меню/окно
+            // форматов удерживают HUD: нельзя скрыть из-под взаимодействующего
+            // пользователя (лента и тулбар скрываются ВМЕСТЕ через hud-visible).
+            if *DIAG_KEEP_UI
+                || ui.get_hud_hover()
                 || ui.get_crop_open()
                 || ui.get_color_open()
+                || ui.get_bg_open()
                 || ui.get_resize_open()
                 || ui.get_save_open()
+                || ui.get_ctx_open()
+                || ui.get_eyedropper_picked()
+                || ui.get_trans_popover_open()
+                || ui.get_view_popover_open()
+                || ui.get_file_popover_open()
             {
                 // Курсор на панели управления или активная панель — отложить скрытие.
                 arm_hud_hide(&cb_timer, &cb_weak);
@@ -2243,6 +2346,93 @@ fn main() -> anyhow::Result<()> {
         ui.on_eyedropper_pick(move || editor.borrow_mut().eyedropper_pick());
     }
     {
+        // Пипетка: копирование зафиксированного цвета выбранным форматом
+        // (клик по строке окна форматов) + тост.
+        let weak = ui.as_weak();
+        let show_toast = Rc::clone(&show_toast);
+        ui.on_eyedropper_format_copy(move |fmt| {
+            let Some(ui) = weak.upgrade() else { return };
+            let text: SharedString = match fmt.as_str() {
+                "rgb" => ui.get_picked_rgb(),
+                "rgba" => ui.get_picked_rgba(),
+                "hsl" => ui.get_picked_hsl(),
+                "glsl" => ui.get_picked_glsl(),
+                _ => ui.get_picked_hex(),
+            };
+            if crate::clipboard::copy_text(&text) {
+                show_toast(&format!("Скопировано: {text}"));
+            } else {
+                show_toast("Не удалось скопировать цвет");
+            }
+            ui.set_eyedropper_picked(false);
+        });
+    }
+    {
+        // Пипетка: закрыть окно форматов без копирования (Esc / клик мимо).
+        let weak = ui.as_weak();
+        ui.on_eyedropper_picker_close(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_eyedropper_picked(false);
+            }
+        });
+    }
+    {
+        // Пикер «Свой цвет»: готовый hex (быстрые цвета, поле #RRGGBB).
+        let editor = Rc::clone(&editor);
+        let weak = ui.as_weak();
+        ui.on_bg_color_input(move |hex| {
+            let Some(ui) = weak.upgrade() else { return };
+            apply_bg_custom(&ui, &editor, hex.as_ref());
+        });
+    }
+    {
+        // Пикер «Свой цвет»: слайдер канала R/G/B (0..2), значение 0..1.
+        let editor = Rc::clone(&editor);
+        let weak = ui.as_weak();
+        ui.on_bg_slider_changed(move |ch, v| {
+            let Some(ui) = weak.upgrade() else { return };
+            let val = (v.clamp(0.0, 1.0) * 255.0).round() as i32;
+            let (mut r, mut g, mut b) = (ui.get_bg_r(), ui.get_bg_g(), ui.get_bg_b());
+            match ch {
+                0 => r = val,
+                1 => g = val,
+                _ => b = val,
+            }
+            let hex = format!("#{r:02X}{g:02X}{b:02X}");
+            apply_bg_custom(&ui, &editor, &hex);
+        });
+    }
+    {
+        // Режим фона (панель «Фон»): индекс 0..3 + hex «своего цвета»;
+        // подсветка чипов + каналы пикера синхронизируются с фактом.
+        let editor = Rc::clone(&editor);
+        let weak = ui.as_weak();
+        ui.on_bg_mode_changed(move |index, hex| {
+            let Some(ui) = weak.upgrade() else { return };
+            editor.borrow_mut().set_bg_mode(index, hex.as_ref());
+            ui.set_bg_mode_index(editor.borrow().bg_mode_index());
+            if let Some((r, g, b)) = editor.borrow().bg_custom_rgb() {
+                sync_bg_picker(&ui, r, g, b);
+            }
+        });
+    }
+    {
+        // Кнопка «Фон» в тулбаре: открыть панель и подсветить текущий режим.
+        let editor = Rc::clone(&editor);
+        let weak = ui.as_weak();
+        ui.on_bg_toggle_requested(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let open = !ui.get_bg_open();
+            ui.set_bg_open(open);
+            if open {
+                ui.set_bg_mode_index(editor.borrow().bg_mode_index());
+                if let Some((r, g, b)) = editor.borrow().bg_custom_rgb() {
+                    sync_bg_picker(&ui, r, g, b);
+                }
+            }
+        });
+    }
+    {
         // Redo (Ctrl+Y / Ctrl+Shift+Z / кнопка «Повтор»).
         let editor = Rc::clone(&editor);
         ui.on_redo_edit(move || editor.borrow_mut().redo());
@@ -2260,32 +2450,9 @@ fn main() -> anyhow::Result<()> {
         });
     }
     {
-        // Режим фона (панель «Фон»): индекс 0..3 + hex «своего цвета».
-        let editor = Rc::clone(&editor);
-        ui.on_bg_mode_changed(move |index, hex| {
-            editor.borrow_mut().set_bg_mode(index, hex.as_ref());
-        });
-    }
-    {
-        // Кнопка «Фон» в тулбаре: открыть панель и подсветить текущий режим.
-        let editor = Rc::clone(&editor);
-        let weak = ui.as_weak();
-        ui.on_bg_toggle_requested(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            let open = !ui.get_bg_open();
-            ui.set_bg_open(open);
-            if open {
-                ui.set_bg_mode_index(editor.borrow().bg_mode_index());
-            }
-        });
-    }
-    {
         // Индикатор масштаба: «150» + Enter — точный зум в процентах.
         let editor = Rc::clone(&editor);
-        let weak = ui.as_weak();
         ui.on_zoom_percent_entered(move |text| {
-            let Some(ui) = weak.upgrade() else { return };
-            ui.set_zoom_input_open(false);
             editor.borrow_mut().set_zoom_percent(text.trim().parse().unwrap_or(100.0));
         });
     }
@@ -3217,29 +3384,72 @@ fn main() -> anyhow::Result<()> {
     // старте (проверка вёрстки поверх живого кадра; закрытие — Esc или клик
     // по занавесу). Для CLI-изображения панель «ⓘ» откроется в poll-цикле,
     // когда декод завершится (`diag_info_pending`).
-    match std::env::var("KOMA_PANEL").as_deref() {
+    // Несколько панелей — через запятую: KOMA_PANEL=color,bg.
+    for panel in std::env::var("KOMA_PANEL")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+    {
+        match panel {
         // Панели редактора изображений (проверка вёрстки поверх живого кадра).
-        Ok("crop") => {
+        "crop" => {
             editor.borrow_mut().crop_begin();
             tracing::info!(target: "app", "KOMA_PANEL=crop: режим кропа на старте");
         }
-        Ok("color") => {
+        "color" => {
             ui.set_color_open(true);
             tracing::info!(target: "app", "KOMA_PANEL=color: панель цвета на старте");
         }
-        Ok("resize") => {
+        "trans" => {
+            ui.set_trans_popover_open(true);
+            tracing::info!(target: "app", "KOMA_PANEL=trans: поповер трансформации");
+        }
+        "view" => {
+            ui.set_view_popover_open(true);
+            tracing::info!(target: "app", "KOMA_PANEL=view: поповер вида");
+        }
+        "file" => {
+            ui.set_file_popover_open(true);
+            tracing::info!(target: "app", "KOMA_PANEL=file: поповер файла");
+        }
+        "bg" => {
+            ui.set_bg_open(true);
+            // Сразу режим «Свой цвет» с пикером (проверка вёрстки пикера).
+            let hex = std::env::var("KOMA_BG_COLOR").unwrap_or_else(|_| "#12121a".into());
+            apply_bg_custom(&ui, &editor, &hex);
+            tracing::info!(target: "app", "KOMA_PANEL=bg: панель фона на старте (пикер)");
+        }
+        "menu" => {
+            // Контекстное меню ПКМ по центру-трети окна (проверка вёрстки);
+            // координаты — после map (окно до него нулевого размера).
+            ui.set_ctx_open(true);
+            let weak = ui.as_weak();
+            Box::leak(Box::new(slint::Timer::default())).start(
+                slint::TimerMode::SingleShot,
+                Duration::from_millis(400),
+                move || {
+                    let Some(ui) = weak.upgrade() else { return };
+                    let sf = ui.window().scale_factor();
+                    let size = ui.window().size();
+                    ui.set_ctx_x(size.width as f32 / sf / 2.0);
+                    ui.set_ctx_y(size.height as f32 / sf / 4.0);
+                },
+            );
+            tracing::info!(target: "app", "KOMA_PANEL=menu: контекстное меню на старте");
+        }
+        "resize" => {
             editor.borrow_mut().resize_begin();
             tracing::info!(target: "app", "KOMA_PANEL=resize: панель ресайза на старте");
         }
-        Ok("save") => {
+        "save" => {
             editor.borrow_mut().save_begin();
             tracing::info!(target: "app", "KOMA_PANEL=save: панель сохранения на старте");
         }
-        Ok("filmstrip") => {
+        "filmstrip" => {
             ui.set_filmstrip_open(true);
             tracing::info!(target: "app", "KOMA_PANEL=filmstrip: лента миниатюр на старте");
         }
-        Ok("rename") => {
+        "rename" => {
             // Диалог переименования с реальным именем открытого файла
             // (клик по панели не нужен — проверка вёрстки).
             if early_decode
@@ -3262,21 +3472,21 @@ fn main() -> anyhow::Result<()> {
             ui.set_rename_open(true);
             tracing::info!(target: "app", "KOMA_PANEL=rename: диалог переименования на старте");
         }
-        Ok("overwrite") => {
+        "overwrite" => {
             ui.set_overwrite_name("фото-2026-11-16.png".into());
             ui.set_overwrite_open(true);
             tracing::info!(target: "app", "KOMA_PANEL=overwrite: подтверждение перезаписи на старте");
         }
-        Ok("batch") => {
+        "batch" => {
             ui.set_batch_open(true);
             tracing::info!(target: "app", "KOMA_PANEL=batch: панель пакетной обработки на старте");
         }
-        Ok("settings") => {
+        "settings" => {
             refresh_settings_panel(&ui, &video_prefs.borrow());
             ui.set_settings_open(true);
             tracing::info!(target: "app", "KOMA_PANEL=settings: панель открыта на старте");
         }
-        Ok("info") => {
+        "info" => {
             if early_decode {
                 diag_info_pending.set(true);
             } else {
@@ -3304,6 +3514,36 @@ fn main() -> anyhow::Result<()> {
             tracing::info!(target: "app", "KOMA_PANEL=info: панель характеристик на старте");
         }
         _ => {}
+        }
+    }
+
+    // ---- Диагностический env-хук: KOMA_DIAG=narrow — узкая компоновка ----
+    if std::env::var("KOMA_DIAG").as_deref() == Ok("narrow") {
+        ui.set_diag_narrow(true);
+        tracing::info!(target: "app", "KOMA_DIAG=narrow: узкая компоновка цвета");
+    }
+
+    // ---- Диагностический env-хук: KOMA_WIN=WxH — размер окна (лог. px) ----
+    // Применяется дважды: до показа и после (часть композиторов игнорирует
+    // размер до map). Часть композиторов (тайлинг) может не применяет вообще.
+    if let Ok(spec) = std::env::var("KOMA_WIN")
+        && let Some((w, h)) = spec.split_once('x').and_then(|(a, b)| {
+            Some((a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?))
+        })
+    {
+        ui.window().set_size(slint::LogicalSize::new(w, h));
+        let weak = ui.as_weak();
+        Box::leak(Box::new(slint::Timer::default())).start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(400),
+            move || {
+                let Some(ui) = weak.upgrade() else { return };
+                ui.window().set_size(slint::LogicalSize::new(w, h));
+                let size = ui.window().size();
+                tracing::info!(target: "app", w, h, physical = ?size, "KOMA_WIN: размер окна (после map)");
+            },
+        );
+        tracing::info!(target: "app", w, h, "KOMA_WIN: размер окна");
     }
 
     // ---- Диагностический env-хук: KOMA_BG=blur|dark|checker|#RRGGBB ----

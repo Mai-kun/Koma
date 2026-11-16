@@ -459,6 +459,18 @@ impl ImageEditor {
         }
     }
 
+    /// Текущий «свой цвет» фона (RGB 0..255) — синхронизация пикера.
+    pub fn bg_custom_rgb(&self) -> Option<(u8, u8, u8)> {
+        match self.pass().bg_mode() {
+            BgMode::Custom { r, g, b } => Some((
+                (r * 255.0).round().clamp(0.0, 255.0) as u8,
+                (g * 255.0).round().clamp(0.0, 255.0) as u8,
+                (b * 255.0).round().clamp(0.0, 255.0) as u8,
+            )),
+            _ => None,
+        }
+    }
+
     // ------------------------------------------------------------------
     // Индикатор масштаба (тулбар): точный ввод процента
     // ------------------------------------------------------------------
@@ -718,6 +730,7 @@ impl ImageEditor {
         ui.set_eyedropper_active(on);
         if !on {
             ui.set_eyedropper_hex("".into());
+            ui.set_eyedropper_picked(false);
         }
     }
 
@@ -725,13 +738,18 @@ impl ImageEditor {
         self.ui().is_some_and(|u| u.get_eyedropper_active())
     }
 
-    /// Движение мыши в режиме пипетки (`x`,`y` — логические пиксели окна).
+    /// Движение мыши в режиме пипетки (`x`,`y` — логические пиксели окна):
+    /// живая лупа 7×7 + значения цвета под курсором.
     pub fn eyedropper_move(&mut self, x: f32, y: f32) {
         let Some(ui) = self.ui() else { return };
         if !ui.get_eyedropper_active() {
             return;
         }
         let sf = ui.window().scale_factor();
+        // Лупа 7×7 (пиксели с правками, как на экране); вне кадра — не трогаем.
+        if let Some(lens) = self.pass().magnifier_at(x * sf, y * sf) {
+            ui.set_eyedropper_magnifier(slint::Image::from_rgba8(lens));
+        }
         let px = match self.pass().pixel_at(x * sf, y * sf) {
             Some(px) => px,
             None => {
@@ -747,18 +765,38 @@ impl ImageEditor {
         ui.set_eyedropper_swatch(slint::Color::from_rgb_u8(r, g, b));
     }
 
-    /// Клик пипеткой: скопировать #RRGGBB в буфер обмена (toast).
+    /// Клик пипеткой: зафиксировать пиксель и открыть окно выбора формата
+    /// (HEX / RGB / RGBA / HSL / GLSL). Копирование — `eyedropper_format_copy`
+    /// (main.rs: буфер обмена + тост).
     pub fn eyedropper_pick(&mut self) {
         let Some(ui) = self.ui() else { return };
         let hex = ui.get_eyedropper_hex().to_string();
         if hex.is_empty() {
             return;
         }
-        if crate::clipboard::copy_text(&hex) {
-            ui.set_status_text(format!("Скопировано {hex}").into());
-        } else {
-            ui.set_status_text("Не удалось скопировать цвет".into());
-        }
+        let (r, g, b) = match parse_hex_color(&hex) {
+            Some((r, g, b)) => (
+                (r * 255.0).round() as u8,
+                (g * 255.0).round() as u8,
+                (b * 255.0).round() as u8,
+            ),
+            None => return,
+        };
+        ui.set_picked_hex(hex.clone().into());
+        ui.set_picked_rgb(ui.get_eyedropper_rgb());
+        ui.set_picked_hsl(ui.get_eyedropper_hsl());
+        ui.set_picked_rgba(format!("rgba({r}, {g}, {b}, 1.0)").into());
+        ui.set_picked_glsl(
+            format!(
+                "vec3({:.3}, {:.3}, {:.3})",
+                r as f32 / 255.0,
+                g as f32 / 255.0,
+                b as f32 / 255.0
+            )
+            .into(),
+        );
+        ui.set_picked_swatch(ui.get_eyedropper_swatch());
+        ui.set_eyedropper_picked(true);
     }
 
     // ---------------------------- Гистограмма -------------------------
@@ -1411,6 +1449,7 @@ impl ImageEditor {
                         format: String::new(),
                         bit_depth: 0,
                         exif: Vec::new(),
+                        meta: Default::default(),
                         bg_thumb: None,
                         hist_thumb: None,
                     })
@@ -1537,6 +1576,7 @@ impl ImageEditor {
                         format: String::new(),
                         bit_depth: 0,
                         exif: Vec::new(),
+                        meta: Default::default(),
                         bg_thumb: None,
                         hist_thumb: None,
                     })
@@ -1723,8 +1763,13 @@ impl ImageEditor {
         let Some(snap) = self.pass().edit_snapshot() else { return };
         let (pixels, w, h) = (Arc::clone(&snap.img.pixels), snap.img.width, snap.img.height);
         let crop = snap.crop;
-        let (hdr, path, format, bit_depth) =
-            (snap.img.hdr, snap.img.path.clone(), snap.img.format.clone(), snap.img.bit_depth);
+        let (hdr, path, format, bit_depth, meta) = (
+            snap.img.hdr,
+            snap.img.path.clone(),
+            snap.img.format.clone(),
+            snap.img.bit_depth,
+            snap.img.meta.clone(),
+        );
         // Буфер всегда хранится в отображаемом пространстве (ориентация
         // выпекается при каждом повороте) — целевые размеры 1:1.
         let (bw, bh) = (dst_w, dst_h);
@@ -1740,7 +1785,7 @@ impl ImageEditor {
                     None => resize_pixels(&pixels, w, h, bw, bh, method)?,
                 };
                 Ok((resized, bw, bh))
-            }, path, hdr, 0, format, bit_depth, Vec::new());
+            }, path, hdr, 0, format, bit_depth, Vec::new(), meta);
             let _ = tx.send(EditResult { task: EditTask::Resize, img, crop: None });
         });
     }
@@ -1751,13 +1796,14 @@ impl ImageEditor {
         let Some(snap) = self.pass().edit_snapshot() else { return };
         let (pixels, w, h) = (Arc::clone(&snap.img.pixels), snap.img.width, snap.img.height);
         let crop = snap.crop;
-        let (hdr, path, format, bit_depth, file_size, exif) = (
+        let (hdr, path, format, bit_depth, file_size, exif, meta) = (
             snap.img.hdr,
             snap.img.path.clone(),
             snap.img.format.clone(),
             snap.img.bit_depth,
             snap.img.file_size,
             snap.img.exif.clone(),
+            snap.img.meta.clone(),
         );
         let tx = self.result_tx.clone();
         self.start_task();
@@ -1767,7 +1813,7 @@ impl ImageEditor {
                 let baked = target.bake_pixels(&pixels, w, h);
                 let (bw, bh) = target.dims(w, h);
                 Ok((baked, bw, bh))
-            }, path, hdr, file_size, format, bit_depth, exif);
+            }, path, hdr, file_size, format, bit_depth, exif, meta);
             let _ = tx.send(EditResult { task: EditTask::BakeOrientation(target), img, crop: crop_new });
         });
     }
@@ -1987,7 +2033,9 @@ fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
 }
 
 /// Hex-цвет «#RRGGBB» / «RRGGBB» → (r, g, b) в 0..1. None — некорректный.
-fn parse_hex_color(text: &str) -> Option<(f32, f32, f32)> {
+/// Разбор hex-цвета «#RRGGBB» (или «RRGGBB») → RGB 0..1. Используется и
+/// панелью фона, и пипеткой (main.rs).
+pub(crate) fn parse_hex_color(text: &str) -> Option<(f32, f32, f32)> {
     let hex = text.trim().trim_start_matches('#');
     if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -2001,6 +2049,7 @@ fn parse_hex_color(text: &str) -> Option<(f32, f32, f32)> {
 }
 
 /// Результат воркера: пиксельная операция (`make`) + метаданные исходника.
+#[allow(clippy::too_many_arguments)]
 fn make_decoded(
     make: impl FnOnce() -> anyhow::Result<(Pixels, u32, u32)>,
     path: String,
@@ -2009,6 +2058,7 @@ fn make_decoded(
     format: String,
     bit_depth: u32,
     exif: Vec<(String, String)>,
+    meta: crate::render::image_pass::ImageMeta,
 ) -> anyhow::Result<DecodedImage> {
     let (pixels, width, height) = make()?;
     Ok(DecodedImage {
@@ -2021,6 +2071,7 @@ fn make_decoded(
         format,
         bit_depth,
         exif,
+        meta,
         // Воркеры правок не пересчитывают миниатюру фона — она живёт
         // отдельно в ImagePass (bg_thumb) и переживает операции.
         bg_thumb: None,
