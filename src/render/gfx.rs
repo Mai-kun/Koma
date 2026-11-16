@@ -1,8 +1,8 @@
 //! Простейшая GL-инфраструктура для «дорогого» фона и стеклянных панелей
-//! (GPU-блюр, которого нет у Slint — реализация требований BeforeRendering).
+//! (GPU-блюр, которого нет у Slint - реализация требований BeforeRendering).
 //!
 //! Содержит:
-//! - [`GlassGfx`] — фуллскрин-квад + шейдеры: копия, Kawase-блюр (1/4 разрешения,
+//! - [`GlassGfx`] - фуллскрин-квад + шейдеры: копия, Kawase-блюр (1/4 разрешения,
 //!   2 прохода), композит с лёгким saturate, процедурная шахматка;
 //! - FBO-таргеты: сцена (полное разрешение) и пинг-понг 1/4 (блюр).
 //!
@@ -19,7 +19,7 @@ use glow::HasContext;
 /// Сырые GL-хэндлы: `image_pass` передаёт их в `pl_opengl_wrap_params`.
 #[derive(Debug, Clone, Copy)]
 pub struct RenderTarget {
-    /// GL-текстура, прикреплённая к FBO (0 — экранный backbuffer).
+    /// GL-текстура, прикреплённая к FBO (0 - экранный backbuffer).
     pub texture: u32,
     /// GL-фреймбуфер.
     pub fbo: u32,
@@ -52,7 +52,7 @@ impl Rt {
 }
 
 /// Скомпилированная программа + локации uniform'ов (сэмплер всегда в
-/// TEXTURE0 — юнит по умолчанию, явная установка не требуется).
+/// TEXTURE0 - юнит по умолчанию, явная установка не требуется).
 struct Prog {
     program: glow::NativeProgram,
     u_halfpixel: Option<glow::NativeUniformLocation>,
@@ -73,14 +73,14 @@ pub struct GlassGfx {
     transform: Option<ColorProg>,
     scene: Option<Rt>,
     /// Отдельный таргет для тайлов при активном пассе трансформации:
-    /// прозрачный фон, premultiplied — пасс анпремультиплицирует и смешивает
+    /// прозрачный фон, premultiplied - пасс анпремультиплицирует и смешивает
     /// поверх фона scene (поворот не вращает фон, углы остаются фоном).
     image_rt: Option<Rt>,
     /// Копия слоя после pre-пасса резкости (вход геометрического пасса).
     blit_rt: Option<Rt>,
     /// Виньетка: RGBA16F-текстура 512×512 с запечённым на CPU множителем
     /// (RGB = vig, может быть > 1 для светлой виньетки) + кэш ключа
-    /// (vignette, aspect). Программа — `ColorProg::vig`.
+    /// (vignette, aspect). Программа - `ColorProg::vig`.
     vig_tex: Option<glow::NativeTexture>,
     vig_cache: (u32, u32),
     blur_a: Option<Rt>,
@@ -102,7 +102,7 @@ const FS_COPY: &str = r#"
 uniform sampler2D u_tex;
 in vec2 v_uv;
 out vec4 o_color;
-void main() { o_color = texture(u_tex, v_uv); }
+void main() { o_color = vec4(texture(u_tex, v_uv).rgb, 1.0); }
 "#;
 
 /// Один проход Kawase-блюра: 5 выборок с крестовым смещением halfpixel.
@@ -134,7 +134,7 @@ void main() {
 
 /// Композит размытого слоя с затемнением (×0.60) и подъёмом насыщенности:
 /// под стеклянными панелями тёмная тонировка Slint суммируется с затемнённым
-/// блюром — текст читаем даже поверх снега/неба/песка.
+/// блюром - текст читаем даже поверх снега/неба/песка.
 const FS_COMPOSITE: &str = r#"
 uniform sampler2D u_tex;
 uniform float u_sat;
@@ -148,7 +148,7 @@ void main() {
 "#;
 
 /// Вершинный шейдер виньеточного overlay-квада: прямоугольник задаётся
-/// NDC-uniform'ом (вся геометрия считается на CPU — в фрагментном шейдере
+/// NDC-uniform'ом (вся геометрия считается на CPU - в фрагментном шейдере
 /// только одна выборка, см. комментарий к FS_SHARPEN про драйвер NVIDIA).
 const VS_VIG: &str = r#"
 uniform vec4 u_ndc; // x0, y0, x1, y1 в NDC
@@ -162,7 +162,7 @@ void main() {
 "#;
 
 /// Программа пасса трансформации: локации uniform'ов запрашиваются один раз
-/// при компиляции (перекомпиляции при движении ползунков нет — только
+/// при компиляции (перекомпиляции при движении ползунков нет - только
 /// glUniform).
 struct ColorProg {
     program: glow::NativeProgram,
@@ -198,7 +198,7 @@ impl ColorProg {
 }
 
 /// Параметры пасса трансформации (заполняет image_pass.rs каждый кадр).
-/// Геометрия — физические пиксели окна, y вниз от верха (как в UI);
+/// Геометрия - физические пиксели окна, y вниз от верха (как в UI);
 /// в шейдер переводится в GL-координаты (y вверх) в apply_transform.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TransformUniforms {
@@ -212,12 +212,12 @@ pub struct TransformUniforms {
     pub highlights: f32,
     pub temperature: f32,
     pub tint: f32,
-    /// Резкость: 0..2 (0 — нейтрально; Unsharp Mask 3×3).
+    /// Резкость: 0..2 (0 - нейтрально; Unsharp Mask 3×3).
     pub sharpen: f32,
     pub filter: f32,
-    // Произвольный поворот (0° — тождественная матрица в шейдере).
+    // Произвольный поворот (0° - тождественная матрица в шейдере).
     pub straighten_deg: f32,
-    /// Зум автообрезки (>= 1; 1 — без масштабирования).
+    /// Зум автообрезки (>= 1; 1 - без масштабирования).
     pub zoom: f32,
     // Геометрия: размер окна и центр отображаемой области.
     pub win_h: f32,
@@ -227,7 +227,7 @@ pub struct TransformUniforms {
 }
 
 /// Pre-пасс резкости: image_rt → blit_rt, Unsharp Mask 3×3
-/// (`u_sharpen` = 0 — тождество). Формула = `sharpen_pixels`
+/// (`u_sharpen` = 0 - тождество). Формула = `sharpen_pixels`
 /// (src/render/image_edit.rs). Специально отдельный минимальный шейдер:
 /// девять выборок в одном шейдере с геометрией/цветом провоцировали
 /// ошибку компиляции NVIDIA (мусор вне центральной области кадра).
@@ -256,22 +256,22 @@ void main() {
 }
 "#;
 
-/// Пасс трансформации: поворот/зум + маска границ + точечная цветокоррекция
-/// — один фрагментный шейдер, все параметры uniform'ы (glUniform1f/2f/4f):
+/// Пасс трансформации: поворот/зум + маска границ + точечная цветокоррекция.
+/// Один фрагментный шейдер, все параметры uniform'ы (glUniform1f/2f/4f):
 /// ползунки двигаются мгновенно, БЕЗ перекомпиляции. Формулы точь-в-точь
 /// повторяют CPU-экспорт (`ColorAdjustment::transform_rgb` в
-/// src/render/image_edit.rs) — предпросмотр и файл идентичны.
-/// Источник — слой тайлов с premultiplied-альфой (прозрачный фон):
+/// src/render/image_edit.rs) - предпросмотр и файл идентичны.
+/// Источник - слой тайлов с premultiplied-альфой (прозрачный фон):
 /// RGB анпремультиплицируются; пустые углы поворота прозрачны.
 /// Конструкция безветвенная и без texelFetch/множественных выборок: на
 /// части драйверов NVIDIA такое сочетание с геометрией компилируется
 /// неверно (мусор вне центральной области кадра), поэтому резкость
-/// вынесена в FS_SHARPEN, а виньетка — в overlay-квад (draw_vignette).
+/// вынесена в FS_SHARPEN, а виньетка - в overlay-квад (draw_vignette).
 const FS_GEO: &str = r#"
 uniform sampler2D u_tex;
 uniform vec2 u_size;     // размер окна, px
 uniform vec2 u_center;   // центр поворота, GL px (y вверх)
-uniform vec4 u_mat;      // (cos, sin, -sin, cos) / zoom; 0° — тождество
+uniform vec4 u_mat;      // (cos, sin, -sin, cos) / zoom; 0° - тождество
 uniform float u_exposure;
 uniform float u_brightness;
 uniform float u_contrast;
@@ -351,12 +351,12 @@ impl GlassGfx {
     }
 
     /// Создать/пересоздать ресурсы под окно `w`×`h` (физические пиксели).
-    /// Идемпотентно: без смены размеров — быстрый no-op.
+    /// Идемпотентно: без смены размеров - быстрый no-op.
     pub fn ensure(&mut self, gl: &glow::Context, w: i32, h: i32) -> anyhow::Result<()> {
         if w <= 0 || h <= 0 {
             anyhow::bail!("GlassGfx::ensure с нулевым viewport {w}x{h}");
         }
-        // SAFETY: контекст current (BeforeRendering); все объекты — наши.
+        // SAFETY: контекст current (BeforeRendering); все объекты - наши.
         unsafe {
             if self.is_es.is_none() {
                 let version = gl.get_parameter_string(glow::VERSION);
@@ -380,7 +380,7 @@ impl GlassGfx {
                     bytemuck_slice(&verts),
                     glow::STATIC_DRAW,
                 );
-                // a_pos — единственный атрибут, location 0.
+                // a_pos - единственный атрибут, location 0.
                 gl.enable_vertex_attrib_array(0);
                 gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 8, 0);
                 gl.bind_vertex_array(None);
@@ -404,7 +404,7 @@ impl GlassGfx {
                 self.image_rt = Some(Self::create_rt(gl, w, h, "image")?);
                 Self::drop_rt(gl, &mut self.blit_rt);
                 self.blit_rt = Some(Self::create_rt(gl, w, h, "blit")?);
-                // Пинг-понг 1/4 разрешения — вместе со сценой.
+                // Пинг-понг 1/4 разрешения - вместе со сценой.
                 let (bw, bh) = ((w + 3) / 4, (h + 3) / 4);
                 Self::drop_rt(gl, &mut self.blur_a);
                 self.blur_a = Some(Self::create_rt(gl, bw, bh, "blur-a")?);
@@ -427,7 +427,7 @@ impl GlassGfx {
     }
 
     /// Привязать слой изображения и очистить его прозрачным (перед рендером
-    /// тайлов libplacebo — skip_target_clearing не трогает наш clear).
+    /// тайлов libplacebo - skip_target_clearing не трогает наш clear).
     ///
     /// SAFETY: контекст current (BeforeRendering).
     pub unsafe fn begin_image_pass(&self, gl: &glow::Context) {
@@ -446,7 +446,7 @@ impl GlassGfx {
     /// Единый пасс трансформации: слой тайлов (image_rt, прозрачный
     /// premultiplied) → сцена поверх фона (blending): поворот + зум
     /// автообрезки + маска границ + резкость-заготовка + точечная
-    /// цветокоррекция + виньетка. Все параметры — uniform'ы (glUniform),
+    /// цветокоррекция + виньетка. Все параметры - uniform'ы (glUniform),
     /// шейдер компилируется один раз и НЕ перекомпилируется при движении
     /// ползунков.
     ///
@@ -463,7 +463,7 @@ impl GlassGfx {
             gl.disable(glow::SCISSOR_TEST);
             gl.disable(glow::BLEND);
 
-            // --- Pre-пасс резкости: image_rt → blit_rt (u_sharpen = 0 — копия).
+            // --- Pre-пасс резкости: image_rt → blit_rt (u_sharpen = 0 - копия).
             gl.bind_framebuffer(
                 glow::DRAW_FRAMEBUFFER,
                 Some(glow::NativeFramebuffer(blit.fbo)),
@@ -502,7 +502,7 @@ impl GlassGfx {
             if let Some(loc) = prog.geo(2) {
                 gl.uniform_2_f32(Some(loc), p.center_x, p.win_h - p.center_y);
             }
-            // u_mat: поворот по часовой (экран) с зумом; 0°/zoom=1 — тождество.
+            // u_mat: поворот по часовой (экран) с зумом; 0°/zoom=1 - тождество.
             let t = p.straighten_deg.to_radians();
             let inv = 1.0 / p.zoom.max(1.0);
             let (c, s) = (t.cos() * inv, t.sin() * inv);
@@ -550,7 +550,7 @@ impl GlassGfx {
     /// Гарантировать актуальность виньеточной текстуры: 512×512 RGBA16F,
     /// RGB = множитель виньетки (может быть > 1 для светлой). Пересоздаётся
     /// только при смене силы виньетки или пропорции отображаемой области
-    /// (зум масштабирует квад целиком — пересчёт не нужен).
+    /// (зум масштабирует квад целиком - пересчёт не нужен).
     ///
     /// SAFETY: контекст current.
     pub fn ensure_vignette(
@@ -635,11 +635,11 @@ impl GlassGfx {
 
     /// Нарисовать виньеточный квад: множитель RGB = vig накладывается на
     /// текущий FBO (сцену) умножением (blendFunc ZERO/SRC_COLOR) в
-    /// прямоугольнике отображаемой области. Прямоугольник — физические
+    /// прямоугольнике отображаемой области. Прямоугольник - физические
     /// пиксели окна, y вниз.
     ///
     /// SAFETY: контекст current; состояние восстанавливает вызывающий.
-    /// `rect` — (x, y, w, h) отображаемой области, физ. px окна (y вниз).
+    /// `rect` - (x, y, w, h) отображаемой области, физ. px окна (y вниз).
     pub unsafe fn draw_vignette(
         &self,
         gl: &glow::Context,
@@ -711,8 +711,8 @@ impl GlassGfx {
     /// в прямоугольниках панелей (scissor).
     ///
     /// По завершении экранный FBO привязан, viewport восстановлен, scissor
-    /// выключен. `screen_fbo` — FBO FemtoVG (из GlStateGuard::current_fbo),
-    /// `vp_w/h` — физический размер окна. Прямоугольники — физические
+    /// выключен. `screen_fbo` - FBO FemtoVG (из GlStateGuard::current_fbo),
+    /// `vp_w/h` - физический размер окна. Прямоугольники - физические
     /// пиксели, y вниз.
     ///
     /// SAFETY: контекст current; состояние (программа/VAO/текстура/scissor)
@@ -814,7 +814,7 @@ impl GlassGfx {
     }
 
     /// Компиляция программы + локации известных uniform'ов (сэмплер всегда
-    /// в TEXTURE0 — юнит по умолчанию).
+    /// в TEXTURE0 - юнит по умолчанию).
     ///
     /// SAFETY: контекст current.
     unsafe fn compile(
@@ -849,7 +849,7 @@ impl GlassGfx {
                 .map_err(|e| anyhow::anyhow!("create_program: {e}"))?;
             gl.attach_shader(program, vsh);
             gl.attach_shader(program, fsh);
-            // a_pos — единственный атрибут; фиксируем location 0 (до линковки).
+            // a_pos - единственный атрибут; фиксируем location 0 (до линковки).
             gl.bind_attrib_location(program, 0, "a_pos");
             gl.link_program(program);
             gl.delete_shader(vsh);
@@ -1010,14 +1010,14 @@ unsafe fn bind_texture(gl: &glow::Context, tex: NonZeroU32) {
 
 /// &[f32] -> &[u8] для buffer_data (без bytemuck-зависимости).
 fn bytemuck_slice(v: &[f32]) -> &[u8] {
-    // SAFETY: f32 — POD, длина байтов ровно в 4 раза больше.
+    // SAFETY: f32 - POD, длина байтов ровно в 4 раза больше.
     unsafe { core::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) }
 }
 
 #[cfg(test)]
 mod tests {
     /// Логика композита не тестируется без GL-контекста; проверяем чистую
-    /// часть — размеры 1/4-таргетов (округление вверх) для пинг-понга блюра.
+    /// часть - размеры 1/4-таргетов (округление вверх) для пинг-понга блюра.
     #[test]
     fn quarter_size_rounds_up() {
         for (w, h, ew, eh) in [(100, 100, 25, 25), (101, 103, 26, 26), (1, 1, 1, 1)] {
