@@ -5,12 +5,12 @@
 //! изображений вокруг текущего индекса плейлиста. Задачи декодирования
 //! размечаются номером поколения: каждое переключение файла увеличивает
 //! генерацию, воркер устаревшего поколения выкидывает результат (быстрое
-//! листание не заваливает канал и UI). Запуск — строго в фоновом потоке
+//! листание не заваливает канал и UI). Запуск - строго в фоновом потоке
 //! ПОСЛЕ показа первого кадра (инвариант холодного старта).
 //!
-//! Миниатюры: `ThumbCache` — ленивое декодирование окна вокруг текущего
-//! индекса (120×72), результат — packed RGBA8 для `slint::Image`.
-//! Декод — только в рабочих потоках (инвариант №3).
+//! Миниатюры: `ThumbCache` - ленивое декодирование окна вокруг текущего
+//! индекса (120×72), результат - packed RGBA8 для `slint::Image`.
+//! Декод - только в рабочих потоках (инвариант №3).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -23,7 +23,11 @@ use crate::render::image_pass::DecodedImage;
 pub const THUMB_W: u32 = 120;
 pub const THUMB_H: u32 = 72;
 
-/// LRU-кэш декодированных изображений (ёмкость — соседние фото ±2).
+/// Лимит кэша предзагрузки в байтах (160 МБ): гарантирует, что предзагрузка
+/// не раздувает RAM даже на тяжёлых 4K/8K кадрах.
+pub const MAX_PREFETCH_BYTES: usize = 160 * 1024 * 1024;
+
+/// LRU-кэш декодированных изображений (ёмкость - соседние фото ±1, лимит 96 МБ).
 /// Потокобезопасен: воркеры кладут результаты, UI-поток забирает.
 pub struct PrefetchCache {
     inner: Mutex<Inner>,
@@ -35,10 +39,18 @@ pub struct PrefetchCache {
 
 struct Inner {
     map: HashMap<PathBuf, DecodedImage>,
-    /// Порядок использования: front — самый свежий.
+    /// Порядок использования: front - самый свежий.
     order: VecDeque<PathBuf>,
-    /// Пути с запущенным (ещё не завершённым) декодом — не дублируем задачи.
+    /// Пути с запущенным (ещё не завершённым) декодом - не дублируем задачи.
     in_flight: std::collections::HashSet<PathBuf>,
+    /// Суммарный размер декодированных пикселей в RAM.
+    total_bytes: usize,
+    /// Последний целевой файл предзагрузки.
+    last_target: Option<PathBuf>,
+}
+
+fn image_bytes(img: &DecodedImage) -> usize {
+    img.pixels.pixel_count() * img.pixels.bytes_per_pixel()
 }
 
 impl PrefetchCache {
@@ -48,6 +60,8 @@ impl PrefetchCache {
                 map: HashMap::new(),
                 order: VecDeque::new(),
                 in_flight: std::collections::HashSet::new(),
+                total_bytes: 0,
+                last_target: None,
             }),
             generation: Arc::new(AtomicU64::new(0)),
             capacity: capacity.max(1),
@@ -59,8 +73,19 @@ impl PrefetchCache {
         Arc::clone(&self.generation)
     }
 
+    /// Подготовить кэш к предзагрузке для целевого файла: если цель изменилась,
+    /// увеличивает номер поколения (отменяя фоновые задачи для прошлой цели).
+    pub fn prepare_for_target(&self, target: &Path) {
+        let mut inner = self.inner.lock().expect("prefetch lock");
+        if inner.last_target.as_deref() != Some(target) {
+            inner.last_target = Some(target.to_path_buf());
+            self.generation.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Переключение файла: устаревшие задачи отменяются (воркеры сверяют
     /// генерацию перед отправкой результата). Возвращает НОВУЮ генерацию.
+    #[allow(dead_code)]
     pub fn bump_generation(&self) -> u64 {
         self.generation.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -68,6 +93,8 @@ impl PrefetchCache {
     /// Взять готовое изображение из кэша (LRU-касание).
     pub fn get(&self, path: &Path) -> Option<DecodedImage> {
         let mut inner = self.inner.lock().expect("prefetch lock");
+        let hit = inner.map.contains_key(path);
+        tracing::debug!(target: "app", path = %path.display(), hit, "кэш предзагрузки: get");
         if let Some(img) = inner.map.get(path) {
             let img = img.clone();
             let key = path.to_path_buf();
@@ -82,22 +109,57 @@ impl PrefetchCache {
 
     /// Положить результат воркера (только актуальной генерации).
     pub fn put(&self, img: DecodedImage, stamp: u64) {
-        // Устаревшее поколение — результат никому не нужен.
-        if self.generation.load(Ordering::Relaxed) != stamp {
-            return;
-        }
+        let cur_gen = self.generation.load(Ordering::Relaxed);
+        tracing::debug!(target: "app", path = %img.path, stamp, cur_gen, "кэш предзагрузки: put");
         let path = PathBuf::from(&img.path);
         let mut inner = self.inner.lock().expect("prefetch lock");
+        let is_target = inner.last_target.as_deref() == Some(&path);
+        // Устаревшее поколение - результат никому не нужен (если только это не текущая цель).
+        if cur_gen != stamp && !is_target {
+            inner.in_flight.remove(&path);
+            return;
+        }
+        let bytes = image_bytes(&img);
+        if bytes > MAX_PREFETCH_BYTES {
+            inner.in_flight.remove(&path);
+            return;
+        }
         inner.in_flight.remove(&path);
         if inner.map.contains_key(&path) {
             return;
         }
+        // Вытеснение самой старой записи сверх ёмкости и бюджета памяти.
+        while (inner.map.len() >= self.capacity || inner.total_bytes + bytes > MAX_PREFETCH_BYTES)
+            && !inner.order.is_empty()
+        {
+            let Some(evict) = inner.order.pop_back() else { break };
+            if let Some(removed) = inner.map.remove(&evict) {
+                inner.total_bytes = inner.total_bytes.saturating_sub(image_bytes(&removed));
+            }
+        }
+        inner.total_bytes += bytes;
         inner.map.insert(path.clone(), img);
         inner.order.push_front(path);
-        // Вытеснение самой старой записи сверх ёмкости.
-        while inner.map.len() > self.capacity {
-            let Some(evict) = inner.order.pop_back() else { break };
-            inner.map.remove(&evict);
+    }
+
+    /// Проверить наличие пути в кэше без изменения LRU-порядка.
+    #[allow(dead_code)]
+    pub fn contains(&self, path: &Path) -> bool {
+        let inner = self.inner.lock().expect("prefetch lock");
+        inner.map.contains_key(path)
+    }
+
+    /// Причина промаха кэша (для логирования).
+    pub fn miss_reason(&self, path: &Path) -> &'static str {
+        let inner = self.inner.lock().expect("prefetch lock");
+        if inner.map.contains_key(path) {
+            "hit"
+        } else if inner.in_flight.contains(path) {
+            "in_flight"
+        } else if inner.total_bytes >= MAX_PREFETCH_BYTES {
+            "evicted_by_memory_limit"
+        } else {
+            "not_in_prefetch_window"
         }
     }
 
@@ -107,10 +169,12 @@ impl PrefetchCache {
         inner.in_flight.insert(path.to_path_buf())
     }
 
-    /// Кэш устарел (переименование/удаление/сохранение поверх) — сброс.
+    /// Кэш устарел (переименование/удаление/сохранение поверх) - сброс.
     pub fn invalidate(&self, path: &Path) {
         let mut inner = self.inner.lock().expect("prefetch lock");
-        inner.map.remove(path);
+        if let Some(removed) = inner.map.remove(path) {
+            inner.total_bytes = inner.total_bytes.saturating_sub(image_bytes(&removed));
+        }
         inner.order.retain(|p| p != path);
         inner.in_flight.remove(path);
     }
@@ -122,6 +186,7 @@ impl PrefetchCache {
         inner.map.clear();
         inner.order.clear();
         inner.in_flight.clear();
+        inner.total_bytes = 0;
     }
 
     /// Соседи текущего пути на шаг ±`radius` внутри списка путей: пути
@@ -135,19 +200,33 @@ impl PrefetchCache {
         let Some(pos) = paths.iter().position(|p| p == current) else {
             return Vec::new();
         };
+        let mut candidates = Vec::new();
+        if let Some(next1) = pos.checked_add(1).filter(|p| *p < paths.len()) {
+            candidates.push(next1);
+        }
+        if radius >= 2 && let Some(next2) = pos.checked_add(2).filter(|p| *p < paths.len()) {
+            candidates.push(next2);
+        }
+        if let Some(prev1) = pos.checked_sub(1) {
+            candidates.push(prev1);
+        }
+        if radius >= 2 && let Some(prev2) = pos.checked_sub(2) {
+            candidates.push(prev2);
+        }
+        for i in 3..=radius {
+            if let Some(next) = pos.checked_add(i).filter(|p| *p < paths.len()) {
+                candidates.push(next);
+            }
+            if let Some(prev) = pos.checked_sub(i) {
+                candidates.push(prev);
+            }
+        }
+        let inner = self.inner.lock().expect("prefetch lock");
         let mut out = Vec::new();
-        for i in 1..=radius {
-            for idx in [
-                pos.checked_sub(i),
-                pos.checked_add(i).filter(|p| *p < paths.len()),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let p = &paths[idx];
-                if self.get(p).is_none() && !out.contains(p) {
-                    out.push(p.clone());
-                }
+        for idx in candidates {
+            let p = &paths[idx];
+            if !inner.map.contains_key(p) && !inner.in_flight.contains(p) && !out.contains(p) {
+                out.push(p.clone());
             }
         }
         out
@@ -176,7 +255,7 @@ fn thumb_from_pixels(
     height: u32,
 ) -> anyhow::Result<Thumb> {
     let rgba8 = pixels.to_rgba8();
-    // Уже вписывается (маленькое фото) — без ресайза.
+    // Уже вписывается (маленькое фото) - без ресайза.
     let scale = (THUMB_W as f32 / width.max(1) as f32)
         .min(THUMB_H as f32 / height.max(1) as f32)
         .min(1.0);
@@ -194,7 +273,7 @@ fn thumb_from_pixels(
             height: dst_h,
             rgba,
         }),
-        _ => unreachable!("to_rgba8 дал 8 бит — ресайз сохраняет разрядность"),
+        _ => unreachable!("to_rgba8 дал 8 бит - ресайз сохраняет разрядность"),
     }
 }
 
@@ -202,7 +281,7 @@ fn thumb_from_pixels(
 mod tests {
     use super::*;
 
-    /// Тестовое DecodedImage: путь — единственное, что различает записи кэша.
+    /// Тестовое DecodedImage: путь - единственное, что различает записи кэша.
     fn img(path: &str) -> DecodedImage {
         DecodedImage {
             path: path.to_string(),
@@ -217,6 +296,9 @@ mod tests {
             meta: Default::default(),
             bg_thumb: None,
             hist_thumb: None,
+            decode_duration: None,
+            bg_thumb_duration: None,
+            ..DecodedImage::default()
         }
     }
 
@@ -227,7 +309,7 @@ mod tests {
         cache.put(img("a"), 0);
         cache.put(img("b"), 0);
         cache.put(img("c"), 0);
-        // Касаемся a — она становится самой свежей.
+        // Касаемся a - она становится самой свежей.
         assert!(cache.get(Path::new("a")).is_some());
         cache.put(img("d"), 0);
         // Вытеснена b (была старее a после касания).
@@ -248,7 +330,7 @@ mod tests {
         assert!(cache.get(Path::new("stale")).is_none(), "устаревший результат отброшен");
     }
 
-    /// mark_in_flight: true один раз, после put — можно снова.
+    /// mark_in_flight: true один раз, после put - можно снова.
     #[test]
     fn in_flight_dedup() {
         let cache = PrefetchCache::new(5);
@@ -263,21 +345,21 @@ mod tests {
     fn missing_neighbors_window() {
         let cache = PrefetchCache::new(8);
         let paths: Vec<PathBuf> = ["a", "b", "c", "d", "e"].iter().map(PathBuf::from).collect();
-        // Всё отсутствует: для текущего c — [b, d, a, e].
+        // Всё отсутствует: приоритет вперёд (+1, +2, -1, -2) для текущего c - [d, e, b, a].
         let missing = cache.missing_neighbors(&paths, Path::new("c"), 2);
-        assert_eq!(missing, [PathBuf::from("b"), PathBuf::from("d"), PathBuf::from("a"), PathBuf::from("e")], "{missing:?}");
-        // Кэшируем b: соседи больше не содержат b.
-        cache.put(img("b"), cache.bump_generation());
+        assert_eq!(missing, [PathBuf::from("d"), PathBuf::from("e"), PathBuf::from("b"), PathBuf::from("a")], "{missing:?}");
+        // Кэшируем d: соседи больше не содержат d.
+        cache.put(img("d"), cache.bump_generation());
         let missing = cache.missing_neighbors(&paths, Path::new("c"), 2);
-        assert!(!missing.contains(&PathBuf::from("b")));
-        // Текущего нет в списке — пусто.
+        assert!(!missing.contains(&PathBuf::from("d")));
+        // Текущего нет в списке - пусто.
         assert!(cache.missing_neighbors(&paths, Path::new("zzz"), 2).is_empty());
-        // Край: первый элемент — только правые соседи (b уже в кэше выше).
+        // Край: первый элемент - правые соседи (+1, +2).
         let missing = cache.missing_neighbors(&paths, Path::new("a"), 2);
-        assert_eq!(missing, [PathBuf::from("c")], "{missing:?}");
+        assert_eq!(missing, [PathBuf::from("b"), PathBuf::from("c")], "{missing:?}");
     }
 
-    /// invalidate убирает одну запись, clear — весь кэш.
+    /// invalidate убирает одну запись, clear - весь кэш.
     #[test]
     fn invalidate_and_clear() {
         let cache = PrefetchCache::new(5);
@@ -288,5 +370,15 @@ mod tests {
         assert!(cache.get(Path::new("b")).is_some());
         cache.clear();
         assert!(cache.get(Path::new("b")).is_none());
+    }
+
+    #[test]
+    fn cache_contains_and_miss_reason() {
+        let cache = PrefetchCache::new(2);
+        cache.put(img("a"), 0);
+        assert!(cache.contains(Path::new("a")));
+        assert!(!cache.contains(Path::new("b")));
+        assert_eq!(cache.miss_reason(Path::new("a")), "hit");
+        assert_eq!(cache.miss_reason(Path::new("b")), "not_in_prefetch_window");
     }
 }
