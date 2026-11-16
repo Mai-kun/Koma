@@ -132,7 +132,9 @@ void main() {
 }
 "#;
 
-/// Композит размытого слоя с лёгким подъёмом насыщенности (saturate(1.3)).
+/// Композит размытого слоя с затемнением (×0.60) и подъёмом насыщенности:
+/// под стеклянными панелями тёмная тонировка Slint суммируется с затемнённым
+/// блюром — текст читаем даже поверх снега/неба/песка.
 const FS_COMPOSITE: &str = r#"
 uniform sampler2D u_tex;
 uniform float u_sat;
@@ -141,7 +143,7 @@ out vec4 o_color;
 void main() {
     vec3 c = texture(u_tex, v_uv).rgb;
     float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    o_color = vec4(mix(vec3(luma), c, u_sat), 1.0);
+    o_color = vec4(mix(vec3(luma), c, u_sat) * 0.60, 1.0);
 }
 "#;
 
