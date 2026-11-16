@@ -610,6 +610,65 @@ fn u32_from(b: [u8; 4], little: bool) -> u32 {
     }
 }
 
+/// Имя встроенного ICC-профиля (чанк `desc` / `mluc` ICC-блоба). Вызывается
+/// ТОЛЬКО из рабочего потока (байты уже в памяти). Без профиля/имени — None.
+pub fn icc_profile_name(icc: &[u8]) -> Option<String> {
+    // Заголовок ICC: 128 байт, счётчик тегов u32 BE на 128, записи по 12 байт
+    // (сигнатура 4 + смещение 4 + размер 4).
+    if icc.len() < 132 {
+        return None;
+    }
+    let count = u32::from_be_bytes([icc[128], icc[129], icc[130], icc[131]]) as usize;
+    for i in 0..count {
+        let base = 132 + i * 12;
+        if base + 12 > icc.len() {
+            break;
+        }
+        let sig = &icc[base..base + 4];
+        let off = u32::from_be_bytes([icc[base + 4], icc[base + 5], icc[base + 6], icc[base + 7]])
+            as usize;
+        // v2: тег «desc» типа descText; v4: «desc»/«lumi»→ «mluc» (UTF-16BE).
+        if sig == b"desc" || sig == b"dmnd" {
+            let body = icc.get(off..)?;
+            if body.len() < 12 || &body[0..4] != b"desc" {
+                continue;
+            }
+            let n = u32::from_be_bytes([body[8], body[9], body[10], body[11]]) as usize;
+            let name = body.get(12..12 + n.saturating_sub(1))?;
+            return Some(String::from_utf8_lossy(name).trim().to_string());
+        }
+        if sig == b"mluc" {
+            let body = icc.get(off..)?;
+            if body.len() < 16 || &body[0..4] != b"mluc" {
+                continue;
+            }
+            let recs = u32::from_be_bytes([body[8], body[9], body[10], body[11]]) as usize;
+            if recs == 0 || body.len() < 16 + recs * 12 {
+                continue;
+            }
+            // Первая запись: язык 2 + страна 2 + размер 4 + смещение 4
+            // (смещение — от начала блока mluc).
+            let rec = &body[16..16 + 12];
+            let size =
+                u32::from_be_bytes([rec[4], rec[5], rec[6], rec[7]]) as usize;
+            let str_off =
+                u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]) as usize;
+            let raw = body.get(str_off..str_off.saturating_add(size))?;
+            let units: Vec<u16> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes(*c))
+                .collect();
+            let name: String = String::from_utf16_lossy(&units).trim().to_string();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
