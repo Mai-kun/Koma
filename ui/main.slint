@@ -955,20 +955,16 @@ export component MainWindow inherits Window {
     if root.eyedropper-active && root.has-image && root.eyedropper-hex != "": Rectangle {
         x: Math.clamp(root.eyedropper-x * 1px + 18px, 8px, Math.max(8px, parent.width - self.width - 8px));
         y: Math.clamp(root.eyedropper-y * 1px + 18px, 8px, Math.max(8px, parent.height - self.height - 8px));
-        width: Math.max(245px, card-layout.preferred-width);
-        height: Math.max(78px, card-layout.preferred-height);
+        width: card-layout.preferred-width;
+        height: card-layout.preferred-height;
         border-radius: 8px;
         background: #0e1017f0;
         border-width: 1px;
         border-color: #ffffff29;
 
         card-layout := HorizontalLayout {
-            padding-left: 10px;
-            padding-right: 12px;
-            padding-top: 8px;
-            padding-bottom: 8px;
+            padding: 10px;
             spacing: 10px;
-            alignment: center;
 
             // Лупа 7×7: увеличенный фрагмент с прицелом на центральный пиксель.
             Rectangle {
