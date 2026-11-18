@@ -879,11 +879,6 @@ export component MainWindow inherits Window {
         minimize-requested => root.minimize-requested();
         maximize-requested => root.maximize-requested();
         close-requested => root.close-requested();
-        no-frame-changed(v) => {
-            root.frameless = v;
-            root.no-frame-changed(v);
-        }
-        hud-mode-changed => {}
         start-drag => root.start-drag();
     }
 

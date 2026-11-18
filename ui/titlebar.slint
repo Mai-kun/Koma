@@ -1,5 +1,4 @@
-// Титульная панель: заголовок файла, режим HUD (overlay/fixed), переключатель
-// no-frame, кнопки окна и перетаскивание окна.
+// Титульная панель: заголовок файла, кнопки окна и перетаскивание окна.
 // Прозрачный фон - панель лежит поверх кадра libplacebo.
 
 component WindowButton inherits Rectangle {
@@ -25,33 +24,6 @@ component WindowButton inherits Rectangle {
     }
 }
 
-component ToggleChip inherits Rectangle {
-    in property <string> label;
-    in property <bool> active: false;
-    callback toggled(bool);
-
-    height: 22px;
-    border-radius: 11px;
-    border-width: 1px;
-    border-color: active ? #7aa2ff : #3a3a50;
-    background: active ? #7aa2ff22 : transparent;
-
-    ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.toggled(!root.active); }
-    }
-    HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
-        Text {
-            text: root.label;
-            font-size: 11px;
-            color: active ? #a8bcff : #9a9aa8;
-            vertical-alignment: center;
-        }
-    }
-}
-
 export component TitleBar inherits Rectangle {
     in property <string> file-title: "";
     in property <bool> no-frame: false;
@@ -60,8 +32,6 @@ export component TitleBar inherits Rectangle {
     callback minimize-requested();
     callback maximize-requested();
     callback close-requested();
-    callback no-frame-changed(bool);
-    callback hud-mode-changed(bool);
     callback start-drag();
 
     background: transparent;
@@ -91,7 +61,7 @@ export component TitleBar inherits Rectangle {
 
     HorizontalLayout {
         padding: 4px;
-        padding-left: 10px;
+        padding-left: 14px;
         padding-right: 6px;
         spacing: 8px;
 
@@ -102,21 +72,6 @@ export component TitleBar inherits Rectangle {
             color: #d8d8e0;
             font-size: 13px;
             horizontal-stretch: 1;
-        }
-
-        ToggleChip {
-            label: root.overlay-hud ? "HUD: overlay" : "HUD: fixed";
-            active: root.overlay-hud;
-            toggled(v) => {
-                root.overlay-hud = v;
-                root.hud-mode-changed(v);
-            }
-        }
-
-        ToggleChip {
-            label: "no-frame";
-            active: root.no-frame;
-            toggled(v) => { root.no-frame-changed(v); }
         }
 
         WindowButton { label: "_"; clicked => root.minimize-requested(); }
