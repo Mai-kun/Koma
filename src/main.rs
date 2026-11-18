@@ -16,7 +16,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,7 +35,7 @@ mod render;
 mod router;
 mod settings;
 
-use slint::SharedString;
+use slint::{Model, SharedString};
 slint::include_modules!();
 
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
@@ -88,6 +88,62 @@ fn fmt_time(us: u64) -> String {
     } else {
         format!("{m}:{s:02}")
     }
+}
+
+/// Формат времени «MM:SS.ms» из секунд.
+fn fmt_time_ms(sec: f64) -> String {
+    let sec = sec.max(0.0);
+    let total_secs = sec.floor() as u64;
+    let ms = ((sec - sec.floor()) * 100.0).round() as u64;
+    let (m, s) = (total_secs / 60, total_secs % 60);
+    format!("{m:02}:{s:02}.{ms:02}")
+}
+
+/// Разбор строки «MM:SS.ms» / «SS.ms» в секунды.
+fn parse_time_ms(s: &str) -> Option<f64> {
+    let s = s.trim();
+    if let Some((min_str, sec_str)) = s.split_once(':') {
+        let min: f64 = min_str.parse().ok()?;
+        let sec: f64 = sec_str.parse().ok()?;
+        Some(min * 60.0 + sec)
+    } else {
+        s.parse::<f64>().ok()
+    }
+}
+
+/// Синхронизация состояния аудио-редактора с UI.
+fn sync_audio_edit_ui(
+    ui: &MainWindow,
+    history: &audio::edit::AudioEditHistory,
+    duration_sec: f64,
+) {
+    let cur = history.current();
+    let s_ratio = if duration_sec > 0.0 {
+        (cur.trim_start_sec / duration_sec).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let e_ratio = if duration_sec > 0.0 {
+        (cur.trim_end_sec / duration_sec).clamp(0.0, 1.0) as f32
+    } else {
+        1.0
+    };
+    ui.set_audio_edit_trim_start(s_ratio);
+    ui.set_audio_edit_trim_end(e_ratio);
+    ui.set_audio_edit_start_text(fmt_time_ms(cur.trim_start_sec).into());
+    ui.set_audio_edit_end_text(fmt_time_ms(cur.trim_end_sec).into());
+    ui.set_audio_edit_duration_text(
+        fmt_time_ms((cur.trim_end_sec - cur.trim_start_sec).max(0.0)).into(),
+    );
+    ui.set_audio_edit_fade_in((cur.fade_in_sec / 10.0).clamp(0.0, 1.0) as f32);
+    ui.set_audio_edit_fade_in_text(format!("{:.2} с", cur.fade_in_sec).into());
+    ui.set_audio_edit_fade_out((cur.fade_out_sec / 10.0).clamp(0.0, 1.0) as f32);
+    ui.set_audio_edit_fade_out_text(format!("{:.2} с", cur.fade_out_sec).into());
+    ui.set_audio_edit_gain(((cur.gain_db + 24.0) / 48.0).clamp(0.0, 1.0) as f32);
+    ui.set_audio_edit_gain_text(format!("{:+.1} dB", cur.gain_db).into());
+    ui.set_audio_edit_include_eq_speed(cur.include_eq_and_speed);
+    ui.set_audio_edit_can_undo(history.can_undo());
+    ui.set_audio_edit_can_redo(history.can_redo());
 }
 
 /// Выбор субтитровой дорожки (панель настроек).
@@ -1264,8 +1320,23 @@ fn main() -> anyhow::Result<()> {
             let Some(ui) = ui.upgrade() else { return };
             let is_cover = img.path == "cover-art";
             let is_proxy = img.is_proxy;
-            ui.set_has_image(true);
-            if !is_cover {
+            if is_cover {
+                let rgba = match img.pixels.as_ref() {
+                    render::image_edit::Pixels::U8(v) => v.clone(),
+                    other => other.to_rgba8(),
+                };
+                let pixel_buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                    &rgba,
+                    img.width,
+                    img.height,
+                );
+                ui.set_audio_cover(slint::Image::from_rgba8(pixel_buf));
+                ui.set_audio_has_cover(true);
+            } else {
+                ui.set_media_mode(1);
+                ui.set_has_image(true);
+                ui.set_has_audio(false);
+                ui.set_has_video(false);
                 *current_media.borrow_mut() = Some((PathBuf::from(&img.path), router::MediaKind::Image));
                 ui.set_file_title(img.path.clone().into());
             }
@@ -1303,7 +1374,11 @@ fn main() -> anyhow::Result<()> {
 
             // Готовые плейлисты из фонового скана (см. spawn_playlist_scan):
             // пересборка ленты + заявки на миниатюры видимого окна.
-            while let Ok(pl) = poll_playlist_rx.try_recv() {
+            while let Ok(mut pl) = poll_playlist_rx.try_recv() {
+                let old = poll_playlist.borrow();
+                pl.set_repeat_mode(old.repeat_mode());
+                pl.set_shuffle(old.is_shuffle());
+                drop(old);
                 *poll_playlist.borrow_mut() = pl;
                 sync_filmstrip(&ui, &poll_playlist, &poll_thumbs);
                 if request_thumbs(
@@ -1582,6 +1657,13 @@ fn main() -> anyhow::Result<()> {
 
     // ---- Плеер, плейлист, таймеры ----
     let audio_timer = Rc::new(slint::Timer::default());
+    let viz_timer = Rc::new(slint::Timer::default());
+    let viz_processor = Rc::new(RefCell::new(None::<audio::visualizer::VisualizerProcessor>));
+    let audio_edit_history = Rc::new(RefCell::new(audio::edit::AudioEditHistory::default()));
+    let export_formats = Rc::new(RefCell::new(Vec::<audio::export::AudioExportFormat>::new()));
+    let export_cancel_flag = Rc::new(RefCell::new(None::<Arc<AtomicBool>>));
+    let loop_a: Rc<Cell<Option<f32>>> = Rc::new(Cell::new(None));
+    let loop_b: Rc<Cell<Option<f32>>> = Rc::new(Cell::new(None));
     let hud_hide_timer = Rc::new(slint::Timer::default());
     // Таймер перерисовки видео: живёт только пока видео играет (энергия -
     // AGENT.md, инвариант про постоянные таймеры). Стабильный Repeating-тик
@@ -1727,6 +1809,12 @@ fn main() -> anyhow::Result<()> {
             start();
         }
     };
+    let start_viz_slot: LateFnSlot = Rc::new(RefCell::new(None));
+    let run_start_viz = |slot: &LateFnSlot| {
+        if let Some(start) = slot.borrow().as_ref() {
+            start();
+        }
+    };
 
     // Запуск таймера перерисовки видео: стабильный Repeating-тик 8 мс.
     // `video_tick` запрашивает перерисовку под момент показа кадра
@@ -1767,6 +1855,8 @@ fn main() -> anyhow::Result<()> {
             player.borrow_mut().stop();
             audio_timer.stop();
             video_timer.stop();
+            ui.set_media_mode(1);
+            ui.set_has_image(true);
             ui.set_has_audio(false);
             ui.set_has_video(false);
             ui.set_subtitle_text(String::new().into());
@@ -1796,26 +1886,57 @@ fn main() -> anyhow::Result<()> {
         let audio_timer = Rc::clone(&audio_timer);
         let wake_hud = Rc::clone(&wake_hud);
         let start_audio_poll = Rc::clone(&start_audio_poll_slot);
+        let start_viz = Rc::clone(&start_viz_slot);
         let video_timer = Rc::clone(&video_timer);
         let start_video_timer = Rc::clone(&start_video_timer);
         let video_prefs = Rc::clone(&video_prefs);
         let spawn_playlist_scan = Rc::clone(&spawn_playlist_scan);
         let current_media = Rc::clone(&current_media);
         let audio_info = Rc::clone(&audio_info);
+        let loop_a = Rc::clone(&loop_a);
+        let loop_b = Rc::clone(&loop_b);
         Rc::new(move |path: PathBuf| {
             let Some(ui) = ui.upgrade() else { return };
             tracing::info!(target: "app", path = %path.display(), "открытие медиафайла");
             match router::classify(&path) {
                 Some(router::MediaKind::Image) => {
+                    ui.set_audio_has_waveform(false);
+                    ui.set_audio_waveform_points(slint::ModelRc::new(slint::VecModel::default()));
+                    ui.set_audio_viz_open(false);
+                    ui.set_audio_edit_open(false);
+                    ui.set_audio_edit_playing_selection(false);
+                    ui.set_audio_export_open(false);
+                    ui.set_audio_tags_open(false);
+                    ui.set_audio_cover_zoomed(false);
                     show_image_ui(&path);
                     spawn_decode(path);
                 }
                 Some(router::MediaKind::Audio) => {
                     // Скрыть старое изображение: обложка придёт из метаданных.
+                    ui.set_media_mode(2);
                     ui.set_has_image(false);
+                    ui.set_has_audio(true);
                     ui.set_has_video(false);
                     ui.set_subtitle_text(String::new().into());
                     video_timer.stop();
+                    loop_a.set(None);
+                    loop_b.set(None);
+                    player.borrow().set_loop(None, None);
+                    ui.set_audio_has_loop_a(false);
+                    ui.set_audio_has_loop_b(false);
+                    ui.set_audio_loop_a_sec(0.0);
+                    ui.set_audio_loop_b_sec(0.0);
+                    ui.set_audio_loop_a_text("".into());
+                    ui.set_audio_loop_b_text("".into());
+                    ui.set_audio_has_waveform(false);
+                    ui.set_audio_waveform_points(slint::ModelRc::new(slint::VecModel::default()));
+                    ui.set_audio_edit_open(false);
+                    ui.set_audio_edit_playing_selection(false);
+                    ui.set_audio_export_open(false);
+                    ui.set_audio_tags_open(false);
+                    ui.set_audio_cover_zoomed(false);
+                    ui.set_audio_has_cover(false);
+                    ui.set_audio_cover(slint::Image::default());
                     // Явная смена режима: видео-пасс (остаточный кадр) очищен,
                     // старая картинка/обложка тоже.
                     renderer.borrow_mut().set_media_mode(render::ActiveMediaMode::Image);
@@ -1841,8 +1962,31 @@ fn main() -> anyhow::Result<()> {
                             ui.set_position_text("0:00".into());
                             ui.set_duration_sec(0.0);
                             ui.set_duration_text("0:00".into());
+                            // Асинхронное построение карты пиков волновой формы (без блокировки UI и cold start)
+                            let ui_w = ui.as_weak();
+                            audio::waveform::request_waveform(path.clone(), 240, move |peaks| {
+                                let ui_w = ui_w.clone();
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(ui) = ui_w.upgrade() {
+                                        let pts: Vec<WaveformPoint> = peaks
+                                            .iter()
+                                            .map(|p| WaveformPoint {
+                                                min: p.min,
+                                                max: p.max,
+                                            })
+                                            .collect();
+                                        ui.set_audio_waveform_points(slint::ModelRc::new(
+                                            slint::VecModel::from(pts),
+                                        ));
+                                        ui.set_audio_has_waveform(true);
+                                    }
+                                });
+                            });
                             wake_hud();
                             run_start_audio_poll(&start_audio_poll);
+                            if ui.get_audio_viz_open() {
+                                run_start_viz(&start_viz);
+                            }
                             ui.window().request_redraw();
                         }
                         Err(err) => {
@@ -1856,9 +2000,19 @@ fn main() -> anyhow::Result<()> {
                     player.borrow_mut().stop();
                     audio_timer.stop();
                     video_timer.stop();
+                    ui.set_media_mode(3);
                     ui.set_has_image(false);
-                    ui.set_has_video(false);
+                    ui.set_has_audio(false);
+                    ui.set_has_video(true);
                     ui.set_subtitle_text(String::new().into());
+                    ui.set_audio_has_waveform(false);
+                    ui.set_audio_waveform_points(slint::ModelRc::new(slint::VecModel::default()));
+                    ui.set_audio_viz_open(false);
+                    ui.set_audio_edit_open(false);
+                    ui.set_audio_edit_playing_selection(false);
+                    ui.set_audio_export_open(false);
+                    ui.set_audio_tags_open(false);
+                    ui.set_audio_cover_zoomed(false);
                     // Явная смена режима: старая картинка/обложка очищена.
                     renderer.borrow_mut().set_media_mode(render::ActiveMediaMode::Video);
                     renderer.borrow_mut().clear_image();
@@ -2006,27 +2160,38 @@ fn main() -> anyhow::Result<()> {
         })
     };
 
-    // Окончание трека: авто-переключение (или стоп для одиночного трека).
+    // Окончание трека: авто-переключение с учётом RepeatMode и Shuffle.
     let track_ended: Rc<dyn Fn()> = {
         let playlist = Rc::clone(&playlist);
         let player = Rc::clone(&player);
         let renderer = Rc::clone(&renderer);
         let ui = ui.as_weak();
-        let advance = Rc::clone(&advance_track);
+        let open_path = Rc::clone(&open_path);
         Rc::new(move || {
             let Some(ui) = ui.upgrade() else { return };
             tracing::debug!(target: "app", items = playlist.borrow().len(), "трек закончился: авто-переключение");
-            if playlist.borrow().len() <= 1 {
-                player.borrow_mut().stop();
-                // Видео кончилось: последний кадр больше не нужен (экран - фон).
-                renderer.borrow_mut().clear_video();
-                ui.set_playing(false);
-                ui.set_has_video(false);
-                ui.set_subtitle_text(String::new().into());
+            if playlist.borrow().repeat_mode() == router::RepeatMode::Track {
                 ui.set_position_sec(0.0);
                 ui.set_position_text("0:00".into());
-            } else {
-                advance(1);
+                ui.set_playing(true);
+                let _ = player.borrow_mut().restart();
+                return;
+            }
+            let next_target = playlist.borrow_mut().on_track_ended().map(|m| m.path.clone());
+            match next_target {
+                Some(path) => {
+                    open_path(path);
+                }
+                None => {
+                    player.borrow_mut().stop();
+                    // Видео кончилось: последний кадр больше не нужен (экран - фон).
+                    renderer.borrow_mut().clear_video();
+                    ui.set_playing(false);
+                    ui.set_has_video(false);
+                    ui.set_subtitle_text(String::new().into());
+                    ui.set_position_sec(0.0);
+                    ui.set_position_text("0:00".into());
+                }
             }
         })
     };
@@ -2044,11 +2209,18 @@ fn main() -> anyhow::Result<()> {
         let playlist = Rc::clone(&playlist);
         let underruns_last = Rc::clone(&audio_underruns_last);
         let audio_info = Rc::clone(&audio_info);
+        let renderer = Rc::clone(&renderer);
+        let audio_edit_history = Rc::clone(&audio_edit_history);
+        let viz_processor = Rc::clone(&viz_processor);
         move || {
             let Some(ui) = ui.upgrade() else { return };
 
             // Готовые плейлисты из фонового скана (см. spawn_playlist_scan).
-            while let Ok(pl) = playlist_rx.try_recv() {
+            while let Ok(mut pl) = playlist_rx.try_recv() {
+                let old = playlist.borrow();
+                pl.set_repeat_mode(old.repeat_mode());
+                pl.set_shuffle(old.is_shuffle());
+                drop(old);
                 *playlist.borrow_mut() = pl;
             }
             // Видео без аудиопотока: конец по EOF + близости позиции к концу
@@ -2085,9 +2257,40 @@ fn main() -> anyhow::Result<()> {
                         let dur = duration_us.unwrap_or(0);
                         ui.set_duration_sec(dur as f32 / 1.0e6);
                         ui.set_duration_text(fmt_time(dur).into());
+
+                        // Метаданные трека для карточки аудиоплеера
+                        if let Some(title) = info.title() {
+                            ui.set_audio_track_title(title.into());
+                            ui.set_track_title(title.into());
+                        } else {
+                            ui.set_audio_track_title(String::new().into());
+                        }
+                        if let Some(artist) = info.artist() {
+                            ui.set_audio_artist(artist.into());
+                        } else {
+                            ui.set_audio_artist(String::new().into());
+                        }
+                        if let Some(album) = info.album() {
+                            ui.set_audio_album(album.into());
+                        } else {
+                            ui.set_audio_album(String::new().into());
+                        }
+                        if let Some(year) = info.year() {
+                            ui.set_audio_year(year.into());
+                        } else {
+                            ui.set_audio_year(String::new().into());
+                        }
+                        ui.set_audio_format_badge(info.format_badge().into());
+
                         // Характеристики дорожки - панель «ⓘ» (аудио и
                         // аудиодорожка видео-контейнера).
                         *audio_info.borrow_mut() = Some(info);
+                        if ui.get_audio_viz_open()
+                            && let Some(consumer) = player.borrow_mut().take_viz_consumer()
+                        {
+                            *viz_processor.borrow_mut() =
+                                Some(audio::visualizer::VisualizerProcessor::new(consumer, sample_rate));
+                        }
                         tracing::debug!(
                             target: "app",
                             sample_rate,
@@ -2099,6 +2302,10 @@ fn main() -> anyhow::Result<()> {
                         if let Some(cover) = cover {
                             tracing::info!(target: "app", bytes = cover.len(), "обложка: декодирование в рабочем потоке");
                             spawn_cover(cover);
+                        } else {
+                            ui.set_audio_has_cover(false);
+                            ui.set_audio_cover(slint::Image::default());
+                            renderer.borrow_mut().clear_image();
                         }
                     }
                     player::AudioEvent::Error(msg) => {
@@ -2120,6 +2327,20 @@ fn main() -> anyhow::Result<()> {
                     "аудио: кольцо недогружено (пустые RT-колбэки)"
                 );
                 underruns_last.set(underruns);
+            }
+
+            // Воспроизведение выделения в редакторе: возврат на trim_start при достижении trim_end
+            if ui.get_playing() && ui.get_audio_edit_playing_selection() {
+                let cur = audio_edit_history.borrow().current().clone();
+                let end_us = (cur.trim_end_sec * 1.0e6) as u64;
+                let start_us = (cur.trim_start_sec * 1.0e6) as u64;
+                if let Some(pos_us) = player.borrow().position_us()
+                    && pos_us >= end_us
+                {
+                    let _ = player.borrow_mut().seek(start_us);
+                    ui.set_position_sec(cur.trim_start_sec as f32);
+                    ui.set_position_text(fmt_time(start_us).into());
+                }
             }
 
             // Таймлайн - только когда HUD видим и трек играет.
@@ -2149,6 +2370,54 @@ fn main() -> anyhow::Result<()> {
         })
     };
     *start_audio_poll_slot.borrow_mut() = Some(Rc::clone(&start_audio_poll));
+
+    // Запуск таймера спектроанализатора аудио (30 fps при воспроизведении;
+    // плавно затухает в 0 при паузе, затем таймер останавливается - 0% CPU).
+    let start_viz_timer: Rc<dyn Fn()> = {
+        let timer = Rc::clone(&viz_timer);
+        let player = Rc::clone(&player);
+        let viz_proc = Rc::clone(&viz_processor);
+        let weak = ui.as_weak();
+        Rc::new(move || {
+            let weak = weak.clone();
+            let player = Rc::clone(&player);
+            let viz_proc = Rc::clone(&viz_proc);
+            let timer_cb = Rc::clone(&timer);
+            timer.start(
+                slint::TimerMode::Repeated,
+                Duration::from_millis(33),
+                move || {
+                    let Some(ui) = weak.upgrade() else { return };
+                    if !ui.get_audio_viz_open() {
+                        timer_cb.stop();
+                        return;
+                    }
+                    let consumer_opt = if viz_proc.borrow().is_none() {
+                        player.borrow_mut().take_viz_consumer()
+                    } else {
+                        None
+                    };
+                    if let Some(consumer) = consumer_opt {
+                        let sr = player.borrow().sample_rate();
+                        *viz_proc.borrow_mut() =
+                            Some(audio::visualizer::VisualizerProcessor::new(consumer, sr));
+                    }
+                    let is_paused = !ui.get_playing();
+                    let mut proc_ref = viz_proc.borrow_mut();
+                    if let Some(proc) = proc_ref.as_mut() {
+                        let (still_active, levels) = proc.update(is_paused);
+                        let levels_vec: Vec<f32> = levels.to_vec();
+                        ui.set_audio_viz_bands(slint::ModelRc::new(slint::VecModel::from(levels_vec)));
+                        if is_paused && !still_active {
+                            // Инвариант энергосбережения: 0% CPU на паузе!
+                            timer_cb.stop();
+                        }
+                    }
+                },
+            );
+        })
+    };
+    *start_viz_slot.borrow_mut() = Some(Rc::clone(&start_viz_timer));
 
     // ---- Aux-цикл этапа 3: миниатюры, файловые операции, пакет ----
     // Тик 100 мс; останавливается, когда вся фоновая работа этапа завершена
@@ -2798,6 +3067,7 @@ fn main() -> anyhow::Result<()> {
         let timer = Rc::clone(&audio_timer);
         let video_timer = Rc::clone(&video_timer);
         let start_audio_poll = Rc::clone(&start_audio_poll);
+        let start_viz_timer = Rc::clone(&start_viz_timer);
         let start_video_timer = Rc::clone(&start_video_timer);
         let renderer = Rc::clone(&renderer);
         let weak = ui.as_weak();
@@ -2827,6 +3097,9 @@ fn main() -> anyhow::Result<()> {
                 player.resume();
                 ui.set_playing(true);
                 start_audio_poll();
+                if ui.get_audio_viz_open() {
+                    start_viz_timer();
+                }
                 if player.has_video() {
                     renderer.borrow_mut().video_pass_mut().on_pause_changed(false);
                     start_video_timer();
@@ -2888,6 +3161,999 @@ fn main() -> anyhow::Result<()> {
             let muted = !ui.get_muted();
             player.borrow().set_muted(muted);
             ui.set_muted(muted);
+        });
+    }
+
+    // ---- Панель инструментов аудио (AudioToolbar) ----
+    {
+        let playlist = Rc::clone(&playlist);
+        let weak = ui.as_weak();
+        ui.on_audio_toggle_repeat(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let next_mode = playlist.borrow().repeat_mode().next();
+            playlist.borrow_mut().set_repeat_mode(next_mode);
+            let mode_int = match next_mode {
+                router::RepeatMode::Off => 0,
+                router::RepeatMode::Track => 1,
+                router::RepeatMode::All => 2,
+            };
+            ui.set_audio_repeat_mode(mode_int);
+        });
+    }
+    {
+        let playlist = Rc::clone(&playlist);
+        let weak = ui.as_weak();
+        ui.on_audio_toggle_shuffle(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let cur = playlist.borrow().is_shuffle();
+            let next = !cur;
+            playlist.borrow_mut().set_shuffle(next);
+            ui.set_audio_shuffle(next);
+        });
+    }
+    {
+        let loop_a = Rc::clone(&loop_a);
+        let loop_b = Rc::clone(&loop_b);
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_set_point_a(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if loop_a.get().is_some() && loop_b.get().is_none() {
+                loop_a.set(None);
+                ui.set_audio_has_loop_a(false);
+                ui.set_audio_loop_a_sec(0.0);
+                ui.set_audio_loop_a_text("".into());
+            } else {
+                let us = player.borrow().position_us().unwrap_or(0);
+                let pos_sec = us as f32 / 1.0e6;
+                loop_a.set(Some(pos_sec));
+                ui.set_audio_has_loop_a(true);
+                ui.set_audio_loop_a_sec(pos_sec);
+                ui.set_audio_loop_a_text(fmt_time(us).into());
+            }
+            let a_us = loop_a.get().map(|s| (s * 1.0e6) as u64);
+            let b_us = loop_b.get().map(|s| (s * 1.0e6) as u64);
+            player.borrow().set_loop(a_us, b_us);
+        });
+    }
+    {
+        let loop_a = Rc::clone(&loop_a);
+        let loop_b = Rc::clone(&loop_b);
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_set_point_b(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if loop_b.get().is_some() && loop_a.get().is_none() {
+                loop_b.set(None);
+                ui.set_audio_has_loop_b(false);
+                ui.set_audio_loop_b_sec(0.0);
+                ui.set_audio_loop_b_text("".into());
+            } else {
+                let us = player.borrow().position_us().unwrap_or(0);
+                let pos_sec = us as f32 / 1.0e6;
+                loop_b.set(Some(pos_sec));
+                ui.set_audio_has_loop_b(true);
+                ui.set_audio_loop_b_sec(pos_sec);
+                ui.set_audio_loop_b_text(fmt_time(us).into());
+            }
+            let a_us = loop_a.get().map(|s| (s * 1.0e6) as u64);
+            let b_us = loop_b.get().map(|s| (s * 1.0e6) as u64);
+            player.borrow().set_loop(a_us, b_us);
+        });
+    }
+    {
+        let loop_a = Rc::clone(&loop_a);
+        let loop_b = Rc::clone(&loop_b);
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_reset_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            loop_a.set(None);
+            loop_b.set(None);
+            ui.set_audio_has_loop_a(false);
+            ui.set_audio_has_loop_b(false);
+            ui.set_audio_loop_a_sec(0.0);
+            ui.set_audio_loop_b_sec(0.0);
+            ui.set_audio_loop_a_text("".into());
+            ui.set_audio_loop_b_text("".into());
+            player.borrow().set_loop(None, None);
+        });
+    }
+    {
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_set_speed(move |spd| {
+            let Some(ui) = weak.upgrade() else { return };
+            let spd = spd.clamp(0.5, 2.0);
+            player.borrow().set_speed(spd);
+            ui.set_audio_speed(spd);
+            ui.set_audio_speed_text(format!("{spd:.2}x").into());
+        });
+    }
+    {
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_toggle_preserve_pitch(move |on| {
+            let Some(ui) = weak.upgrade() else { return };
+            player.borrow().set_preserve_pitch(on);
+            ui.set_audio_preserve_pitch(on);
+        });
+    }
+    {
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_eq_toggle_enabled(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let cur = player.borrow().is_eq_enabled();
+            let next = !cur;
+            player.borrow().set_eq_enabled(next);
+            ui.set_audio_eq_enabled(next);
+            ui.set_audio_eq_active(next);
+        });
+    }
+    {
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_eq_reset_all(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            player.borrow().set_preamp(0.0);
+            for i in 0..10 {
+                player.borrow().set_eq_band(i, 0.0);
+            }
+            ui.set_audio_eq_preamp(0.5);
+            ui.set_audio_eq_preamp_text("0.0 dB".into());
+            let bands = vec![0.5f32; 10];
+            let texts: Vec<slint::SharedString> = vec!["0.0".into(); 10];
+            ui.set_audio_eq_bands(slint::ModelRc::new(slint::VecModel::from(bands)));
+            ui.set_audio_eq_band_texts(slint::ModelRc::new(slint::VecModel::from(texts)));
+            ui.set_audio_eq_preset(0);
+        });
+    }
+    {
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_eq_select_preset(move |id| {
+            let Some(ui) = weak.upgrade() else { return };
+            let preset = match id {
+                0 => audio::dsp::EqPreset::Flat,
+                1 => audio::dsp::EqPreset::BassBoost,
+                2 => audio::dsp::EqPreset::Vocal,
+                3 => audio::dsp::EqPreset::Rock,
+                4 => audio::dsp::EqPreset::Electronic,
+                5 => audio::dsp::EqPreset::Classical,
+                6 => audio::dsp::EqPreset::Night,
+                _ => audio::dsp::EqPreset::Flat,
+            };
+            player.borrow().apply_eq_preset(preset);
+            let (preamp_db, band_dbs) = preset.values();
+            let preamp_val = (preamp_db + 12.0) / 24.0;
+            ui.set_audio_eq_preamp(preamp_val);
+            ui.set_audio_eq_preamp_text(format!("{preamp_db:+.1} dB").into());
+
+            let mut band_vals = Vec::with_capacity(10);
+            let mut band_texts: Vec<slint::SharedString> = Vec::with_capacity(10);
+            for db in band_dbs {
+                band_vals.push((db + 12.0) / 24.0);
+                band_texts.push(format!("{db:+.1}").into());
+            }
+            ui.set_audio_eq_bands(slint::ModelRc::new(slint::VecModel::from(band_vals)));
+            ui.set_audio_eq_band_texts(slint::ModelRc::new(slint::VecModel::from(band_texts)));
+            ui.set_audio_eq_preset(id);
+        });
+    }
+    {
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_eq_preamp_changed(move |v| {
+            let Some(ui) = weak.upgrade() else { return };
+            let v = v.clamp(0.0, 1.0);
+            let db = -12.0 + v * 24.0;
+            player.borrow().set_preamp(db);
+            ui.set_audio_eq_preamp(v);
+            ui.set_audio_eq_preamp_text(format!("{db:+.1} dB").into());
+            ui.set_audio_eq_preset(-1);
+        });
+    }
+    {
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_eq_preamp_reset(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            player.borrow().set_preamp(0.0);
+            ui.set_audio_eq_preamp(0.5);
+            ui.set_audio_eq_preamp_text("0.0 dB".into());
+            ui.set_audio_eq_preset(-1);
+        });
+    }
+    {
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_eq_band_changed(move |idx, v| {
+            let Some(ui) = weak.upgrade() else { return };
+            let idx = idx as usize;
+            if idx < 10 {
+                let v = v.clamp(0.0, 1.0);
+                let db = -12.0 + v * 24.0;
+                player.borrow().set_eq_band(idx, db);
+                let mut bands: Vec<f32> = ui.get_audio_eq_bands().iter().collect();
+                if idx < bands.len() {
+                    bands[idx] = v;
+                    ui.set_audio_eq_bands(slint::ModelRc::new(slint::VecModel::from(bands)));
+                }
+                let mut texts: Vec<slint::SharedString> =
+                    ui.get_audio_eq_band_texts().iter().collect();
+                if idx < texts.len() {
+                    texts[idx] = format!("{db:+.1}").into();
+                    ui.set_audio_eq_band_texts(slint::ModelRc::new(slint::VecModel::from(texts)));
+                }
+                ui.set_audio_eq_preset(-1);
+            }
+        });
+    }
+    {
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_eq_band_reset(move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            let idx = idx as usize;
+            if idx < 10 {
+                player.borrow().set_eq_band(idx, 0.0);
+                let mut bands: Vec<f32> = ui.get_audio_eq_bands().iter().collect();
+                if idx < bands.len() {
+                    bands[idx] = 0.5;
+                    ui.set_audio_eq_bands(slint::ModelRc::new(slint::VecModel::from(bands)));
+                }
+                let mut texts: Vec<slint::SharedString> =
+                    ui.get_audio_eq_band_texts().iter().collect();
+                if idx < texts.len() {
+                    texts[idx] = "0.0".into();
+                    ui.set_audio_eq_band_texts(slint::ModelRc::new(slint::VecModel::from(texts)));
+                }
+                ui.set_audio_eq_preset(-1);
+            }
+        });
+    }
+
+    // ---- Спектроанализатор аудио ----
+    {
+        let player = Rc::clone(&player);
+        let viz_timer = Rc::clone(&viz_timer);
+        let viz_processor = Rc::clone(&viz_processor);
+        let start_viz = Rc::clone(&start_viz_timer);
+        let weak = ui.as_weak();
+        ui.on_audio_toggle_viz(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let viz_open = !ui.get_audio_viz_open();
+            ui.set_audio_viz_open(viz_open);
+            player.borrow().set_visualizer_enabled(viz_open);
+            if viz_open {
+                start_viz();
+            } else {
+                viz_timer.stop();
+                if let Some(proc) = viz_processor.borrow_mut().as_mut() {
+                    proc.reset();
+                }
+                let zeroes = vec![0.0_f32; audio::visualizer::SPECTRUM_BANDS];
+                ui.set_audio_viz_bands(slint::ModelRc::new(slint::VecModel::from(zeroes)));
+            }
+        });
+    }
+
+    // ---- Неразрушающий редактор аудио (Trim, Fade, Gain) ----
+    {
+        let player = Rc::clone(&player);
+        let history = Rc::clone(&audio_edit_history);
+        let weak = ui.as_weak();
+        ui.on_audio_toggle_edit(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let next_open = !ui.get_audio_edit_open();
+            ui.set_audio_edit_open(next_open);
+            if next_open {
+                let dur = ui.get_duration_sec() as f64;
+                let initial = audio::edit::AudioEditState {
+                    trim_start_sec: 0.0,
+                    trim_end_sec: if dur > 0.0 { dur } else { 1.0 },
+                    fade_in_sec: 0.0,
+                    fade_out_sec: 0.0,
+                    gain_db: 0.0,
+                    include_eq_and_speed: true,
+                };
+                *history.borrow_mut() = audio::edit::AudioEditHistory::new(initial.clone());
+                sync_audio_edit_ui(&ui, &history.borrow(), dur);
+                player.borrow().set_edit_preview(
+                    true,
+                    initial.trim_start_sec as f32,
+                    initial.trim_end_sec as f32,
+                    initial.fade_in_sec as f32,
+                    initial.fade_out_sec as f32,
+                    initial.gain_db as f32,
+                );
+            } else {
+                ui.set_audio_edit_playing_selection(false);
+                player.borrow().set_edit_preview(false, 0.0, 0.0, 0.0, 0.0, 0.0);
+            }
+        });
+    }
+    {
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_edit_closed(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_audio_edit_playing_selection(false);
+            }
+            player.borrow().set_edit_preview(false, 0.0, 0.0, 0.0, 0.0, 0.0);
+        });
+    }
+    {
+        let history = Rc::clone(&audio_edit_history);
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_edit_undo(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let dur = ui.get_duration_sec() as f64;
+            if history.borrow_mut().undo().is_some() {
+                sync_audio_edit_ui(&ui, &history.borrow(), dur);
+                let cur = history.borrow().current().clone();
+                player.borrow().set_edit_preview(
+                    true,
+                    cur.trim_start_sec as f32,
+                    cur.trim_end_sec as f32,
+                    cur.fade_in_sec as f32,
+                    cur.fade_out_sec as f32,
+                    cur.gain_db as f32,
+                );
+            }
+        });
+    }
+    {
+        let history = Rc::clone(&audio_edit_history);
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_edit_redo(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let dur = ui.get_duration_sec() as f64;
+            if history.borrow_mut().redo().is_some() {
+                sync_audio_edit_ui(&ui, &history.borrow(), dur);
+                let cur = history.borrow().current().clone();
+                player.borrow().set_edit_preview(
+                    true,
+                    cur.trim_start_sec as f32,
+                    cur.trim_end_sec as f32,
+                    cur.fade_in_sec as f32,
+                    cur.fade_out_sec as f32,
+                    cur.gain_db as f32,
+                );
+            }
+        });
+    }
+    {
+        let history = Rc::clone(&audio_edit_history);
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_edit_trim_changed(move |s_ratio, e_ratio| {
+            let Some(ui) = weak.upgrade() else { return };
+            let dur = ui.get_duration_sec() as f64;
+            let s_sec = (s_ratio as f64 * dur).clamp(0.0, dur);
+            let e_sec = (e_ratio as f64 * dur).clamp(0.0, dur);
+            let mut cur = history.borrow().current().clone();
+            cur.trim_start_sec = s_sec.min(e_sec);
+            cur.trim_end_sec = s_sec.max(e_sec);
+            history.borrow_mut().push_state(cur.clone());
+            sync_audio_edit_ui(&ui, &history.borrow(), dur);
+            player.borrow().set_edit_preview(
+                true,
+                cur.trim_start_sec as f32,
+                cur.trim_end_sec as f32,
+                cur.fade_in_sec as f32,
+                cur.fade_out_sec as f32,
+                cur.gain_db as f32,
+            );
+        });
+    }
+    {
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_edit_seek(move |pos_ratio| {
+            let Some(ui) = weak.upgrade() else { return };
+            let dur = ui.get_duration_sec() as f64;
+            let seek_sec = (pos_ratio as f64 * dur).clamp(0.0, dur);
+            let seek_us = (seek_sec * 1.0e6) as u64;
+            let _ = player.borrow_mut().seek(seek_us);
+            ui.set_position_sec(seek_sec as f32);
+            ui.set_position_text(fmt_time(seek_us).into());
+        });
+    }
+    {
+        let history = Rc::clone(&audio_edit_history);
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_edit_start_edited(move |text| {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(sec) = parse_time_ms(&text) {
+                let dur = ui.get_duration_sec() as f64;
+                let mut cur = history.borrow().current().clone();
+                cur.trim_start_sec = sec.clamp(0.0, cur.trim_end_sec);
+                history.borrow_mut().push_state(cur.clone());
+                sync_audio_edit_ui(&ui, &history.borrow(), dur);
+                player.borrow().set_edit_preview(
+                    true,
+                    cur.trim_start_sec as f32,
+                    cur.trim_end_sec as f32,
+                    cur.fade_in_sec as f32,
+                    cur.fade_out_sec as f32,
+                    cur.gain_db as f32,
+                );
+            }
+        });
+    }
+    {
+        let history = Rc::clone(&audio_edit_history);
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_edit_end_edited(move |text| {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(sec) = parse_time_ms(&text) {
+                let dur = ui.get_duration_sec() as f64;
+                let mut cur = history.borrow().current().clone();
+                cur.trim_end_sec = sec.clamp(cur.trim_start_sec, dur);
+                history.borrow_mut().push_state(cur.clone());
+                sync_audio_edit_ui(&ui, &history.borrow(), dur);
+                player.borrow().set_edit_preview(
+                    true,
+                    cur.trim_start_sec as f32,
+                    cur.trim_end_sec as f32,
+                    cur.fade_in_sec as f32,
+                    cur.fade_out_sec as f32,
+                    cur.gain_db as f32,
+                );
+            }
+        });
+    }
+    {
+        let history = Rc::clone(&audio_edit_history);
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_edit_set_start_current(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let cur_sec = player.borrow().position_us().map_or(0.0, |us| us as f64 / 1.0e6);
+            let dur = ui.get_duration_sec() as f64;
+            let mut cur = history.borrow().current().clone();
+            cur.trim_start_sec = cur_sec.clamp(0.0, cur.trim_end_sec);
+            history.borrow_mut().push_state(cur.clone());
+            sync_audio_edit_ui(&ui, &history.borrow(), dur);
+            player.borrow().set_edit_preview(
+                true,
+                cur.trim_start_sec as f32,
+                cur.trim_end_sec as f32,
+                cur.fade_in_sec as f32,
+                cur.fade_out_sec as f32,
+                cur.gain_db as f32,
+            );
+        });
+    }
+    {
+        let history = Rc::clone(&audio_edit_history);
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_edit_set_end_current(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let cur_sec = player.borrow().position_us().map_or(0.0, |us| us as f64 / 1.0e6);
+            let dur = ui.get_duration_sec() as f64;
+            let mut cur = history.borrow().current().clone();
+            cur.trim_end_sec = cur_sec.clamp(cur.trim_start_sec, dur);
+            history.borrow_mut().push_state(cur.clone());
+            sync_audio_edit_ui(&ui, &history.borrow(), dur);
+            player.borrow().set_edit_preview(
+                true,
+                cur.trim_start_sec as f32,
+                cur.trim_end_sec as f32,
+                cur.fade_in_sec as f32,
+                cur.fade_out_sec as f32,
+                cur.gain_db as f32,
+            );
+        });
+    }
+    {
+        let history = Rc::clone(&audio_edit_history);
+        let player = Rc::clone(&player);
+        let start_audio_poll = Rc::clone(&start_audio_poll);
+        let weak = ui.as_weak();
+        ui.on_audio_edit_toggle_play_selection(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let cur_sel = !ui.get_audio_edit_playing_selection();
+            ui.set_audio_edit_playing_selection(cur_sel);
+            if cur_sel {
+                let cur = history.borrow().current().clone();
+                let start_us = (cur.trim_start_sec * 1.0e6) as u64;
+                let _ = player.borrow_mut().seek(start_us);
+                ui.set_position_sec(cur.trim_start_sec as f32);
+                ui.set_position_text(fmt_time(start_us).into());
+                if !ui.get_playing() {
+                    player.borrow_mut().resume();
+                    ui.set_playing(true);
+                    start_audio_poll();
+                }
+            }
+        });
+    }
+    {
+        let history = Rc::clone(&audio_edit_history);
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_edit_fade_in_changed(move |v| {
+            let Some(ui) = weak.upgrade() else { return };
+            let dur = ui.get_duration_sec() as f64;
+            let fade_sec = (v.clamp(0.0, 1.0) * 10.0) as f64;
+            let mut cur = history.borrow().current().clone();
+            cur.fade_in_sec = fade_sec;
+            history.borrow_mut().push_state(cur.clone());
+            sync_audio_edit_ui(&ui, &history.borrow(), dur);
+            player.borrow().set_edit_preview(
+                true,
+                cur.trim_start_sec as f32,
+                cur.trim_end_sec as f32,
+                cur.fade_in_sec as f32,
+                cur.fade_out_sec as f32,
+                cur.gain_db as f32,
+            );
+        });
+    }
+    {
+        let history = Rc::clone(&audio_edit_history);
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_edit_fade_in_reset(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let dur = ui.get_duration_sec() as f64;
+            let mut cur = history.borrow().current().clone();
+            cur.fade_in_sec = 0.0;
+            history.borrow_mut().push_state(cur.clone());
+            sync_audio_edit_ui(&ui, &history.borrow(), dur);
+            player.borrow().set_edit_preview(
+                true,
+                cur.trim_start_sec as f32,
+                cur.trim_end_sec as f32,
+                cur.fade_in_sec as f32,
+                cur.fade_out_sec as f32,
+                cur.gain_db as f32,
+            );
+        });
+    }
+    {
+        let history = Rc::clone(&audio_edit_history);
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_edit_fade_out_changed(move |v| {
+            let Some(ui) = weak.upgrade() else { return };
+            let dur = ui.get_duration_sec() as f64;
+            let fade_sec = (v.clamp(0.0, 1.0) * 10.0) as f64;
+            let mut cur = history.borrow().current().clone();
+            cur.fade_out_sec = fade_sec;
+            history.borrow_mut().push_state(cur.clone());
+            sync_audio_edit_ui(&ui, &history.borrow(), dur);
+            player.borrow().set_edit_preview(
+                true,
+                cur.trim_start_sec as f32,
+                cur.trim_end_sec as f32,
+                cur.fade_in_sec as f32,
+                cur.fade_out_sec as f32,
+                cur.gain_db as f32,
+            );
+        });
+    }
+    {
+        let history = Rc::clone(&audio_edit_history);
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_edit_fade_out_reset(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let dur = ui.get_duration_sec() as f64;
+            let mut cur = history.borrow().current().clone();
+            cur.fade_out_sec = 0.0;
+            history.borrow_mut().push_state(cur.clone());
+            sync_audio_edit_ui(&ui, &history.borrow(), dur);
+            player.borrow().set_edit_preview(
+                true,
+                cur.trim_start_sec as f32,
+                cur.trim_end_sec as f32,
+                cur.fade_in_sec as f32,
+                cur.fade_out_sec as f32,
+                cur.gain_db as f32,
+            );
+        });
+    }
+    {
+        let history = Rc::clone(&audio_edit_history);
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_edit_gain_changed(move |v| {
+            let Some(ui) = weak.upgrade() else { return };
+            let dur = ui.get_duration_sec() as f64;
+            let db = (-24.0 + v.clamp(0.0, 1.0) * 48.0) as f64;
+            let mut cur = history.borrow().current().clone();
+            cur.gain_db = db;
+            history.borrow_mut().push_state(cur.clone());
+            sync_audio_edit_ui(&ui, &history.borrow(), dur);
+            player.borrow().set_edit_preview(
+                true,
+                cur.trim_start_sec as f32,
+                cur.trim_end_sec as f32,
+                cur.fade_in_sec as f32,
+                cur.fade_out_sec as f32,
+                cur.gain_db as f32,
+            );
+        });
+    }
+    {
+        let history = Rc::clone(&audio_edit_history);
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_edit_gain_reset(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let dur = ui.get_duration_sec() as f64;
+            let mut cur = history.borrow().current().clone();
+            cur.gain_db = 0.0;
+            history.borrow_mut().push_state(cur.clone());
+            sync_audio_edit_ui(&ui, &history.borrow(), dur);
+            player.borrow().set_edit_preview(
+                true,
+                cur.trim_start_sec as f32,
+                cur.trim_end_sec as f32,
+                cur.fade_in_sec as f32,
+                cur.fade_out_sec as f32,
+                cur.gain_db as f32,
+            );
+        });
+    }
+    {
+        let history = Rc::clone(&audio_edit_history);
+        let player = Rc::clone(&player);
+        let show_toast = Rc::clone(&show_toast);
+        let weak = ui.as_weak();
+        ui.on_audio_edit_normalize(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let dur = ui.get_duration_sec() as f64;
+            let cur = history.borrow().current().clone();
+            let points = ui.get_audio_waveform_points();
+            let num_pts = points.row_count();
+            let s_ratio = if dur > 0.0 { cur.trim_start_sec / dur } else { 0.0 };
+            let e_ratio = if dur > 0.0 { cur.trim_end_sec / dur } else { 1.0 };
+            let mut peak: f32 = 0.0;
+            if num_pts > 0 {
+                let start_idx = ((s_ratio * num_pts as f64).floor() as usize).min(num_pts - 1);
+                let end_idx = ((e_ratio * num_pts as f64).ceil() as usize).min(num_pts);
+                for i in start_idx..end_idx {
+                    if let Some(pt) = points.row_data(i) {
+                        peak = peak.max(pt.min.abs()).max(pt.max.abs());
+                    }
+                }
+            }
+            if peak < 0.001 {
+                peak = 1.0;
+            }
+            let gain_db = audio::edit::compute_normalization_gain(peak) as f64;
+            let mut new_state = cur;
+            new_state.gain_db = gain_db;
+            history.borrow_mut().push_state(new_state.clone());
+            sync_audio_edit_ui(&ui, &history.borrow(), dur);
+            player.borrow().set_edit_preview(
+                true,
+                new_state.trim_start_sec as f32,
+                new_state.trim_end_sec as f32,
+                new_state.fade_in_sec as f32,
+                new_state.fade_out_sec as f32,
+                new_state.gain_db as f32,
+            );
+            show_toast(&format!("Нормализация: {:+.1} dB", gain_db));
+        });
+    }
+    {
+        let history = Rc::clone(&audio_edit_history);
+        let weak = ui.as_weak();
+        ui.on_audio_edit_toggle_include_eq(move |on| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cur = history.borrow().current().clone();
+            cur.include_eq_and_speed = on;
+            history.borrow_mut().push_state(cur);
+            ui.set_audio_edit_include_eq_speed(on);
+        });
+    }
+
+    // ---- Экспорт аудио («Сохранить как…») ----
+    {
+        let export_formats = Rc::clone(&export_formats);
+        let current_media = Rc::clone(&current_media);
+        let weak = ui.as_weak();
+        ui.on_audio_edit_open_export(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let formats = audio::export::get_available_export_formats();
+            let format_labels: Vec<slint::SharedString> =
+                formats.iter().map(|f| f.label().into()).collect();
+            *export_formats.borrow_mut() = formats;
+            ui.set_audio_export_formats(slint::ModelRc::new(slint::VecModel::from(
+                format_labels,
+            )));
+            ui.set_audio_export_selected_format(0);
+            ui.set_audio_export_selected_bitrate(3); // 256 kbps
+            ui.set_audio_export_exporting(false);
+            ui.set_audio_export_progress(0.0);
+            ui.set_audio_export_status(String::new().into());
+
+            if let Some((path, _)) = current_media.borrow().as_ref() {
+                let parent = path.parent().unwrap_or(Path::new(""));
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
+                let ext = export_formats.borrow().first().map_or("wav", |f| f.extension());
+                let default_output = parent.join(format!("{stem}_edited.{ext}"));
+                ui.set_audio_export_path(default_output.to_string_lossy().to_string().into());
+            }
+            ui.set_audio_export_open(true);
+        });
+    }
+    {
+        let export_formats = Rc::clone(&export_formats);
+        let weak = ui.as_weak();
+        ui.on_audio_export_select_format(move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            let idx = idx as usize;
+            let formats = export_formats.borrow();
+            if let Some(fmt) = formats.get(idx) {
+                ui.set_audio_export_selected_format(idx as i32);
+                let cur_path = PathBuf::from(ui.get_audio_export_path().as_str());
+                let new_path = cur_path.with_extension(fmt.extension());
+                ui.set_audio_export_path(new_path.to_string_lossy().to_string().into());
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_audio_export_select_bitrate(move |idx| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_audio_export_selected_bitrate(idx);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_audio_export_browse(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let cur_path = PathBuf::from(ui.get_audio_export_path().as_str());
+            let initial_name = cur_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("output.wav");
+            let filters = &[("Аудио", &["wav", "flac", "mp3", "m4a", "ogg"][..])];
+            if let Some(chosen) = dialog::save_file("Экспорт аудио", filters, initial_name) {
+                ui.set_audio_export_path(chosen.to_string_lossy().to_string().into());
+            }
+        });
+    }
+    {
+        let export_formats = Rc::clone(&export_formats);
+        let export_cancel = Rc::clone(&export_cancel_flag);
+        let current_media = Rc::clone(&current_media);
+        let history = Rc::clone(&audio_edit_history);
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_audio_export_start(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let out_path = PathBuf::from(ui.get_audio_export_path().as_str());
+            let formats = export_formats.borrow();
+            let fmt_idx = ui.get_audio_export_selected_format() as usize;
+            let Some(&format) = formats.get(fmt_idx) else { return };
+            let bitrate_idx = ui.get_audio_export_selected_bitrate();
+            let bitrate_kbps = match bitrate_idx {
+                0 => 96,
+                1 => 128,
+                2 => 192,
+                3 => 256,
+                4 => 320,
+                _ => 256,
+            };
+            let Some((src_path, _)) = current_media.borrow().clone() else { return };
+            let edit_state = history.borrow().current().clone();
+            let dsp_params = Arc::clone(player.borrow().dsp_params());
+
+            let options = audio::export::AudioExportOptions {
+                format,
+                bitrate_kbps,
+                edit: edit_state,
+            };
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            *export_cancel.borrow_mut() = Some(Arc::clone(&cancel));
+
+            ui.set_audio_export_exporting(true);
+            ui.set_audio_export_progress(0.0);
+            ui.set_audio_export_status("Экспорт...".into());
+
+            let ui_weak_progress = ui.as_weak();
+            let ui_weak_complete = ui.as_weak();
+            audio::export::export_audio_async(
+                src_path,
+                out_path,
+                options,
+                dsp_params,
+                cancel,
+                move |progress| {
+                    let ui_weak = ui_weak_progress.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_weak.upgrade() {
+                            ui.set_audio_export_progress(progress);
+                        }
+                    });
+                },
+                move |res| {
+                    let ui_weak = ui_weak_complete.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_weak.upgrade() {
+                            ui.set_audio_export_exporting(false);
+                            match res {
+                                Ok(()) => {
+                                    ui.set_audio_export_status("Готово!".into());
+                                    ui.set_audio_export_open(false);
+                                    ui.set_toast("Экспорт аудио завершён успешно".into());
+                                }
+                                Err(err) => {
+                                    ui.set_audio_export_status(format!("Ошибка: {err}").into());
+                                    ui.set_toast(format!("Ошибка экспорта: {err}").into());
+                                }
+                            }
+                        }
+                    });
+                },
+            );
+        });
+    }
+    {
+        let export_cancel = Rc::clone(&export_cancel_flag);
+        let weak = ui.as_weak();
+        ui.on_audio_export_cancel(move || {
+            if let Some(cancel) = export_cancel.borrow().as_ref() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            if let Some(ui) = weak.upgrade() {
+                ui.set_audio_export_status("Отменено".into());
+                ui.set_audio_export_exporting(false);
+            }
+        });
+    }
+
+    // ---- Редактор тегов аудио ----
+    {
+        let current_media = Rc::clone(&current_media);
+        let show_toast = Rc::clone(&show_toast);
+        let weak = ui.as_weak();
+        ui.on_audio_toggle_tags(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_audio_tags_open() {
+                ui.set_audio_tags_open(false);
+                return;
+            }
+            let media_binding = current_media.borrow();
+            let Some((path, _)) = media_binding.as_ref() else { return };
+            match audio::tags::AudioMetadataTags::read_from_file(path) {
+                Ok(tags) => {
+                    ui.set_audio_tags_title(tags.title.as_str().into());
+                    ui.set_audio_tags_artist(tags.artist.as_str().into());
+                    ui.set_audio_tags_album(tags.album.as_str().into());
+                    ui.set_audio_tags_album_artist(tags.album_artist.as_str().into());
+                    ui.set_audio_tags_year(tags.year.as_str().into());
+                    ui.set_audio_tags_track(tags.track_number.as_str().into());
+                    ui.set_audio_tags_genre(tags.genre.as_str().into());
+                    ui.set_audio_tags_open(true);
+                }
+                Err(e) => {
+                    show_toast(&format!("Не удалось прочитать теги: {e}"));
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_audio_tags_title_edited(move |s| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_audio_tags_title(s);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_audio_tags_artist_edited(move |s| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_audio_tags_artist(s);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_audio_tags_album_edited(move |s| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_audio_tags_album(s);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_audio_tags_album_artist_edited(move |s| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_audio_tags_album_artist(s);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_audio_tags_year_edited(move |s| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_audio_tags_year(s);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_audio_tags_track_edited(move |s| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_audio_tags_track(s);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_audio_tags_genre_edited(move |s| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_audio_tags_genre(s);
+            }
+        });
+    }
+    {
+        let current_media = Rc::clone(&current_media);
+        let renderer = Rc::clone(&renderer);
+        let player = Rc::clone(&player);
+        let audio_info = Rc::clone(&audio_info);
+        let gps_slot = Rc::clone(&gps_slot);
+        let show_toast = Rc::clone(&show_toast);
+        let weak = ui.as_weak();
+        ui.on_audio_tags_save(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some((path, _)) = current_media.borrow().clone() else { return };
+            let tags = audio::tags::AudioMetadataTags {
+                title: ui.get_audio_tags_title().trim().to_string(),
+                artist: ui.get_audio_tags_artist().trim().to_string(),
+                album: ui.get_audio_tags_album().trim().to_string(),
+                album_artist: ui.get_audio_tags_album_artist().trim().to_string(),
+                year: ui.get_audio_tags_year().trim().to_string(),
+                track_number: ui.get_audio_tags_track().trim().to_string(),
+                genre: ui.get_audio_tags_genre().trim().to_string(),
+            };
+            match tags.save_to_file(&path) {
+                Ok(()) => {
+                    ui.set_audio_tags_open(false);
+                    show_toast("Теги успешно сохранены");
+                    if !tags.title.is_empty() {
+                        ui.set_audio_track_title(tags.title.as_str().into());
+                        ui.set_track_title(tags.title.as_str().into());
+                    }
+                    if !tags.artist.is_empty() {
+                        ui.set_audio_artist(tags.artist.as_str().into());
+                    }
+                    if !tags.album.is_empty() {
+                        ui.set_audio_album(tags.album.as_str().into());
+                    }
+                    if !tags.year.is_empty() {
+                        ui.set_audio_year(tags.year.as_str().into());
+                    }
+                    refresh_info_panel(
+                        &ui,
+                        &renderer,
+                        &player,
+                        &current_media,
+                        &audio_info,
+                        &gps_slot,
+                    );
+                }
+                Err(e) => {
+                    show_toast(&format!("Ошибка сохранения тегов: {e}"));
+                }
+            }
         });
     }
 
@@ -3896,6 +5162,92 @@ fn main() -> anyhow::Result<()> {
             ui.set_batch_open(true);
             tracing::info!(target: "app", "KOMA_PANEL=batch: панель пакетной обработки на старте");
         }
+        "volume" => {
+            ui.set_audio_vol_open(true);
+            tracing::info!(target: "app", "KOMA_PANEL=volume: поповер громкости аудио");
+        }
+        "speed" => {
+            ui.set_audio_speed_open(true);
+            tracing::info!(target: "app", "KOMA_PANEL=speed: поповер скорости аудио");
+        }
+        "eq" => {
+            ui.set_audio_eq_open(true);
+            tracing::info!(target: "app", "KOMA_PANEL=eq: 10-полосный эквалайзер");
+        }
+        "edit" => {
+            ui.set_audio_edit_open(true);
+            let dur = ui.get_duration_sec() as f64;
+            let dur = if dur > 0.0 { dur } else { 10.0 };
+            let initial = audio::edit::AudioEditState {
+                trim_start_sec: 0.0,
+                trim_end_sec: dur,
+                fade_in_sec: 0.0,
+                fade_out_sec: 0.0,
+                gain_db: 0.0,
+                include_eq_and_speed: true,
+            };
+            *audio_edit_history.borrow_mut() = audio::edit::AudioEditHistory::new(initial);
+            sync_audio_edit_ui(&ui, &audio_edit_history.borrow(), dur);
+            tracing::info!(target: "app", "KOMA_PANEL=edit: редактор аудио Trim/Fade");
+        }
+        "tags" => {
+            if let Some((path, _)) = current_media.borrow().as_ref() {
+                if let Ok(tags) = audio::tags::AudioMetadataTags::read_from_file(path) {
+                    ui.set_audio_tags_title(tags.title.as_str().into());
+                    ui.set_audio_tags_artist(tags.artist.as_str().into());
+                    ui.set_audio_tags_album(tags.album.as_str().into());
+                    ui.set_audio_tags_album_artist(tags.album_artist.as_str().into());
+                    ui.set_audio_tags_year(tags.year.as_str().into());
+                    ui.set_audio_tags_track(tags.track_number.as_str().into());
+                    ui.set_audio_tags_genre(tags.genre.as_str().into());
+                }
+            } else {
+                ui.set_audio_tags_title("Koma Test Track".into());
+                ui.set_audio_tags_artist("Antigravity".into());
+                ui.set_audio_tags_album("Test Album".into());
+                ui.set_audio_tags_album_artist("Antigravity".into());
+                ui.set_audio_tags_year("2026".into());
+                ui.set_audio_tags_track("1".into());
+                ui.set_audio_tags_genre("Electronic".into());
+            }
+            ui.set_audio_tags_open(true);
+            tracing::info!(target: "app", "KOMA_PANEL=tags: диалог тегов аудио");
+        }
+        "export" => {
+            let formats = audio::export::get_available_export_formats();
+            let format_labels: Vec<slint::SharedString> =
+                formats.iter().map(|f| f.label().into()).collect();
+            *export_formats.borrow_mut() = formats;
+            ui.set_audio_export_formats(slint::ModelRc::new(slint::VecModel::from(
+                format_labels,
+            )));
+            ui.set_audio_export_selected_format(0);
+            ui.set_audio_export_selected_bitrate(3); // 256 kbps
+            ui.set_audio_export_exporting(false);
+            ui.set_audio_export_progress(0.0);
+            ui.set_audio_export_status(String::new().into());
+            if let Some((path, _)) = current_media.borrow().as_ref() {
+                let parent = path.parent().unwrap_or(Path::new(""));
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
+                let ext = export_formats.borrow().first().map_or("wav", |f| f.extension());
+                let default_output = parent.join(format!("{stem}_edited.{ext}"));
+                ui.set_audio_export_path(default_output.to_string_lossy().to_string().into());
+            } else {
+                ui.set_audio_export_path("/tmp/track_edited.wav".into());
+            }
+            ui.set_audio_export_open(true);
+            tracing::info!(target: "app", "KOMA_PANEL=export: окно экспорта аудио");
+        }
+        "viz" => {
+            ui.set_audio_viz_open(true);
+            player.borrow().set_visualizer_enabled(true);
+            run_start_viz(&start_viz_slot);
+            tracing::info!(target: "app", "KOMA_PANEL=viz: спектроанализатор");
+        }
+        "zoom" | "cover_zoom" => {
+            ui.set_audio_cover_zoomed(true);
+            tracing::info!(target: "app", "KOMA_PANEL=zoom: увеличенная обложка аудио");
+        }
         "settings" => {
             refresh_settings_panel(&ui, &video_prefs.borrow());
             ui.set_settings_open(true);
@@ -3936,6 +5288,10 @@ fn main() -> anyhow::Result<()> {
     if std::env::var("KOMA_DIAG").as_deref() == Ok("narrow") {
         ui.set_diag_narrow(true);
         tracing::info!(target: "app", "KOMA_DIAG=narrow: узкая компоновка цвета");
+    }
+
+    if let Ok(tip) = std::env::var("KOMA_TOOLTIP") {
+        ui.set_diag_tooltip(tip.into());
     }
 
     // ---- Диагностический env-хук: KOMA_WIN=WxH - размер окна (лог. px) ----
