@@ -18,6 +18,7 @@ import { Hud } from "hud.slint";
 import { SettingsOverlay } from "settings.slint";
 import { InfoPanel, InfoRow } from "info.slint";
 import { ImageToolbar, CropOverlay, ResizePanel, SavePanel, OverwritePanel, RenamePanel, BatchPanel, GlassRect } from "image_tools.slint";
+import { AudioToolbar, SpeedPopover, EqualizerPanel, SpectrumVisualizer, WaveformView, AudioEditPanel, AudioExportModal, AudioTagEditorModal, WaveformPoint, VolumePopover } from "audio_tools.slint";
 import { Filmstrip, FilmstripItem } from "filmstrip.slint";
 import { ContextMenu } from "context_menu.slint";
 
@@ -66,10 +67,14 @@ export component MainWindow inherits Window {
     in-out property <bool> frameless: false;
     no-frame: root.frameless;
 
-    in property <bool> has-image: false;
-    in property <bool> has-audio: false;
+    in property <int> media-mode: 0; // 0: Empty, 1: Image, 2: Audio, 3: Video
+    property <bool> is-image: root.media-mode == 1;
+    property <bool> is-audio: root.media-mode == 2;
+    property <bool> is-video: root.media-mode == 3;
+    in property <bool> has-image: root.is-image;
+    in property <bool> has-audio: root.is-audio;
     // Видео активно (для горячих клавиш и слоя субтитров).
-    in property <bool> has-video: false;
+    in property <bool> has-video: root.is-video;
     in property <string> file-title: "";
     in property <string> status-text: "";
     in-out property <bool> overlay-hud: true;
@@ -87,15 +92,97 @@ export component MainWindow inherits Window {
     in property <string> subtitle-text: "";
     // Автоскрытие HUD: true - панель управления видна.
     in-out property <bool> hud-visible: true;
-    // Курсор над панелью управления, тулбаром/панелями редактора или лентой
-    // миниатюр (не скрывать HUD, пока true).
-    in property <bool> hud-hover: hud.hud-hover || toolbar.ui-hover || filmstrip.strip-hover;
+    // Курсор над панелью управления, тулбаром/панелями редактора, лентой
+    // миниатюр или аудио-панелями (не скрывать HUD, пока true).
+    in property <bool> hud-hover: hud.hud-hover || toolbar.ui-hover || filmstrip.strip-hover
+        || audio-toolbar.ui-hover || audio-speed-pop.ui-hover || audio-eq-panel.ui-hover
+        || audio-edit-panel.ui-hover || audio-export-modal.ui-hover || audio-tag-modal.ui-hover
+        || vol-popover.has-hover || root.audio-vol-open
+        || root.audio-speed-open || root.audio-eq-open || root.audio-edit-open || root.audio-export-open || root.audio-tags-open;
     // Панель настроек открыта.
     in-out property <bool> settings-open: false;
     // Панель «Характеристики медиа» открыта (клавиша I / ⓘ в HUD).
     in-out property <bool> info-open: false;
     // Строки характеристик текущего медиафайла (секции + пары).
     in property <[InfoRow]> info-rows: [];
+
+    // ---- Аудио-режим ----
+    in property <image> audio-cover;
+    in property <bool> audio-has-cover: false;
+    in-out property <bool> audio-cover-zoomed: false;
+    in property <string> diag-tooltip: "";
+    in property <string> audio-track-title: "";
+    in property <string> audio-artist: "";
+    in property <string> audio-album: "";
+    in property <string> audio-year: "";
+    in property <string> audio-format-badge: "";
+    in property <bool> audio-has-loop-a: false;
+    in property <float> audio-loop-a-sec: 0.0;
+    in property <string> audio-loop-a-text: "";
+    in property <bool> audio-has-loop-b: false;
+    in property <float> audio-loop-b-sec: 0.0;
+    in property <string> audio-loop-b-text: "";
+    in property <int> audio-repeat-mode: 0; // 0 - Off, 1 - Track, 2 - All
+    in property <bool> audio-shuffle: false;
+    in property <float> audio-speed: 1.0;
+    in property <string> audio-speed-text: "1.00x";
+    in-out property <bool> audio-speed-open: false;
+    in property <bool> audio-preserve-pitch: true;
+    in-out property <bool> audio-eq-open: false;
+    in property <bool> audio-eq-enabled: true;
+    in property <bool> audio-eq-active: false;
+    in property <float> audio-eq-preamp: 0.5;
+    in property <string> audio-eq-preamp-text: "0.0 dB";
+    in property <[float]> audio-eq-bands: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5];
+    in property <[string]> audio-eq-band-texts: ["0.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.0"];
+    in property <int> audio-eq-preset: 0;
+
+    // Спектроанализатор
+    in property <[float]> audio-viz-bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    in-out property <bool> audio-viz-open: false;
+
+    // Волновая форма (Waveform)
+    in property <bool> audio-has-waveform: false;
+    in property <[WaveformPoint]> audio-waveform-points: [];
+
+    // Неразрушающий редактор аудио (Trim, Fade, Gain)
+    in-out property <bool> audio-edit-open: false;
+    in property <float> audio-edit-trim-start: 0.0;
+    in property <float> audio-edit-trim-end: 1.0;
+    in property <string> audio-edit-start-text: "00:00.00";
+    in property <string> audio-edit-end-text: "00:00.00";
+    in property <string> audio-edit-duration-text: "00:00.00";
+    in-out property <bool> audio-vol-open: false;
+    in property <float> audio-edit-fade-in: 0.0;
+    in property <string> audio-edit-fade-in-text: "0.00 с";
+    in property <float> audio-edit-fade-out: 0.0;
+    in property <string> audio-edit-fade-out-text: "0.00 с";
+    in property <float> audio-edit-gain: 0.5;
+    in property <string> audio-edit-gain-text: "0.0 dB";
+    in property <bool> audio-edit-include-eq-speed: true;
+    in property <bool> audio-edit-can-undo: false;
+    in property <bool> audio-edit-can-redo: false;
+    in property <bool> audio-edit-playing-selection: false;
+
+    // Экспорт аудио
+    in-out property <bool> audio-export-open: false;
+    in property <[string]> audio-export-formats: ["WAV 16-бит", "WAV 24-бит", "WAV 32f", "FLAC", "MP3", "M4A", "OGG"];
+    in property <int> audio-export-selected-format: 0;
+    in property <int> audio-export-selected-bitrate: 3;
+    in property <bool> audio-export-exporting: false;
+    in property <float> audio-export-progress: 0.0;
+    in property <string> audio-export-status: "";
+    in property <string> audio-export-path: "";
+
+    // Редактор тегов
+    in-out property <bool> audio-tags-open: false;
+    in property <string> audio-tags-title: "";
+    in property <string> audio-tags-artist: "";
+    in property <string> audio-tags-album: "";
+    in property <string> audio-tags-album-artist: "";
+    in property <string> audio-tags-year: "";
+    in property <string> audio-tags-track: "";
+    in property <string> audio-tags-genre: "";
     // Свойства панели настроек (проксирование в SettingsOverlay).
     in property <[string]> audio-tracks: [];
     in-out property <int> audio-track-index: 0;
@@ -377,6 +464,57 @@ export component MainWindow inherits Window {
     callback batch-pick-dir();
     callback batch-pick-files();
 
+    // ---- Коллбэки аудио-режима ----
+    callback audio-toggle-repeat();
+    callback audio-toggle-shuffle();
+    callback audio-set-point-a();
+    callback audio-set-point-b();
+    callback audio-reset-loop();
+    callback audio-set-speed(float);
+    callback audio-toggle-preserve-pitch(bool);
+    callback audio-eq-toggle-enabled();
+    callback audio-eq-reset-all();
+    callback audio-eq-select-preset(int);
+    callback audio-eq-preamp-changed(float);
+    callback audio-eq-preamp-reset();
+    callback audio-eq-band-changed(int, float);
+    callback audio-eq-band-reset(int);
+    callback audio-toggle-viz();
+    callback audio-toggle-edit();
+    callback audio-edit-closed();
+    callback audio-toggle-tags();
+    callback audio-edit-undo();
+    callback audio-edit-redo();
+    callback audio-edit-trim-changed(float, float);
+    callback audio-edit-seek(float);
+    callback audio-edit-start-edited(string);
+    callback audio-edit-end-edited(string);
+    callback audio-edit-set-start-current();
+    callback audio-edit-set-end-current();
+    callback audio-edit-toggle-play-selection();
+    callback audio-edit-fade-in-changed(float);
+    callback audio-edit-fade-in-reset();
+    callback audio-edit-fade-out-changed(float);
+    callback audio-edit-fade-out-reset();
+    callback audio-edit-gain-changed(float);
+    callback audio-edit-gain-reset();
+    callback audio-edit-normalize();
+    callback audio-edit-toggle-include-eq(bool);
+    callback audio-edit-open-export();
+    callback audio-export-select-format(int);
+    callback audio-export-select-bitrate(int);
+    callback audio-export-browse();
+    callback audio-export-start();
+    callback audio-export-cancel();
+    callback audio-tags-title-edited(string);
+    callback audio-tags-artist-edited(string);
+    callback audio-tags-album-edited(string);
+    callback audio-tags-album-artist-edited(string);
+    callback audio-tags-year-edited(string);
+    callback audio-tags-track-edited(string);
+    callback audio-tags-genre-edited(string);
+    callback audio-tags-save();
+
     // Есть ли вообще контент (картинка или аудио): для заглушки HUD.
     property <bool> has-media: root.has-image || root.has-audio || root.has-video;
 
@@ -395,9 +533,10 @@ export component MainWindow inherits Window {
         property <length> last-x;
         property <length> last-y;
         property <bool> panning: false;
+        enabled: root.is-image;
         // Пипетка - прицел; изображение - grab; остальное - системный.
-        mouse-cursor: root.eyedropper-active ? MouseCursor.crosshair
-            : root.has-image ? (self.panning ? MouseCursor.grabbing : MouseCursor.grab)
+        mouse-cursor: root.eyedropper-active && root.is-image ? MouseCursor.crosshair
+            : root.is-image ? (self.panning ? MouseCursor.grabbing : MouseCursor.grab)
             : MouseCursor.default;
 
         pointer-event(ev) => {
@@ -431,6 +570,10 @@ export component MainWindow inherits Window {
                 // Клик по кадру ставит слайдшоу на паузу.
                 root.pointer-down();
                 root.titlebar-latched = false;
+                if root.has-audio {
+                    root.audio-speed-open = false;
+                    root.audio-eq-open = false;
+                }
             }
             if ev.kind == PointerEventKind.up {
                 self.panning = false;
@@ -468,14 +611,196 @@ export component MainWindow inherits Window {
         }
     }
 
+    // Аудио-режим: фоновый градиент (если нет обложки) + центральная карточка трека
+    if root.is-audio: Rectangle {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        background: root.audio-has-cover ? transparent : @linear-gradient(180deg, #181b26 0%, #10121a 60%, #0a0b10 100%);
+
+        TouchArea {
+            clicked => {
+                root.audio-speed-open = false;
+                root.audio-eq-open = false;
+            }
+            double-clicked => {
+                root.toggle-fullscreen();
+            }
+        }
+
+        // Фоновый спектроанализатор на всю ширину нижней трети окна (строго позади карточки и UI)
+        if root.audio-viz-open: SpectrumVisualizer {
+            x: 0;
+            width: 100%;
+            height: parent.height * 0.34;
+            y: parent.height - self.height;
+            bands: root.audio-viz-bands;
+            active: true;
+        }
+
+        // Центрированный контент карточки трека
+        VerticalLayout {
+            alignment: center;
+            spacing: 16px;
+            padding-bottom: 96px;
+            opacity: (root.audio-edit-open || root.audio-eq-open || root.audio-tags-open || root.audio-export-open || root.settings-open || root.info-open) ? 0.25 : 1.0;
+            animate opacity { duration: 150ms; easing: ease-out; }
+
+            // Обложка или стилизованная виниловая пластинка
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 240px;
+                    height: 240px;
+                    border-radius: 14px;
+                    clip: true;
+                    background: #141722e0;
+                    border-width: 1px;
+                    border-color: #ffffff26;
+
+                    // Если обложка есть: отображаем её
+                    if root.audio-has-cover: Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.audio-cover;
+                        image-fit: contain;
+                    }
+
+                    // Клик по реальной обложке увеличивает её
+                    if root.audio-has-cover: TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.audio-cover-zoomed = true;
+                        }
+                    }
+
+                    // Если обложки нет: стильная виниловая пластинка с концентрическими кольцами
+                    if !root.audio-has-cover: Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        background: @radial-gradient(circle, #222533 0%, #141620 60%, #0e0f17 100%);
+
+                        // Внешние канавки винила
+                        for r-size in [210px, 180px, 150px, 120px]: Rectangle {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            width: r-size;
+                            height: r-size;
+                            border-radius: r-size / 2;
+                            border-width: 1px;
+                            border-color: #ffffff0f;
+                            background: transparent;
+                        }
+
+                        // Центральное яблоко винила
+                        Rectangle {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            width: 86px;
+                            height: 86px;
+                            border-radius: 43px;
+                            background: @radial-gradient(circle, #3a415a 0%, #202434 100%);
+                            border-width: 1px;
+                            border-color: #7aa2ff44;
+
+                            // Векторная иконка музыки в центре
+                            Image {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                width: 28px;
+                                height: 28px;
+                                source: @image-url("icons/music.svg");
+                                colorize: #7aa2ff;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Текстовая информация о треке
+            VerticalLayout {
+                spacing: 4px;
+                alignment: center;
+
+                // Название трека
+                HorizontalLayout {
+                    alignment: center;
+                    Text {
+                        text: root.audio-track-title != "" ? root.audio-track-title : (root.track-title != "" ? root.track-title : "Без названия");
+                        font-size: 20px;
+                        font-weight: 700;
+                        color: #f3f5fa;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                        max-width: parent.width - 48px;
+                    }
+                }
+
+                // Исполнитель
+                if root.audio-artist != "": HorizontalLayout {
+                    alignment: center;
+                    Text {
+                        text: root.audio-artist;
+                        font-size: 14px;
+                        font-weight: 500;
+                        color: #c9cfdb;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                        max-width: parent.width - 48px;
+                    }
+                }
+
+                // Альбом и Год
+                if root.audio-album != "" || root.audio-year != "": HorizontalLayout {
+                    alignment: center;
+                    Text {
+                        text: root.audio-year != "" ? (root.audio-album != "" ? root.audio-album + " (" + root.audio-year + ")" : root.audio-year) : root.audio-album;
+                        font-size: 12px;
+                        color: #8a92a8;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                        max-width: parent.width - 48px;
+                    }
+                }
+
+                // Бейдж формата: FLAC · 24 bit · 96 kHz / MP3 · 320 kbps
+                if root.audio-format-badge != "": HorizontalLayout {
+                    alignment: center;
+                    padding-top: 4px;
+                    Rectangle {
+                        height: 22px;
+                        width: badge-text.preferred-width + 16px;
+                        border-radius: 6px;
+                        background: #ffffff12;
+                        border-width: 1px;
+                        border-color: #ffffff1f;
+
+                        badge-text := Text {
+                            text: root.audio-format-badge;
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: #7aa2ff;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Контент: в overlay-режиме занимает всё окно (шапка поверх кадра),
     // в fixed - оставляет место под закреплённую панель.
     VerticalLayout {
         padding-top: root.overlay-hud ? 0 : 36px;
         hud := Hud {
             vertical-stretch: 1;
-            has-image: root.has-image;
-            has-audio: root.has-audio;
+            has-image: root.is-image;
+            has-audio: root.is-audio;
+            has-video: root.is-video;
+            has-waveform: root.audio-has-waveform;
+            waveform-peaks: root.audio-waveform-points;
             status-text: root.status-text;
             overlay-hud <=> root.overlay-hud;
 
@@ -487,7 +812,12 @@ export component MainWindow inherits Window {
             track-title: root.track-title;
             volume: root.volume;
             muted: root.muted;
+            audio-vol-open <=> root.audio-vol-open;
             hud-visible: root.hud-visible;
+            has-loop-a: root.audio-has-loop-a;
+            loop-a-sec: root.audio-loop-a-sec;
+            has-loop-b: root.audio-has-loop-b;
+            loop-b-sec: root.audio-loop-b-sec;
 
             open-requested => root.open-file();
             toggle-play => root.toggle-play();
@@ -612,7 +942,7 @@ export component MainWindow inherits Window {
     // Лента скрывается ВМЕСТЕ с тулбаром (автоскрытие по бездействию мыши):
     // возвращается мгновенно при движении мыши (hud-visible) и остаётся
     // видимой, пока курсор над лентой/тулбаром или открыта панель.
-    property <bool> strip-shown: root.has-image && root.filmstrip-open
+    property <bool> strip-shown: root.is-image && root.filmstrip-open
         && root.hud-visible
         && !root.crop-open && !root.resize-open && !root.save-open
         && !root.rename-open && !root.overwrite-open && !root.batch-open;
@@ -658,7 +988,7 @@ export component MainWindow inherits Window {
     // элементы недоступны по имени, а changed-коллбэки не срабатывают для
     // ленивых биндингов геометрии.
     toolbar := ImageToolbar {
-        visible: root.has-image && !root.crop-open && !root.resize-open && !root.save-open
+        visible: root.is-image && !root.crop-open && !root.resize-open && !root.save-open
             && !root.rename-open && !root.overwrite-open && !root.batch-open
             && root.hud-visible && !root.settings-open && !root.info-open;
         x: 0;
@@ -767,27 +1097,305 @@ export component MainWindow inherits Window {
         popover-hover-changed(h) => root.popover-hover-changed(h);
     }
 
+    // ---- Аудио-режим: стеклянный тулбар, поповер скорости и эквалайзер ----
+    audio-toolbar := AudioToolbar {
+        visible: root.is-audio && root.hud-visible && !root.settings-open && !root.info-open;
+        bar-max-width: parent.width - 24px;
+        diag-tooltip: root.diag-tooltip;
+        x: (parent.width - self.width) / 2;
+        y: parent.height - 60px - 12px - 8px - self.height;
+
+        repeat-mode: root.audio-repeat-mode;
+        shuffle: root.audio-shuffle;
+        has-a: root.audio-has-loop-a;
+        loop-a-text: root.audio-loop-a-text;
+        has-b: root.audio-has-loop-b;
+        loop-b-text: root.audio-loop-b-text;
+        speed: root.audio-speed;
+        speed-text: root.audio-speed-text;
+        speed-open: root.audio-speed-open;
+        eq-open: root.audio-eq-open;
+        eq-active: root.audio-eq-active;
+        viz-open: root.audio-viz-open;
+        edit-open: root.audio-edit-open;
+        tags-open: root.audio-tags-open;
+
+        toggle-repeat => root.audio-toggle-repeat();
+        toggle-shuffle => root.audio-toggle-shuffle();
+        set-point-a => root.audio-set-point-a();
+        set-point-b => root.audio-set-point-b();
+        reset-loop => root.audio-reset-loop();
+        toggle-speed => {
+            root.audio-speed-open = !root.audio-speed-open;
+            if root.audio-speed-open { root.audio-eq-open = false; }
+        }
+        toggle-eq => {
+            root.audio-eq-open = !root.audio-eq-open;
+            if root.audio-eq-open { root.audio-speed-open = false; }
+        }
+        toggle-viz => root.audio-toggle-viz();
+        toggle-edit => root.audio-toggle-edit();
+        toggle-tags => root.audio-toggle-tags();
+    }
+
+    if root.is-audio && root.hud-visible && audio-toolbar.active-tooltip != ""
+        && !root.audio-speed-open && !root.audio-eq-open && !root.audio-edit-open
+        && !root.audio-tags-open && !root.audio-export-open && !root.settings-open && !root.info-open: Rectangle {
+        z: 90;
+        x: Math.round(Math.clamp(audio-toolbar.x + audio-toolbar.active-tooltip-center-x - self.width / 2, 8px, parent.width - self.width - 8px) / 1px) * 1px;
+        y: Math.round((audio-toolbar.y - self.height - 8px) / 1px) * 1px;
+        height: 26px;
+        width: audio-tip-text.preferred-width + 20px;
+        border-radius: 6px;
+        background: #12151ff5;
+        border-width: 1px;
+        border-color: #3a4258;
+        drop-shadow-blur: 8px;
+        drop-shadow-color: #00000088;
+
+        audio-tip-text := Text {
+            x: Math.round(((parent.width - self.width) / 2) / 1px) * 1px;
+            y: Math.round(((parent.height - self.height) / 2) / 1px) * 1px;
+            text: audio-toolbar.active-tooltip;
+            font-size: 12px;
+            font-weight: 500;
+            color: #f3f5fa;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    audio-speed-pop := SpeedPopover {
+        open: root.is-audio && root.audio-speed-open && !root.settings-open && !root.info-open;
+        x: Math.clamp(audio-toolbar.speed-btn-abs-x + audio-toolbar.speed-btn-w / 2 - self.width / 2, 12px, Math.max(12px, parent.width - self.width - 12px));
+        y: Math.max(12px, audio-toolbar.y - self.height - 8px);
+        speed: root.audio-speed;
+        speed-text: root.audio-speed-text;
+        preserve-pitch: root.audio-preserve-pitch;
+
+        close => { root.audio-speed-open = false; }
+        select-preset(p) => root.audio-set-speed(p);
+        slider-changed(v) => root.audio-set-speed(0.5 + v * 1.5);
+        reset-speed => root.audio-set-speed(1.0);
+        toggle-preserve-pitch(on) => root.audio-toggle-preserve-pitch(on);
+    }
+
+    audio-eq-panel := EqualizerPanel {
+        open: root.is-audio && root.audio-eq-open && !root.settings-open && !root.info-open;
+        width: Math.min(560px, parent.width - 24px);
+        x: (parent.width - self.width) / 2;
+        y: Math.max(12px, audio-toolbar.y - self.height - 8px);
+        eq-enabled: root.audio-eq-enabled;
+        preamp-val: root.audio-eq-preamp;
+        preamp-text: root.audio-eq-preamp-text;
+        bands: root.audio-eq-bands;
+        band-texts: root.audio-eq-band-texts;
+        active-preset: root.audio-eq-preset;
+
+        close => { root.audio-eq-open = false; }
+        toggle-enabled => root.audio-eq-toggle-enabled();
+        reset-all => root.audio-eq-reset-all();
+        select-preset(id) => root.audio-eq-select-preset(id);
+        preamp-changed(v) => root.audio-eq-preamp-changed(v);
+        preamp-reset => root.audio-eq-preamp-reset();
+        band-changed(idx, v) => root.audio-eq-band-changed(idx, v);
+        band-reset(idx) => root.audio-eq-band-reset(idx);
+    }
+
+    audio-edit-panel := AudioEditPanel {
+        open: root.is-audio && root.audio-edit-open && !root.settings-open && !root.info-open;
+        width: Math.min(620px, parent.width - 24px);
+        x: (parent.width - self.width) / 2;
+        y: Math.max(12px, audio-toolbar.y - self.height - 8px);
+        points: root.audio-waveform-points;
+        trim-start: root.audio-edit-trim-start;
+        trim-end: root.audio-edit-trim-end;
+        playhead: root.duration-sec > 0 ? (root.position-sec / root.duration-sec) : 0;
+        start-time-text: root.audio-edit-start-text;
+        end-time-text: root.audio-edit-end-text;
+        duration-text: root.audio-edit-duration-text;
+        fade-in-val: root.audio-edit-fade-in;
+        fade-in-text: root.audio-edit-fade-in-text;
+        fade-out-val: root.audio-edit-fade-out;
+        fade-out-text: root.audio-edit-fade-out-text;
+        gain-val: root.audio-edit-gain;
+        gain-text: root.audio-edit-gain-text;
+        include-eq-speed: root.audio-edit-include-eq-speed;
+        can-undo: root.audio-edit-can-undo;
+        can-redo: root.audio-edit-can-redo;
+        is-playing-selection: root.audio-edit-playing-selection;
+
+        close => {
+            root.audio-edit-open = false;
+            root.audio-edit-closed();
+        }
+        undo => root.audio-edit-undo();
+        redo => root.audio-edit-redo();
+        trim-changed(s, e) => root.audio-edit-trim-changed(s, e);
+        seek-requested(f) => root.audio-edit-seek(f);
+        start-time-edited(s) => root.audio-edit-start-edited(s);
+        end-time-edited(s) => root.audio-edit-end-edited(s);
+        set-start-to-current => root.audio-edit-set-start-current();
+        set-end-to-current => root.audio-edit-set-end-current();
+        toggle-play-selection => root.audio-edit-toggle-play-selection();
+        fade-in-changed(v) => root.audio-edit-fade-in-changed(v);
+        fade-in-reset => root.audio-edit-fade-in-reset();
+        fade-out-changed(v) => root.audio-edit-fade-out-changed(v);
+        fade-out-reset => root.audio-edit-fade-out-reset();
+        gain-changed(v) => root.audio-edit-gain-changed(v);
+        gain-reset => root.audio-edit-gain-reset();
+        normalize-clicked => root.audio-edit-normalize();
+        toggle-include-eq-speed(on) => root.audio-edit-toggle-include-eq(on);
+        open-export => root.audio-edit-open-export();
+    }
+
+    audio-export-modal := AudioExportModal {
+        open: root.is-audio && root.audio-export-open;
+        width: Math.min(480px, parent.width - 24px);
+        x: (parent.width - self.width) / 2;
+        y: Math.max(12px, Math.min(parent.height - self.height - 12px, (parent.height - self.height) / 2));
+        available-formats: root.audio-export-formats;
+        selected-format: root.audio-export-selected-format;
+        selected-bitrate: root.audio-export-selected-bitrate;
+        exporting: root.audio-export-exporting;
+        progress: root.audio-export-progress;
+        status-text: root.audio-export-status;
+        output-path: root.audio-export-path;
+
+        close => { root.audio-export-open = false; }
+        select-format(i) => root.audio-export-select-format(i);
+        select-bitrate(i) => root.audio-export-select-bitrate(i);
+        browse-path => root.audio-export-browse();
+        start-export => root.audio-export-start();
+        cancel-export => root.audio-export-cancel();
+    }
+
+    audio-tag-modal := AudioTagEditorModal {
+        open: root.is-audio && root.audio-tags-open;
+        width: Math.min(560px, parent.width - 24px);
+        x: (parent.width - self.width) / 2;
+        y: Math.max(12px, Math.min(parent.height - self.height - 12px, (parent.height - self.height) / 2));
+        title-text: root.audio-tags-title;
+        artist-text: root.audio-tags-artist;
+        album-text: root.audio-tags-album;
+        album-artist-text: root.audio-tags-album-artist;
+        year-text: root.audio-tags-year;
+        track-text: root.audio-tags-track;
+        genre-text: root.audio-tags-genre;
+
+        close => { root.audio-tags-open = false; }
+        title-edited(s) => root.audio-tags-title-edited(s);
+        artist-edited(s) => root.audio-tags-artist-edited(s);
+        album-edited(s) => root.audio-tags-album-edited(s);
+        album-artist-edited(s) => root.audio-tags-album-artist-edited(s);
+        year-edited(s) => root.audio-tags-year-edited(s);
+        track-edited(s) => root.audio-tags-track-edited(s);
+        genre-edited(s) => root.audio-tags-genre-edited(s);
+        save-tags => root.audio-tags-save();
+    }
+
+    // Вертикальный поповер громкости над иконкой динамика
+    vol-popover := VolumePopover {
+        visible: (root.is-audio || root.is-video) && root.hud-visible && self.opacity > 0.01;
+        opacity: (hud.speaker-hover || self.has-hover || root.audio-vol-open) ? 1.0 : 0.0;
+        animate opacity { duration: 150ms; easing: ease-out; delay: (hud.speaker-hover || self.has-hover || root.audio-vol-open ? 0ms : 350ms); }
+
+        x: Math.round((hud.speaker-abs-x > 0 ? Math.clamp(hud.speaker-abs-x + hud.speaker-w / 2 - self.width / 2, 8px, parent.width - self.width - 8px) : (parent.width - 150px)) / 1px) * 1px;
+        y: Math.round((hud.speaker-abs-y > 0 ? Math.max(12px, hud.speaker-abs-y - self.height - 8px) : (parent.height - 52px - 12px - self.height - 8px)) / 1px) * 1px;
+
+        volume: root.volume;
+        muted: root.muted;
+
+        volume-changed(v) => root.set-volume(v);
+        toggle-mute => root.toggle-mute();
+    }
+
+    // Полноэкранный оверлей увеличенной обложки трека (клик по обложке / Esc)
+    if root.is-audio && root.audio-has-cover: Rectangle {
+        visible: self.opacity > 0.01;
+        opacity: root.audio-cover-zoomed ? 1.0 : 0.0;
+        animate opacity { duration: 220ms; easing: ease-out; }
+
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        background: #0000008c; // rgba(0, 0, 0, 0.55)
+
+        // Клик по затемнённому фону закрывает увеличение
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            mouse-cursor: pointer;
+            clicked => {
+                root.audio-cover-zoomed = false;
+            }
+        }
+
+        property <length> target-size: min(parent.width - 96px, parent.height - 140px, 560px);
+        property <length> cur-size: root.audio-cover-zoomed ? self.target-size : 240px;
+        animate cur-size { duration: 220ms; easing: ease-out; }
+
+        // Центрированная карточка увеличенной обложки в полном нативном разрешении
+        Rectangle {
+            x: Math.round(((parent.width - self.width) / 2) / 1px) * 1px;
+            y: Math.round(((parent.height - self.height) / 2) / 1px) * 1px;
+            width: parent.cur-size;
+            height: parent.cur-size;
+            border-radius: 16px;
+            background: #141722f5;
+            border-width: 1px;
+            border-color: #ffffff33;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #000000b0;
+            clip: true;
+
+            Image {
+                width: 100%;
+                height: 100%;
+                source: root.audio-cover;
+                image-fit: contain;
+            }
+
+            // Клик по самой обложке также возвращает её обратно к 240px
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.audio-cover-zoomed = false;
+                }
+            }
+        }
+    }
+
     // Прямоугольники стеклянных панелей в координатах ОКНА - напрямую из
     // absolute-position реальных элементов (панели/поповеры тулбара, лента).
     // Биндинги читаются Rust'ом каждый кадр; скрытая панель даёт нулевой
     // прямоугольник (Rust его отбрасывает) - блюр физически не может
     // разъехаться со своей панелью.
-    in property <GlassRect> glass-bar-rect: toolbar.bar-rect;
-    in property <GlassRect> glass-color-rect: toolbar.color-rect;
-    in property <GlassRect> glass-bg-rect: toolbar.bg-rect;
-    in property <GlassRect> glass-slide-rect: toolbar.slide-rect;
-    in property <GlassRect> glass-pop-rect: toolbar.pop-rect;
+    in property <GlassRect> glass-bar-rect: root.is-image && toolbar.visible ? toolbar.bar-rect : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+    in property <GlassRect> glass-color-rect: root.is-image && toolbar.visible ? toolbar.color-rect : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+    in property <GlassRect> glass-bg-rect: root.is-image && toolbar.visible ? toolbar.bg-rect : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+    in property <GlassRect> glass-slide-rect: root.is-image && toolbar.visible ? toolbar.slide-rect : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+    in property <GlassRect> glass-pop-rect: root.is-image && toolbar.visible ? toolbar.pop-rect : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+    // Аудио-режим: стеклянные плашки тулбара, поповера скорости, панели эквалайзера, редактора и модалок.
+    in property <GlassRect> glass-audio-bar-rect: root.is-audio && root.hud-visible && !root.settings-open && !root.info-open ? audio-toolbar.bar-rect : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+    in property <GlassRect> glass-audio-speed-rect: root.is-audio && root.audio-speed-open && !root.settings-open && !root.info-open ? audio-speed-pop.pop-rect : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+    in property <GlassRect> glass-audio-eq-rect: root.is-audio && root.audio-eq-open && !root.settings-open && !root.info-open ? audio-eq-panel.panel-rect : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+    in property <GlassRect> glass-audio-edit-rect: root.is-audio && root.audio-edit-open && !root.settings-open && !root.info-open ? audio-edit-panel.panel-rect : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+    in property <GlassRect> glass-audio-export-rect: root.is-audio && root.audio-export-open ? audio-export-modal.panel-rect : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+    in property <GlassRect> glass-audio-tags-rect: root.is-audio && root.audio-tags-open ? audio-tag-modal.panel-rect : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
     // Лента миниатюр: собственное стекло (не зависит от тулбара).
-    in property <GlassRect> glass-strip-rect: {
+    in property <GlassRect> glass-strip-rect: root.is-image && filmstrip.visible ? {
         x: filmstrip.absolute-position.x / 1px,
         y: filmstrip.absolute-position.y / 1px,
         w: filmstrip.width / 1px,
         h: filmstrip.height > 1px && filmstrip.opacity > 0.05 ? filmstrip.height / 1px : 0,
-    };
+        radius: 0,
+    } : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
 
     // Режим кропа: оверлей затемнения + рамка (поверх тулбара - он скрыт).
     CropOverlay {
-        open: root.crop-open;
+        open: root.is-image && root.crop-open;
         width: 100%;
         height: 100%;
 
@@ -930,7 +1538,7 @@ export component MainWindow inherits Window {
 
     // Сетка выравнивания горизонта: видна, пока тянется слайдер «Поворот»
     // (тонкие полупрозрачные линии с шагом третей поверх всего кадра).
-    if root.straighten-dragging && root.has-image && !root.crop-open: Rectangle {
+    if root.straighten-dragging && root.is-image && !root.crop-open: Rectangle {
         width: 100%;
         height: 100%;
         background: transparent;
@@ -952,7 +1560,7 @@ export component MainWindow inherits Window {
 
     // Пипетка: живая лупа 7×7 рядом с курсором (прицел на центральный
     // пиксель) + точные значения #RRGGBB · RGB · HSL.
-    if root.eyedropper-active && root.has-image && root.eyedropper-hex != "": Rectangle {
+    if root.eyedropper-active && root.is-image && root.eyedropper-hex != "": Rectangle {
         x: Math.clamp(root.eyedropper-x * 1px + 18px, 8px, Math.max(8px, parent.width - self.width - 8px));
         y: Math.clamp(root.eyedropper-y * 1px + 18px, 8px, Math.max(8px, parent.height - self.height - 8px));
         width: card-layout.preferred-width;
@@ -1009,7 +1617,7 @@ export component MainWindow inherits Window {
     }
 
     // Подложка для закрытия окна форматов пипетки кликом мимо или ПКМ
-    if root.eyedropper-picked && root.has-image: TouchArea {
+    if root.eyedropper-picked && root.is-image: TouchArea {
         width: 100%;
         height: 100%;
         pointer-event(ev) => {
@@ -1022,7 +1630,7 @@ export component MainWindow inherits Window {
     // Окно выбора формата после клика пипеткой: предпросмотр цвета + копия
     // в один клик (HEX / RGB / RGBA / HSL / GLSL). Клик по формату копирует
     // и закрывает; Esc закрывает без копирования.
-    if root.eyedropper-picked && root.has-image: Rectangle {
+    if root.eyedropper-picked && root.is-image: Rectangle {
         x: Math.clamp(root.picked-x * 1px + 16px, 8px, parent.width - self.width - 8px);
         y: Math.clamp(root.picked-y * 1px + 16px, 8px, parent.height - self.height - 8px);
         width: 236px;
@@ -1148,6 +1756,19 @@ export component MainWindow inherits Window {
                     root.rename-cancel();
                 } else if root.overwrite-open {
                     root.overwrite-cancel();
+                } else if root.audio-cover-zoomed {
+                    root.audio-cover-zoomed = false;
+                } else if root.audio-export-open {
+                    root.audio-export-open = false;
+                } else if root.audio-tags-open {
+                    root.audio-tags-open = false;
+                } else if root.audio-edit-open {
+                    root.audio-edit-open = false;
+                    root.audio-edit-closed();
+                } else if root.audio-speed-open {
+                    root.audio-speed-open = false;
+                } else if root.audio-eq-open {
+                    root.audio-eq-open = false;
                 } else if root.batch-open {
                     root.batch-open = false;
                 } else if root.color-open {

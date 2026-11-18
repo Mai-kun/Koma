@@ -4,10 +4,15 @@
 // громкость + mute), автоскрытие - по `hud-visible` из Rust (мышь).
 // Прозрачный фон обязателен в overlay-режиме (кадр рисуется на BeforeRendering).
 
+import { WaveformPoint } from "audio_tools.slint";
+
 // Кнопка панели управления.
 component ControlButton inherits Rectangle {
-    in property <string> glyph;
+    in property <image> icon;
+    in property <string> tooltip: "";
+    out property <bool> has-hover: ta.has-hover;
     callback clicked();
+    callback scrolled(length);
 
     width: 36px;
     height: 36px;
@@ -17,19 +22,27 @@ component ControlButton inherits Rectangle {
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => root.clicked();
+        scroll-event(ev) => {
+            root.scrolled(ev.delta-y);
+            accept
+        }
     }
-    Text {
-        text: root.glyph;
-        font-size: 15px;
-        color: ta.pressed ? #ffffff : #d8d8e4;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    Image {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 18px;
+        height: 18px;
+        source: root.icon;
+        colorize: ta.pressed ? #ffffff : #d8d8e4;
     }
 }
 
 export component Hud inherits Rectangle {
     in property <bool> has-image: false;
     in property <bool> has-audio: false;
+    in property <bool> has-video: false;
+    property <bool> has-media: root.has-image || root.has-audio || root.has-video;
+    property <bool> has-playback: root.has-audio || root.has-video;
     in property <bool> playing: false;
     in property <float> position-sec: 0.0;
     in property <float> duration-sec: 0.0;
@@ -39,11 +52,25 @@ export component Hud inherits Rectangle {
     in property <float> volume: 1.0;
     in property <bool> muted: false;
     in property <bool> hud-visible: true;
+    in-out property <bool> audio-vol-open: false;
     in property <string> status-text: "";
     in-out property <bool> overlay-hud: true;
+    // Петля A <-> B на таймлайне
+    in property <bool> has-loop-a: false;
+    in property <float> loop-a-sec: 0.0;
+    in property <bool> has-loop-b: false;
+    in property <float> loop-b-sec: 0.0;
+    property <bool> has-loop: root.has-loop-a && root.has-loop-b && root.loop-a-sec < root.loop-b-sec;
+    in property <bool> has-waveform: false;
+    in property <[WaveformPoint]> waveform-peaks: [];
     // Курсор над панелью управления: Rust не скрывает HUD, пока true.
     // Ставится из TouchArea панели (условный элемент - недоступен по имени).
     in-out property <bool> hud-hover: false;
+    out property <bool> speaker-hover: speaker-btn.has-hover;
+    out property <length> speaker-abs-x: speaker-btn.absolute-position.x;
+    out property <length> speaker-abs-y: speaker-btn.absolute-position.y;
+    out property <length> speaker-w: speaker-btn.width;
+    out property <length> speaker-h: speaker-btn.height;
 
     callback open-requested();
     callback toggle-play();
@@ -59,7 +86,7 @@ export component Hud inherits Rectangle {
     // HUD: прозрачный контейнер элементов управления поверх рендера libplacebo.
     background: transparent;
 
-    if !root.has-image && !root.has-audio: Rectangle {
+    if !root.has-media: Rectangle {
         width: 100%;
         height: 100%;
         background: #14161f;
@@ -122,7 +149,7 @@ export component Hud inherits Rectangle {
     }
 
     // Название трека поверх кадра, когда HUD скрыт (маленький маркер снизу).
-    if root.has-audio && !root.hud-visible: Rectangle {
+    if root.has-playback && !root.hud-visible: Rectangle {
         x: 12px;
         y: parent.height - self.height - 10px;
         width: track-label.width + 20px;
@@ -145,15 +172,16 @@ export component Hud inherits Rectangle {
     // есть собственная кнопка ⓘ (раньше рисовались две рядом - дубликат).
 
     // Плавающая панель управления снизу поверх рендера libplacebo.
-    if root.has-audio && root.hud-visible: Rectangle {
+    hud-panel := Rectangle {
+        visible: root.has-playback && root.hud-visible;
         x: 12px;
         y: parent.height - self.height - 12px;
         width: parent.width - 24px;
-        height: 60px;
+        height: 52px;
         border-radius: 12px;
-        background: #b3000000;
+        background: #141722e0;
         border-width: 1px;
-        border-color: #ffffff14;
+        border-color: #ffffff26;
 
         // Поглощает клики по фону панели: не панорамируем кадр под ней.
         bar-ta := TouchArea {
@@ -163,125 +191,268 @@ export component Hud inherits Rectangle {
         }
 
         HorizontalLayout {
-            padding: 10px;
-            padding-left: 12px;
-            padding-right: 12px;
-            spacing: 10px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 16px;
 
-            ControlButton {
-                glyph: "◀◀";
-                clicked => root.prev-track();
-            }
-            ControlButton {
-                glyph: root.playing ? "||" : "▶";
-                clicked => root.toggle-play();
-            }
-            ControlButton {
-                glyph: "▶▶";
-                clicked => root.next-track();
+            // Левая группа: управление воспроизведением (136px, horizontal-stretch: 0)
+            HorizontalLayout {
+                width: 136px;
+                horizontal-stretch: 0;
+                spacing: 8px;
+                alignment: start;
+
+                btn-prev := ControlButton {
+                    icon: @image-url("icons/prev.svg");
+                    tooltip: "Предыдущий трек";
+                    clicked => root.prev-track();
+                }
+                btn-play := ControlButton {
+                    icon: root.playing ? @image-url("icons/pause.svg") : @image-url("icons/play.svg");
+                    tooltip: root.playing ? "Пауза" : "Воспроизведение";
+                    clicked => root.toggle-play();
+                }
+                btn-next := ControlButton {
+                    icon: @image-url("icons/next.svg");
+                    tooltip: "Следующий трек";
+                    clicked => root.next-track();
+                }
             }
 
-            Text {
-                width: 44px;
-                text: root.position-text;
-                font-size: 12px;
-                color: #a8a8b8;
-                vertical-alignment: center;
-            }
+            // Центральная группа: [0:15]  [Волна + прогресс-бар: horizontal-stretch: 1; min-width: 180px]  [2:49]
+            HorizontalLayout {
+                horizontal-stretch: 1;
+                spacing: 10px;
 
-            // Таймлайн: клик/отпускание в любом месте - перемотка на позицию.
-            // Доля клика строго в [0, 1]: без clamp'а mouse-x у краёв даёт
-            // seek за границы потока (ошибки ffmpeg/symphonia в консоли).
-            timeline := Rectangle {
-                height: 36px;
-                horizontal-stretch: 6;
+                Text {
+                    width: 44px;
+                    text: root.position-text;
+                    font-size: 12px;
+                    color: #a8a8b8;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
 
-                timeline-ta := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => {
-                        if root.duration-sec > 0.0 {
-                            root.seek-to(root.duration-sec
-                                * Math.clamp(self.mouse-x / Math.max(self.width, 1px), 0, 1));
+                // Таймлайн / Прогресс-бар
+                timeline := Rectangle {
+                    height: 36px;
+                    horizontal-stretch: 1;
+                    min-width: 180px;
+
+                    timeline-track := Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: 100%;
+                        height: 100%;
+
+                        // Фоновая подложка дорожки (6px)
+                        Rectangle {
+                            y: (parent.height - 6px) / 2;
+                            height: 6px;
+                            width: 100%;
+                            border-radius: 3px;
+                            background: #ffffff24;
+                        }
+
+                        // Выразительный слой волновой формы
+                        if root.has-waveform: Rectangle {
+                            y: (parent.height - 22px) / 2;
+                            height: 22px;
+                            width: 100%;
+                            property <float> progress-ratio: root.duration-sec > 0.0 ? Math.clamp(root.position-sec / root.duration-sec, 0, 1) : 0.0;
+                            for p[idx] in root.waveform-peaks: Rectangle {
+                                x: parent.width * idx / Math.max(1, root.waveform-peaks.length);
+                                width: Math.max(1.5px, parent.width / Math.max(1, root.waveform-peaks.length) - 0.5px);
+                                y: (1.0 - Math.clamp(p.max, 0, 1)) * 11px;
+                                height: Math.max(2px, (Math.clamp(p.max, 0, 1) - Math.clamp(p.min, -1, 0)) * 11px);
+                                border-radius: 0.5px;
+                                background: (idx / Math.max(1, root.waveform-peaks.length)) <= parent.progress-ratio
+                                    ? #7aa2ff
+                                    : #ffffff33;
+                            }
+                        }
+
+                        // Выделенный диапазон петли A <-> B
+                        if root.has-loop && root.duration-sec > 0.0: Rectangle {
+                            x: parent.width * Math.clamp(root.loop-a-sec / root.duration-sec, 0, 1);
+                            y: (parent.height - 6px) / 2;
+                            width: parent.width * Math.clamp((root.loop-b-sec - root.loop-a-sec) / root.duration-sec, 0, 1);
+                            height: 6px;
+                            border-radius: 3px;
+                            background: #ffd16677;
+                        }
+
+                        // Проигранная часть дорожки (яркая акцентная)
+                        Rectangle {
+                            x: 0px;
+                            y: (parent.height - 6px) / 2;
+                            width: root.duration-sec > 0.0
+                                ? parent.width * Math.clamp(root.position-sec / root.duration-sec, 0, 1)
+                                : 0px;
+                            height: 6px;
+                            border-radius: 3px;
+                            background: timeline-ta.has-hover ? #9cbcff : #7aa2ff;
+                        }
+
+                        // Ползунок текущей позиции (thumb)
+                        if root.duration-sec > 0.0: Rectangle {
+                            x: parent.width * Math.clamp(root.position-sec / root.duration-sec, 0, 1) - 6px;
+                            y: (parent.height - 14px) / 2;
+                            width: 12px;
+                            height: 14px;
+                            border-radius: 6px;
+                            background: #ffffff;
+                            border-width: 1px;
+                            border-color: #7aa2ff;
+                            drop-shadow-blur: 4px;
+                            drop-shadow-color: #00000088;
+                        }
+
+                        // Маркер точки A
+                        if root.has-loop-a && root.duration-sec > 0.0: Rectangle {
+                            x: parent.width * Math.clamp(root.loop-a-sec / root.duration-sec, 0, 1) - 1.5px;
+                            y: (parent.height - 14px) / 2;
+                            width: 3px;
+                            height: 14px;
+                            border-radius: 1.5px;
+                            background: #ffd166;
+                        }
+
+                        // Маркер точки B
+                        if root.has-loop-b && root.duration-sec > 0.0: Rectangle {
+                            x: parent.width * Math.clamp(root.loop-b-sec / root.duration-sec, 0, 1) - 1.5px;
+                            y: (parent.height - 14px) / 2;
+                            width: 3px;
+                            height: 14px;
+                            border-radius: 1.5px;
+                            background: #ffd166;
+                        }
+                    }
+
+                    timeline-ta := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        mouse-cursor: pointer;
+
+                        moved => {
+                            if self.pressed && root.duration-sec > 0.0 {
+                                root.seek-to(root.duration-sec * Math.clamp(self.mouse-x / Math.max(self.width, 1px), 0, 1));
+                            }
+                        }
+
+                        clicked => {
+                            if root.duration-sec > 0.0 {
+                                root.seek-to(root.duration-sec * Math.clamp(self.mouse-x / Math.max(self.width, 1px), 0, 1));
+                            }
+                        }
+                    }
+
+                    // Всплывающее время при наведении на таймлайн
+                    if timeline-ta.has-hover && root.duration-sec > 0.0: Rectangle {
+                        x: Math.clamp(timeline-ta.mouse-x - self.width / 2, 0px, parent.width - self.width);
+                        y: -self.height - 6px;
+                        width: hover-time-txt.preferred-width + 12px;
+                        height: 20px;
+                        border-radius: 4px;
+                        background: #0e1017f8;
+                        border-width: 1px;
+                        border-color: #ffffff26;
+
+                        property <float> hover-ratio: Math.clamp(timeline-ta.mouse-x / Math.max(parent.width, 1px), 0, 1);
+                        property <int> total-s: Math.round(root.duration-sec * self.hover-ratio);
+                        property <int> mins: Math.floor(self.total-s / 60);
+                        property <int> secs: self.total-s - self.mins * 60;
+
+                        hover-time-txt := Text {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            text: parent.mins + (parent.secs < 10 ? ":0" : ":") + parent.secs;
+                            font-size: 11px;
+                            color: #ffffff;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
                         }
                     }
                 }
 
-                Rectangle {
-                    y: 16px;
-                    height: 4px;
-                    width: 100%;
-                    border-radius: 2px;
-                    background: #ffffff2c;
-
-                    // x: 0px обязателен: без него Slint центрирует ребёнка и
-                    // заливка растёт из середины трека.
-                    Rectangle {
-                        x: 0px;
-                        y: 0px;
-                        width: root.duration-sec > 0.0
-                            ? timeline.width * Math.clamp(root.position-sec / root.duration-sec, 0, 1)
-                            : 0px;
-                        height: 100%;
-                        border-radius: 2px;
-                        background: timeline-ta.has-hover ? #9cbcff : #7aa2ff;
-                    }
+                Text {
+                    width: 44px;
+                    text: root.duration-text;
+                    font-size: 12px;
+                    color: #a8a8b8;
+                    horizontal-alignment: left;
+                    vertical-alignment: center;
                 }
             }
 
-            Text {
-                width: 44px;
-                text: root.duration-text;
+            // Правая группа: [Громкость] [Настройки ⚙] [Характеристики ⓘ] (136px, horizontal-stretch: 0)
+            HorizontalLayout {
+                width: 136px;
+                horizontal-stretch: 0;
+                spacing: 8px;
+                alignment: end;
+
+                speaker-btn := ControlButton {
+                    icon: root.muted ? @image-url("icons/volume-mute.svg") : @image-url("icons/volume.svg");
+                    tooltip: root.muted ? "Включить звук" : ("Громкость: " + Math.round(root.volume * 100) + "%");
+                    clicked => root.toggle-mute();
+                    scrolled(dy) => {
+                        root.set-volume(Math.clamp(root.volume + (dy > 0px ? 0.05 : -0.05), 0, 1));
+                    }
+                }
+
+                btn-settings := ControlButton {
+                    icon: @image-url("icons/settings.svg");
+                    tooltip: "Настройки";
+                    clicked => root.settings-requested();
+                }
+
+                btn-info := ControlButton {
+                    icon: @image-url("icons/info.svg");
+                    tooltip: "Характеристики медиа";
+                    clicked => root.info-requested();
+                }
+            }
+        }
+
+        // Всплывающая подсказка над кнопками нижней панели
+        property <string> active-tooltip:
+            btn-prev.has-hover ? btn-prev.tooltip :
+            btn-play.has-hover ? btn-play.tooltip :
+            btn-next.has-hover ? btn-next.tooltip :
+            btn-settings.has-hover ? btn-settings.tooltip :
+            btn-info.has-hover ? btn-info.tooltip : "";
+
+        property <length> active-tooltip-center-x:
+            btn-prev.has-hover ? (btn-prev.absolute-position.x - self.absolute-position.x + btn-prev.width / 2) :
+            btn-play.has-hover ? (btn-play.absolute-position.x - self.absolute-position.x + btn-play.width / 2) :
+            btn-next.has-hover ? (btn-next.absolute-position.x - self.absolute-position.x + btn-next.width / 2) :
+            btn-settings.has-hover ? (btn-settings.absolute-position.x - self.absolute-position.x + btn-settings.width / 2) :
+            btn-info.has-hover ? (btn-info.absolute-position.x - self.absolute-position.x + btn-info.width / 2) : 0px;
+
+        if root.hud-visible && self.active-tooltip != "": Rectangle {
+            x: Math.round(Math.clamp(hud-panel.active-tooltip-center-x - self.width / 2, 8px, hud-panel.width - self.width - 8px) / 1px) * 1px;
+            y: Math.round((-self.height - 8px) / 1px) * 1px;
+            width: hud-tooltip-lbl.preferred-width + 20px;
+            height: hud-tooltip-lbl.preferred-height + 12px;
+            border-radius: 6px;
+            background: #12151ff5;
+            border-width: 1px;
+            border-color: #3a4258;
+            drop-shadow-blur: 8px;
+            drop-shadow-color: #00000088;
+
+            hud-tooltip-lbl := Text {
+                x: Math.round(((parent.width - self.width) / 2) / 1px) * 1px;
+                y: Math.round(((parent.height - self.height) / 2) / 1px) * 1px;
+                text: hud-panel.active-tooltip;
                 font-size: 12px;
-                color: #a8a8b8;
+                font-weight: 500;
+                color: #f3f5fa;
+                horizontal-alignment: center;
                 vertical-alignment: center;
-            }
-
-            // Громкость: ползунок + mute.
-            ControlButton {
-                glyph: root.muted ? "×" : "♪";
-                clicked => root.toggle-mute();
-            }
-
-            // Панель «Характеристики медиа» (или клавиша I).
-            ControlButton {
-                glyph: "ⓘ";
-                clicked => root.info-requested();
-            }
-
-            // Панель настроек (или клавиша C).
-            ControlButton {
-                glyph: "⚙";
-                clicked => root.settings-requested();
-            }
-
-            vol-bar := Rectangle {
-                width: 90px;
-                height: 36px;
-
-                vol-ta := TouchArea {
-                    mouse-cursor: pointer;
-                    // Доля клика строго в [0, 1] (как у таймлайна).
-                    clicked => root.set-volume(
-                        Math.clamp(self.mouse-x / Math.max(self.width, 1px), 0, 1));
-                }
-
-                Rectangle {
-                    y: 16px;
-                    height: 4px;
-                    width: 100%;
-                    border-radius: 2px;
-                    background: #ffffff2c;
-
-                    // x: 0px - заливка громкости растёт слева направо.
-                    Rectangle {
-                        x: 0px;
-                        y: 0px;
-                        width: Math.clamp(root.muted ? 0.0 : root.volume, 0, 1) * vol-bar.width;
-                        height: 100%;
-                        border-radius: 2px;
-                        background: #7aa2ff;
-                    }
-                }
             }
         }
     }
@@ -290,7 +461,7 @@ export component Hud inherits Rectangle {
     // текст читаем поверх любого кадра (трава/небо/снег).
     if root.status-text != "": Rectangle {
         x: 12px;
-        y: parent.height - self.height - (root.has-audio && root.hud-visible ? 84px : 10px);
+        y: parent.height - self.height - (root.has-playback && root.hud-visible ? 84px : 10px);
         width: status-text.preferred-width + 20px;
         height: status-text.preferred-height + 12px;
         border-radius: 7px;

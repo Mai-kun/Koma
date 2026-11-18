@@ -18,6 +18,7 @@ export struct GlassRect {
     y: float,
     w: float,
     h: float,
+    radius: float,
 }
 
 // Кнопка тулбара: векторная SVG-иконка (толщина штриха задана в файле,
@@ -92,6 +93,8 @@ component ToolTextButton inherits Rectangle {
         text: root.label;
         font-size: 12px;
         color: root.active ? #a8c4ff : btn-ta.pressed ? #ffffff : #f3f5fa;
+        vertical-alignment: center;
+        horizontal-alignment: center;
     }
 }
 
@@ -571,25 +574,29 @@ export component ImageToolbar inherits Rectangle {
         y: bar-panel.absolute-position.y / 1px,
         w: bar-panel.width / 1px,
         h: bar-panel.height / 1px,
-    } : { x: 0, y: 0, w: 0, h: 0 };
+        radius: 12,
+    } : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
     in-out property <GlassRect> color-rect: root.visible && root.color-open ? {
         x: color-panel.absolute-position.x / 1px,
         y: color-panel.absolute-position.y / 1px,
         w: color-panel.width / 1px,
         h: color-panel.height / 1px,
-    } : { x: 0, y: 0, w: 0, h: 0 };
+        radius: 12,
+    } : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
     in-out property <GlassRect> bg-rect: root.visible && root.bg-open ? {
         x: bg-panel.absolute-position.x / 1px,
         y: bg-panel.absolute-position.y / 1px,
         w: bg-panel.width / 1px,
         h: bg-panel.height / 1px,
-    } : { x: 0, y: 0, w: 0, h: 0 };
+        radius: 12,
+    } : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
     in-out property <GlassRect> slide-rect: root.visible && root.slideshow-running ? {
         x: slide-panel.absolute-position.x / 1px,
         y: slide-panel.absolute-position.y / 1px,
         w: slide-panel.width / 1px,
         h: slide-panel.height / 1px,
-    } : { x: 0, y: 0, w: 0, h: 0 };
+        radius: 12,
+    } : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
     // Поповер (Трансформация/Вид/Файл - максимум один открыт).
     in-out property <GlassRect> pop-rect: root.visible
         && (root.trans-popover-open || root.view-popover-open || root.file-popover-open) ? {
@@ -605,7 +612,8 @@ export component ImageToolbar inherits Rectangle {
         h: (root.trans-popover-open ? trans-pop.height
             : root.view-popover-open ? view-pop.height
             : file-pop.height) / 1px,
-    } : { x: 0, y: 0, w: 0, h: 0 };
+        radius: 10,
+    } : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
 
     // X поповера: строго по центру кнопки-якоря (absolute-position) с клампом по краям окна.
     function pop-x(btn-abs-x: length, btn-w: length, pop-w: length) -> length {
@@ -805,21 +813,26 @@ export component ImageToolbar inherits Rectangle {
     // Тултип кнопки тулбара: поверх всех элементов тулбара, не обрезается Flickable
     if root.active-tooltip != "" && !root.any-popover-open: Rectangle {
         z: 100;
-        x: Math.clamp(bar-panel.x + root.active-tooltip-center-x - self.width / 2, 8px, root.width - self.width - 8px);
-        y: bar-panel.y - self.height - 6px;
-        width: tooltip-label.preferred-width + 16px;
-        height: tooltip-label.preferred-height + 10px;
+        x: Math.round(Math.clamp(bar-panel.x + root.active-tooltip-center-x - self.width / 2, 8px, root.width - self.width - 8px) / 1px) * 1px;
+        y: Math.round((bar-panel.y - self.height - 8px) / 1px) * 1px;
+        width: tooltip-label.preferred-width + 20px;
+        height: tooltip-label.preferred-height + 12px;
         border-radius: 6px;
-        background: #0e1017f0;
+        background: #12151ff5;
         border-width: 1px;
-        border-color: #ffffff29;
+        border-color: #3a4258;
+        drop-shadow-blur: 8px;
+        drop-shadow-color: #00000088;
 
         tooltip-label := Text {
-            x: 8px;
-            y: 5px;
+            x: Math.round(((parent.width - self.width) / 2) / 1px) * 1px;
+            y: Math.round(((parent.height - self.height) / 2) / 1px) * 1px;
             text: root.active-tooltip;
-            font-size: 11px;
+            font-size: 12px;
+            font-weight: 500;
             color: #f3f5fa;
+            horizontal-alignment: center;
+            vertical-alignment: center;
         }
     }
 

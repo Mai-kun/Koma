@@ -1,0 +1,2179 @@
+// Стеклянный тулбар управления воспроизведением аудио и панель 10-полосного эквалайзера.
+//
+// Тот же стиль, что и в редакторе картинок: GlassRect с реальным GPU Kawase-блюром,
+// векторные SVG-иконки 2px, тултипы и мгновенный отклик на действия.
+
+import { GlassRect } from "image_tools.slint";
+import { CheckBox, LineEdit } from "std-widgets.slint";
+
+export struct WaveformPoint {
+    min: float,
+    max: float,
+}
+
+// Кнопка аудио-тулбара: SVG-иконка + тултип.
+component AudioToolButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> tooltip;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    out property <bool> has-hover: btn-ta.has-hover;
+    callback clicked();
+
+    height: 36px;
+    width: 38px;
+    border-radius: 9px;
+    background: !root.enabled ? transparent
+        : root.active ? #7aa2ff2e
+        : btn-ta.has-hover ? #ffffff1c : transparent;
+    border-width: root.active ? 1px : 0px;
+    border-color: #7aa2ff66;
+
+    btn-ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => root.clicked();
+    }
+    Image {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 18px;
+        height: 18px;
+        source: root.icon;
+        colorize: !root.enabled ? #505565
+            : root.active ? #a8c4ff : btn-ta.pressed ? #ffffff : #d8d8e4;
+    }
+}
+
+// Кнопка с текстом (например [A], [B], пресеты).
+component AudioTextButton inherits Rectangle {
+    in property <string> label;
+    in property <string> tooltip;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    out property <bool> has-hover: btn-ta.has-hover;
+    callback clicked();
+
+    height: 36px;
+    width: Math.max(38px, txt.preferred-width + 16px);
+    border-radius: 9px;
+    background: !root.enabled ? transparent
+        : root.active ? #7aa2ff2e
+        : btn-ta.has-hover ? #ffffff1c : transparent;
+    border-width: 1px;
+    border-color: root.active ? #7aa2ff88 : (btn-ta.has-hover ? #ffffff33 : #ffffff18);
+
+    btn-ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => root.clicked();
+    }
+    txt := Text {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        text: root.label;
+        font-size: 13px;
+        font-weight: 600;
+        color: !root.enabled ? #505565
+            : root.active ? #a8c4ff : btn-ta.pressed ? #ffffff : #d8d8e4;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Разделитель групп кнопок.
+component AudioSep inherits Rectangle {
+    width: 1px;
+    height: 22px;
+    y: 7px;
+    background: #ffffff24;
+}
+
+// Вертикальный слайдер эквалайзера:
+// Верх: +12 dB (value = 1.0), Центр: 0 dB (value = 0.5), Низ: -12 dB (value = 0.0).
+// Двойной клик сбрасывает полосу в 0 dB (value = 0.5).
+component EqVerticalSlider inherits Rectangle {
+    in property <float> value: 0.5; // 0..1, 0.5 == 0 dB
+    in property <string> freq-label: "1k";
+    in property <string> val-text: "0.0";
+    out property <bool> has-hover: ta.has-hover;
+    callback changed(float);
+    callback reset_requested();
+
+    width: 44px;
+    height: 160px;
+    property <bool> dragging: false;
+
+    VerticalLayout {
+        spacing: 4px;
+        alignment: space-between;
+
+        // Числовое значение над полосой
+        Text {
+            text: root.val-text;
+            font-size: 10px;
+            color: (root.value - 0.5).abs() > 0.02 ? #9eb8ff : #8a92a8;
+            horizontal-alignment: center;
+        }
+
+        // Область трека слайдера
+        track := Rectangle {
+            width: 28px;
+            height: 110px;
+            x: (parent.width - self.width) / 2;
+            border-radius: 6px;
+            background: #ffffff0f;
+            clip: true;
+
+            // Центральная линия шкалы (0 dB)
+            Rectangle {
+                y: parent.height / 2 - 1px;
+                x: 2px;
+                width: parent.width - 4px;
+                height: 2px;
+                background: #ffffff33;
+            }
+
+            // Заливка от центра вверх (+) или вниз (-)
+            Rectangle {
+                x: 12px;
+                width: 4px;
+                y: root.value >= 0.5
+                    ? (parent.height / 2 - (root.value - 0.5) * (parent.height - 16px))
+                    : (parent.height / 2);
+                height: ((root.value - 0.5).abs()) * (parent.height - 16px);
+                border-radius: 2px;
+                background: #7aa2ff;
+            }
+
+            // Ползунок (thumb)
+            thumb := Rectangle {
+                x: 4px;
+                y: (1.0 - Math.clamp(root.value, 0, 1)) * (parent.height - 16px);
+                width: 20px;
+                height: 16px;
+                border-radius: 5px;
+                background: ta.pressed ? #ffffff : (root.value - 0.5).abs() > 0.02 ? #9eb8ff : #d8d8e4;
+                border-width: 1px;
+                border-color: #7aa2ff;
+            }
+
+            ta := TouchArea {
+                width: 100%;
+                height: 100%;
+                mouse-cursor: pointer;
+                pointer-event(ev) => {
+                    if ev.kind == PointerEventKind.down {
+                        root.dragging = true;
+                        self.pick();
+                    }
+                    if ev.kind == PointerEventKind.up {
+                        root.dragging = false;
+                    }
+                }
+                moved => {
+                    if root.dragging {
+                        self.pick();
+                    }
+                }
+                double-clicked => {
+                    root.reset_requested();
+                }
+
+                function pick() {
+                    let h = parent.height - 16px;
+                    if h > 0px {
+                        let y_clamped = Math.clamp(self.mouse-y - 8px, 0px, h);
+                        let v = 1.0 - (y_clamped / h);
+                        root.changed(Math.clamp(v, 0, 1));
+                    }
+                }
+            }
+        }
+
+        // Подпись частоты снизу
+        Text {
+            text: root.freq-label;
+            font-size: 10px;
+            color: #9a9aa8;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+// Горизонтальный слайдер (для Preamp, Скорости и Fade/Gain).
+component AudioHSlider inherits Rectangle {
+    in property <float> value: 0.5; // 0..1
+    in property <float> center: -1.0;
+    out property <bool> has-hover: ta.has-hover;
+    callback changed(float);
+    callback reset_requested();
+
+    height: 28px;
+    min-width: 120px;
+    border-radius: 7px;
+    background: #ffffff14;
+    clip: true;
+    property <bool> dragging: false;
+
+    Rectangle {
+        x: 8px;
+        y: 12px;
+        width: parent.width - 16px;
+        height: 4px;
+        border-radius: 2px;
+        background: #ffffff2c;
+
+        Rectangle {
+            x: root.center >= 0 && root.value < root.center
+                ? (parent.width * root.value)
+                : (root.center >= 0 ? parent.width * root.center : 0px);
+            width: root.center >= 0
+                ? (parent.width * (root.value - root.center).abs())
+                : (parent.width * Math.clamp(root.value, 0, 1));
+            height: 100%;
+            border-radius: 2px;
+            background: #7aa2ff;
+        }
+    }
+
+    if root.center >= 0: Rectangle {
+        x: 8px + (parent.width - 16px) * root.center - 1px;
+        y: 7px;
+        width: 2px;
+        height: 14px;
+        border-radius: 1px;
+        background: #c8d4ff88;
+    }
+
+    Rectangle {
+        x: 8px + (parent.width - 16px) * Math.clamp(root.value, 0, 1) - 8px;
+        y: 6px;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: ta.pressed ? #ffffff : #e8ecff;
+        border-width: 1px;
+        border-color: #7aa2ff;
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: pointer;
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down {
+                root.dragging = true;
+                self.pick();
+            }
+            if ev.kind == PointerEventKind.up {
+                root.dragging = false;
+            }
+        }
+        moved => {
+            if root.dragging {
+                self.pick();
+            }
+        }
+        double-clicked => {
+            root.reset_requested();
+        }
+
+        function pick() {
+            let w = parent.width - 16px;
+            if w > 0px {
+                let x_clamped = Math.clamp(self.mouse-x - 8px, 0px, w);
+                root.changed(Math.clamp(x_clamped / w, 0, 1));
+            }
+        }
+    }
+}
+
+// Панель 10-полосного эквалайзера с Preamp и пресетами.
+export component EqualizerPanel inherits Rectangle {
+    in property <bool> open: false;
+    in property <bool> eq-enabled: true;
+    in property <float> preamp-val: 0.5; // 0..1 (-12..+12 dB, 0.5 == 0 dB)
+    in property <string> preamp-text: "0.0 dB";
+    in property <[float]> bands: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5];
+    in property <[string]> band-texts: ["0.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.0"];
+    in property <int> active-preset: 0;
+
+    callback close();
+    callback toggle-enabled();
+    callback reset-all();
+    callback select-preset(int);
+    callback preamp-changed(float);
+    callback preamp-reset();
+    callback band-changed(int, float);
+    callback band-reset(int);
+
+    out property <bool> ui-hover: panel-ta.has-hover;
+    out property <GlassRect> panel-rect: root.visible ? {
+        x: root.absolute-position.x / 1px,
+        y: root.absolute-position.y / 1px,
+        w: root.width / 1px,
+        h: root.height / 1px,
+        radius: 14,
+    } : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+
+    opacity: root.open ? 1.0 : 0.0;
+    visible: self.opacity > 0.01;
+    animate opacity { duration: 150ms; easing: ease-out; }
+
+    border-radius: 14px;
+    background: #0f1118f5;
+    border-width: 1px;
+    border-color: #ffffff29;
+    width: 560px;
+    height: 338px;
+
+    panel-ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        pointer-event(ev) => {}
+    }
+
+    property <bool> has-specific-hover:
+        preamp-sl.has-hover || sl0.has-hover || sl1.has-hover || sl2.has-hover || sl3.has-hover
+        || sl4.has-hover || sl5.has-hover || sl6.has-hover || sl7.has-hover || sl8.has-hover || sl9.has-hover
+        || p0-ta.has-hover || p1-ta.has-hover || p2-ta.has-hover || p3-ta.has-hover || p4-ta.has-hover || p5-ta.has-hover || p6-ta.has-hover;
+
+    property <string> active-desc:
+        preamp-sl.has-hover ? "Preamp: общий уровень входного сигнала (-12..+12 dB)" :
+        sl0.has-hover ? "31 Гц: суббас, самый низкий спектр и вибрации" :
+        sl1.has-hover ? "62 Гц: глубина баса, основа бас-бочки и бас-гитары" :
+        sl2.has-hover ? "125 Гц: верхний бас, плотность ритм-секции" :
+        sl3.has-hover ? "250 Гц: нижняя середина, тело вокала и теплота звучания" :
+        sl4.has-hover ? "500 Гц: середина, читаемость инструментов и голоса" :
+        sl5.has-hover ? "1 кГц: основа вокала, ясность и разборчивость" :
+        sl6.has-hover ? "2 кГц: атака ударных, эффект присутствия вокала" :
+        sl7.has-hover ? "4 кГц: яркость, четкость согласных и струнных" :
+        sl8.has-hover ? "8 кГц: верхний диапазон, звон тарелок и прозрачность" :
+        sl9.has-hover ? "16 кГц: воздух, самый верхний блеск и обертоны" :
+        p0-ta.has-hover ? "Пресет 0 dB: сброс всех частот в ровную АЧХ" :
+        p1-ta.has-hover ? "Пресет Бас: усиление суббаса и низких частот" :
+        p2-ta.has-hover ? "Пресет Вокал: выделение среднечастотного диапазона голоса" :
+        p3-ta.has-hover ? "Пресет Рок: классическая V-образная кривая эквалайзера" :
+        p4-ta.has-hover ? "Пресет Электро: плотный глубокий бас и кристальный верх" :
+        p5-ta.has-hover ? "Пресет Классика: естественный и сбалансированный тембр" :
+        p6-ta.has-hover ? "Пресет Ночной: срез резких басов и верхов для комфортного прослушивания" :
+        "Двойной клик по полосе сбрасывает её в 0 dB";
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        // Шапка: заголовок + пресеты + вкл/выкл + сброс + закрыть
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "Эквалайзер";
+                font-size: 14px;
+                font-weight: 700;
+                color: #e8e8f0;
+                vertical-alignment: center;
+            }
+
+            Rectangle { horizontal-stretch: 1; }
+
+            // Кнопка включения/выключения EQ
+            Rectangle {
+                width: 76px;
+                height: 26px;
+                border-radius: 6px;
+                background: eq-btn-ta.has-hover ? #ffffff1c : root.eq-enabled ? #7aa2ff29 : #ffffff0a;
+                border-width: 1px;
+                border-color: root.eq-enabled ? #7aa2ff66 : #ffffff14;
+                eq-btn-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => root.toggle-enabled();
+                }
+                Text {
+                    text: root.eq-enabled ? "Включён" : "Выключен";
+                    font-size: 11px;
+                    color: root.eq-enabled ? #a8c4ff : #8a92a8;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Кнопка сброса всех полос
+            Rectangle {
+                width: 56px;
+                height: 26px;
+                border-radius: 6px;
+                background: reset-ta.has-hover ? #ffffff1c : transparent;
+                border-width: 1px;
+                border-color: #ffffff1f;
+                reset-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => root.reset-all();
+                }
+                Text {
+                    text: "Сброс";
+                    font-size: 11px;
+                    color: #d8d8e4;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Кнопка закрытия
+            Rectangle {
+                width: 26px;
+                height: 26px;
+                border-radius: 6px;
+                background: close-ta.has-hover ? #e055554d : transparent;
+                close-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => root.close();
+                }
+                Text {
+                    text: "×";
+                    font-size: 15px;
+                    color: #d8d8e4;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // Полоса-описание параметров эквалайзера
+        Rectangle {
+            height: 28px;
+            border-radius: 6px;
+            background: #ffffff14;
+            border-width: 1px;
+            border-color: #ffffff18;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                Text {
+                    text: root.active-desc;
+                    font-size: 13px;
+                    font-weight: 500;
+                    color: #DCE2EE;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // Пресеты: чипы в строку
+        HorizontalLayout {
+            spacing: 6px;
+            Text {
+                text: "Пресеты:";
+                font-size: 11px;
+                color: #8a92a8;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                height: 24px;
+                width: p0-txt.preferred-width + 14px;
+                border-radius: 5px;
+                background: root.active-preset == 0 ? #7aa2ff33 : p0-ta.has-hover ? #ffffff1c : #ffffff0a;
+                border-width: 1px;
+                border-color: root.active-preset == 0 ? #7aa2ff88 : #ffffff14;
+                p0-ta := TouchArea { mouse-cursor: pointer; clicked => root.select-preset(0); }
+                p0-txt := Text { text: "0 dB"; font-size: 11px; color: root.active-preset == 0 ? #ffffff : #c0c6d8; horizontal-alignment: center; vertical-alignment: center; }
+            }
+            Rectangle {
+                height: 24px;
+                width: p1-txt.preferred-width + 14px;
+                border-radius: 5px;
+                background: root.active-preset == 1 ? #7aa2ff33 : p1-ta.has-hover ? #ffffff1c : #ffffff0a;
+                border-width: 1px;
+                border-color: root.active-preset == 1 ? #7aa2ff88 : #ffffff14;
+                p1-ta := TouchArea { mouse-cursor: pointer; clicked => root.select-preset(1); }
+                p1-txt := Text { text: "Бас"; font-size: 11px; color: root.active-preset == 1 ? #ffffff : #c0c6d8; horizontal-alignment: center; vertical-alignment: center; }
+            }
+            Rectangle {
+                height: 24px;
+                width: p2-txt.preferred-width + 14px;
+                border-radius: 5px;
+                background: root.active-preset == 2 ? #7aa2ff33 : p2-ta.has-hover ? #ffffff1c : #ffffff0a;
+                border-width: 1px;
+                border-color: root.active-preset == 2 ? #7aa2ff88 : #ffffff14;
+                p2-ta := TouchArea { mouse-cursor: pointer; clicked => root.select-preset(2); }
+                p2-txt := Text { text: "Вокал"; font-size: 11px; color: root.active-preset == 2 ? #ffffff : #c0c6d8; horizontal-alignment: center; vertical-alignment: center; }
+            }
+            Rectangle {
+                height: 24px;
+                width: p3-txt.preferred-width + 14px;
+                border-radius: 5px;
+                background: root.active-preset == 3 ? #7aa2ff33 : p3-ta.has-hover ? #ffffff1c : #ffffff0a;
+                border-width: 1px;
+                border-color: root.active-preset == 3 ? #7aa2ff88 : #ffffff14;
+                p3-ta := TouchArea { mouse-cursor: pointer; clicked => root.select-preset(3); }
+                p3-txt := Text { text: "Рок"; font-size: 11px; color: root.active-preset == 3 ? #ffffff : #c0c6d8; horizontal-alignment: center; vertical-alignment: center; }
+            }
+            Rectangle {
+                height: 24px;
+                width: p4-txt.preferred-width + 14px;
+                border-radius: 5px;
+                background: root.active-preset == 4 ? #7aa2ff33 : p4-ta.has-hover ? #ffffff1c : #ffffff0a;
+                border-width: 1px;
+                border-color: root.active-preset == 4 ? #7aa2ff88 : #ffffff14;
+                p4-ta := TouchArea { mouse-cursor: pointer; clicked => root.select-preset(4); }
+                p4-txt := Text { text: "Электро"; font-size: 11px; color: root.active-preset == 4 ? #ffffff : #c0c6d8; horizontal-alignment: center; vertical-alignment: center; }
+            }
+            Rectangle {
+                height: 24px;
+                width: p5-txt.preferred-width + 14px;
+                border-radius: 5px;
+                background: root.active-preset == 5 ? #7aa2ff33 : p5-ta.has-hover ? #ffffff1c : #ffffff0a;
+                border-width: 1px;
+                border-color: root.active-preset == 5 ? #7aa2ff88 : #ffffff14;
+                p5-ta := TouchArea { mouse-cursor: pointer; clicked => root.select-preset(5); }
+                p5-txt := Text { text: "Классика"; font-size: 11px; color: root.active-preset == 5 ? #ffffff : #c0c6d8; horizontal-alignment: center; vertical-alignment: center; }
+            }
+            Rectangle {
+                height: 24px;
+                width: p6-txt.preferred-width + 14px;
+                border-radius: 5px;
+                background: root.active-preset == 6 ? #7aa2ff33 : p6-ta.has-hover ? #ffffff1c : #ffffff0a;
+                border-width: 1px;
+                border-color: root.active-preset == 6 ? #7aa2ff88 : #ffffff14;
+                p6-ta := TouchArea { mouse-cursor: pointer; clicked => root.select-preset(6); }
+                p6-txt := Text { text: "Ночной"; font-size: 11px; color: root.active-preset == 6 ? #ffffff : #c0c6d8; horizontal-alignment: center; vertical-alignment: center; }
+            }
+        }
+
+        // Строка предусиления (Preamp)
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                width: 50px;
+                text: "Preamp:";
+                font-size: 11px;
+                color: #9a9aa8;
+                vertical-alignment: center;
+            }
+            preamp-sl := AudioHSlider {
+                horizontal-stretch: 1;
+                value: root.preamp-val;
+                center: 0.5;
+                changed(v) => root.preamp-changed(v);
+                reset_requested => root.preamp-reset();
+            }
+            Text {
+                width: 56px;
+                text: root.preamp-text;
+                font-size: 11px;
+                color: #d8d8e4;
+                vertical-alignment: center;
+                horizontal-alignment: right;
+            }
+        }
+
+        // 10 вертикальных слайдеров
+        Flickable {
+            height: 160px;
+            interactive: sliders-layout.preferred-width > self.width;
+
+            sliders-layout := HorizontalLayout {
+                spacing: 2px;
+                alignment: space-between;
+
+                sl0 := EqVerticalSlider {
+                    freq-label: "31";
+                    value: root.bands[0];
+                    val-text: root.band-texts[0];
+                    changed(v) => root.band-changed(0, v);
+                    reset_requested => root.band-reset(0);
+                }
+                sl1 := EqVerticalSlider {
+                    freq-label: "62";
+                    value: root.bands[1];
+                    val-text: root.band-texts[1];
+                    changed(v) => root.band-changed(1, v);
+                    reset_requested => root.band-reset(1);
+                }
+                sl2 := EqVerticalSlider {
+                    freq-label: "125";
+                    value: root.bands[2];
+                    val-text: root.band-texts[2];
+                    changed(v) => root.band-changed(2, v);
+                    reset_requested => root.band-reset(2);
+                }
+                sl3 := EqVerticalSlider {
+                    freq-label: "250";
+                    value: root.bands[3];
+                    val-text: root.band-texts[3];
+                    changed(v) => root.band-changed(3, v);
+                    reset_requested => root.band-reset(3);
+                }
+                sl4 := EqVerticalSlider {
+                    freq-label: "500";
+                    value: root.bands[4];
+                    val-text: root.band-texts[4];
+                    changed(v) => root.band-changed(4, v);
+                    reset_requested => root.band-reset(4);
+                }
+                sl5 := EqVerticalSlider {
+                    freq-label: "1k";
+                    value: root.bands[5];
+                    val-text: root.band-texts[5];
+                    changed(v) => root.band-changed(5, v);
+                    reset_requested => root.band-reset(5);
+                }
+                sl6 := EqVerticalSlider {
+                    freq-label: "2k";
+                    value: root.bands[6];
+                    val-text: root.band-texts[6];
+                    changed(v) => root.band-changed(6, v);
+                    reset_requested => root.band-reset(6);
+                }
+                sl7 := EqVerticalSlider {
+                    freq-label: "4k";
+                    value: root.bands[7];
+                    val-text: root.band-texts[7];
+                    changed(v) => root.band-changed(7, v);
+                    reset_requested => root.band-reset(7);
+                }
+                sl8 := EqVerticalSlider {
+                    freq-label: "8k";
+                    value: root.bands[8];
+                    val-text: root.band-texts[8];
+                    changed(v) => root.band-changed(8, v);
+                    reset_requested => root.band-reset(8);
+                }
+                sl9 := EqVerticalSlider {
+                    freq-label: "16k";
+                    value: root.bands[9];
+                    val-text: root.band-texts[9];
+                    changed(v) => root.band-changed(9, v);
+                    reset_requested => root.band-reset(9);
+                }
+            }
+        }
+    }
+}
+
+// Поповер управления скоростью (0.5x .. 2.0x) с пресетами и time-stretch.
+export component SpeedPopover inherits Rectangle {
+    in property <bool> open: false;
+    in property <float> speed: 1.0;
+    in property <string> speed-text: "1.00x";
+    in property <bool> preserve-pitch: true;
+
+    callback close();
+    callback select-preset(float);
+    callback slider-changed(float);
+    callback reset-speed();
+    callback toggle-preserve-pitch(bool);
+
+    out property <bool> ui-hover: pop-ta.has-hover;
+    out property <GlassRect> pop-rect: root.visible ? {
+        x: root.absolute-position.x / 1px,
+        y: root.absolute-position.y / 1px,
+        w: root.width / 1px,
+        h: root.height / 1px,
+        radius: 12,
+    } : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+
+    opacity: root.open ? 1.0 : 0.0;
+    visible: self.opacity > 0.01;
+    animate opacity { duration: 150ms; easing: ease-out; }
+
+    border-radius: 12px;
+    background: #0f1118f5;
+    border-width: 1px;
+    border-color: #ffffff29;
+    width: 270px;
+    height: 156px;
+
+    pop-ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        pointer-event(ev) => {}
+    }
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            Text {
+                text: "Скорость";
+                font-size: 13px;
+                font-weight: 700;
+                color: #e8e8f0;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Text {
+                text: root.speed-text;
+                font-size: 13px;
+                font-weight: 700;
+                color: #7aa2ff;
+                vertical-alignment: center;
+            }
+        }
+
+        // Пресеты
+        HorizontalLayout {
+            spacing: 5px;
+            alignment: space-between;
+            for p in [
+                { v: 0.5, t: "0.5x" },
+                { v: 0.75, t: "0.75x" },
+                { v: 1.0, t: "1.0x" },
+                { v: 1.25, t: "1.25x" },
+                { v: 1.5, t: "1.5x" },
+                { v: 2.0, t: "2.0x" },
+            ]: Rectangle {
+                height: 24px;
+                width: 36px;
+                border-radius: 5px;
+                background: (root.speed - p.v).abs() < 0.02 ? #7aa2ff33 : p-ta.has-hover ? #ffffff1c : #ffffff0a;
+                border-width: 1px;
+                border-color: (root.speed - p.v).abs() < 0.02 ? #7aa2ff88 : #ffffff14;
+                p-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => root.select-preset(p.v);
+                }
+                Text {
+                    text: p.t;
+                    font-size: 10px;
+                    color: (root.speed - p.v).abs() < 0.02 ? #ffffff : #c0c6d8;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // Плавный слайдер 0.5x .. 2.0x (нормализованный 0..1: 0.5 + v * 1.5)
+        AudioHSlider {
+            value: (root.speed - 0.5) / 1.5;
+            center: (1.0 - 0.5) / 1.5; // риска на 1.0x
+            changed(v) => root.slider-changed(v);
+            reset_requested => root.reset-speed();
+        }
+
+        // Чекбокс «Сохранять высоту тона»
+        HorizontalLayout {
+            spacing: 6px;
+            cb := CheckBox {
+                text: "Сохранять высоту тона";
+                checked: root.preserve-pitch;
+                toggled => root.toggle-preserve-pitch(self.checked);
+            }
+        }
+    }
+}
+
+// Стеклянный тулбар воспроизведения аудио:
+// Повтор, Перемешивание, Петля [A], [B], [Сброс A-B], Скорость, Эквалайзер, Спектр, Ножницы, Теги.
+export component AudioToolbar inherits Rectangle {
+    in property <length> bar-max-width: 10000px;
+    in property <string> diag-tooltip: "";
+    in property <int> repeat-mode: 0; // 0: Off, 1: Track, 2: All
+    in property <bool> shuffle: false;
+    in property <bool> has-a: false;
+    in property <string> loop-a-text: "";
+    in property <bool> has-b: false;
+    in property <string> loop-b-text: "";
+    in property <float> speed: 1.0;
+    in property <string> speed-text: "1.00x";
+    in property <bool> speed-open: false;
+    in property <bool> eq-open: false;
+    in property <bool> eq-active: false;
+    in property <bool> viz-open: false;
+    in property <bool> edit-open: false;
+    in property <bool> tags-open: false;
+
+    callback toggle-repeat();
+    callback toggle-shuffle();
+    callback set-point-a();
+    callback set-point-b();
+    callback reset-loop();
+    callback toggle-speed();
+    callback toggle-eq();
+    callback toggle-viz();
+    callback toggle-edit();
+    callback toggle-tags();
+
+    out property <bool> ui-hover: bar-ta.has-hover;
+    out property <length> speed-btn-abs-x: spd-btn.absolute-position.x;
+    out property <length> speed-btn-w: spd-btn.width;
+    out property <GlassRect> bar-rect: root.visible ? {
+        x: root.absolute-position.x / 1px,
+        y: root.absolute-position.y / 1px,
+        w: root.width / 1px,
+        h: root.height / 1px,
+        radius: 12,
+    } : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+
+    height: 48px;
+    width: Math.min(root.bar-max-width, bar-layout.preferred-width + 24px);
+    border-radius: 12px;
+    background: #0e1017c7;
+    border-width: 1px;
+    border-color: #ffffff29;
+
+    bar-ta := TouchArea {
+        width: 100%;
+        height: 100%;
+    }
+
+    // Тултипы при наведении на кнопки тулбара (экспортируются для рендера на верхнем уровне main.slint)
+    out property <string> active-tooltip:
+        root.diag-tooltip != "" ? root.diag-tooltip :
+        btn-rep.has-hover ? btn-rep.tooltip :
+        btn-shf.has-hover ? btn-shf.tooltip :
+        btn-la.has-hover ? btn-la.tooltip :
+        btn-lb.has-hover ? btn-lb.tooltip :
+        btn-rst.has-hover ? btn-rst.tooltip :
+        spd-ta.has-hover ? ("Скорость воспроизведения (" + root.speed-text + ")") :
+        btn-eq.has-hover ? btn-eq.tooltip :
+        btn-viz.has-hover ? btn-viz.tooltip :
+        btn-edt.has-hover ? btn-edt.tooltip :
+        btn-tag.has-hover ? btn-tag.tooltip : "";
+
+    out property <length> active-tooltip-center-x:
+        root.diag-tooltip != "" ? (bar-flick.x + bar-flick.content-x + btn-eq.x + btn-eq.width / 2) :
+        btn-rep.has-hover ? (bar-flick.x + bar-flick.content-x + btn-rep.x + btn-rep.width / 2) :
+        btn-shf.has-hover ? (bar-flick.x + bar-flick.content-x + btn-shf.x + btn-shf.width / 2) :
+        btn-la.has-hover ? (bar-flick.x + bar-flick.content-x + btn-la.x + btn-la.width / 2) :
+        btn-lb.has-hover ? (bar-flick.x + bar-flick.content-x + btn-lb.x + btn-lb.width / 2) :
+        btn-rst.has-hover ? (bar-flick.x + bar-flick.content-x + btn-rst.x + btn-rst.width / 2) :
+        spd-ta.has-hover ? (bar-flick.x + bar-flick.content-x + spd-btn.x + spd-btn.width / 2) :
+        btn-eq.has-hover ? (bar-flick.x + bar-flick.content-x + btn-eq.x + btn-eq.width / 2) :
+        btn-viz.has-hover ? (bar-flick.x + bar-flick.content-x + btn-viz.x + btn-viz.width / 2) :
+        btn-edt.has-hover ? (bar-flick.x + bar-flick.content-x + btn-edt.x + btn-edt.width / 2) :
+        btn-tag.has-hover ? (bar-flick.x + bar-flick.content-x + btn-tag.x + btn-tag.width / 2) : 0px;
+
+    bar-flick := Flickable {
+        x: 12px;
+        y: 6px;
+        width: parent.width - 24px;
+        height: 36px;
+        interactive: bar-layout.preferred-width > self.width;
+
+        bar-layout := HorizontalLayout {
+            spacing: 6px;
+
+            // Кнопка режима повтора (Без повтора -> Повтор трека -> Повтор списка)
+            btn-rep := AudioToolButton {
+                icon: root.repeat-mode == 1 ? @image-url("icons/repeat-one.svg") : @image-url("icons/repeat.svg");
+                tooltip: root.repeat-mode == 0 ? "Повтор: выключен" : root.repeat-mode == 1 ? "Повтор: трек (1)" : "Повтор: список";
+                active: root.repeat-mode > 0;
+                clicked => root.toggle-repeat();
+            }
+
+            // Кнопка перемешивания (Shuffle)
+            btn-shf := AudioToolButton {
+                icon: @image-url("icons/shuffle.svg");
+                tooltip: root.shuffle ? "Перемешивание: включено" : "Перемешивание: выключено";
+                active: root.shuffle;
+                clicked => root.toggle-shuffle();
+            }
+
+            AudioSep {}
+
+            // Петля A <-> B
+            btn-la := AudioTextButton {
+                label: root.loop-a-text != "" ? ("A " + root.loop-a-text) : "A";
+                tooltip: root.has-a ? ("Начало петли A: " + root.loop-a-text + " (сбросить)") : "Начало петли A (поставить)";
+                active: root.has-a;
+                clicked => root.set-point-a();
+            }
+
+            btn-lb := AudioTextButton {
+                label: root.loop-b-text != "" ? ("B " + root.loop-b-text) : "B";
+                tooltip: root.has-b ? ("Конец петли B: " + root.loop-b-text + " (сбросить)") : "Конец петли B (поставить)";
+                active: root.has-b;
+                clicked => root.set-point-b();
+            }
+
+            btn-rst := AudioToolButton {
+                icon: @image-url("icons/reset.svg");
+                tooltip: "Сбросить петлю A-B";
+                active: root.has-a && root.has-b;
+                enabled: root.has-a || root.has-b;
+                clicked => root.reset-loop();
+            }
+
+            AudioSep {}
+
+            // Скорость воспроизведения (кнопка открывает поповер)
+            spd-btn := Rectangle {
+                width: 62px;
+                height: 36px;
+                border-radius: 9px;
+                background: root.speed-open ? #7aa2ff2e : spd-ta.has-hover ? #ffffff1c : transparent;
+                border-width: root.speed-open || (root.speed - 1.0).abs() > 0.02 ? 1px : 0px;
+                border-color: #7aa2ff66;
+
+                spd-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => root.toggle-speed();
+                }
+
+                HorizontalLayout {
+                    spacing: 5px;
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    alignment: center;
+                    Rectangle {
+                        width: 14px;
+                        height: 36px;
+                        Image {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            width: 14px;
+                            height: 14px;
+                            source: @image-url("icons/speed.svg");
+                            colorize: root.speed-open || (root.speed - 1.0).abs() > 0.02 ? #a8c4ff : #d8d8e4;
+                        }
+                    }
+                    Text {
+                        text: root.speed-text;
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: root.speed-open || (root.speed - 1.0).abs() > 0.02 ? #a8c4ff : #d8d8e4;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Эквалайзер (кнопка открывает панель EQ)
+            btn-eq := AudioToolButton {
+                icon: @image-url("icons/equalizer.svg");
+                tooltip: "10-полосный эквалайзер";
+                active: root.eq-open || root.eq-active;
+                clicked => root.toggle-eq();
+            }
+
+            AudioSep {}
+
+            // Анализатор спектра
+            btn-viz := AudioToolButton {
+                icon: @image-url("icons/waveform.svg");
+                tooltip: "Анализатор спектра";
+                active: root.viz-open;
+                clicked => root.toggle-viz();
+            }
+
+            // Неразрушающий редактор аудио (Trim, Fade, Gain)
+            btn-edt := AudioToolButton {
+                icon: @image-url("icons/scissors.svg");
+                tooltip: "Редактировать аудио (обрезка, эффекты)";
+                active: root.edit-open;
+                clicked => root.toggle-edit();
+            }
+
+            // Редактор тегов
+            btn-tag := AudioToolButton {
+                icon: @image-url("icons/tag.svg");
+                tooltip: "Редактор метаданных (теги)";
+                active: root.tags-open;
+                clicked => root.toggle-tags();
+            }
+        }
+    }
+}
+
+// Живой полноразмерный фоновый анализатор спектра (32 полосы частот) на нижнюю треть экрана
+export component SpectrumVisualizer inherits Rectangle {
+    in property <[float]> bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    in property <bool> active: false;
+
+    background: transparent;
+    clip: true;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 4px;
+        alignment: stretch;
+
+        for b in root.bands: Rectangle {
+            horizontal-stretch: 1;
+            y: parent.height - self.height;
+            height: Math.max(0px, b * parent.height);
+            border-top-left-radius: 4px;
+            border-top-right-radius: 4px;
+            background: @linear-gradient(180deg, #b8d0ff3d 0%, #7aa2ff29 55%, #7aa2ff12 100%);
+        }
+    }
+}
+
+// Интерактивная волновая форма с перетаскиваемыми границами Trim
+export component WaveformView inherits Rectangle {
+    in property <[WaveformPoint]> points: [];
+    in property <float> trim-start: 0.0; // 0..1
+    in property <float> trim-end: 1.0;   // 0..1
+    in property <float> playhead: 0.0;   // 0..1
+
+    callback trim-changed(float, float);
+    callback seek-requested(float);
+
+    out property <bool> bars-hover: bars-ta.has-hover;
+
+    height: 94px;
+    border-radius: 8px;
+    background: #080a0fcc;
+    border-width: 1px;
+    border-color: #ffffff1f;
+    clip: true;
+
+    // Состояние жеста перетаскивания
+    property <int> drag-target: 0; // 0: none, 1: start, 2: end, 3: seek
+    property <length> drag-offset: 0px;
+
+    bars-area := Rectangle {
+        x: 6px;
+        y: 6px;
+        width: parent.width - 12px;
+        height: parent.height - 12px;
+
+        // Отрисовка столбиков волновой формы со скруглением и интервалами
+        HorizontalLayout {
+            spacing: 1.5px;
+            alignment: space-between;
+            for p[idx] in root.points: Rectangle {
+                y: (1.0 - Math.clamp(p.max, 0, 1)) * (parent.height / 2);
+                height: Math.max(2px, (Math.clamp(p.max, 0, 1) - Math.clamp(p.min, -1, 0)) * (parent.height / 2));
+                width: 2px;
+                border-radius: 1px;
+                property <float> rel-x: idx / Math.max(1, root.points.length - 1);
+                background: rel-x >= root.trim-start && rel-x <= root.trim-end ? #7aa2ff : #303548;
+            }
+        }
+
+        // Затемнение слева от начала Trim
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width * Math.clamp(root.trim-start, 0, 1);
+            height: 100%;
+            background: #00000088;
+        }
+
+        // Затемнение справа от конца Trim
+        Rectangle {
+            x: parent.width * Math.clamp(root.trim-end, 0, 1);
+            y: 0px;
+            width: parent.width * (1.0 - Math.clamp(root.trim-end, 0, 1));
+            height: 100%;
+            background: #00000088;
+        }
+
+        // Подсветка активной области Trim
+        Rectangle {
+            x: parent.width * Math.clamp(root.trim-start, 0, 1);
+            y: 0px;
+            width: parent.width * Math.max(0, root.trim-end - root.trim-start);
+            height: 100%;
+            border-width: 1px;
+            border-color: #7aa2ff88;
+            background: #7aa2ff0d;
+        }
+
+        // Левая ручка Trim Start
+        start-handle := Rectangle {
+            x: parent.width * Math.clamp(root.trim-start, 0, 1) - 6px;
+            y: 0px;
+            width: 12px;
+            height: 100%;
+
+            Rectangle {
+                x: 5px;
+                width: 2px;
+                height: 100%;
+                background: #7aa2ff;
+            }
+
+            Rectangle {
+                x: 1px;
+                y: (parent.height - 24px) / 2;
+                width: 10px;
+                height: 24px;
+                border-radius: 4px;
+                background: (root.drag-target == 1 || (bars-ta.has-hover && (bars-ta.mouse-x - parent.width * root.trim-start).abs() <= 12px)) ? #ffffff : #7aa2ff;
+                border-width: 1px;
+                border-color: #ffffff66;
+            }
+        }
+
+        // Правая ручка Trim End
+        end-handle := Rectangle {
+            x: parent.width * Math.clamp(root.trim-end, 0, 1) - 6px;
+            y: 0px;
+            width: 12px;
+            height: 100%;
+
+            Rectangle {
+                x: 5px;
+                width: 2px;
+                height: 100%;
+                background: #7aa2ff;
+            }
+
+            Rectangle {
+                x: 1px;
+                y: (parent.height - 24px) / 2;
+                width: 10px;
+                height: 24px;
+                border-radius: 4px;
+                background: (root.drag-target == 2 || (bars-ta.has-hover && (bars-ta.mouse-x - parent.width * root.trim-end).abs() <= 12px)) ? #ffffff : #7aa2ff;
+                border-width: 1px;
+                border-color: #ffffff66;
+            }
+        }
+
+        // Курсор воспроизведения
+        Rectangle {
+            x: parent.width * Math.clamp(root.playhead, 0, 1) - 1px;
+            y: 0px;
+            width: 2px;
+            height: 100%;
+            background: #ffffff;
+            border-radius: 1px;
+        }
+
+        // Корневой TouchArea над всей областью волны: плавный драг ручек и перемотка без скачков
+        bars-ta := TouchArea {
+            width: 100%;
+            height: 100%;
+            mouse-cursor:
+                (self.mouse-x - parent.width * root.trim-start).abs() <= 12px || (self.mouse-x - parent.width * root.trim-end).abs() <= 12px
+                    ? col-resize : pointer;
+
+            pointer-event(ev) => {
+                if ev.kind == PointerEventKind.down {
+                    let sx = parent.width * Math.clamp(root.trim-start, 0, 1);
+                    let ex = parent.width * Math.clamp(root.trim-end, 0, 1);
+                    if (self.mouse-x - sx).abs() <= 12px {
+                        root.drag-target = 1;
+                        root.drag-offset = self.mouse-x - sx;
+                    } else if (self.mouse-x - ex).abs() <= 12px {
+                        root.drag-target = 2;
+                        root.drag-offset = self.mouse-x - ex;
+                    } else {
+                        root.drag-target = 3;
+                        let f = Math.clamp(self.mouse-x / parent.width, 0.0, 1.0);
+                        root.seek-requested(f);
+                    }
+                }
+                if ev.kind == PointerEventKind.up {
+                    root.drag-target = 0;
+                }
+            }
+
+            moved => {
+                if self.pressed && parent.width > 0px {
+                    if root.drag-target == 1 {
+                        let cur_x = self.mouse-x - root.drag-offset;
+                        let new_s = Math.clamp(cur_x / parent.width, 0.0, root.trim-end - 0.005);
+                        root.trim-changed(new_s, root.trim-end);
+                    } else if root.drag-target == 2 {
+                        let cur_x = self.mouse-x - root.drag-offset;
+                        let new_e = Math.clamp(cur_x / parent.width, root.trim-start + 0.005, 1.0);
+                        root.trim-changed(root.trim-start, new_e);
+                    } else if root.drag-target == 3 {
+                        let f = Math.clamp(self.mouse-x / parent.width, 0.0, 1.0);
+                        root.seek-requested(f);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Стеклянная панель неразрушающего редактора аудио
+export component AudioEditPanel inherits Rectangle {
+    in property <bool> open: false;
+    in property <[WaveformPoint]> points: [];
+    in property <float> trim-start: 0.0;
+    in property <float> trim-end: 1.0;
+    in property <float> playhead: 0.0;
+    in property <string> start-time-text: "00:00.00";
+    in property <string> end-time-text: "00:00.00";
+    in property <string> duration-text: "00:00.00";
+    in property <float> fade-in-val: 0.0; // 0..1 (0..10 с)
+    in property <string> fade-in-text: "0.00 с";
+    in property <float> fade-out-val: 0.0; // 0..1 (0..10 с)
+    in property <string> fade-out-text: "0.00 с";
+    in property <float> gain-val: 0.5; // 0..1 (-24..+24 dB, 0.5 == 0 dB)
+    in property <string> gain-text: "0.0 dB";
+    in property <bool> include-eq-speed: true;
+    in property <bool> can-undo: false;
+    in property <bool> can-redo: false;
+    in property <bool> is-playing-selection: false;
+
+    callback close();
+    callback undo();
+    callback redo();
+    callback trim-changed(float, float);
+    callback seek-requested(float);
+    callback start-time-edited(string);
+    callback end-time-edited(string);
+    callback set-start-to-current();
+    callback set-end-to-current();
+    callback toggle-play-selection();
+    callback fade-in-changed(float);
+    callback fade-in-reset();
+    callback fade-out-changed(float);
+    callback fade-out-reset();
+    callback gain-changed(float);
+    callback gain-reset();
+    callback normalize-clicked();
+    callback toggle-include-eq-speed(bool);
+    callback open-export();
+
+    out property <bool> ui-hover: panel-ta.has-hover;
+    out property <GlassRect> panel-rect: root.visible ? {
+        x: root.absolute-position.x / 1px,
+        y: root.absolute-position.y / 1px,
+        w: root.width / 1px,
+        h: root.height / 1px,
+        radius: 14,
+    } : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+
+    opacity: root.open ? 1.0 : 0.0;
+    visible: self.opacity > 0.01;
+    animate opacity { duration: 150ms; easing: ease-out; }
+
+    border-radius: 14px;
+    background: #0f1118f5;
+    border-width: 1px;
+    border-color: #ffffff29;
+    width: 620px;
+    height: 460px;
+
+    // Корневой TouchArea: перехватывает клики и не даёт таскать окно плеера при удержании ЛКМ
+    panel-ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        pointer-event(ev) => {}
+    }
+
+    property <bool> has-specific-hover:
+        wf.bars-hover || start-in.has-focus || end-in.has-focus || cur-s-ta.has-hover
+        || cur-e-ta.has-hover || play-sel-ta.has-hover || fade-in-sl.has-hover
+        || fade-out-sl.has-hover || gain-sl.has-hover || norm-ta.has-hover || cb-ta.has-hover;
+
+    property <string> active-desc:
+        wf.bars-hover ? "Волна: перетаскивайте левую и правую ручки для выбора границ фрагмента" :
+        start-in.has-focus ? "Начало: точное время начала фрагмента (MM:SS.ms)" :
+        end-in.has-focus ? "Конец: точное время конца фрагмента (MM:SS.ms)" :
+        cur-s-ta.has-hover ? "Установить текущую позицию воспроизведения как начало фрагмента" :
+        cur-e-ta.has-hover ? "Установить текущую позицию воспроизведения как конец фрагмента" :
+        play-sel-ta.has-hover ? "Слушать фрагмент: воспроизвести только выбранный фрагмент с эффектами" :
+        fade-in-sl.has-hover ? "Fade In: плавное нарастание громкости в начале фрагмента (0..10 с)" :
+        fade-out-sl.has-hover ? "Fade Out: плавное затухание громкости в конце фрагмента (0..10 с)" :
+        gain-sl.has-hover ? "Gain: регулировка уровня громкости фрагмента от -24 до +24 dB" :
+        norm-ta.has-hover ? "Нормализовать: автоматический подбор Gain до -0.1 dBFS без перегруза" :
+        cb-ta.has-hover ? "Включить текущий эквалайзер и скорость в экспорт аудиофайла" :
+        "Неразрушающее редактирование: обрезка, плавные переходы и усиление";
+
+    Flickable {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        interactive: edit-layout.preferred-height > self.height || edit-layout.preferred-width > self.width;
+
+        edit-layout := VerticalLayout {
+            padding: 20px;
+            spacing: 14px;
+
+            // Шапка: заголовок + Undo / Redo + Закрыть
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Редактировать аудио";
+                    font-size: 14px;
+                    font-weight: 700;
+                    color: #e8e8f0;
+                    vertical-alignment: center;
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                // Кнопка Undo
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 6px;
+                    background: !root.can-undo ? transparent : undo-ta.has-hover ? #ffffff1c : transparent;
+                    undo-ta := TouchArea {
+                        enabled: root.can-undo;
+                        mouse-cursor: root.can-undo ? pointer : default;
+                        clicked => root.undo();
+                    }
+                    Image {
+                        x: 6px; y: 6px; width: 16px; height: 16px;
+                        source: @image-url("icons/undo.svg");
+                        colorize: root.can-undo ? (undo-ta.pressed ? #ffffff : #d8d8e4) : #505565;
+                    }
+                }
+
+                // Кнопка Redo
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 6px;
+                    background: !root.can-redo ? transparent : redo-ta.has-hover ? #ffffff1c : transparent;
+                    redo-ta := TouchArea {
+                        enabled: root.can-redo;
+                        mouse-cursor: root.can-redo ? pointer : default;
+                        clicked => root.redo();
+                    }
+                    Image {
+                        x: 6px; y: 6px; width: 16px; height: 16px;
+                        source: @image-url("icons/redo.svg");
+                        colorize: root.can-redo ? (redo-ta.pressed ? #ffffff : #d8d8e4) : #505565;
+                    }
+                }
+
+                // Кнопка закрытия
+                Rectangle {
+                    width: 26px;
+                    height: 26px;
+                    border-radius: 6px;
+                    background: close-ta.has-hover ? #e055554d : transparent;
+                    close-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => root.close();
+                    }
+                    Text {
+                        text: "×";
+                        font-size: 15px;
+                        color: #d8d8e4;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Полоса-описание параметров редактора
+            Rectangle {
+                height: 28px;
+                border-radius: 6px;
+                background: #ffffff14;
+                border-width: 1px;
+                border-color: #ffffff18;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    Text {
+                        text: root.active-desc;
+                        font-size: 13px;
+                        font-weight: 500;
+                        color: #DCE2EE;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            // Интерактивная волновая форма
+            wf := WaveformView {
+                points: root.points;
+                trim-start: root.trim-start;
+                trim-end: root.trim-end;
+                playhead: root.playhead;
+                trim-changed(s, e) => root.trim-changed(s, e);
+                seek-requested(f) => root.seek-requested(f);
+            }
+
+            // Точные поля времени [Начало - Конец] + кнопки
+            HorizontalLayout {
+                spacing: 8px;
+
+                Text { text: "Начало:"; font-size: 11px; color: #9a9aa8; vertical-alignment: center; }
+                start-in := LineEdit {
+                    width: 82px;
+                    height: 26px;
+                    text: root.start-time-text;
+                    edited => root.start-time-edited(self.text);
+                }
+                Rectangle {
+                    width: 66px; height: 26px; border-radius: 5px;
+                    background: cur-s-ta.has-hover ? #ffffff1c : #ffffff0a;
+                    border-width: 1px; border-color: #ffffff1f;
+                    cur-s-ta := TouchArea { mouse-cursor: pointer; clicked => root.set-start-to-current(); }
+                    Text { text: "Текущая"; font-size: 10px; color: #d8d8e4; horizontal-alignment: center; vertical-alignment: center; }
+                }
+
+                Rectangle { width: 8px; }
+
+                Text { text: "Конец:"; font-size: 11px; color: #9a9aa8; vertical-alignment: center; }
+                end-in := LineEdit {
+                    width: 82px;
+                    height: 26px;
+                    text: root.end-time-text;
+                    edited => root.end-time-edited(self.text);
+                }
+                Rectangle {
+                    width: 66px; height: 26px; border-radius: 5px;
+                    background: cur-e-ta.has-hover ? #ffffff1c : #ffffff0a;
+                    border-width: 1px; border-color: #ffffff1f;
+                    cur-e-ta := TouchArea { mouse-cursor: pointer; clicked => root.set-end-to-current(); }
+                    Text { text: "Текущая"; font-size: 10px; color: #d8d8e4; horizontal-alignment: center; vertical-alignment: center; }
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                // Кнопка «Слушать фрагмент»
+                Rectangle {
+                    width: 136px;
+                    height: 26px;
+                    border-radius: 6px;
+                    background: root.is-playing-selection ? #7aa2ff33 : play-sel-ta.has-hover ? #ffffff1c : #ffffff0a;
+                    border-width: 1px;
+                    border-color: root.is-playing-selection ? #7aa2ff88 : #ffffff1f;
+                    play-sel-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => root.toggle-play-selection();
+                    }
+                    Text {
+                        text: root.is-playing-selection ? "Остановить" : "Слушать фрагмент";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: root.is-playing-selection ? #a8c4ff : #d8d8e4;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Длительность фрагмента
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Длительность фрагмента:";
+                    font-size: 11px;
+                    color: #9a9aa8;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.duration-text;
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: #7aa2ff;
+                    vertical-alignment: center;
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+
+            // Плавные переходы (Fade In / Fade Out)
+            HorizontalLayout {
+                spacing: 12px;
+
+                // Fade In
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 6px;
+                    Text { width: 50px; text: "Fade In:"; font-size: 11px; color: #9a9aa8; vertical-alignment: center; }
+                    fade-in-sl := AudioHSlider {
+                        horizontal-stretch: 1;
+                        value: root.fade-in-val;
+                        changed(v) => root.fade-in-changed(v);
+                        reset_requested => root.fade-in-reset();
+                    }
+                    Text { width: 44px; text: root.fade-in-text; font-size: 11px; color: #d8d8e4; vertical-alignment: center; horizontal-alignment: right; }
+                }
+
+                // Fade Out
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 6px;
+                    Text { width: 54px; text: "Fade Out:"; font-size: 11px; color: #9a9aa8; vertical-alignment: center; }
+                    fade-out-sl := AudioHSlider {
+                        horizontal-stretch: 1;
+                        value: root.fade-out-val;
+                        changed(v) => root.fade-out-changed(v);
+                        reset_requested => root.fade-out-reset();
+                    }
+                    Text { width: 44px; text: root.fade-out-text; font-size: 11px; color: #d8d8e4; vertical-alignment: center; horizontal-alignment: right; }
+                }
+            }
+
+            // Усиление (Gain) + Кнопка «Нормализовать»
+            HorizontalLayout {
+                spacing: 8px;
+                Text { width: 50px; text: "Gain:"; font-size: 11px; color: #9a9aa8; vertical-alignment: center; }
+                gain-sl := AudioHSlider {
+                    horizontal-stretch: 1;
+                    value: root.gain-val;
+                    center: 0.5;
+                    changed(v) => root.gain-changed(v);
+                    reset_requested => root.gain-reset();
+                }
+                Text { width: 54px; text: root.gain-text; font-size: 11px; color: #d8d8e4; vertical-alignment: center; horizontal-alignment: right; }
+
+                // Кнопка Нормализации
+                Rectangle {
+                    width: 156px;
+                    height: 26px;
+                    border-radius: 6px;
+                    background: norm-ta.has-hover ? #ffffff1c : #ffffff0a;
+                    border-width: 1px;
+                    border-color: #ffffff1f;
+                    norm-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => root.normalize-clicked();
+                    }
+                    Text {
+                        text: "Нормализовать (-0.1 dB)";
+                        font-size: 10px;
+                        color: #d8d8e4;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Опции: чекбокс EQ и скорости
+            HorizontalLayout {
+                spacing: 6px;
+                cb := CheckBox {
+                    text: "Включить текущий эквалайзер и скорость в экспорт";
+                    checked: root.include-eq-speed;
+                    toggled => root.toggle-include-eq-speed(self.checked);
+                }
+                cb-ta := TouchArea {
+                    width: 0px;
+                    height: 0px;
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+
+            Rectangle { vertical-stretch: 1; }
+
+            // Нижние кнопки: Отмена + Экспорт
+            HorizontalLayout {
+                spacing: 10px;
+
+                Rectangle { horizontal-stretch: 1; }
+
+                Rectangle {
+                    width: 80px;
+                    height: 32px;
+                    border-radius: 7px;
+                    background: cancel-ta.has-hover ? #ffffff1c : transparent;
+                    border-width: 1px;
+                    border-color: #ffffff1f;
+                    cancel-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => root.close();
+                    }
+                    Text {
+                        text: "Закрыть";
+                        font-size: 12px;
+                        color: #d8d8e4;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle {
+                    width: 130px;
+                    height: 32px;
+                    border-radius: 7px;
+                    background: exp-ta.pressed ? #6088e8 : exp-ta.has-hover ? #88aaff : #7aa2ff;
+                    exp-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => root.open-export();
+                    }
+                    Text {
+                        text: "Экспортировать...";
+                        font-size: 12px;
+                        font-weight: 700;
+                        color: #0b0c10;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Модальное окно экспорта аудиофайла
+export component AudioExportModal inherits Rectangle {
+    in property <bool> open: false;
+    in property <[string]> available-formats: ["WAV 16-бит", "WAV 24-бит", "WAV 32f", "FLAC", "MP3", "M4A", "OGG"];
+    in property <int> selected-format: 0;
+    in property <int> selected-bitrate: 3; // 0: 128k, 1: 192k, 2: 256k, 3: 320k
+    in property <bool> exporting: false;
+    in property <float> progress: 0.0;
+    in property <string> status-text: "";
+    in property <string> output-path: "";
+
+    callback close();
+    callback select-format(int);
+    callback select-bitrate(int);
+    callback browse-path();
+    callback start-export();
+    callback cancel-export();
+
+    out property <bool> ui-hover: export-ta.has-hover;
+    out property <GlassRect> panel-rect: root.visible ? {
+        x: root.absolute-position.x / 1px,
+        y: root.absolute-position.y / 1px,
+        w: root.width / 1px,
+        h: root.height / 1px,
+        radius: 14,
+    } : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+
+    opacity: root.open ? 1.0 : 0.0;
+    visible: self.opacity > 0.01;
+    animate opacity { duration: 150ms; easing: ease-out; }
+
+    border-radius: 14px;
+    background: #0f1118f5;
+    border-width: 1px;
+    border-color: #ffffff29;
+    width: 480px;
+    height: 300px;
+
+    export-ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        pointer-event(ev) => {}
+    }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+
+        // Шапка
+        HorizontalLayout {
+            Text {
+                text: "Экспорт аудио";
+                font-size: 15px;
+                font-weight: 700;
+                color: #e8e8f0;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if !root.exporting: Rectangle {
+                width: 24px;
+                height: 24px;
+                border-radius: 5px;
+                background: cl-ta.has-hover ? #e055554d : transparent;
+                cl-ta := TouchArea { mouse-cursor: pointer; clicked => root.close(); }
+                Text { text: "×"; font-size: 15px; color: #d8d8e4; horizontal-alignment: center; vertical-alignment: center; }
+            }
+        }
+
+        // Форматы (чипы)
+        VerticalLayout {
+            spacing: 5px;
+            Text { text: "Формат файла:"; font-size: 11px; color: #9a9aa8; }
+            HorizontalLayout {
+                spacing: 5px;
+                for f[idx] in root.available-formats: Rectangle {
+                    height: 25px;
+                    width: fmt-txt.preferred-width + 14px;
+                    border-radius: 5px;
+                    background: root.selected-format == idx ? #7aa2ff33 : fmt-ta.has-hover ? #ffffff1c : #ffffff0a;
+                    border-width: 1px;
+                    border-color: root.selected-format == idx ? #7aa2ff88 : #ffffff14;
+                    fmt-ta := TouchArea {
+                        enabled: !root.exporting;
+                        mouse-cursor: pointer;
+                        clicked => root.select-format(idx);
+                    }
+                    fmt-txt := Text {
+                        text: f;
+                        font-size: 10px;
+                        color: root.selected-format == idx ? #ffffff : #c0c6d8;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // Битрейт (для сжатых форматов MP3/AAC/OGG: idx >= 4)
+        if root.selected-format >= 4: VerticalLayout {
+            spacing: 5px;
+            Text { text: "Битрейт:"; font-size: 11px; color: #9a9aa8; }
+            HorizontalLayout {
+                spacing: 6px;
+                for br[idx] in [
+                    { id: 0, t: "128 kbps" },
+                    { id: 1, t: "192 kbps" },
+                    { id: 2, t: "256 kbps" },
+                    { id: 3, t: "320 kbps" },
+                ]: Rectangle {
+                    height: 24px;
+                    width: 68px;
+                    border-radius: 5px;
+                    background: root.selected-bitrate == br.id ? #7aa2ff33 : br-ta.has-hover ? #ffffff1c : #ffffff0a;
+                    border-width: 1px;
+                    border-color: root.selected-bitrate == br.id ? #7aa2ff88 : #ffffff14;
+                    br-ta := TouchArea {
+                        enabled: !root.exporting;
+                        mouse-cursor: pointer;
+                        clicked => root.select-bitrate(br.id);
+                    }
+                    Text {
+                        text: br.t;
+                        font-size: 10px;
+                        color: root.selected-bitrate == br.id ? #ffffff : #c0c6d8;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // Прогресс экспорта (если выполняется)
+        if root.exporting: VerticalLayout {
+            spacing: 4px;
+            HorizontalLayout {
+                Text { text: root.status-text; font-size: 11px; color: #a8c4ff; }
+                Rectangle { horizontal-stretch: 1; }
+                Text { text: Math.round(root.progress * 100) + "%"; font-size: 11px; color: #d8d8e4; }
+            }
+            Rectangle {
+                height: 6px;
+                border-radius: 3px;
+                background: #ffffff1f;
+                clip: true;
+                Rectangle {
+                    x: 0px;
+                    width: parent.width * Math.clamp(root.progress, 0, 1);
+                    height: 100%;
+                    background: #7aa2ff;
+                }
+            }
+        }
+
+        Rectangle { vertical-stretch: 1; }
+
+        // Кнопки действия
+        HorizontalLayout {
+            spacing: 10px;
+            Rectangle { horizontal-stretch: 1; }
+
+            if root.exporting: Rectangle {
+                width: 90px;
+                height: 30px;
+                border-radius: 6px;
+                background: cancel-exp-ta.has-hover ? #e055554d : #ffffff14;
+                border-width: 1px;
+                border-color: #ffffff24;
+                cancel-exp-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => root.cancel-export();
+                }
+                Text {
+                    text: "Отмена";
+                    font-size: 11px;
+                    color: #d8d8e4;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            if !root.exporting: Rectangle {
+                width: 80px;
+                height: 30px;
+                border-radius: 6px;
+                background: cancel-btn-ta.has-hover ? #ffffff1c : transparent;
+                border-width: 1px;
+                border-color: #ffffff1f;
+                cancel-btn-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => root.close();
+                }
+                Text {
+                    text: "Отмена";
+                    font-size: 11px;
+                    color: #d8d8e4;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            if !root.exporting: Rectangle {
+                width: 110px;
+                height: 30px;
+                border-radius: 6px;
+                background: save-btn-ta.pressed ? #6088e8 : save-btn-ta.has-hover ? #88aaff : #7aa2ff;
+                save-btn-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => root.start-export();
+                }
+                Text {
+                    text: "Сохранить";
+                    font-size: 11px;
+                    font-weight: 700;
+                    color: #0b0c10;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+// Модальное окно редактирования тегов прямо в файле (lofty)
+export component AudioTagEditorModal inherits Rectangle {
+    in property <bool> open: false;
+    in property <string> title-text: "";
+    in property <string> artist-text: "";
+    in property <string> album-text: "";
+    in property <string> album-artist-text: "";
+    in property <string> year-text: "";
+    in property <string> track-text: "";
+    in property <string> genre-text: "";
+
+    callback close();
+    callback title-edited(string);
+    callback artist-edited(string);
+    callback album-edited(string);
+    callback album-artist-edited(string);
+    callback year-edited(string);
+    callback track-edited(string);
+    callback genre-edited(string);
+    callback save-tags();
+
+    out property <bool> ui-hover: tag-ta.has-hover;
+    out property <GlassRect> panel-rect: root.visible ? {
+        x: root.absolute-position.x / 1px,
+        y: root.absolute-position.y / 1px,
+        w: root.width / 1px,
+        h: root.height / 1px,
+        radius: 14,
+    } : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+
+    opacity: root.open ? 1.0 : 0.0;
+    visible: self.opacity > 0.01;
+    animate opacity { duration: 150ms; easing: ease-out; }
+
+    border-radius: 14px;
+    background: #0f1118f8;
+    border-width: 1px;
+    border-color: #ffffff29;
+    width: 560px;
+    height: 390px;
+
+    tag-ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        pointer-event(ev) => {}
+    }
+
+    VerticalLayout {
+        padding: 20px;
+        spacing: 14px;
+
+        // Шапка
+        HorizontalLayout {
+            Text {
+                text: "Редактор метаданных (теги)";
+                font-size: 15px;
+                font-weight: 700;
+                color: #e8e8f0;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Rectangle {
+                width: 24px;
+                height: 24px;
+                border-radius: 5px;
+                background: cl-t-ta.has-hover ? #e055554d : transparent;
+                cl-t-ta := TouchArea { mouse-cursor: pointer; clicked => root.close(); }
+                Text { text: "×"; font-size: 15px; color: #d8d8e4; horizontal-alignment: center; vertical-alignment: center; }
+            }
+        }
+
+        // Поля ввода (2 колонки с равным распределением по ширине 50/50)
+        HorizontalLayout {
+            spacing: 16px;
+
+            // Левая колонка
+            VerticalLayout {
+                spacing: 10px;
+                horizontal-stretch: 1;
+
+                VerticalLayout {
+                    spacing: 4px;
+                    Text { text: "Название трека:"; font-size: 11px; height: 16px; color: #9a9aa8; vertical-alignment: center; }
+                    LineEdit {
+                        width: 100%;
+                        height: 28px;
+                        text: root.title-text;
+                        edited => root.title-edited(self.text);
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    Text { text: "Исполнитель:"; font-size: 11px; height: 16px; color: #9a9aa8; vertical-alignment: center; }
+                    LineEdit {
+                        width: 100%;
+                        height: 28px;
+                        text: root.artist-text;
+                        edited => root.artist-edited(self.text);
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    Text { text: "Альбом:"; font-size: 11px; height: 16px; color: #9a9aa8; vertical-alignment: center; }
+                    LineEdit {
+                        width: 100%;
+                        height: 28px;
+                        text: root.album-text;
+                        edited => root.album-edited(self.text);
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    Text { text: "Исполнитель альбома:"; font-size: 11px; height: 16px; color: #9a9aa8; vertical-alignment: center; }
+                    LineEdit {
+                        width: 100%;
+                        height: 28px;
+                        text: root.album-artist-text;
+                        edited => root.album-artist-edited(self.text);
+                    }
+                }
+            }
+
+            // Правая колонка
+            VerticalLayout {
+                spacing: 10px;
+                horizontal-stretch: 1;
+
+                VerticalLayout {
+                    spacing: 4px;
+                    Text { text: "Год:"; font-size: 11px; height: 16px; color: #9a9aa8; vertical-alignment: center; }
+                    LineEdit {
+                        width: 100%;
+                        height: 28px;
+                        text: root.year-text;
+                        edited => root.year-edited(self.text);
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    Text { text: "Номер трека:"; font-size: 11px; height: 16px; color: #9a9aa8; vertical-alignment: center; }
+                    LineEdit {
+                        width: 100%;
+                        height: 28px;
+                        text: root.track-text;
+                        edited => root.track-edited(self.text);
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    Text { text: "Жанр:"; font-size: 11px; height: 16px; color: #9a9aa8; vertical-alignment: center; }
+                    LineEdit {
+                        width: 100%;
+                        height: 28px;
+                        text: root.genre-text;
+                        edited => root.genre-edited(self.text);
+                    }
+                }
+
+                // Заполнитель для симметрии с 4-м полем левой колонки
+                Rectangle {
+                    height: 48px;
+                }
+            }
+        }
+
+        Rectangle { vertical-stretch: 1; }
+
+        // Кнопки
+        HorizontalLayout {
+            spacing: 10px;
+            Rectangle { horizontal-stretch: 1; }
+
+            Rectangle {
+                width: 80px;
+                height: 30px;
+                border-radius: 6px;
+                background: cancel-tag-ta.has-hover ? #ffffff1c : transparent;
+                border-width: 1px;
+                border-color: #ffffff1f;
+                cancel-tag-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => root.close();
+                }
+                Text {
+                    text: "Отмена";
+                    font-size: 11px;
+                    color: #d8d8e4;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            Rectangle {
+                width: 130px;
+                height: 30px;
+                border-radius: 6px;
+                background: save-tag-ta.pressed ? #6088e8 : save-tag-ta.has-hover ? #88aaff : #7aa2ff;
+                save-tag-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => root.save-tags();
+                }
+                Text {
+                    text: "Сохранить теги";
+                    font-size: 11px;
+                    font-weight: 700;
+                    color: #0b0c10;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+// Вертикальный поповер громкости (для размещения на верхнем уровне main.slint)
+export component VolumePopover inherits Rectangle {
+    in property <float> volume: 1.0;
+    in property <bool> muted: false;
+    callback volume-changed(float);
+    callback toggle-mute();
+    out property <bool> has-hover: pop-ta.has-hover || slider-ta.has-hover || icon-ta.has-hover || txt-ta.has-hover;
+
+    width: 44px;
+    height: 156px;
+    border-radius: 10px;
+    background: #0f1118f5;
+    border-width: 1px;
+    border-color: #ffffff26;
+    drop-shadow-blur: 10px;
+    drop-shadow-color: #00000088;
+    clip: true;
+
+    pop-ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        scroll-event(ev) => {
+            root.volume-changed(Math.clamp(root.volume + (ev.delta-y > 0 ? 0.05 : -0.05), 0, 1));
+            accept
+        }
+    }
+
+    VerticalLayout {
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 6px;
+        alignment: space-between;
+
+        // Верхний процент / Mute
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 38px;
+                height: 16px;
+                txt-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => root.toggle-mute();
+                }
+                Text {
+                    x: Math.round(((parent.width - self.width) / 2) / 1px) * 1px;
+                    y: Math.round(((parent.height - self.height) / 2) / 1px) * 1px;
+                    text: root.muted ? "Mute" : (Math.round(root.volume * 100) + "%");
+                    font-size: 10px;
+                    font-weight: 700;
+                    color: root.muted ? #ff8a8a : #e8e8f0;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // Трек вертикального слайдера (96px)
+        HorizontalLayout {
+            alignment: center;
+            slider-track := Rectangle {
+                width: 8px;
+                height: 96px;
+                border-radius: 4px;
+                background: #ffffff24;
+
+                // Заливка снизу вверх
+                Rectangle {
+                    x: 0px;
+                    width: 100%;
+                    y: parent.height - self.height;
+                    height: Math.clamp(root.muted ? 0.0 : root.volume, 0, 1) * parent.height;
+                    border-radius: 4px;
+                    background: root.muted ? #ff8a8a : #7aa2ff;
+                }
+
+                // Бегунок (14px, центрирован относительно полосы 8px: (8 - 14)/2 = -3px)
+                Rectangle {
+                    x: Math.round(((parent.width - self.width) / 2) / 1px) * 1px;
+                    y: Math.round(((1.0 - Math.clamp(root.muted ? 0.0 : root.volume, 0, 1)) * (parent.height - 14px)) / 1px) * 1px;
+                    width: 14px;
+                    height: 14px;
+                    border-radius: 7px;
+                    background: #ffffff;
+                    border-width: 1px;
+                    border-color: #7aa2ff;
+                    drop-shadow-blur: 4px;
+                    drop-shadow-color: #00000066;
+                }
+
+                slider-ta := TouchArea {
+                    x: -14px;
+                    width: parent.width + 28px;
+                    y: 0px;
+                    height: parent.height;
+                    mouse-cursor: pointer;
+
+                    moved => {
+                        if self.pressed {
+                            let v = Math.clamp((parent.height - self.mouse-y) / Math.max(parent.height, 1px), 0, 1);
+                            root.volume-changed(v);
+                        }
+                    }
+
+                    clicked => {
+                        let v = Math.clamp((parent.height - self.mouse-y) / Math.max(parent.height, 1px), 0, 1);
+                        root.volume-changed(v);
+                    }
+
+                    scroll-event(ev) => {
+                        root.volume-changed(Math.clamp(root.volume + (ev.delta-y > 0 ? 0.05 : -0.05), 0, 1));
+                        accept
+                    }
+                }
+            }
+        }
+
+        // Иконка динамика внизу (клик переключает Mute)
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                icon-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => root.toggle-mute();
+                }
+                Image {
+                    x: Math.round(((parent.width - self.width) / 2) / 1px) * 1px;
+                    y: Math.round(((parent.height - self.height) / 2) / 1px) * 1px;
+                    width: 14px;
+                    height: 14px;
+                    source: root.muted ? @image-url("icons/volume-mute.svg") : @image-url("icons/volume.svg");
+                    colorize: root.muted ? #ff8a8a : (icon-ta.pressed ? #ffffff : #a8a8b8);
+                }
+            }
+        }
+    }
+}
