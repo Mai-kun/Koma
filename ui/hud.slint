@@ -182,6 +182,10 @@ export component Hud inherits Rectangle {
         background: #141722e0;
         border-width: 1px;
         border-color: #ffffff26;
+        clip: true;
+
+        property <bool> is-narrow: hud-panel.width < 540px;
+        property <bool> is-compact: hud-panel.width < 410px;
 
         // Поглощает клики по фону панели: не панорамируем кадр под ней.
         bar-ta := TouchArea {
@@ -193,15 +197,14 @@ export component Hud inherits Rectangle {
         HorizontalLayout {
             padding-top: 8px;
             padding-bottom: 8px;
-            padding-left: 16px;
-            padding-right: 16px;
-            spacing: 16px;
+            padding-left: hud-panel.is-narrow ? 8px : 16px;
+            padding-right: hud-panel.is-narrow ? 8px : 16px;
+            spacing: hud-panel.is-narrow ? 8px : 16px;
 
-            // Левая группа: управление воспроизведением (136px, horizontal-stretch: 0)
+            // Левая группа: управление воспроизведением (horizontal-stretch: 0)
             HorizontalLayout {
-                width: 136px;
                 horizontal-stretch: 0;
-                spacing: 8px;
+                spacing: hud-panel.is-narrow ? 4px : 8px;
                 alignment: start;
 
                 btn-prev := ControlButton {
@@ -221,13 +224,13 @@ export component Hud inherits Rectangle {
                 }
             }
 
-            // Центральная группа: [0:15]  [Волна + прогресс-бар: horizontal-stretch: 1; min-width: 180px]  [2:49]
+            // Центральная группа: [0:15]  [Волна + прогресс-бар: horizontal-stretch: 1; min-width: 48px]  [2:49]
             HorizontalLayout {
                 horizontal-stretch: 1;
-                spacing: 10px;
+                spacing: hud-panel.is-narrow ? 6px : 10px;
 
-                Text {
-                    width: 44px;
+                if !hud-panel.is-compact: Text {
+                    width: 38px;
                     text: root.position-text;
                     font-size: 12px;
                     color: #a8a8b8;
@@ -239,7 +242,7 @@ export component Hud inherits Rectangle {
                 timeline := Rectangle {
                     height: 36px;
                     horizontal-stretch: 1;
-                    min-width: 180px;
+                    min-width: 48px;
 
                     timeline-track := Rectangle {
                         x: 0px;
@@ -377,8 +380,8 @@ export component Hud inherits Rectangle {
                     }
                 }
 
-                Text {
-                    width: 44px;
+                if !hud-panel.is-compact: Text {
+                    width: 38px;
                     text: root.duration-text;
                     font-size: 12px;
                     color: #a8a8b8;
@@ -387,11 +390,10 @@ export component Hud inherits Rectangle {
                 }
             }
 
-            // Правая группа: [Громкость] [Настройки ⚙] [Характеристики ⓘ] (136px, horizontal-stretch: 0)
+            // Правая группа: [Громкость] [Настройки] [Характеристики] (horizontal-stretch: 0)
             HorizontalLayout {
-                width: 136px;
                 horizontal-stretch: 0;
-                spacing: 8px;
+                spacing: hud-panel.is-narrow ? 4px : 8px;
                 alignment: end;
 
                 speaker-btn := ControlButton {

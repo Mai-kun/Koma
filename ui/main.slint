@@ -1095,10 +1095,10 @@ export component MainWindow inherits Window {
     // ---- Аудио-режим: стеклянный тулбар, поповер скорости и эквалайзер ----
     audio-toolbar := AudioToolbar {
         visible: root.is-audio && root.hud-visible && !root.settings-open && !root.info-open;
-        bar-max-width: parent.width - 24px;
+        bar-max-width: Math.max(0px, parent.width - 24px);
         diag-tooltip: root.diag-tooltip;
-        x: (parent.width - self.width) / 2;
-        y: parent.height - 60px - 12px - 8px - self.height;
+        x: Math.round(((parent.width - self.width) / 2) / 1px) * 1px;
+        y: Math.round((parent.height - 52px - 12px - 8px - self.height) / 1px) * 1px;
 
         repeat-mode: root.audio-repeat-mode;
         shuffle: root.audio-shuffle;

@@ -814,11 +814,15 @@ export component AudioToolbar inherits Rectangle {
     background: #0e1017c7;
     border-width: 1px;
     border-color: #ffffff29;
+    clip: true;
 
     bar-ta := TouchArea {
         width: 100%;
         height: 100%;
     }
+
+    property <bool> can-scroll-left: bar-flick.content-x < -4px;
+    property <bool> can-scroll-right: bar-flick.content-x > bar-flick.width - bar-layout.preferred-width + 4px;
 
     // Тултипы при наведении на кнопки тулбара (экспортируются для рендера на верхнем уровне main.slint)
     out property <string> active-tooltip:
@@ -974,6 +978,53 @@ export component AudioToolbar inherits Rectangle {
                 active: root.tags-open;
                 clicked => root.toggle-tags();
             }
+        }
+    }
+
+    // Индикаторы прокрутки узкого тулбара со стрелками
+    if root.can-scroll-left: Rectangle {
+        x: 2px;
+        y: 6px;
+        width: 22px;
+        height: 36px;
+        border-radius: 6px;
+        background: #0e1017eb;
+        scroll-left-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                bar-flick.content-x = Math.min(bar-flick.content-x + 120px, 0px);
+            }
+        }
+        Text {
+            text: "‹";
+            font-size: 16px;
+            font-weight: 700;
+            color: scroll-left-ta.has-hover ? #ffffff : #a8c4ff;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.can-scroll-right: Rectangle {
+        x: parent.width - self.width - 2px;
+        y: 6px;
+        width: 22px;
+        height: 36px;
+        border-radius: 6px;
+        background: #0e1017eb;
+        scroll-right-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                bar-flick.content-x = Math.max(bar-flick.content-x - 120px, bar-flick.width - bar-layout.preferred-width);
+            }
+        }
+        Text {
+            text: "›";
+            font-size: 16px;
+            font-weight: 700;
+            color: scroll-right-ta.has-hover ? #ffffff : #a8c4ff;
+            horizontal-alignment: center;
+            vertical-alignment: center;
         }
     }
 }
