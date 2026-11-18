@@ -35,6 +35,7 @@ pub struct GlassRect {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    pub radius: f32,
 }
 
 /// FBO + RGBA8-текстура.
@@ -58,6 +59,8 @@ struct Prog {
     u_halfpixel: Option<glow::NativeUniformLocation>,
     u_sat: Option<glow::NativeUniformLocation>,
     u_cell: Option<glow::NativeUniformLocation>,
+    u_rect: Option<glow::NativeUniformLocation>,
+    u_radius: Option<glow::NativeUniformLocation>,
 }
 
 /// Квад + программы + таргеты. Всё создаётся лениво в первом кадре,
@@ -132,18 +135,28 @@ void main() {
 }
 "#;
 
-/// Композит размытого слоя с затемнением (×0.60) и подъёмом насыщенности:
+/// Композит размытого слоя с затемнением (×0.60), подъёмом насыщенности и SDF-маской скругления:
 /// под стеклянными панелями тёмная тонировка Slint суммируется с затемнённым
 /// блюром - текст читаем даже поверх снега/неба/песка.
 const FS_COMPOSITE: &str = r#"
 uniform sampler2D u_tex;
 uniform float u_sat;
+uniform vec4 u_rect;    // (cx, cy, half_w, half_h) в окне (GL px, y вверх)
+uniform float u_radius; // радиус скругления, px
 in vec2 v_uv;
 out vec4 o_color;
 void main() {
+    vec2 p = abs(gl_FragCoord.xy - u_rect.xy);
+    float r = clamp(u_radius, 0.0, min(u_rect.z, u_rect.w));
+    vec2 q = p - u_rect.zw + vec2(r);
+    float dist = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+    float alpha = smoothstep(0.75, -0.75, dist);
+    if (alpha <= 0.0) {
+        discard;
+    }
     vec3 c = texture(u_tex, v_uv).rgb;
     float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    o_color = vec4(mix(vec3(luma), c, u_sat) * 0.60, 1.0);
+    o_color = vec4(mix(vec3(luma), c, u_sat) * 0.60, alpha);
 }
 "#;
 
@@ -774,14 +787,16 @@ impl GlassGfx {
             bind_texture(gl, scene.tex);
             self.draw_quad(gl);
 
-            // 4. Размытый слой строго в прямоугольниках панелей.
+            // 4. Размытый слой строго в прямоугольниках панелей со скруглёнными углами.
             if !rects.is_empty() {
                 gl.use_program(Some(composite.program));
-                if let Some(loc) = composite.u_sat {
-                    gl.uniform_1_f32(Some(&loc), 1.3);
+                if let Some(loc) = composite.u_sat.as_ref() {
+                    gl.uniform_1_f32(Some(loc), 1.3);
                 }
                 bind_texture(gl, a.tex);
                 gl.enable(glow::SCISSOR_TEST);
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
                 for r in rects {
                     // y вниз -> GL scissor (y вверх), с клампом в окно.
                     let x0 = r.x.floor().max(0.0) as i32;
@@ -791,9 +806,20 @@ impl GlassGfx {
                     if w == 0 || h == 0 {
                         continue;
                     }
+                    let cx = r.x + r.w * 0.5;
+                    let cy = (vp_h as f32 - r.y) - r.h * 0.5;
+                    let hw = r.w * 0.5;
+                    let hh = r.h * 0.5;
+                    if let Some(loc) = composite.u_rect.as_ref() {
+                        gl.uniform_4_f32(Some(loc), cx, cy, hw, hh);
+                    }
+                    if let Some(loc) = composite.u_radius.as_ref() {
+                        gl.uniform_1_f32(Some(loc), r.radius);
+                    }
                     gl.scissor(x0, y0, w, h);
                     self.draw_quad(gl);
                 }
+                gl.disable(glow::BLEND);
                 gl.disable(glow::SCISSOR_TEST);
             }
 
@@ -865,6 +891,8 @@ impl GlassGfx {
                 u_halfpixel: u("u_halfpixel"),
                 u_sat: u("u_sat"),
                 u_cell: u("u_cell"),
+                u_rect: u("u_rect"),
+                u_radius: u("u_radius"),
             };
             Ok(prog)
         }

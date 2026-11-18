@@ -70,6 +70,9 @@ pub struct Renderer {
     dump_path: std::cell::Cell<Option<std::path::PathBuf>>,
     /// Сколько кадров ещё пропустить перед выгрузкой (устаканить рендер).
     dump_frames: std::cell::Cell<u32>,
+    /// Диагностика KOMA_DUMP_UI=путь.png: выгрузить финальный кадр с UI (AfterRendering) в PNG.
+    dump_ui_path: std::cell::Cell<Option<std::path::PathBuf>>,
+    dump_ui_frames: std::cell::Cell<u32>,
 }
 
 impl Renderer {
@@ -85,6 +88,17 @@ impl Renderer {
         if dump_path.is_some() {
             tracing::info!(target: "render", frames = dump_frames, "KOMA_DUMP: выгрузка кадра включена");
         }
+        let dump_ui_path = std::env::var("KOMA_DUMP_UI")
+            .or_else(|_| std::env::var("KOMA_SHOT"))
+            .ok()
+            .map(std::path::PathBuf::from);
+        let dump_ui_frames = std::env::var("KOMA_DUMP_UI_FRAME")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(4);
+        if dump_ui_path.is_some() {
+            tracing::info!(target: "render", frames = dump_ui_frames, "KOMA_DUMP_UI/KOMA_SHOT: выгрузка кадра UI включена");
+        }
         Self {
             image_pass: image_pass::ImagePass::new(),
             video_pass: video_pass::VideoPass::new(),
@@ -97,6 +111,8 @@ impl Renderer {
             last_zoom_percent: -1,
             dump_path: std::cell::Cell::new(dump_path),
             dump_frames: std::cell::Cell::new(dump_frames),
+            dump_ui_path: std::cell::Cell::new(dump_ui_path),
+            dump_ui_frames: std::cell::Cell::new(dump_ui_frames),
         }
     }
 
@@ -189,12 +205,14 @@ impl Renderer {
             slint::RenderingState::RenderingSetup => self.setup(api),
             slint::RenderingState::BeforeRendering => self.render_underlay(),
             slint::RenderingState::RenderingTeardown => self.teardown(),
-            // Первый завершённый кадр: печатаем breakdown холодного старта
-            // (профайлер сам гарантирует однократность).
-            slint::RenderingState::AfterRendering if !self.first_frame_done => {
-                self.first_frame_done = true;
-                crate::prof::mark("render: первый AfterRendering (кадр завершён)");
-                crate::prof::print_summary_once();
+            // Завершённый кадр (включая UI-слой FemtoVG поверх underlay).
+            slint::RenderingState::AfterRendering => {
+                if !self.first_frame_done {
+                    self.first_frame_done = true;
+                    crate::prof::mark("render: первый AfterRendering (кадр завершён)");
+                    crate::prof::print_summary_once();
+                }
+                self.maybe_dump_ui();
             }
             _ => {}
         }
@@ -312,7 +330,7 @@ impl Renderer {
             self.image_pass.set_glass_rects(Vec::new());
             return;
         };
-        let visible = ui.get_has_image()
+        let visible = ui.get_media_mode() == 1
             && ui.get_hud_visible()
             && !ui.get_crop_open()
             && !ui.get_resize_open()
@@ -329,6 +347,7 @@ impl Renderer {
                 y: bar.y * sf,
                 w: bar.w * sf,
                 h: bar.h * sf,
+                radius: bar.radius * sf,
             });
             if ui.get_color_open() {
                 let c = ui.get_glass_color_rect();
@@ -337,6 +356,7 @@ impl Renderer {
                     y: c.y * sf,
                     w: c.w * sf,
                     h: c.h * sf,
+                    radius: c.radius * sf,
                 });
             }
             if ui.get_bg_open() {
@@ -346,6 +366,7 @@ impl Renderer {
                     y: b.y * sf,
                     w: b.w * sf,
                     h: b.h * sf,
+                    radius: b.radius * sf,
                 });
             }
             if ui.get_slideshow_running() {
@@ -355,6 +376,7 @@ impl Renderer {
                     y: s.y * sf,
                     w: s.w * sf,
                     h: s.h * sf,
+                    radius: s.radius * sf,
                 });
             }
             // Поповер (Трансформация/Вид/Файл): нулевой прямоугольник, когда
@@ -366,11 +388,12 @@ impl Renderer {
                     y: p.y * sf,
                     w: p.w * sf,
                     h: p.h * sf,
+                    radius: p.radius * sf,
                 });
             }
         }
         // Лента миниатюр: размытие под ней — независимо от тулбара.
-        if ui.get_has_image() && ui.get_filmstrip_open() && !ui.get_crop_open() {
+        if ui.get_media_mode() == 1 && ui.get_filmstrip_open() && !ui.get_crop_open() {
             let s = ui.get_glass_strip_rect();
             if s.w > 0.0 && s.h > 0.0 {
                 rects.push(gfx::GlassRect {
@@ -378,6 +401,70 @@ impl Renderer {
                     y: s.y * sf,
                     w: s.w * sf,
                     h: s.h * sf,
+                    radius: s.radius * sf,
+                });
+            }
+        }
+        // Аудио-режим: стеклянный тулбар, поповер скорости, панель эквалайзера, редактор и модалки.
+        if ui.get_media_mode() == 2 && !ui.get_settings_open() && !ui.get_info_open() {
+            let bar = ui.get_glass_audio_bar_rect();
+            if bar.w > 0.0 && bar.h > 0.0 {
+                rects.push(gfx::GlassRect {
+                    x: bar.x * sf,
+                    y: bar.y * sf,
+                    w: bar.w * sf,
+                    h: bar.h * sf,
+                    radius: bar.radius * sf,
+                });
+            }
+            let spd = ui.get_glass_audio_speed_rect();
+            if spd.w > 0.0 && spd.h > 0.0 {
+                rects.push(gfx::GlassRect {
+                    x: spd.x * sf,
+                    y: spd.y * sf,
+                    w: spd.w * sf,
+                    h: spd.h * sf,
+                    radius: spd.radius * sf,
+                });
+            }
+            let eq = ui.get_glass_audio_eq_rect();
+            if eq.w > 0.0 && eq.h > 0.0 {
+                rects.push(gfx::GlassRect {
+                    x: eq.x * sf,
+                    y: eq.y * sf,
+                    w: eq.w * sf,
+                    h: eq.h * sf,
+                    radius: eq.radius * sf,
+                });
+            }
+            let edit = ui.get_glass_audio_edit_rect();
+            if edit.w > 0.0 && edit.h > 0.0 {
+                rects.push(gfx::GlassRect {
+                    x: edit.x * sf,
+                    y: edit.y * sf,
+                    w: edit.w * sf,
+                    h: edit.h * sf,
+                    radius: edit.radius * sf,
+                });
+            }
+            let exp = ui.get_glass_audio_export_rect();
+            if exp.w > 0.0 && exp.h > 0.0 {
+                rects.push(gfx::GlassRect {
+                    x: exp.x * sf,
+                    y: exp.y * sf,
+                    w: exp.w * sf,
+                    h: exp.h * sf,
+                    radius: exp.radius * sf,
+                });
+            }
+            let tags = ui.get_glass_audio_tags_rect();
+            if tags.w > 0.0 && tags.h > 0.0 {
+                rects.push(gfx::GlassRect {
+                    x: tags.x * sf,
+                    y: tags.y * sf,
+                    w: tags.w * sf,
+                    h: tags.h * sf,
+                    radius: tags.radius * sf,
                 });
             }
         }
@@ -436,6 +523,48 @@ impl Renderer {
             }
             Err(err) => {
                 tracing::error!(target: "render", error = %err, "KOMA_DUMP: не удалось записать PNG");
+            }
+        }
+        let _ = slint::quit_event_loop();
+    }
+
+    /// Диагностическая выгрузка финального кадра с UI (KOMA_DUMP_UI): glReadPixels
+    /// backbuffer'а ПОСЛЕ отрисовки FemtoVG-UI (слой libplacebo + все виджеты Slint) → PNG →
+    /// завершение процесса.
+    fn maybe_dump_ui(&self) {
+        if self.dump_ui_frames.get() > 0 {
+            self.dump_ui_frames.set(self.dump_ui_frames.get() - 1);
+            return;
+        }
+        let Some(path) = self.dump_ui_path.take() else { return };
+        let Some(gl) = &self.gl else { return };
+
+        let (w, h, pixels) = unsafe {
+            let mut vp = [0i32; 4];
+            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut vp);
+            let (w, h) = (vp[2] as usize, vp[3] as usize);
+            let mut pixels = vec![0u8; w * h * 4];
+            gl.read_pixels(0, 0, vp[2], vp[3], glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(pixels.as_mut_slice())));
+            (w as u32, h as u32, pixels)
+        };
+        let stride = w as usize * 4;
+        let mut flipped = vec![0u8; pixels.len()];
+        for (i, row) in pixels.chunks_exact(stride).enumerate() {
+            let dst_row = (h as usize - 1 - i) * stride;
+            flipped[dst_row..dst_row + stride].copy_from_slice(row);
+        }
+        let img = zune_image::image::Image::from_u8(
+            &flipped,
+            w as usize,
+            h as usize,
+            zune_core::colorspace::ColorSpace::RGBA,
+        );
+        match img.save_to(&path, zune_image::codecs::ImageFormat::PNG) {
+            Ok(()) => {
+                tracing::info!(target: "render", path = %path.display(), w, h, "KOMA_DUMP_UI: кадр с UI выгружен");
+            }
+            Err(err) => {
+                tracing::error!(target: "render", error = %err, "KOMA_DUMP_UI: не удалось записать PNG");
             }
         }
         let _ = slint::quit_event_loop();

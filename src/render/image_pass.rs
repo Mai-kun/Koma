@@ -358,6 +358,7 @@ pub fn decode_image_bytes(bytes: &[u8]) -> anyhow::Result<DecodedImage> {
     let bit_depth = source_depth_bits(img.depth());
     let mut decoded = image_to_decoded(img, "cover-art")?;
     decoded.bit_depth = bit_depth;
+    decoded.bg_thumb = make_bg_thumb(decoded.pixels.as_ref(), decoded.width, decoded.height);
     Ok(decoded)
 }
 
@@ -818,6 +819,9 @@ pub struct ImagePass {
     pending_glass: Vec<GlassRect>,
     /// Длительность последней загрузки текстур на GPU (для профилирования).
     last_upload_duration: Option<Duration>,
+    /// Режим обложки аудио: рендерится только размытый фон и композит под стеклянными панелями,
+    /// сам кадр по центру не рисуется (рисуется через Slint UI).
+    pub is_cover_mode: bool,
 }
 
 impl ImagePass {
@@ -844,6 +848,7 @@ impl ImagePass {
             gfx: GlassGfx::new(),
             pending_glass: Vec::new(),
             last_upload_duration: None,
+            is_cover_mode: false,
         }
     }
 
@@ -863,6 +868,12 @@ impl ImagePass {
             bytes = img.pixels.bytes_per_pixel() * img.pixels.pixel_count(),
             "ImagePass: получено декодированное изображение"
         );
+        self.is_cover_mode = img.path == "cover-art";
+        if self.is_cover_mode {
+            self.bg_mode = BgMode::Blur;
+        } else {
+            self.bg_mode = BgMode::default();
+        }
         // Миниатюра фона нового файла: старая уничтожается вместе с текстурой.
         self.set_bg_thumb(img.bg_thumb.take());
         self.hist_thumb = img.hist_thumb.take();
@@ -977,6 +988,8 @@ impl ImagePass {
     pub fn clear(&mut self) {
         self.pending = None;
         self.active = None;
+        self.is_cover_mode = false;
+        self.bg_mode = BgMode::default();
         self.reset_edit_state();
         self.destroy_tex();
         self.set_bg_thumb(None);
@@ -1540,6 +1553,17 @@ impl ImagePass {
         } else {
             (1.0, 1.0)
         };
+
+        if self.is_cover_mode {
+            unsafe { placebo::pl_tex_destroy(gpu, &mut target_tex) };
+            if scene_needed {
+                unsafe {
+                    self.gfx.blur_and_composite(gl, screen_fbo, vp_w, vp_h, &glass);
+                }
+            }
+            drop(guard);
+            return Ok(true);
+        }
 
         let mut rendered = 0usize;
         for tile in &self.tiles {
@@ -2469,8 +2493,7 @@ mod tests {
 
         // Применяем кроп и цветокоррекцию:
         pass.set_crop(Some(Rect::new(1, 1, 6, 6)));
-        let mut col = ColorAdjustment::default();
-        col.brightness = 0.2;
+        let col = ColorAdjustment { brightness: 0.2, ..Default::default() };
         pass.set_color(col);
 
         let mut snap_edited = pass.edit_snapshot().unwrap();
