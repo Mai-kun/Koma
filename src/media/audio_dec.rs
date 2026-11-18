@@ -64,13 +64,42 @@ pub struct TrackInfo {
     pub duration_us: Option<u64>,
     /// Битрейт из контейнера/декодера, бит/с (None — оценивается по файлу).
     pub bitrate_bps: Option<u64>,
+    /// Глубина квантования (бит на сэмпл: 16, 24, 32), если известна.
+    #[allow(dead_code)]
+    pub bits_per_sample: Option<u32>,
     /// Размер файла, байт (0 — поток из видео-контейнера).
     pub file_size: u64,
-    /// Теги (Название, Исполнитель, Альбом, Год, Трек, Жанр).
+    /// Теги (Название, Исполнитель, Альбом, Год, Трек, Жанр и др.).
     pub tags: Vec<(String, String)>,
 }
 
 impl TrackInfo {
+    /// Получить значение тега по ключу.
+    pub fn tag(&self, key: &str) -> Option<&str> {
+        self.tags.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str())
+    }
+
+    pub fn title(&self) -> Option<&str> {
+        self.tag("Название").or_else(|| self.tag("Title"))
+    }
+
+    pub fn artist(&self) -> Option<&str> {
+        self.tag("Исполнитель").or_else(|| self.tag("Artist"))
+    }
+
+    pub fn album(&self) -> Option<&str> {
+        self.tag("Альбом").or_else(|| self.tag("Album"))
+    }
+
+    #[allow(dead_code)]
+    pub fn album_artist(&self) -> Option<&str> {
+        self.tag("Исполнитель альбома").or_else(|| self.tag("AlbumArtist"))
+    }
+
+    pub fn year(&self) -> Option<&str> {
+        self.tag("Год").or_else(|| self.tag("Date")).or_else(|| self.tag("Year"))
+    }
+
     /// Примерный битрейт, бит/с: явный из контейнера или оценка
     /// «размер файла / длительность».
     pub fn bitrate(&self) -> Option<u64> {
@@ -80,6 +109,34 @@ impl TrackInfo {
         let dur = self.duration_us?;
         (dur > 0 && self.file_size > 0)
             .then(|| self.file_size.saturating_mul(8).saturating_mul(1_000_000) / dur)
+    }
+
+    /// Бейдж формата для карточки аудио-режима (например: «FLAC · 24 bit · 96 kHz» / «MP3 · 320 kbps»).
+    pub fn format_badge(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.codec.is_empty() {
+            parts.push(self.codec.clone());
+        }
+        if let Some(bits) = self.bits_per_sample {
+            parts.push(format!("{bits} bit"));
+        }
+        if let Some(kbps) = self.bitrate().map(|b| (b + 500) / 1000)
+            && kbps > 0 && self.bits_per_sample.is_none()
+        {
+            parts.push(format!("{kbps} kbps"));
+        }
+        if self.sample_rate > 0 {
+            if self.sample_rate.is_multiple_of(1000) {
+                parts.push(format!("{} kHz", self.sample_rate / 1000));
+            } else {
+                parts.push(format!("{:.1} kHz", self.sample_rate as f64 / 1000.0));
+            }
+        }
+        if parts.is_empty() {
+            "Audio".to_string()
+        } else {
+            parts.join(" · ")
+        }
     }
 }
 
@@ -248,22 +305,40 @@ fn collect_std_tags(tags: &[symphonia::core::meta::Tag]) -> Vec<(String, String)
         }
     };
     for tag in tags {
-        let Some(std) = &tag.std else { continue };
-        match std {
-            St::TrackTitle(v) => push("Название", v.to_string()),
-            St::Artist(v) => push("Исполнитель", v.to_string()),
-            St::AlbumArtist(v) => push("Исполнитель", v.to_string()),
-            St::Album(v) => push("Альбом", v.to_string()),
-            St::Genre(v) => push("Жанр", v.to_string()),
-            St::TrackNumber(n) => push("Трек", n.to_string()),
-            St::DiscNumber(n) => push("Диск", n.to_string()),
-            St::ReleaseDate(v) | St::RecordingDate(v) | St::OriginalReleaseDate(v) => {
-                push("Год", v.to_string())
+        if let Some(std) = &tag.std {
+            match std {
+                St::TrackTitle(v) => push("Название", v.to_string()),
+                St::Artist(v) => push("Исполнитель", v.to_string()),
+                St::AlbumArtist(v) => push("Исполнитель альбома", v.to_string()),
+                St::Album(v) => push("Альбом", v.to_string()),
+                St::Genre(v) => push("Жанр", v.to_string()),
+                St::TrackNumber(n) => push("Номер трека", n.to_string()),
+                St::DiscNumber(n) => push("Номер диска", n.to_string()),
+                St::Comment(v) | St::Description(v) => push("Комментарий", v.to_string()),
+                St::ReleaseDate(v) | St::RecordingDate(v) | St::OriginalReleaseDate(v) => {
+                    push("Год", v.to_string())
+                }
+                St::ReleaseYear(v) | St::RecordingYear(v) | St::OriginalRecordingYear(v) => {
+                    push("Год", v.to_string())
+                }
+                _ => {}
             }
-            St::ReleaseYear(v) | St::RecordingYear(v) | St::OriginalRecordingYear(v) => {
-                push("Год", v.to_string())
+        } else {
+            let key_upper = tag.raw.key.to_uppercase();
+            match key_upper.as_str() {
+                "TITLE" => push("Название", tag.raw.value.to_string()),
+                "ARTIST" => push("Исполнитель", tag.raw.value.to_string()),
+                "ALBUMARTIST" | "ALBUM_ARTIST" | "ALBUM ARTIST" => {
+                    push("Исполнитель альбома", tag.raw.value.to_string())
+                }
+                "ALBUM" => push("Альбом", tag.raw.value.to_string()),
+                "DATE" | "YEAR" => push("Год", tag.raw.value.to_string()),
+                "TRACKNUMBER" | "TRACK" => push("Номер трека", tag.raw.value.to_string()),
+                "DISCNUMBER" | "DISC" => push("Номер диска", tag.raw.value.to_string()),
+                "GENRE" => push("Жанр", tag.raw.value.to_string()),
+                "COMMENT" | "DESCRIPTION" => push("Комментарий", tag.raw.value.to_string()),
+                _ => {}
             }
-            _ => {}
         }
     }
     out
@@ -319,6 +394,12 @@ impl SymphoniaDecoder {
             MetadataOptions::default(),
         )?;
 
+        let probed_cover = reader.metadata().current().and_then(|rev| {
+            Self::pick_visual(&rev.media.visuals)
+                .or_else(|| rev.per_track.iter().find_map(|t| Self::pick_visual(&t.metadata.visuals)))
+                .map(|v| v.data.to_vec())
+        });
+
         // Первая аудиодорожка контейнера.
         let track = reader
             .tracks()
@@ -349,10 +430,16 @@ impl SymphoniaDecoder {
             });
 
         // Теги (медиа-уровень, затем дорожка-уровень) — для панели «ⓘ».
+        let mut cover = probed_cover;
         let tags = reader
             .metadata()
             .skip_to_latest()
             .map(|rev| {
+                if cover.is_none() {
+                    cover = Self::pick_visual(&rev.media.visuals)
+                        .or_else(|| rev.per_track.iter().find_map(|t| Self::pick_visual(&t.metadata.visuals)))
+                        .map(|v| v.data.to_vec());
+                }
                 let mut tags = collect_std_tags(&rev.media.tags);
                 for per_track in &rev.per_track {
                     for (label, value) in collect_std_tags(&per_track.metadata.tags) {
@@ -365,10 +452,26 @@ impl SymphoniaDecoder {
             })
             .unwrap_or_default();
 
+        if cover.is_none() {
+            cover = extract_cover_with_lofty(path);
+        }
+
         let decoder = symphonia::default::get_codecs().make_audio_decoder(
             &codec_params,
             &AudioDecoderOptions::default(),
         )?;
+
+        let bits_per_sample = codec_params.bits_per_sample.or_else(|| {
+            use symphonia::core::codecs::audio::well_known as W;
+            match codec_params.codec {
+                W::CODEC_ID_PCM_S16LE | W::CODEC_ID_PCM_S16BE => Some(16),
+                W::CODEC_ID_PCM_S24LE => Some(24),
+                W::CODEC_ID_PCM_S32LE | W::CODEC_ID_PCM_F32LE => Some(32),
+                W::CODEC_ID_PCM_S8 => Some(8),
+                W::CODEC_ID_PCM_F64LE => Some(64),
+                _ => None,
+            }
+        });
 
         let info = TrackInfo {
             codec: codec_name(codec_params.codec).to_string(),
@@ -376,6 +479,7 @@ impl SymphoniaDecoder {
             channels: codec_params.channels.as_ref().map_or(0, |c| c.count() as u16),
             duration_us,
             bitrate_bps: None,
+            bits_per_sample,
             file_size,
             tags,
         };
@@ -405,8 +509,8 @@ impl SymphoniaDecoder {
             resampler: LinearResampler::new(sample_rate, target_rate),
             inter_buf: Vec::new(),
             stereo_buf: Vec::new(),
-            cover: None,
-            cover_searched: false,
+            cover,
+            cover_searched: true,
         })
     }
 
@@ -430,7 +534,7 @@ impl SymphoniaDecoder {
         Ok(())
     }
 
-    /// Выбор лучшей обложки: FrontCover приоритетнее прочих визуалов.
+        /// Выбор лучшей обложки: FrontCover приоритетнее прочих визуалов.
     fn pick_visual(visuals: &[Visual]) -> Option<&Visual> {
         let mut fallback: Option<&Visual> = None;
         for v in visuals {
@@ -447,6 +551,38 @@ impl SymphoniaDecoder {
         }
         fallback
     }
+}
+
+/// Извлечение обложки через lofty: фоллбэк для FLAC/MP3/ID3/Vorbis.
+fn extract_cover_with_lofty(path: &Path) -> Option<Vec<u8>> {
+    use lofty::file::TaggedFileExt;
+    use lofty::picture::PictureType;
+    use lofty::probe::Probe;
+
+    let tagged_file = Probe::open(path).ok()?.read().ok()?;
+    let tags = tagged_file.tags();
+
+    // Приоритет 1: FrontCover
+    for tag in tags {
+        for pic in tag.pictures() {
+            if pic.pic_type() == PictureType::CoverFront && !pic.data().is_empty() {
+                tracing::info!(target: "audio", bytes = pic.data().len(), "lofty: обложка CoverFront найдена");
+                return Some(pic.data().to_vec());
+            }
+        }
+    }
+
+    // Приоритет 2: любая картинка с непустыми данными
+    for tag in tags {
+        for pic in tag.pictures() {
+            if !pic.data().is_empty() {
+                tracing::info!(target: "audio", bytes = pic.data().len(), "lofty: обложка найдена");
+                return Some(pic.data().to_vec());
+            }
+        }
+    }
+
+    None
 }
 
 impl AudioDecoder for SymphoniaDecoder {
@@ -543,24 +679,27 @@ impl AudioDecoder for SymphoniaDecoder {
     }
 
     fn extract_cover_art(&mut self) -> Option<Vec<u8>> {
-        if self.cover_searched {
-            return self.cover.clone();
+        if let Some(cover) = &self.cover {
+            return Some(cover.clone());
         }
-        self.cover_searched = true;
-        let mut metadata = self.reader.metadata();
-        let revision = metadata.skip_to_latest()?;
-        // Медиа-уровень, затем дорожка-уровень.
-        let picked = Self::pick_visual(&revision.media.visuals).or_else(|| {
-            revision
-                .per_track
-                .iter()
-                .find_map(|t| Self::pick_visual(&t.metadata.visuals))
-        });
-        let bytes = picked.map(|v| v.data.to_vec());
-        if let Some(data) = &bytes {
-            tracing::info!(target: "audio", bytes = data.len(), "обложка найдена в метаданных");
+        if !self.cover_searched {
+            self.cover_searched = true;
+            let mut metadata = self.reader.metadata();
+            let revision = if let Some(rev) = metadata.current() {
+                Some(rev)
+            } else {
+                metadata.skip_to_latest()
+            };
+            if let Some(rev) = revision {
+                let picked = Self::pick_visual(&rev.media.visuals).or_else(|| {
+                    rev.per_track.iter().find_map(|t| Self::pick_visual(&t.metadata.visuals))
+                });
+                self.cover = picked.map(|v| v.data.to_vec());
+            }
+            if self.cover.is_none() {
+                self.cover = extract_cover_with_lofty(&self.path);
+            }
         }
-        self.cover = bytes;
         self.cover.clone()
     }
 }
@@ -569,6 +708,7 @@ impl AudioDecoder for SymphoniaDecoder {
 /// libavcodec + libswresample -> interleaved stereo f32 на частоте устройства.
 /// Инициализирует FFmpeg через [`super::ffmpeg_lazy::FfmpegRuntime::get`].
 pub struct FfmpegAudioDecoder {
+    path: PathBuf,
     fmt: super::ffmpeg_lazy::ffi::AvFormat,
     stream_index: usize,
     /// Time base аудиопотока (для пересчёта seek).
@@ -627,12 +767,19 @@ impl FfmpegAudioDecoder {
 
         // Теги контейнера + имя кодека + битрейт декодера (панель «ⓘ»).
         // SAFETY: чтение полей валидного контекста/контейнера.
-        let (codec_name, bit_rate) = unsafe {
+        let (codec_name, bit_rate, bits_per_sample) = unsafe {
             let c = &*codec.as_ptr();
             let name = av::avcodec_get_name(c.codec_id);
+            let bits = if c.bits_per_raw_sample > 0 {
+                Some(c.bits_per_raw_sample as u32)
+            } else {
+                let bytes = av::av_get_bytes_per_sample(c.sample_fmt);
+                if bytes > 0 { Some(bytes as u32 * 8) } else { None }
+            };
             (
                 if !name.is_null() { std::ffi::CStr::from_ptr(name).to_string_lossy().into_owned() } else { "неизвестный кодек".into() },
                 (c.bit_rate > 0).then(|| u64::try_from(c.bit_rate).unwrap_or(0)),
+                bits,
             )
         };
         let meta = unsafe { (*fmt.as_ptr()).metadata };
@@ -646,13 +793,19 @@ impl FfmpegAudioDecoder {
         for (key, label) in [
             (b"title\0".as_slice(), "Название"),
             (b"artist\0", "Исполнитель"),
+            (b"album_artist\0", "Исполнитель альбома"),
+            (b"albumartist\0", "Исполнитель альбома"),
             (b"album\0", "Альбом"),
             (b"date\0", "Год"),
-            (b"track\0", "Трек"),
+            (b"year\0", "Год"),
+            (b"track\0", "Номер трека"),
+            (b"disc\0", "Номер диска"),
             (b"genre\0", "Жанр"),
+            (b"comment\0", "Комментарий"),
+            (b"description\0", "Комментарий"),
         ] {
             let value = dict(key);
-            if !value.is_empty() {
+            if !value.is_empty() && !tags.iter().any(|(l, _)| l == label) {
                 tags.push((label.to_string(), value));
             }
         }
@@ -662,6 +815,7 @@ impl FfmpegAudioDecoder {
             channels: u16::try_from(channels).unwrap_or(2),
             duration_us,
             bitrate_bps: bit_rate,
+            bits_per_sample,
             file_size: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
             tags,
         };
@@ -677,6 +831,7 @@ impl FfmpegAudioDecoder {
         );
 
         Ok(Self {
+            path: path.to_path_buf(),
             fmt,
             stream_index,
             time_base,
@@ -890,7 +1045,7 @@ impl AudioDecoder for FfmpegAudioDecoder {
                 }
             }
         }
-        None
+        extract_cover_with_lofty(&self.path)
     }
 }
 
@@ -1132,5 +1287,21 @@ mod tests {
             "кадров после seek: {frames_after}"
         );
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn test_extract_cover_art() {
+        let path = std::path::Path::new("/tmp/koma_test_cover.flac");
+        if path.exists() {
+            let mut dec = SymphoniaDecoder::open(path, 48_000).unwrap();
+            let cover = dec.extract_cover_art();
+            assert!(cover.is_some(), "обложка альбома должна быть извлечена");
+            let data = cover.unwrap();
+            assert!(!data.is_empty(), "байты обложки не должны быть пустыми");
+
+            // Проверяем также прямой фоллбэк lofty
+            let lofty_cover = extract_cover_with_lofty(path);
+            assert!(lofty_cover.is_some(), "lofty должен извлечь обложку");
+        }
     }
 }

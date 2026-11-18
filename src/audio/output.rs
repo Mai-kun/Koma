@@ -67,6 +67,8 @@ pub struct AudioOutput {
     /// загружен): тишина до первого трека недогрузом не является.
     underruns: Arc<AtomicU64>,
     armed: Arc<AtomicBool>,
+    viz_enabled: Arc<AtomicBool>,
+    viz_consumer: Option<rtrb::Consumer<f32>>,
     pub sample_rate: u32,
     #[allow(dead_code)] // фактическая конфигурация устройства (для диагностики)
     pub channels: u16,
@@ -105,6 +107,9 @@ impl AudioOutput {
         let clear_flag = Arc::new(AtomicBool::new(false));
         let underruns = Arc::new(AtomicU64::new(0));
         let armed = Arc::new(AtomicBool::new(false));
+
+        let (viz_enabled, mut viz_prod, viz_consumer) = crate::audio::visualizer::create_visualizer_channel();
+        let cb_viz_enabled = Arc::clone(&viz_enabled);
 
         let cb_clock = Arc::clone(&clock);
         let cb_volume = Arc::clone(&volume);
@@ -166,10 +171,15 @@ impl AudioOutput {
                         // Плавный гейн — без щелчков на паузе/громкости.
                         gain += (target - gain) * GAIN_STEP;
                         let base = frame * ch;
+                        let out_l = l * gain;
+                        let out_r = r * gain;
+                        if cb_viz_enabled.load(Ordering::Relaxed) {
+                            let _ = viz_prod.push((out_l + out_r) * 0.5);
+                        }
                         for (c, out) in data[base..base + ch].iter_mut().enumerate() {
                             *out = match c {
-                                0 => l * gain,
-                                1 => r * gain,
+                                0 => out_l,
+                                1 => out_r,
                                 // Стерео-источник на многоканальном устройстве:
                                 // остальные каналы молчат.
                                 _ => 0.0,
@@ -239,6 +249,8 @@ impl AudioOutput {
                 clear_flag,
                 underruns,
                 armed,
+                viz_enabled,
+                viz_consumer: Some(viz_consumer),
                 sample_rate,
                 channels,
             },
@@ -305,6 +317,19 @@ impl AudioOutput {
     /// Состояние громкости (общее с UI-потоком).
     pub fn volume(&self) -> Arc<VolumeState> {
         Arc::clone(&self.volume)
+    }
+
+    pub fn set_visualizer_enabled(&self, val: bool) {
+        self.viz_enabled.store(val, Ordering::Relaxed);
+    }
+
+    #[allow(dead_code)]
+    pub fn is_visualizer_enabled(&self) -> bool {
+        self.viz_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn take_viz_consumer(&mut self) -> Option<rtrb::Consumer<f32>> {
+        self.viz_consumer.take()
     }
 
     /// Флаг осушения кольца: ставится UI/потоком декодирования (seek, смена

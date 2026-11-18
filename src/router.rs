@@ -198,11 +198,45 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     (a.len() - i).cmp(&(b.len() - j))
 }
 
-/// Смешанный плейлист с курсором текущего файла.
+/// Режим повтора плейлиста: Без повтора → Повтор трека → Повтор списка.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    Track,
+    All,
+}
+
+impl RepeatMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Track,
+            Self::Track => Self::All,
+            Self::All => Self::Off,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "Без повтора",
+            Self::Track => "Повтор трека",
+            Self::All => "Повтор списка",
+        }
+    }
+}
+
+/// Смешанный плейлист с курсором текущего файла, поддержкой повтора и перемешивания.
 #[derive(Debug, Default, Clone)]
 pub struct Playlist {
     items: Vec<MediaFile>,
     index: usize,
+    repeat_mode: RepeatMode,
+    shuffle: bool,
+    shuffle_order: Vec<usize>,
+    shuffle_pos: usize,
+    /// Семя для детерминированного генератора случайных чисел перемешивания.
+    rng_state: u64,
 }
 
 impl Playlist {
@@ -215,7 +249,76 @@ impl Playlist {
             .iter()
             .position(|m| m.path == path)
             .unwrap_or_default();
-        Self { items, index }
+        let mut pl = Self {
+            items,
+            index,
+            repeat_mode: RepeatMode::default(),
+            shuffle: false,
+            shuffle_order: Vec::new(),
+            shuffle_pos: 0,
+            rng_state: 0x853c49e6748fea9b,
+        };
+        pl.rebuild_shuffle();
+        pl
+    }
+
+    /// Простой и быстрый PRNG (xorshift64) без внешних зависимостей.
+    fn next_rand(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        if x == 0 {
+            x = 0x853c49e6748fea9b;
+        }
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        x
+    }
+
+    /// Пересобрать случайный порядок воспроизведения (текущий трек первым).
+    pub fn rebuild_shuffle(&mut self) {
+        let n = self.items.len();
+        if n == 0 {
+            self.shuffle_order.clear();
+            self.shuffle_pos = 0;
+            return;
+        }
+
+        let mut order: Vec<usize> = (0..n).collect();
+        // Текущий трек на первой позиции
+        if let Some(pos) = order.iter().position(|&idx| idx == self.index) {
+            order.swap(0, pos);
+        }
+
+        // Fisher-Yates перемешивание оставшихся треков
+        for i in (2..n).rev() {
+            let j = 1 + (self.next_rand() as usize % i);
+            order.swap(i, j);
+        }
+
+        self.shuffle_order = order;
+        self.shuffle_pos = 0;
+    }
+
+    pub fn set_repeat_mode(&mut self, mode: RepeatMode) {
+        self.repeat_mode = mode;
+    }
+
+    pub fn repeat_mode(&self) -> RepeatMode {
+        self.repeat_mode
+    }
+
+    pub fn set_shuffle(&mut self, shuffle: bool) {
+        if self.shuffle != shuffle {
+            self.shuffle = shuffle;
+            if shuffle {
+                self.rebuild_shuffle();
+            }
+        }
+    }
+
+    pub fn is_shuffle(&self) -> bool {
+        self.shuffle
     }
 
     pub fn len(&self) -> usize {
@@ -233,23 +336,84 @@ impl Playlist {
         self.items.get(self.index)
     }
 
-    /// Следующий файл (по кругу). Курсор не двигается для плейлиста из
-    /// одного элемента.
+    /// Следующий файл с учётом Shuffle и RepeatMode.
     pub fn next(&mut self) -> Option<&MediaFile> {
         if self.items.is_empty() {
             return None;
         }
+
+        if self.items.len() == 1 {
+            return self.current();
+        }
+
+        if self.shuffle {
+            if self.shuffle_order.is_empty() || self.shuffle_order.len() != self.items.len() {
+                self.rebuild_shuffle();
+            }
+            if self.shuffle_pos + 1 < self.shuffle_order.len() {
+                self.shuffle_pos += 1;
+                self.index = self.shuffle_order[self.shuffle_pos];
+            } else {
+                // Достигнут конец перемешанного списка — пересобираем и начинаем сначала
+                self.rebuild_shuffle();
+                self.index = self.shuffle_order[0];
+            }
+            return self.current();
+        }
+
+        // Последовательный обход по кругу
         self.index = (self.index + 1) % self.items.len();
         self.current()
     }
 
-    /// Предыдущий файл (по кругу).
+    /// Предыдущий файл с учётом Shuffle.
     pub fn prev(&mut self) -> Option<&MediaFile> {
         if self.items.is_empty() {
             return None;
         }
+
+        if self.items.len() == 1 {
+            return self.current();
+        }
+
+        if self.shuffle {
+            if self.shuffle_order.is_empty() || self.shuffle_order.len() != self.items.len() {
+                self.rebuild_shuffle();
+            }
+            if self.shuffle_pos > 0 {
+                self.shuffle_pos -= 1;
+            } else {
+                self.shuffle_pos = self.shuffle_order.len().saturating_sub(1);
+            }
+            self.index = self.shuffle_order[self.shuffle_pos];
+            return self.current();
+        }
+
         self.index = (self.index + self.items.len() - 1) % self.items.len();
         self.current()
+    }
+
+    /// Действие при завершении трека:
+    /// - `RepeatMode::Track`: возвращает текущий трек повторно;
+    /// - `RepeatMode::All`: переходит к следующему треку по кругу;
+    /// - `RepeatMode::Off`: переходит к следующему, либо возвращает `None` при окончании списка.
+    pub fn on_track_ended(&mut self) -> Option<&MediaFile> {
+        if self.items.is_empty() {
+            return None;
+        }
+        if self.repeat_mode == RepeatMode::Track {
+            return self.current();
+        }
+        if self.repeat_mode == RepeatMode::Off {
+            if self.shuffle {
+                if self.shuffle_pos + 1 >= self.shuffle_order.len() {
+                    return None;
+                }
+            } else if self.index + 1 >= self.items.len() {
+                return None;
+            }
+        }
+        self.next()
     }
 
     /// Позиция файла в плейлисте (0 — не найден).
@@ -528,6 +692,7 @@ mod tests {
                 MediaFile { path: PathBuf::from("/x/a.mp3"), kind: MediaKind::Audio },
             ],
             index: 0,
+            ..Default::default()
         };
         assert!(pl.step_kind(1, MediaKind::Image).is_none());
     }
@@ -573,6 +738,69 @@ mod tests {
         assert_eq!(pl.current().unwrap().path, new_path, "курсор следует за файлом");
         // Чужой путь — false.
         assert!(!pl.replace_path(&dir.join("nope.jpg"), new_path.clone()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn repeat_modes_and_track_ended() {
+        let dir = std::env::temp_dir().join("koma-test-repeat");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("1.flac"), b"x").unwrap();
+        std::fs::write(dir.join("2.flac"), b"x").unwrap();
+        let mut pl = Playlist::new_around(&dir.join("1.flac"));
+
+        // 1. RepeatMode::Track - повторяет текущий трек
+        pl.set_repeat_mode(RepeatMode::Track);
+        assert_eq!(pl.on_track_ended().unwrap().path, dir.join("1.flac"));
+        assert_eq!(pl.on_track_ended().unwrap().path, dir.join("1.flac"));
+
+        // 2. RepeatMode::Off - доходит до конца и останавливается (None)
+        pl.set_repeat_mode(RepeatMode::Off);
+        assert_eq!(pl.on_track_ended().unwrap().path, dir.join("2.flac"));
+        assert!(pl.on_track_ended().is_none(), "конец списка в режиме Off возвращает None");
+
+        // 3. RepeatMode::All - зацикливается по кругу
+        pl.set_repeat_mode(RepeatMode::All);
+        assert_eq!(pl.on_track_ended().unwrap().path, dir.join("1.flac"));
+        assert_eq!(pl.on_track_ended().unwrap().path, dir.join("2.flac"));
+        assert_eq!(pl.on_track_ended().unwrap().path, dir.join("1.flac"));
+
+        // 4. Одиночный трек в плейлисте: RepeatMode::Track возвращает его же
+        let mut single_pl = Playlist::new_around(&dir.join("1.flac"));
+        single_pl.items.truncate(1);
+        single_pl.set_repeat_mode(RepeatMode::Track);
+        assert_eq!(single_pl.on_track_ended().unwrap().path, dir.join("1.flac"));
+        assert_eq!(single_pl.on_track_ended().unwrap().path, dir.join("1.flac"));
+
+        // Single track with RepeatMode::Off returns None on end
+        single_pl.set_repeat_mode(RepeatMode::Off);
+        assert!(single_pl.on_track_ended().is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn shuffle_traverses_all_tracks_without_repeats() {
+        let dir = std::env::temp_dir().join("koma-test-shuffle");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 1..=5 {
+            std::fs::write(dir.join(format!("{i}.mp3")), b"x").unwrap();
+        }
+        let mut pl = Playlist::new_around(&dir.join("1.mp3"));
+        pl.set_shuffle(true);
+        assert!(pl.is_shuffle());
+
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(pl.current().unwrap().path.clone());
+
+        // Обходим оставшиеся 4 трека
+        for _ in 0..4 {
+            let next = pl.next().unwrap();
+            let inserted = visited.insert(next.path.clone());
+            assert!(inserted, "в режиме shuffle каждый трек посещается ровно один раз");
+        }
+        assert_eq!(visited.len(), 5, "все 5 треков пройдены без повторов");
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

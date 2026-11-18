@@ -12,9 +12,9 @@
 //! моменты откатывалась бы на сотни миллисекунд, и видео-синхронизация
 //! (audio-master) замирала/дёргалась бы вместе с часами.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AudioClock {
     /// Сырая позиция трека: сумма поданных в устройство кадров, мкс.
     /// RT-колбэк — единственный писатель (fetch_add/store, Relaxed).
@@ -28,6 +28,21 @@ pub struct AudioClock {
     displayed_us: AtomicU64,
     /// Пауза: RT-колбэк выводит тишину и не продвигает часы.
     paused: AtomicBool,
+    /// Множитель скорости воспроизведения (0.5x .. 2.0x), f32::to_bits().
+    /// Управляет ходом часов пропорционально скорости (1.5x -> 1с реального времени = +1.5с).
+    speed: AtomicU32,
+}
+
+impl Default for AudioClock {
+    fn default() -> Self {
+        Self {
+            position_us: AtomicU64::new(0),
+            latency_us: AtomicU64::new(0),
+            displayed_us: AtomicU64::new(0),
+            paused: AtomicBool::new(false),
+            speed: AtomicU32::new(1.0_f32.to_bits()),
+        }
+    }
 }
 
 impl AudioClock {
@@ -81,13 +96,30 @@ impl AudioClock {
     }
 
     /// RT-колбэк: учесть `frames` фактически поданных кадров на частоте
-    /// `sample_rate` (lock-free, без аллокаций).
+    /// `sample_rate` с учётом текущей скорости воспроизведения (lock-free, без аллокаций).
     pub fn add_samples_played(&self, frames: u64, sample_rate: u32) {
         if sample_rate == 0 || frames == 0 {
             return;
         }
-        let us = frames.saturating_mul(1_000_000) / u64::from(sample_rate);
+        let speed = self.speed();
+        let us = ((frames as f64 * 1_000_000.0 * speed as f64) / f64::from(sample_rate)).round() as u64;
         self.position_us.fetch_add(us, Ordering::Relaxed);
+    }
+
+    /// Установить множитель скорости воспроизведения (0.25x .. 4.0x).
+    pub fn set_speed(&self, speed: f32) {
+        let clamped = speed.clamp(0.25, 4.0);
+        self.speed.store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Текущий множитель скорости воспроизведения.
+    pub fn speed(&self) -> f32 {
+        let bits = self.speed.load(Ordering::Relaxed);
+        if bits == 0 {
+            1.0
+        } else {
+            f32::from_bits(bits)
+        }
     }
 
     /// Пауза: RT-колбэк выводит тишину и не продвигает часы.
@@ -229,5 +261,34 @@ mod tests {
         // Перемотка назад: монотонный максимум сброшен новой позицией.
         clock.set_position_us(5_000_000);
         assert_eq!(clock.position_us(), 5_000_000);
+    }
+
+    /// Проверка пропорционального движения AudioClock при скорости 0.5x, 1.5x, 2.0x
+    /// и отсутствия скачков при смене скорости на лету.
+    #[test]
+    fn speed_proportional_and_dynamic_change() {
+        let clock = AudioClock::new();
+        assert_eq!(clock.speed(), 1.0);
+
+        // 1.0x: 48 000 кадров на 48 кГц = 1.0 секунда трека (1 000 000 мкс)
+        clock.add_samples_played(48_000, 48_000);
+        assert_eq!(clock.position_us(), 1_000_000);
+
+        // Переключение на 1.5x: позиция не прыгает
+        clock.set_speed(1.5);
+        assert_eq!(clock.speed(), 1.5);
+        assert_eq!(clock.position_us(), 1_000_000);
+
+        // Следующая 1.0 секунда реального времени (48 000 кадров) продвигает трек на +1.5с
+        clock.add_samples_played(48_000, 48_000);
+        assert_eq!(clock.position_us(), 2_500_000);
+
+        // Переключение на 0.5x: позиция не прыгает
+        clock.set_speed(0.5);
+        assert_eq!(clock.position_us(), 2_500_000);
+
+        // Следующая 1.0 секунда реального времени продвигает трек на +0.5с
+        clock.add_samples_played(48_000, 48_000);
+        assert_eq!(clock.position_us(), 3_000_000);
     }
 }

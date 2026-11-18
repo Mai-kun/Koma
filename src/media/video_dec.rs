@@ -277,6 +277,7 @@ impl ChannelAudioDecoder {
                 channels: init.channels,
                 duration_us: init.duration_us,
                 bitrate_bps: None,
+                bits_per_sample: None,
                 file_size: 0,
                 tags: init.tags,
             },

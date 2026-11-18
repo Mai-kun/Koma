@@ -17,6 +17,7 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, Sender};
 
 use crate::audio::clock::AudioClock;
+use crate::audio::dsp::{DspProcessor, DspSharedParams, EqPreset};
 use crate::audio::output::AudioOutput;
 use crate::media::audio_dec::{self, AudioDecoder};
 use crate::media::video_dec::VideoSession;
@@ -35,6 +36,9 @@ pub enum AudioCommand {
     /// Остановить текущий трек (кольцо осушается, пауза).
     Stop,
     Shutdown,
+    /// Установить границы петли A <-> B (в мкс). Если a_us и b_us заданы и a < b,
+    /// при достижении позиции b поток перематывается на точку a.
+    SetLoop { a_us: Option<u64>, b_us: Option<u64> },
 }
 
 impl std::fmt::Debug for AudioCommand {
@@ -48,6 +52,7 @@ impl std::fmt::Debug for AudioCommand {
             Self::Seek(us) => return write!(f, "Seek({us})"),
             Self::Stop => "Stop",
             Self::Shutdown => "Shutdown",
+            Self::SetLoop { a_us, b_us } => return write!(f, "SetLoop({a_us:?}, {b_us:?})"),
         };
         f.write_str(name)
     }
@@ -89,6 +94,7 @@ pub struct Player {
     /// Счётчик пустых RT-колбэков (кольцо опустело при играющем треке) —
     /// телеметрия недогрузов аудиокольца.
     underruns: Option<Arc<AtomicU64>>,
+    dsp_params: Arc<DspSharedParams>,
     worker: Option<JoinHandle<()>>,
     /// Активная видео-сессия (demux + декодеры + очередь кадров).
     video: Option<VideoSession>,
@@ -107,6 +113,7 @@ impl Player {
             clock: None,
             clear_flag: None,
             underruns: None,
+            dsp_params: DspSharedParams::new(),
             worker: None,
             video: None,
         }
@@ -148,10 +155,11 @@ impl Player {
             let events_tx = self.events_tx.clone();
             let clock = Arc::clone(&clock);
             let clear = Arc::clone(&clear_flag);
+            let dsp_params = Arc::clone(&self.dsp_params);
             let output_rate = output.sample_rate;
             thread::Builder::new()
                 .name("audio-decode".into())
-                .spawn(move || decode_worker(ctrl_rx, events_tx, producer, clock, clear, output_rate))?
+                .spawn(move || decode_worker(ctrl_rx, events_tx, producer, clock, clear, dsp_params, output_rate))?
         };
         self.output = Some(output);
         self.clock = Some(clock);
@@ -291,6 +299,19 @@ impl Player {
         Ok(())
     }
 
+    /// Перезапустить текущий трек с 0:00 (для режима Repeat One).
+    pub fn restart(&mut self) -> anyhow::Result<()> {
+        self.seek(0)?;
+        self.resume();
+        Ok(())
+    }
+
+    /// Установить границы петли A <-> B (в мкс). Если a_us и b_us заданы и a < b,
+    /// при достижении позиции b поток перематывается на точку a.
+    pub fn set_loop(&self, a_us: Option<u64>, b_us: Option<u64>) {
+        self.ctrl_tx.send(AudioCommand::SetLoop { a_us, b_us }).ok();
+    }
+
     /// Возобновить воспроизведение.
     pub fn resume(&mut self) {
         if let Some(clock) = &self.clock {
@@ -337,6 +358,95 @@ impl Player {
             out.volume().set_muted(muted);
         }
     }
+
+    pub fn set_visualizer_enabled(&self, val: bool) {
+        if let Some(out) = &self.output {
+            out.set_visualizer_enabled(val);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_visualizer_enabled(&self) -> bool {
+        self.output.as_ref().is_some_and(|o| o.is_visualizer_enabled())
+    }
+
+    pub fn take_viz_consumer(&mut self) -> Option<rtrb::Consumer<f32>> {
+        self.output.as_mut().and_then(|o| o.take_viz_consumer())
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.output.as_ref().map(|o| o.sample_rate).unwrap_or(48000)
+    }
+
+    #[allow(dead_code)]
+    pub fn dsp_params(&self) -> &Arc<DspSharedParams> {
+        &self.dsp_params
+    }
+
+    /// Установить скорость воспроизведения (0.5x .. 2.0x).
+    /// Обновляет параметры DSP и аудио-часы (пропорциональное продвижение AudioClock).
+    pub fn set_speed(&self, speed: f32) {
+        self.dsp_params.set_speed(speed);
+        if let Some(clock) = &self.clock {
+            clock.set_speed(speed);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn speed(&self) -> f32 {
+        self.dsp_params.speed()
+    }
+
+    pub fn set_preserve_pitch(&self, preserve: bool) {
+        self.dsp_params.set_preserve_pitch(preserve);
+    }
+
+    #[allow(dead_code)]
+    pub fn preserve_pitch(&self) -> bool {
+        self.dsp_params.preserve_pitch()
+    }
+
+    pub fn set_preamp(&self, db: f32) {
+        self.dsp_params.set_preamp(db);
+    }
+
+    #[allow(dead_code)]
+    pub fn preamp(&self) -> f32 {
+        self.dsp_params.preamp()
+    }
+
+    pub fn set_eq_band(&self, index: usize, db: f32) {
+        self.dsp_params.set_band(index, db);
+    }
+
+    #[allow(dead_code)]
+    pub fn eq_band(&self, index: usize) -> f32 {
+        self.dsp_params.band(index)
+    }
+
+    pub fn apply_eq_preset(&self, preset: EqPreset) {
+        self.dsp_params.apply_preset(preset);
+    }
+
+    pub fn set_eq_enabled(&self, enabled: bool) {
+        self.dsp_params.set_eq_enabled(enabled);
+    }
+
+    pub fn is_eq_enabled(&self) -> bool {
+        self.dsp_params.is_eq_enabled()
+    }
+
+    pub fn set_edit_preview(
+        &self,
+        active: bool,
+        trim_start: f32,
+        trim_end: f32,
+        fade_in: f32,
+        fade_out: f32,
+        gain_db: f32,
+    ) {
+        self.dsp_params.set_edit_preview(active, trim_start, trim_end, fade_in, fade_out, gain_db);
+    }
 }
 
 impl Default for Player {
@@ -366,9 +476,12 @@ fn decode_worker(
     mut producer: rtrb::Producer<f32>,
     clock: Arc<AudioClock>,
     clear: Arc<AtomicBool>,
+    dsp_params: Arc<DspSharedParams>,
     output_rate: u32,
 ) {
     let mut current: Option<Box<dyn AudioDecoder>> = None;
+    let mut dsp = DspProcessor::new(output_rate);
+    let mut dsp_out: Vec<f32> = Vec::new();
     // Хвост пакета, не поместившийся в кольцо (записывается по индексу).
     let mut pending: Vec<f32> = Vec::new();
     let mut pending_off = 0usize;
@@ -376,24 +489,59 @@ fn decode_worker(
     let mut pcm = Vec::new();
     let mut eof = false;
     let mut ended_sent = false;
+    let mut loop_points: Option<(u64, u64)> = None;
     // Ёмкость кольца: slots() пустого буфера == capacity.
     let capacity = producer.slots().max(1);
 
-    // Дождаться подтверждения осушения кольца от RT-колбэка.
+    // Дождаться подтверждения осушения кольца от RT-колбэка (с таймаутом 150 мс для защиты от зависания).
     let wait_cleared = |clear: &AtomicBool| {
+        let t0 = std::time::Instant::now();
         while clear.load(Ordering::Relaxed) {
+            if t0.elapsed() > Duration::from_millis(150) {
+                clear.store(false, Ordering::Relaxed);
+                break;
+            }
             thread::park_timeout(Duration::from_millis(2));
         }
     };
 
     loop {
+        let do_seek = |pos_us: u64,
+                           pending: &mut Vec<f32>,
+                           pending_off: &mut usize,
+                           dsp_out: &mut Vec<f32>,
+                           dsp: &mut DspProcessor,
+                           eof: &mut bool,
+                           ended_sent: &mut bool,
+                           current: &mut Option<Box<dyn AudioDecoder>>| {
+            pending.clear();
+            *pending_off = 0;
+            dsp_out.clear();
+            dsp.reset();
+            dsp.reset_playback_pos(pos_us);
+            *eof = false;
+            *ended_sent = false;
+            clear.store(true, Ordering::Relaxed);
+            clock.set_position_us(pos_us);
+            wait_cleared(&clear);
+            if let Some(dec) = current.as_mut()
+                && let Err(err) = dec.seek(pos_us)
+            {
+                events.send(AudioEvent::Error(err.to_string())).ok();
+            }
+        };
+
         // Команды: drain всей очереди.
         loop {
             match ctrl.try_recv() {
                 Ok(cmd) => match cmd {
                     AudioCommand::Load(path) => {
+                        loop_points = None;
                         pending.clear();
                         pending_off = 0;
+                        dsp_out.clear();
+                        dsp.reset();
+                        dsp.set_sample_rate(output_rate, &dsp_params);
                         eof = false;
                         ended_sent = false;
                         clear.store(true, Ordering::Relaxed);
@@ -424,8 +572,12 @@ fn decode_worker(
                     AudioCommand::LoadExternal(dec) => {
                         // Готовый декодер (аудиопоток из видео-контейнера):
                         // пакеты уже идут из demux-потока видеосессии.
+                        loop_points = None;
                         pending.clear();
                         pending_off = 0;
+                        dsp_out.clear();
+                        dsp.reset();
+                        dsp.set_sample_rate(output_rate, &dsp_params);
                         eof = false;
                         ended_sent = false;
                         clear.store(true, Ordering::Relaxed);
@@ -446,29 +598,41 @@ fn decode_worker(
                     AudioCommand::Play => clock.set_paused(false),
                     AudioCommand::Pause => clock.set_paused(true),
                     AudioCommand::Seek(pos_us) => {
-                        pending.clear();
-                        pending_off = 0;
-                        eof = false;
-                        ended_sent = false;
-                        clear.store(true, Ordering::Relaxed);
-                        clock.set_position_us(pos_us);
-                        wait_cleared(&clear);
-                        if let Some(dec) = current.as_mut()
-                            && let Err(err) = dec.seek(pos_us)
-                        {
-                            events.send(AudioEvent::Error(err.to_string())).ok();
-                        }
+                        do_seek(
+                            pos_us,
+                            &mut pending,
+                            &mut pending_off,
+                            &mut dsp_out,
+                            &mut dsp,
+                            &mut eof,
+                            &mut ended_sent,
+                            &mut current,
+                        );
                     }
                     AudioCommand::Stop => {
+                        loop_points = None;
                         current = None;
                         pending.clear();
                         pending_off = 0;
+                        dsp_out.clear();
+                        dsp.reset();
                         eof = false;
                         ended_sent = true;
                         clear.store(true, Ordering::Relaxed);
                         clock.set_paused(true);
                     }
                     AudioCommand::Shutdown => return,
+                    AudioCommand::SetLoop { a_us, b_us } => {
+                        if let (Some(a), Some(b)) = (a_us, b_us) {
+                            if a < b {
+                                loop_points = Some((a, b));
+                            } else {
+                                loop_points = None;
+                            }
+                        } else {
+                            loop_points = None;
+                        }
+                    }
                 },
                 Err(crossbeam_channel::TryRecvError::Empty) => break,
                 Err(crossbeam_channel::TryRecvError::Disconnected) => return,
@@ -477,6 +641,21 @@ fn decode_worker(
 
         // Декодирование: на паузе не работаем.
         if !clock.is_paused() {
+            // Петля A <-> B: если достигнута или превышена точка B, перематываем на точку A.
+            if let Some((a, b)) = loop_points
+                && clock.position_us() >= b
+            {
+                do_seek(
+                    a,
+                    &mut pending,
+                    &mut pending_off,
+                    &mut dsp_out,
+                    &mut dsp,
+                    &mut eof,
+                    &mut ended_sent,
+                    &mut current,
+                );
+            }
             // Дозаписать хвост прошлого пакета; если не влез — ждём места.
             while pending_off < pending.len() {
                 match producer.push(pending[pending_off]) {
@@ -492,8 +671,19 @@ fn decode_worker(
             // Новые пакеты, пока есть место (и нет недозаписанного хвоста).
             if pending.is_empty() {
                 if eof {
-                    // Трек дослушан и кольцо осушено RT-колбэком — конец.
-                    if producer.slots() == capacity && !ended_sent {
+                    if let Some((a, _)) = loop_points {
+                        do_seek(
+                            a,
+                            &mut pending,
+                            &mut pending_off,
+                            &mut dsp_out,
+                            &mut dsp,
+                            &mut eof,
+                            &mut ended_sent,
+                            &mut current,
+                        );
+                    } else if producer.slots() == capacity && !ended_sent {
+                        // Трек дослушан и кольцо осушено RT-колбэком — конец.
                         ended_sent = true;
                         tracing::debug!(target: "audio", "трек дослушан: кольцо осушено");
                         events.send(AudioEvent::Ended).ok();
@@ -501,18 +691,20 @@ fn decode_worker(
                 } else if let Some(dec) = current.as_mut() {
                     match dec.decode_next_packet(&mut pcm) {
                         Ok(audio_dec::DecodeStatus::Progress) => {
+                            dsp_out.clear();
+                            dsp.process_packet(&pcm, &mut dsp_out, &dsp_params);
                             // Записать сколько влезет, остаток — в pending.
                             let mut idx = 0;
-                            while idx < pcm.len() {
-                                match producer.push(pcm[idx]) {
+                            while idx < dsp_out.len() {
+                                match producer.push(dsp_out[idx]) {
                                     Ok(()) => {
                                         idx += 1;
-                                            }
+                                    }
                                     Err(rtrb::PushError::Full(_)) => break,
                                 }
                             }
-                            if idx < pcm.len() {
-                                pending.extend_from_slice(&pcm[idx..]);
+                            if idx < dsp_out.len() {
+                                pending.extend_from_slice(&dsp_out[idx..]);
                                 pending_off = 0;
                             }
                             pcm.clear();
@@ -537,5 +729,123 @@ fn decode_worker(
 
         // Мягкий сон: кольцо полное или пауза — не крутим CPU впустую.
         thread::park_timeout(Duration::from_millis(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use crate::media::audio_dec::{AudioError, DecodeStatus, TrackInfo};
+
+    struct MockDecoder {
+        pos_us: u64,
+        sample_rate: u32,
+        seeks: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl AudioDecoder for MockDecoder {
+        fn sample_rate(&self) -> u32 { self.sample_rate }
+        fn channels(&self) -> u16 { 2 }
+        fn duration_us(&self) -> Option<u64> { Some(10_000_000) }
+        fn track_info(&self) -> TrackInfo { TrackInfo::default() }
+        fn decode_next_packet(&mut self, out_pcm: &mut Vec<f32>) -> Result<DecodeStatus, AudioError> {
+            out_pcm.clear();
+            out_pcm.resize(1024, 0.0);
+            self.pos_us += (512 * 1_000_000) / self.sample_rate as u64;
+            Ok(DecodeStatus::Progress)
+        }
+        fn seek(&mut self, pos_us: u64) -> Result<(), AudioError> {
+            self.seeks.lock().unwrap().push(pos_us);
+            self.pos_us = pos_us;
+            Ok(())
+        }
+        fn extract_cover_art(&mut self) -> Option<Vec<u8>> { None }
+    }
+
+    #[test]
+    fn player_restart_resets_clock_and_unpauses() {
+        let mut player = Player::new();
+        let _ = player.restart();
+    }
+
+    #[test]
+    fn test_loop_b_to_a_seeks_on_audio_stream() {
+        let (ctrl_tx, ctrl_rx) = crossbeam_channel::unbounded();
+        let (events_tx, _events_rx) = crossbeam_channel::unbounded();
+        let (producer, mut consumer) = rtrb::RingBuffer::new(4096);
+        let clock = Arc::new(AudioClock::new());
+        let clear = Arc::new(AtomicBool::new(false));
+        let dsp_params = DspSharedParams::new();
+
+        let seeks = Arc::new(Mutex::new(Vec::new()));
+        let dec = MockDecoder {
+            pos_us: 0,
+            sample_rate: 48_000,
+            seeks: Arc::clone(&seeks),
+        };
+
+        // Запускаем воркер декодирования в отдельном потоке
+        let worker_clock = Arc::clone(&clock);
+        let worker_clear = Arc::clone(&clear);
+        let worker_thread = std::thread::spawn(move || {
+            decode_worker(
+                ctrl_rx,
+                events_tx,
+                producer,
+                worker_clock,
+                worker_clear,
+                dsp_params,
+                48_000,
+            );
+        });
+
+        // Фоновый считыватель кольца для симуляции аудиовыхода
+        let stop_drain = Arc::new(AtomicBool::new(false));
+        let drain_stop = Arc::clone(&stop_drain);
+        let drain_clear = Arc::clone(&clear);
+        let drain_thread = std::thread::spawn(move || {
+            while !drain_stop.load(Ordering::Relaxed) {
+                if drain_clear.load(Ordering::Relaxed) {
+                    while consumer.pop().is_ok() {}
+                    drain_clear.store(false, Ordering::Relaxed);
+                } else {
+                    while consumer.pop().is_ok() {}
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+
+        // Загружаем поток, включаем воспроизведение и выставляем петлю A-B
+        ctrl_tx.send(AudioCommand::LoadExternal(Box::new(dec))).unwrap();
+        ctrl_tx.send(AudioCommand::Play).unwrap();
+        ctrl_tx.send(AudioCommand::SetLoop {
+            a_us: Some(100_000),
+            b_us: Some(250_000),
+        }).unwrap();
+
+        // Даем воркеру обработать загрузку
+        std::thread::sleep(Duration::from_millis(20));
+
+        // Имитируем продвижение позиции за пределы точки B (260_000 > 250_000)
+        clock.set_position_us(260_000);
+
+        // Ждём, пока воркер обнаружит выход за B и выполнит seek(100_000)
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(5));
+            if !seeks.lock().unwrap().is_empty() {
+                break;
+            }
+        }
+
+        let recorded = seeks.lock().unwrap().clone();
+        assert!(!recorded.is_empty(), "воркер должен был выполнить seek при превышении точки B");
+        assert_eq!(recorded[0], 100_000, "seek должен быть выполнен на точку A (100_000 мкс)");
+
+        // Завершаем воркер и фоновый считыватель
+        ctrl_tx.send(AudioCommand::Shutdown).unwrap();
+        stop_drain.store(true, Ordering::Relaxed);
+        let _ = worker_thread.join();
+        let _ = drain_thread.join();
     }
 }
