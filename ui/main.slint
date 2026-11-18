@@ -110,6 +110,7 @@ export component MainWindow inherits Window {
     in property <image> audio-cover;
     in property <bool> audio-has-cover: false;
     in-out property <bool> audio-cover-zoomed: false;
+    property <length> audio-base-cover-size: Math.clamp(Math.min(root.width * 0.36, root.height * 0.38), 180px, 380px);
     in property <string> diag-tooltip: "";
     in property <string> audio-track-title: "";
     in property <string> audio-artist: "";
@@ -651,9 +652,9 @@ export component MainWindow inherits Window {
             HorizontalLayout {
                 alignment: center;
                 Rectangle {
-                    width: 240px;
-                    height: 240px;
-                    border-radius: 14px;
+                    width: root.audio-base-cover-size;
+                    height: root.audio-base-cover-size;
+                    border-radius: Math.clamp(root.audio-base-cover-size * 0.055, 10px, 18px);
                     clip: true;
                     background: #141722e0;
                     border-width: 1px;
@@ -682,12 +683,12 @@ export component MainWindow inherits Window {
                         background: @radial-gradient(circle, #222533 0%, #141620 60%, #0e0f17 100%);
 
                         // Внешние канавки винила
-                        for r-size in [210px, 180px, 150px, 120px]: Rectangle {
+                        for r-factor in [0.88, 0.75, 0.62, 0.50]: Rectangle {
                             x: (parent.width - self.width) / 2;
                             y: (parent.height - self.height) / 2;
-                            width: r-size;
-                            height: r-size;
-                            border-radius: r-size / 2;
+                            width: root.audio-base-cover-size * r-factor;
+                            height: root.audio-base-cover-size * r-factor;
+                            border-radius: self.width / 2;
                             border-width: 1px;
                             border-color: #ffffff0f;
                             background: transparent;
@@ -697,9 +698,9 @@ export component MainWindow inherits Window {
                         Rectangle {
                             x: (parent.width - self.width) / 2;
                             y: (parent.height - self.height) / 2;
-                            width: 86px;
-                            height: 86px;
-                            border-radius: 43px;
+                            width: root.audio-base-cover-size * 0.36;
+                            height: root.audio-base-cover-size * 0.36;
+                            border-radius: self.width / 2;
                             background: @radial-gradient(circle, #3a415a 0%, #202434 100%);
                             border-width: 1px;
                             border-color: #7aa2ff44;
@@ -708,8 +709,8 @@ export component MainWindow inherits Window {
                             Image {
                                 x: (parent.width - self.width) / 2;
                                 y: (parent.height - self.height) / 2;
-                                width: 28px;
-                                height: 28px;
+                                width: Math.clamp(parent.width * 0.34, 18px, 32px);
+                                height: self.width;
                                 source: @image-url("icons/music.svg");
                                 colorize: #7aa2ff;
                             }
@@ -1328,7 +1329,7 @@ export component MainWindow inherits Window {
         }
 
         property <length> target-size: min(parent.width - 96px, parent.height - 140px, 560px);
-        property <length> cur-size: root.audio-cover-zoomed ? self.target-size : 240px;
+        property <length> cur-size: root.audio-cover-zoomed ? self.target-size : root.audio-base-cover-size;
         animate cur-size { duration: 220ms; easing: ease-out; }
 
         // Центрированная карточка увеличенной обложки в полном нативном разрешении
