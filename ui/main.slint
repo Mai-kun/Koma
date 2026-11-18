@@ -628,6 +628,20 @@ export component MainWindow inherits Window {
             double-clicked => {
                 root.toggle-fullscreen();
             }
+            pointer-event(ev) => {
+                if ev.kind == PointerEventKind.down {
+                    root.pointer-down();
+                    root.titlebar-latched = false;
+                    if ev.button == PointerEventButton.right
+                        && !root.audio-edit-open && !root.audio-tags-open
+                        && !root.audio-export-open && !root.settings-open && !root.info-open
+                        && !root.audio-cover-zoomed {
+                        root.ctx-x = self.mouse-x / 1px;
+                        root.ctx-y = self.mouse-y / 1px;
+                        root.ctx-open = true;
+                    }
+                }
+            }
         }
 
         // Фоновый спектроанализатор на всю ширину нижней трети окна (строго позади карточки и UI)
@@ -673,6 +687,16 @@ export component MainWindow inherits Window {
                         mouse-cursor: pointer;
                         clicked => {
                             root.audio-cover-zoomed = true;
+                        }
+                        pointer-event(ev) => {
+                            if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right
+                                && !root.audio-edit-open && !root.audio-tags-open
+                                && !root.audio-export-open && !root.settings-open && !root.info-open
+                                && !root.audio-cover-zoomed {
+                                root.ctx-x = self.absolute-position.x / 1px + self.mouse-x / 1px;
+                                root.ctx-y = self.absolute-position.y / 1px + self.mouse-y / 1px;
+                                root.ctx-open = true;
+                            }
                         }
                     }
 
@@ -1691,18 +1715,43 @@ export component MainWindow inherits Window {
         }
     }
 
-    // Контекстное меню ПКМ (режим просмотра): у курсора, не вылезает за окно.
+    // Контекстное меню ПКМ (просмотр и аудио): у курсора, не вылезает за окно.
     if root.ctx-open: ContextMenu {
         width: 100%;
         height: 100%;
         cursor-x: root.ctx-x;
         cursor-y: root.ctx-y;
+        is-audio: root.is-audio;
+
         filmstrip-open: root.filmstrip-open;
         slideshow-running: root.slideshow-running;
+
+        playing: root.playing;
+        repeat-mode: root.audio-repeat-mode;
+        shuffle: root.audio-shuffle;
+        eq-open: root.audio-eq-open;
+        eq-active: root.audio-eq-active;
+        viz-open: root.audio-viz-open;
+        edit-open: root.audio-edit-open;
+        tags-open: root.audio-tags-open;
 
         close-requested => { root.ctx-open = false; }
         reposition(x, y) => { root.ctx-x = x; root.ctx-y = y; }
         open-file => root.open-file();
+
+        toggle-play => root.toggle-play();
+        prev-track => root.prev-track();
+        next-track => root.next-track();
+        toggle-repeat => root.audio-toggle-repeat();
+        toggle-shuffle => root.audio-toggle-shuffle();
+        toggle-eq => {
+            root.audio-eq-open = !root.audio-eq-open;
+            if root.audio-eq-open { root.audio-speed-open = false; }
+        }
+        toggle-viz => root.audio-toggle-viz();
+        toggle-edit => root.audio-toggle-edit();
+        toggle-tags => root.audio-toggle-tags();
+
         copy-image => root.copy-image();
         rotate-cw => root.rotate-image(true);
         rotate-ccw => root.rotate-image(false);
