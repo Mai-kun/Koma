@@ -757,6 +757,123 @@ fn sync_filmstrip(
     ui.set_filmstrip_current(pl.position() as i32);
 }
 
+/// Кэш метаданных панели «Треки» (теги/длительность/мини-обложки).
+type TrackMetaCacheRef = Rc<RefCell<audio::tracklist::TrackMetaCache>>;
+
+/// Пересобрать модель панели «Треки» из плейлиста (только аудиофайлы).
+/// Мгновенно и дёшево: имена файлов из уже собранного Playlist + готовые
+/// метаданные из кэша (теги/длительность/обложки догружаются фоном и
+/// подмешиваются последующими пересборками). Никакого чтения диска.
+fn sync_audio_list(
+    ui: &MainWindow,
+    playlist: &Rc<RefCell<router::Playlist>>,
+    metas: &TrackMetaCacheRef,
+) {
+    let pl = playlist.borrow();
+    let metas = metas.borrow();
+    let cur_path = pl.current().map(|m| m.path.clone());
+    let mut rows: Vec<TrackRow> = Vec::new();
+    let mut current = 0usize;
+    for m in pl.items().iter().filter(|m| m.kind == router::MediaKind::Audio) {
+        if cur_path.as_ref() == Some(&m.path) {
+            current = rows.len();
+        }
+        let name = m
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("?")
+            .to_string();
+        let meta = metas.get(&m.path);
+        let thumb = meta.filter(|x| x.cover_rgba.is_some()).map(|x| {
+            let rgba = x.cover_rgba.as_ref().expect("проверено выше");
+            slint::Image::from_rgba8(slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                rgba, x.cover_w, x.cover_h,
+            ))
+        });
+        let (thumb, has_thumb) = match thumb {
+            Some(img) => (img, true),
+            None => (slint::Image::default(), false),
+        };
+        rows.push(TrackRow {
+            path: m.path.display().to_string().into(),
+            name: name.into(),
+            title: meta.map_or(String::new(), |x| x.title.clone()).into(),
+            artist: meta.map_or(String::new(), |x| x.artist.clone()).into(),
+            duration: meta
+                .and_then(|x| x.duration_us)
+                .map(fmt_time)
+                .unwrap_or_default()
+                .into(),
+            thumb,
+            has_thumb,
+        });
+    }
+    ui.set_audio_list_items(slint::ModelRc::new(slint::VecModel::from(rows)));
+    ui.set_audio_list_current(current as i32);
+}
+
+/// Заявки на чтение метаданных панели «Треки»: окно вокруг текущего
+/// аудиофайла (лениво, ближние — первыми), только аудио. Уже кэшированные
+/// и «в полёте» пропускаются. Возвращает число НОВЫХ запросов — вызывающий
+/// взводит aux-таймер. Чтение выполняет фоновый воркер (UI-поток диска не
+/// касается; FFmpeg не вызывается — lofty + zune-image).
+fn request_track_meta(
+    playlist: &Rc<RefCell<router::Playlist>>,
+    metas: &TrackMetaCacheRef,
+    in_flight: &Rc<RefCell<HashSet<PathBuf>>>,
+    pending: &Rc<Cell<usize>>,
+    jobs_tx: &crossbeam_channel::Sender<PathBuf>,
+) -> usize {
+    let pl = playlist.borrow();
+    let metas = metas.borrow();
+    let audio: Vec<&PathBuf> = pl
+        .items()
+        .iter()
+        .filter(|m| m.kind == router::MediaKind::Audio)
+        .map(|m| &m.path)
+        .collect();
+    let n = audio.len();
+    if n == 0 {
+        return 0;
+    }
+    // Порядок обхода: текущий, затем чередуем ±d (ленивое окно вокруг
+    // текущего индекса; дальние треки — в последнюю очередь).
+    let cur = pl
+        .current()
+        .filter(|m| m.kind == router::MediaKind::Audio)
+        .and_then(|m| audio.iter().position(|p| *p == &m.path))
+        .unwrap_or(0);
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+    order.push(cur);
+    for d in 1..n {
+        if let Some(i) = cur.checked_add(d).filter(|i| *i < n) {
+            order.push(i);
+        }
+        if cur >= d {
+            order.push(cur - d);
+        }
+    }
+    let mut requested = 0usize;
+    for i in order {
+        let path = audio[i].clone();
+        if metas.get(&path).is_some() {
+            continue; // уже в кэше
+        }
+        if !in_flight.borrow_mut().insert(path.clone()) {
+            continue; // чтение уже идёт
+        }
+        if jobs_tx.send(path).is_ok() {
+            requested += 1;
+        }
+    }
+    pending.set(pending.get() + requested);
+    if requested > 0 {
+        tracing::debug!(target: "audio", requested, cur, total = n, "панель «Треки»: заявки на метаданные");
+    }
+    requested
+}
+
 /// Запросить декод миниатюр видимого окна ленты (±40 вокруг текущего
 /// индекса, только изображения). Возвращает число НОВЫХ запросов -
 /// вызывающий взводит aux-таймер. Декод - в фоне ПОСЛЕ первого кадра
@@ -1201,6 +1318,16 @@ fn main() -> anyhow::Result<()> {
     let thumb_in_flight: Rc<RefCell<HashSet<PathBuf>>> = Rc::new(RefCell::new(HashSet::new()));
     let (thumb_jobs_tx, thumb_jobs_rx) = crossbeam_channel::unbounded::<PathBuf>();
     let (thumb_tx, thumb_rx) = crossbeam_channel::bounded::<(PathBuf, Option<gallery::Thumb>)>(64);
+    // Панель «Треки» (аудио): кэш метаданных + каналы фонового чтения
+    // (единственный воркер: lofty/zune-image, результаты - каналом;
+    // FFmpeg не затрагивается).
+    let track_metas: TrackMetaCacheRef =
+        Rc::new(RefCell::new(audio::tracklist::TrackMetaCache::default()));
+    let track_meta_pending = Rc::new(Cell::new(0usize));
+    let track_meta_in_flight: Rc<RefCell<HashSet<PathBuf>>> = Rc::new(RefCell::new(HashSet::new()));
+    let (track_jobs_tx, track_jobs_rx) = crossbeam_channel::unbounded::<PathBuf>();
+    let (track_res_tx, track_res_rx) =
+        crossbeam_channel::bounded::<(PathBuf, Option<audio::tracklist::TrackMeta>)>(64);
     // Предзагрузка соседей (±2) в LRU-кэш на 5 экранных прокси
     // (генерации отменяют неактуальные задачи при быстром листании; лимит 160 МБ).
     let prefetch_cache = Arc::new(gallery::PrefetchCache::new(5));
@@ -1699,6 +1826,28 @@ fn main() -> anyhow::Result<()> {
             }
         });
     }
+    {
+        // Один воркер метаданных панели «Треки»: последовательно читает
+        // теги/длительность/мини-обложки 40×40 (lofty + zune-image +
+        // fast_image_resize; FFmpeg не инициализируется - инвариант №2),
+        // результаты - в канал. Запускается один раз, работает только пока
+        // панель открыта подаёт заявки.
+        let tx = track_res_tx.clone();
+        std::thread::spawn(move || {
+            while let Ok(path) = track_jobs_rx.recv() {
+                let meta = match audio::tracklist::read_track_meta(&path) {
+                    Ok(m) => Some(m),
+                    Err(err) => {
+                        tracing::warn!(target: "audio", path = %path.display(), error = %err, "метаданные трека не прочитаны");
+                        None
+                    }
+                };
+                if tx.send((path, meta)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
 
     // Тост: короткое уведомление с автоскрытием (таймер живёт 2 с).
     let show_toast: Rc<dyn Fn(&str)> = {
@@ -1895,6 +2044,12 @@ fn main() -> anyhow::Result<()> {
         let audio_info = Rc::clone(&audio_info);
         let loop_a = Rc::clone(&loop_a);
         let loop_b = Rc::clone(&loop_b);
+        let playlist = Rc::clone(&playlist);
+        let track_metas = Rc::clone(&track_metas);
+        let track_meta_in_flight = Rc::clone(&track_meta_in_flight);
+        let track_meta_pending = Rc::clone(&track_meta_pending);
+        let track_jobs = track_jobs_tx.clone();
+        let start_aux = Rc::clone(&start_aux);
         Rc::new(move |path: PathBuf| {
             let Some(ui) = ui.upgrade() else { return };
             tracing::info!(target: "app", path = %path.display(), "открытие медиафайла");
@@ -1986,6 +2141,22 @@ fn main() -> anyhow::Result<()> {
                             run_start_audio_poll(&start_audio_poll);
                             if ui.get_audio_viz_open() {
                                 run_start_viz(&start_viz);
+                            }
+                            // Панель «Треки»: новый текущий трек - мгновенная
+                            // пересборка (подсветка + автоскролл) и заявки
+                            // метаданных для окна вокруг нового индекса.
+                            if ui.get_audio_list_open() {
+                                sync_audio_list(&ui, &playlist, &track_metas);
+                                if request_track_meta(
+                                    &playlist,
+                                    &track_metas,
+                                    &track_meta_in_flight,
+                                    &track_meta_pending,
+                                    &track_jobs,
+                                ) > 0
+                                {
+                                    start_aux();
+                                }
                             }
                             ui.window().request_redraw();
                         }
@@ -2212,6 +2383,11 @@ fn main() -> anyhow::Result<()> {
         let renderer = Rc::clone(&renderer);
         let audio_edit_history = Rc::clone(&audio_edit_history);
         let viz_processor = Rc::clone(&viz_processor);
+        let track_metas = Rc::clone(&track_metas);
+        let track_meta_in_flight = Rc::clone(&track_meta_in_flight);
+        let track_meta_pending = Rc::clone(&track_meta_pending);
+        let track_jobs = track_jobs_tx.clone();
+        let start_aux = Rc::clone(&start_aux);
         move || {
             let Some(ui) = ui.upgrade() else { return };
 
@@ -2222,6 +2398,21 @@ fn main() -> anyhow::Result<()> {
                 pl.set_shuffle(old.is_shuffle());
                 drop(old);
                 *playlist.borrow_mut() = pl;
+                // Панель «Треки»: новый плейлист - мгновенная пересборка
+                // (имена файлов) и заявки метаданных окна.
+                if ui.get_audio_list_open() {
+                    sync_audio_list(&ui, &playlist, &track_metas);
+                    if request_track_meta(
+                        &playlist,
+                        &track_metas,
+                        &track_meta_in_flight,
+                        &track_meta_pending,
+                        &track_jobs,
+                    ) > 0
+                    {
+                        start_aux();
+                    }
+                }
             }
             // Видео без аудиопотока: конец по EOF + близости позиции к концу
             // (с аудио конец приходит через AudioEvent::Ended). EOF demux
@@ -2444,6 +2635,11 @@ fn main() -> anyhow::Result<()> {
         let gps_slot = Rc::clone(&gps_slot);
         let prefetch_cache = Arc::clone(&prefetch_cache);
         let show_toast = Rc::clone(&show_toast);
+        let track_metas = Rc::clone(&track_metas);
+        let track_meta_pending = Rc::clone(&track_meta_pending);
+        let track_meta_in_flight = Rc::clone(&track_meta_in_flight);
+        let track_res_rx = track_res_rx.clone();
+        let track_jobs = track_jobs_tx.clone();
         let aux_poll: Rc<dyn Fn()> = Rc::new(move || {
             let Some(ui) = ui.upgrade() else { return };
             let mut filmstrip_dirty = false;
@@ -2467,6 +2663,32 @@ fn main() -> anyhow::Result<()> {
                     });
                     filmstrip_dirty = true;
                 }
+            }
+
+            // Готовые метаданные панели «Треки»: кэш + пересборка модели.
+            let mut tracklist_dirty = false;
+            while let Ok((path, res)) = track_res_rx.try_recv() {
+                track_meta_pending.set(track_meta_pending.get().saturating_sub(1));
+                track_meta_in_flight.borrow_mut().remove(&path);
+                if let Some(meta) = res {
+                    track_metas.borrow_mut().insert(path, meta);
+                    tracklist_dirty = true;
+                }
+            }
+            if tracklist_dirty && ui.get_audio_list_open() {
+                sync_audio_list(&ui, &playlist, &track_metas);
+            }
+            // Панель открыта: ленивая догрузка - дозаявки на ещё не
+            // кэшированные треки (дальние - в последнюю очередь). Когда всё
+            // в кэше, заявок нет и aux-таймер останавливается (энергия).
+            if ui.get_audio_list_open() {
+                request_track_meta(
+                    &playlist,
+                    &track_metas,
+                    &track_meta_in_flight,
+                    &track_meta_pending,
+                    &track_jobs,
+                );
             }
 
             // События файловых операций.
@@ -2581,7 +2803,11 @@ fn main() -> anyhow::Result<()> {
                 sync_filmstrip(&ui, &playlist, &thumbs);
             }
             // Статика: фоновых задач нет - таймер не нужен.
-            if thumb_pending.get() == 0 && !fs_busy.get() && !batch_busy.get() {
+            if thumb_pending.get() == 0
+                && track_meta_pending.get() == 0
+                && !fs_busy.get()
+                && !batch_busy.get()
+            {
                 aux_timer.stop();
             }
         });
@@ -4504,6 +4730,71 @@ fn main() -> anyhow::Result<()> {
         });
     }
     {
+        // Панель «Треки»: тумблер (кнопка тулбара / клавиша T / пункт меню
+        // ПКМ). Список заполняется мгновенно из плейлиста; теги/обложки
+        // читает фоновый воркер (окно вокруг текущего индекса, лениво).
+        let playlist = Rc::clone(&playlist);
+        let track_metas = Rc::clone(&track_metas);
+        let track_meta_in_flight = Rc::clone(&track_meta_in_flight);
+        let track_meta_pending = Rc::clone(&track_meta_pending);
+        let track_jobs = track_jobs_tx.clone();
+        let start_aux = Rc::clone(&start_aux);
+        let weak = ui.as_weak();
+        ui.on_audio_list_toggle(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let open = !ui.get_audio_list_open();
+            ui.set_audio_list_open(open);
+            if open {
+                sync_audio_list(&ui, &playlist, &track_metas);
+                if request_track_meta(
+                    &playlist,
+                    &track_metas,
+                    &track_meta_in_flight,
+                    &track_meta_pending,
+                    &track_jobs,
+                ) > 0
+                {
+                    start_aux();
+                }
+            }
+            ui.window().request_redraw();
+        });
+    }
+    {
+        // Клик по строке панели: мгновенный запуск выбранного трека
+        // (прыжок курсора плейлиста + открытие через open_path).
+        let playlist = Rc::clone(&playlist);
+        let open_path = Rc::clone(&open_path);
+        let track_metas = Rc::clone(&track_metas);
+        let track_meta_in_flight = Rc::clone(&track_meta_in_flight);
+        let track_meta_pending = Rc::clone(&track_meta_pending);
+        let track_jobs = track_jobs_tx.clone();
+        let start_aux = Rc::clone(&start_aux);
+        let weak = ui.as_weak();
+        ui.on_audio_list_item_clicked(move |path| {
+            let Some(ui) = weak.upgrade() else { return };
+            let path = PathBuf::from(path.as_str());
+            if !playlist.borrow_mut().jump_to(&path) {
+                return;
+            }
+            sync_audio_list(&ui, &playlist, &track_metas);
+            // Окно метаданных вокруг нового текущего трека.
+            if request_track_meta(
+                &playlist,
+                &track_metas,
+                &track_meta_in_flight,
+                &track_meta_pending,
+                &track_jobs,
+            ) > 0
+            {
+                start_aux();
+            }
+            if router::classify(&path) == Some(router::MediaKind::Audio) {
+                open_path(path);
+            }
+        });
+    }
+    {
         // Ctrl+C: копировать изображение с правками (PNG в буфер обмена).
         let editor = Rc::clone(&editor);
         ui.on_copy_image(move || editor.borrow_mut().copy_image_to_clipboard());
@@ -5104,6 +5395,28 @@ fn main() -> anyhow::Result<()> {
         "filmstrip" => {
             ui.set_filmstrip_open(true);
             tracing::info!(target: "app", "KOMA_PANEL=filmstrip: лента миниатюр на старте");
+        }
+        "tracks" | "tracks_covers" => {
+            let covers = panel == "tracks_covers";
+            ui.set_audio_list_open(true);
+            if covers {
+                ui.set_audio_list_mode(1);
+            }
+            // Синхронизация сразу (скан плейлиста мог прийти ДО установки
+            // флага - гонка с drain'ом в audio_poll); заявки метаданных -
+            // как при открытии через тумблер.
+            sync_audio_list(&ui, &playlist, &track_metas);
+            if request_track_meta(
+                &playlist,
+                &track_metas,
+                &track_meta_in_flight,
+                &track_meta_pending,
+                &track_jobs_tx,
+            ) > 0
+            {
+                start_aux();
+            }
+            tracing::info!(target: "app", covers, "KOMA_PANEL=tracks: панель «Треки» на старте");
         }
         "eyedropper" => {
             let ed = Rc::clone(&editor);
