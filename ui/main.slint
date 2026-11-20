@@ -20,6 +20,7 @@ import { InfoPanel, InfoRow } from "info.slint";
 import { ImageToolbar, CropOverlay, ResizePanel, SavePanel, OverwritePanel, RenamePanel, BatchPanel, GlassRect } from "image_tools.slint";
 import { AudioToolbar, SpeedPopover, EqualizerPanel, SpectrumVisualizer, WaveformView, AudioEditPanel, AudioExportModal, AudioTagEditorModal, WaveformPoint, VolumePopover } from "audio_tools.slint";
 import { Filmstrip, FilmstripItem } from "filmstrip.slint";
+import { AudioPlaylistPanel, TrackRow } from "audio_playlist.slint";
 import { ContextMenu } from "context_menu.slint";
 
 // Строка окна форматов пипетки: название формата + готовое значение,
@@ -93,10 +94,11 @@ export component MainWindow inherits Window {
     // Автоскрытие HUD: true - панель управления видна.
     in-out property <bool> hud-visible: true;
     // Курсор над панелью управления, тулбаром/панелями редактора, лентой
-    // миниатюр или аудио-панелями (не скрывать HUD, пока true).
+    // миниатюр, панелью «Треки» или аудио-панелями (не скрывать HUD, пока true).
     in property <bool> hud-hover: hud.hud-hover || toolbar.ui-hover || filmstrip.strip-hover
         || audio-toolbar.ui-hover || audio-speed-pop.ui-hover || audio-eq-panel.ui-hover
         || audio-edit-panel.ui-hover || audio-export-modal.ui-hover || audio-tag-modal.ui-hover
+        || audio-list-panel.ui-hover
         || vol-popover.has-hover || root.audio-vol-open
         || root.audio-speed-open || root.audio-eq-open || root.audio-edit-open || root.audio-export-open || root.audio-tags-open;
     // Панель настроек открыта.
@@ -184,6 +186,13 @@ export component MainWindow inherits Window {
     in property <string> audio-tags-year: "";
     in property <string> audio-tags-track: "";
     in property <string> audio-tags-genre: "";
+
+    // Панель «Треки» (боковая навигация по плейлисту, клавиша T):
+    // список и текущий индекс - из Rust; режим отображения - локальный.
+    in-out property <bool> audio-list-open: false;
+    in property <[TrackRow]> audio-list-items: [];
+    in property <int> audio-list-current: 0;
+    in-out property <int> audio-list-mode: 0; // 0 - названия, 1 - обложки
     // Свойства панели настроек (проксирование в SettingsOverlay).
     in property <[string]> audio-tracks: [];
     in-out property <int> audio-track-index: 0;
@@ -515,6 +524,9 @@ export component MainWindow inherits Window {
     callback audio-tags-track-edited(string);
     callback audio-tags-genre-edited(string);
     callback audio-tags-save();
+    // Панель «Треки»: тумблер (кнопка/клавиша T/пункт меню) и клик по строке.
+    callback audio-list-toggle();
+    callback audio-list-item-clicked(string);
 
     // Есть ли вообще контент (картинка или аудио): для заглушки HUD.
     property <bool> has-media: root.has-image || root.has-audio || root.has-video;
@@ -1139,6 +1151,7 @@ export component MainWindow inherits Window {
         viz-open: root.audio-viz-open;
         edit-open: root.audio-edit-open;
         tags-open: root.audio-tags-open;
+        list-open: root.audio-list-open;
 
         toggle-repeat => root.audio-toggle-repeat();
         toggle-shuffle => root.audio-toggle-shuffle();
@@ -1156,6 +1169,7 @@ export component MainWindow inherits Window {
         toggle-viz => root.audio-toggle-viz();
         toggle-edit => root.audio-toggle-edit();
         toggle-tags => root.audio-toggle-tags();
+        toggle-list => root.audio-list-toggle();
     }
 
     if root.is-audio && root.hud-visible && audio-toolbar.active-tooltip != ""
@@ -1314,6 +1328,29 @@ export component MainWindow inherits Window {
         save-tags => root.audio-tags-save();
     }
 
+    // ---- Аудио-режим: боковая панель «Треки» (аналог ленты Filmstrip) ----
+    // Между шапкой (36 px) и аудио-тулбаром (верх на parent.height-120 px);
+    // выезжает справа за 160 мс, скрывается вместе с HUD при простое,
+    // но не исчезает из-под курсора (ui-hover удерживает HUD через hud-hover).
+    property <bool> audio-list-shown: root.is-audio && root.audio-list-open
+        && root.hud-visible && !root.settings-open && !root.info-open
+        && !root.audio-cover-zoomed;
+
+    audio-list-panel := AudioPlaylistPanel {
+        y: 42px;
+        x: parent.width - self.width - 8px + (root.audio-list-shown ? 0px : 22px);
+        animate x { duration: 160ms; easing: ease-out; }
+        width: Math.min(310px, Math.max(240px, parent.width - 24px));
+        height: Math.max(160px, parent.height - 170px);
+        shown: root.audio-list-shown;
+        items: root.audio-list-items;
+        current-index: root.audio-list-current;
+        view-mode <=> root.audio-list-mode;
+
+        close => { root.audio-list-open = false; }
+        item-clicked(path) => { root.audio-list-item-clicked(path); }
+    }
+
     // Вертикальный поповер громкости над иконкой динамика
     vol-popover := VolumePopover {
         visible: (root.is-audio || root.is-video) && root.hud-visible && self.opacity > 0.01;
@@ -1411,6 +1448,14 @@ export component MainWindow inherits Window {
         w: filmstrip.width / 1px,
         h: filmstrip.height > 1px && filmstrip.opacity > 0.05 ? filmstrip.height / 1px : 0,
         radius: 0,
+    } : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+    // Панель «Треки» аудио-режима: собственное стекло (как лента).
+    in property <GlassRect> glass-audio-list-rect: root.is-audio && audio-list-panel.visible ? {
+        x: audio-list-panel.absolute-position.x / 1px,
+        y: audio-list-panel.absolute-position.y / 1px,
+        w: audio-list-panel.width / 1px,
+        h: audio-list-panel.opacity > 0.05 ? audio-list-panel.height / 1px : 0,
+        radius: 14,
     } : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
 
     // Режим кропа: оверлей затемнения + рамка (поверх тулбара - он скрыт).
@@ -1734,6 +1779,7 @@ export component MainWindow inherits Window {
         viz-open: root.audio-viz-open;
         edit-open: root.audio-edit-open;
         tags-open: root.audio-tags-open;
+        list-open: root.audio-list-open;
 
         close-requested => { root.ctx-open = false; }
         reposition(x, y) => { root.ctx-x = x; root.ctx-y = y; }
@@ -1751,6 +1797,7 @@ export component MainWindow inherits Window {
         toggle-viz => root.audio-toggle-viz();
         toggle-edit => root.audio-toggle-edit();
         toggle-tags => root.audio-toggle-tags();
+        toggle-list => root.audio-list-toggle();
 
         copy-image => root.copy-image();
         rotate-cw => root.rotate-image(true);
@@ -1814,6 +1861,8 @@ export component MainWindow inherits Window {
                     root.audio-speed-open = false;
                 } else if root.audio-eq-open {
                     root.audio-eq-open = false;
+                } else if root.audio-list-open {
+                    root.audio-list-open = false;
                 } else if root.batch-open {
                     root.batch-open = false;
                 } else if root.color-open {
@@ -2015,11 +2064,17 @@ export component MainWindow inherits Window {
                 root.toggle-fullscreen();
                 return accept;
             }
-            // T: лента миниатюр (и русская раскладка: T - «е»).
-            if root.has-image
-                && (e.text == "t" || e.text == "T" || e.text == "е" || e.text == "Е") {
-                root.filmstrip-toggle();
-                return accept;
+            // T: единая панель навигации по плейлисту - лента миниатюр
+            // в режиме фото, список треков в аудио (русская раскладка: T - «е»).
+            if (e.text == "t" || e.text == "T" || e.text == "е" || e.text == "Е") {
+                if root.has-image {
+                    root.filmstrip-toggle();
+                    return accept;
+                }
+                if root.has-audio {
+                    root.audio-list-toggle();
+                    return accept;
+                }
             }
             // F2: переименовать файл.
             if root.has-image && e.text == Key.F2 {
