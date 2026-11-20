@@ -785,6 +785,7 @@ export component AudioToolbar inherits Rectangle {
     in property <bool> viz-open: false;
     in property <bool> edit-open: false;
     in property <bool> tags-open: false;
+    in property <bool> list-open: false;
 
     callback toggle-repeat();
     callback toggle-shuffle();
@@ -796,6 +797,7 @@ export component AudioToolbar inherits Rectangle {
     callback toggle-viz();
     callback toggle-edit();
     callback toggle-tags();
+    callback toggle-list();
 
     out property <bool> ui-hover: bar-ta.has-hover;
     out property <length> speed-btn-abs-x: spd-btn.absolute-position.x;
@@ -836,7 +838,8 @@ export component AudioToolbar inherits Rectangle {
         btn-eq.has-hover ? btn-eq.tooltip :
         btn-viz.has-hover ? btn-viz.tooltip :
         btn-edt.has-hover ? btn-edt.tooltip :
-        btn-tag.has-hover ? btn-tag.tooltip : "";
+        btn-tag.has-hover ? btn-tag.tooltip :
+        btn-list.has-hover ? btn-list.tooltip : "";
 
     out property <length> active-tooltip-center-x:
         root.diag-tooltip != "" ? (bar-flick.x + bar-flick.content-x + btn-eq.x + btn-eq.width / 2) :
@@ -849,7 +852,8 @@ export component AudioToolbar inherits Rectangle {
         btn-eq.has-hover ? (bar-flick.x + bar-flick.content-x + btn-eq.x + btn-eq.width / 2) :
         btn-viz.has-hover ? (bar-flick.x + bar-flick.content-x + btn-viz.x + btn-viz.width / 2) :
         btn-edt.has-hover ? (bar-flick.x + bar-flick.content-x + btn-edt.x + btn-edt.width / 2) :
-        btn-tag.has-hover ? (bar-flick.x + bar-flick.content-x + btn-tag.x + btn-tag.width / 2) : 0px;
+        btn-tag.has-hover ? (bar-flick.x + bar-flick.content-x + btn-tag.x + btn-tag.width / 2) :
+        btn-list.has-hover ? (bar-flick.x + bar-flick.content-x + btn-list.x + btn-list.width / 2) : 0px;
 
     bar-flick := Flickable {
         x: 12px;
@@ -977,6 +981,14 @@ export component AudioToolbar inherits Rectangle {
                 tooltip: "Редактор метаданных (теги)";
                 active: root.tags-open;
                 clicked => root.toggle-tags();
+            }
+
+            // Панель «Список треков» (аналог ленты миниатюр в режиме фото)
+            btn-list := AudioToolButton {
+                icon: @image-url("icons/list.svg");
+                tooltip: "Список треков (T)";
+                active: root.list-open;
+                clicked => root.toggle-list();
             }
         }
     }
