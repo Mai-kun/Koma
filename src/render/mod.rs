@@ -467,6 +467,17 @@ impl Renderer {
                     radius: tags.radius * sf,
                 });
             }
+            // Боковая панель «Треки»: собственное стекло (как лента миниатюр).
+            let list = ui.get_glass_audio_list_rect();
+            if list.w > 0.0 && list.h > 0.0 {
+                rects.push(gfx::GlassRect {
+                    x: list.x * sf,
+                    y: list.y * sf,
+                    w: list.w * sf,
+                    h: list.h * sf,
+                    radius: list.radius * sf,
+                });
+            }
         }
         self.image_pass.set_glass_rects(rects);
     }
