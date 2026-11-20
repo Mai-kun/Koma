@@ -62,6 +62,7 @@ export component ContextMenu inherits Rectangle {
     in property <bool> viz-open: false;
     in property <bool> edit-open: false;
     in property <bool> tags-open: false;
+    in property <bool> list-open: false;
 
     callback close-requested();
     callback reposition(float, float);
@@ -77,6 +78,7 @@ export component ContextMenu inherits Rectangle {
     callback toggle-viz();
     callback toggle-edit();
     callback toggle-tags();
+    callback toggle-list();
 
     // Действия изображений
     callback copy-image();
@@ -171,6 +173,12 @@ export component ContextMenu inherits Rectangle {
                     label: "Редактор тегов";
                     active: root.tags-open;
                     clicked => { root.toggle-tags(); root.close-requested(); }
+                }
+                CtxItem {
+                    label: "Список треков";
+                    hint: "T";
+                    active: root.list-open;
+                    clicked => { root.toggle-list(); root.close-requested(); }
                 }
                 Rectangle { height: 1px; background: #ffffff24; }
                 CtxItem { label: "Показать в папке"; clicked => { root.show-folder(); root.close-requested(); } }
