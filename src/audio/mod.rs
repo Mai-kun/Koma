@@ -6,5 +6,6 @@ pub mod edit;
 pub mod export;
 pub mod output;
 pub mod tags;
+pub mod tracklist;
 pub mod visualizer;
 pub mod waveform;
