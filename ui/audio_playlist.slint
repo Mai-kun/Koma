@@ -1,0 +1,326 @@
+// Вертикальная боковая панель «Треки» аудио-режима (аналог ленты миниатюр
+// Filmstrip из режима изображений): выдвижное стекло справа, между шапкой
+// и нижним блоком. Два режима отображения — компактные строки «название +
+// длительность» и расширенные «обложка + название + исполнитель».
+//
+// Ленивая загрузка: список приходит из Rust мгновенно (имена файлов из
+// уже собранного Playlist), теги/длительность/мини-обложки догружаются
+// фоновым потоком (без FFmpeg) и приходят готовыми `image` в модели.
+//
+// Поведение при простое: панель скрыается вместе с HUD (по `shown` из
+// main.slint), но не исчезает из-под курсора — Rust удерживает HUD, пока
+// `ui-hover` (курсор над панелью/строками/шапкой).
+//
+// Стекло (blur подложка) рисуется рендером по `panel-rect` (absolute-
+// position, как у EqualizerPanel) — здесь только прозрачная подложка
+// фона (инвариант №1: кадр рисуется до UI).
+
+import { GlassRect } from "image_tools.slint";
+
+// Строка панели: путь (клик → воспроизведение), имя файла, теги
+// (пустые, пока не прочитаны в фоне), текст длительности ("" — не read),
+// готовая мини-обложка (пустая — иконка-заглушка).
+export struct TrackRow {
+    path: string,
+    name: string,
+    title: string,
+    artist: string,
+    duration: string,
+    thumb: image,
+    has-thumb: bool,
+}
+
+export component AudioPlaylistPanel inherits Rectangle {
+    // Панель показана (main.slint: аудио-режим + кнопка/клавиша T + HUD видим).
+    in property <bool> shown: false;
+    in property <[TrackRow]> items: [];
+    in property <int> current-index: 0;
+    // 0 — только названия (36 px), 1 — название + обложка (56 px).
+    in-out property <int> view-mode: 0;
+
+    callback close();
+    callback item-clicked(string); // путь выбранного трека
+
+    // Курсор над панелью (шапка + строки): Rust не скрывает HUD.
+    out property <bool> ui-hover: panel-ta.has-hover || root.items-hovered > 0
+        || seg-names-ta.has-hover || seg-covers-ta.has-hover || close-ta.has-hover;
+    // Прямоугольник стекла в координатах окна (биндинги читает рендер).
+    out property <GlassRect> panel-rect: root.visible ? {
+        x: root.absolute-position.x / 1px,
+        y: root.absolute-position.y / 1px,
+        w: root.width / 1px,
+        h: root.height / 1px,
+        radius: 14,
+    } : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+
+    property <int> items-hovered: 0;
+    // Высота строки и шаг сетки (строка + зазор) — для автоскролла.
+    property <length> row-h: root.view-mode == 0 ? 36px : 56px;
+    property <length> cell-h: root.row-h + 4px;
+
+    background: #0f1118f0;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: #ffffff29;
+    clip: true;
+
+    // Плавное появление/скрытие (160 мс, ease-out); элемент исчезает
+    // физически, когда прозрачность упала ниже порога.
+    opacity: root.shown ? 1.0 : 0.0;
+    animate opacity { duration: 160ms; easing: ease-out; }
+    visible: self.opacity > 0.01;
+
+    // Нижний слой: отслеживание курсора над панелью (клики не перехватывает
+    // — строки и шапка выше).
+    panel-ta := TouchArea {}
+
+    // Автоскролл к текущему треку (центрирование), кламп к границам.
+    function ensure-visible() {
+        let content-h = root.cell-h * root.items.length;
+        if (content-h <= flick.height) {
+            flick.content-y = 0px;
+        } else {
+            flick.content-y = Math.clamp(
+                flick.height / 2 - (root.current-index * root.cell-h + root.row-h / 2),
+                flick.height - content-h,
+                0px);
+        }
+    }
+
+    changed current-index => { self.ensure-visible(); }
+    changed view-mode => { self.ensure-visible(); }
+    changed shown => {
+        if self.shown {
+            self.ensure-visible();
+        }
+    }
+    init => { self.ensure-visible(); }
+
+    VerticalLayout {
+        padding: 8px;
+        spacing: 6px;
+
+        // Шапка: заголовок + сегментный переключатель режима + закрыть.
+        HorizontalLayout {
+            height: 30px;
+            spacing: 6px;
+
+            header-title := Text {
+                horizontal-stretch: 1;
+                text: "Треки (\{root.items.length})";
+                font-size: 13px;
+                font-weight: 700;
+                color: #e8e8f0;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            // Режим «Только названия»
+            seg-names := Rectangle {
+                width: seg-names-text.preferred-width + 14px;
+                height: 24px;
+                border-radius: 6px;
+                background: root.view-mode == 0 ? #7aa2ff33 : seg-names-ta.has-hover ? #ffffff1c : #ffffff0a;
+                border-width: 1px;
+                border-color: root.view-mode == 0 ? #7aa2ff88 : #ffffff14;
+                seg-names-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.view-mode = 0; }
+                }
+                seg-names-text := Text {
+                    text: "Названия";
+                    font-size: 11px;
+                    color: root.view-mode == 0 ? #ffffff : #c0c6d8;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Режим «Название + обложка»
+            seg-covers := Rectangle {
+                width: seg-covers-text.preferred-width + 14px;
+                height: 24px;
+                border-radius: 6px;
+                background: root.view-mode == 1 ? #7aa2ff33 : seg-covers-ta.has-hover ? #ffffff1c : #ffffff0a;
+                border-width: 1px;
+                border-color: root.view-mode == 1 ? #7aa2ff88 : #ffffff14;
+                seg-covers-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.view-mode = 1; }
+                }
+                seg-covers-text := Text {
+                    text: "Обложки";
+                    font-size: 11px;
+                    color: root.view-mode == 1 ? #ffffff : #c0c6d8;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Кнопка закрытия
+            Rectangle {
+                width: 24px;
+                height: 24px;
+                border-radius: 6px;
+                background: close-ta.has-hover ? #e055554d : transparent;
+                close-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.close(); }
+                }
+                Text {
+                    text: "×";
+                    font-size: 15px;
+                    color: #d8d8e4;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // Список треков: колесо/перетаскивание; правый padding держит
+        // длительность вдали от скроллбара.
+        flick := Flickable {
+            content-height: rows-col.preferred-height;
+
+            rows-col := VerticalLayout {
+                spacing: 4px;
+                padding-right: 12px;
+
+                for it[idx] in root.items: Rectangle {
+                    height: root.row-h;
+                    border-radius: 8px;
+                    background: idx == root.current-index ? #7aa2ff24
+                        : row-ta.has-hover ? #ffffff10 : transparent;
+                    clip: true;
+
+                    row-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.item-clicked(it.path); }
+                        changed has-hover => {
+                            if self.has-hover {
+                                root.items-hovered += 1;
+                            } else {
+                                root.items-hovered -= 1;
+                            }
+                        }
+                    }
+
+                    // Активный трек: акцентная полоса слева.
+                    if idx == root.current-index: Rectangle {
+                        x: 0;
+                        y: 8px;
+                        width: 3px;
+                        height: parent.height - 16px;
+                        border-radius: 2px;
+                        background: #7aa2ff;
+                    }
+
+                    // ---- Режим «Только названия» (~36 px) ----
+                    if root.view-mode == 0: HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 8px;
+                        spacing: 8px;
+
+                        Text {
+                            width: 24px;
+                            text: "\{idx + 1}";
+                            font-size: 11px;
+                            font-weight: idx == root.current-index ? 700 : 500;
+                            color: idx == root.current-index ? #a8c4ff : #6d7488;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: it.title != "" ? it.title : it.name;
+                            font-size: 12px;
+                            font-weight: idx == root.current-index ? 600 : 500;
+                            color: idx == root.current-index ? #f3f5fa : #d8d8e4;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: it.duration;
+                            font-size: 11px;
+                            color: idx == root.current-index ? #a8c4ff : #8a92a8;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    // ---- Режим «Название + обложка» (~56 px) ----
+                    if root.view-mode == 1: HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 8px;
+
+                        // Миниатюра обложки 40×40 или заглушка-нота в рамке.
+                        Rectangle {
+                            width: 40px;
+                            height: 40px;
+                            border-radius: 6px;
+                            clip: true;
+                            background: #ffffff10;
+                            border-width: 1px;
+                            border-color: it.has-thumb ? #ffffff26 : #ffffff1c;
+
+                            if it.has-thumb: Image {
+                                width: 100%;
+                                height: 100%;
+                                source: it.thumb;
+                                image-fit: cover;
+                            }
+                            if !it.has-thumb: Image {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                width: 16px;
+                                height: 16px;
+                                source: @image-url("icons/music.svg");
+                                colorize: #8a92a8;
+                            }
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            alignment: center;
+
+                            Text {
+                                text: it.title != "" ? it.title : it.name;
+                                font-size: 12px;
+                                font-weight: idx == root.current-index ? 600 : 500;
+                                color: idx == root.current-index ? #f3f5fa : #d8d8e4;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                text: it.artist != "" ? it.artist : it.name;
+                                font-size: 10px;
+                                color: #8a92a8;
+                                overflow: elide;
+                            }
+                        }
+
+                        Text {
+                            text: it.duration;
+                            font-size: 11px;
+                            color: idx == root.current-index ? #a8c4ff : #8a92a8;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Пустой плейлист (аудиофайлов в папке нет).
+        if root.items.length == 0: Text {
+            height: 60px;
+            text: "В папке нет других аудиофайлов";
+            font-size: 12px;
+            color: #8a92a8;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
