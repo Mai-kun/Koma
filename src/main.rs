@@ -34,9 +34,12 @@ mod prof;
 mod render;
 mod router;
 mod settings;
+mod video_tools;
 
 use slint::{Model, SharedString};
 slint::include_modules!();
+
+use video_tools::VideoEdits;
 
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use winit::window::{Cursor, CursorIcon};
@@ -216,6 +219,133 @@ type CurrentMedia = Rc<RefCell<Option<(PathBuf, router::MediaKind)>>>;
 /// Характеристики аудиодорожки из события `Started` (аудио-файлы и аудио
 /// из видео-контейнера).
 type AudioInfoSlot = Rc<RefCell<Option<media::audio_dec::TrackInfo>>>;
+
+/// Жест драга кропа: `start_rect + delta` (рамка не скачет при захвате).
+#[derive(Clone, Copy)]
+struct VideoCropDrag {
+    handle: video_tools::CropHandle,
+    start: video_tools::Rect,
+    start_x: f32,
+    start_y: f32,
+}
+
+/// Слайдеры панели «Цвет видео» из текущего состояния правок:
+/// позиции 0..1 и тексты значений (индексы = video_tools::COLOR_FIELDS).
+fn video_color_models(edits: &VideoEdits) -> (Vec<f32>, Vec<SharedString>) {
+    let mut vals = Vec::with_capacity(video_tools::COLOR_FIELDS);
+    let mut texts = Vec::with_capacity(video_tools::COLOR_FIELDS);
+    for f in 0..video_tools::COLOR_FIELDS {
+        vals.push(video_tools::color_field_pos(&edits.color, f));
+        texts.push(video_tools::color_field_text(&edits.color, f).into());
+    }
+    (vals, texts)
+}
+
+/// Синхронизация стека правок видео: VideoPass (GPU-предпросмотр) + свойства
+/// UI. При открытом кропе рендер идёт БЕЗ кропа (рамка оверлея показывает
+/// регион; применённый кроп виден после «Применить» — без скачка размера).
+fn sync_video_edits(
+    ui: &MainWindow,
+    renderer: &Rc<RefCell<render::Renderer>>,
+    history: &Rc<RefCell<video_tools::VideoEditHistory>>,
+) {
+    let edits = history.borrow().current().clone();
+    let render_edits = if ui.get_video_crop_open() {
+        video_tools::VideoEdits {
+            crop: None,
+            ..edits.clone()
+        }
+    } else {
+        edits.clone()
+    };
+    renderer.borrow_mut().video_pass_mut().set_edits(render_edits);
+    ui.set_video_edited(!edits.is_neutral());
+    ui.set_video_geo_active(
+        edits.quarter_turns != 0 || edits.flip_h || edits.flip_v || edits.crop.is_some(),
+    );
+    let h = history.borrow();
+    ui.set_video_can_undo(h.can_undo());
+    ui.set_video_can_redo(h.can_redo());
+    ui.set_video_quarter_turns(edits.quarter_turns as i32);
+    ui.set_video_flip_h(edits.flip_h);
+    ui.set_video_flip_v(edits.flip_v);
+    ui.set_video_aspect(edits.aspect.index());
+    let (vals, texts) = video_color_models(&edits);
+    ui.set_video_color_values(slint::ModelRc::new(slint::VecModel::from(vals)));
+    ui.set_video_color_texts(slint::ModelRc::new(slint::VecModel::from(texts)));
+    ui.window().request_redraw();
+}
+
+/// Отображаемый прямоугольник ПОЛНОГО кадра (без кропа) в логических
+/// пикселях окна — геометрия кроп-оверлея. Чистая математика по метаданным
+/// сессии и текущим правкам: не зависит от последней отрисовки (актуально
+/// сразу при входе в режим кропа, даже на паузе).
+fn video_display_rect(
+    ui: &MainWindow,
+    player: &Rc<RefCell<player::Player>>,
+    history: &Rc<RefCell<video_tools::VideoEditHistory>>,
+) -> Option<video_tools::Rect> {
+    let info = player.borrow().video_session()?.info.clone();
+    let edits = history.borrow().current().clone();
+    let size = ui.window().size();
+    let (win_w, win_h) = (size.width as f32, size.height as f32);
+    if win_w <= 0.0 || win_h <= 0.0 {
+        return None;
+    }
+    let q = video_tools::combined_quarters(info.rotation_deg, edits.quarter_turns);
+    let sar = if info.sar > 0.0 { info.sar } else { 1.0 };
+    let (dx, dy, dw, dh) = video_tools::dest_rect_edits(
+        info.width as f32,
+        info.height as f32,
+        sar,
+        q,
+        edits.aspect,
+        win_w,
+        win_h,
+    );
+    let scale = ui.window().scale_factor();
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    Some(video_tools::Rect::new(dx / scale, dy / scale, dw / scale, dh / scale))
+}
+
+/// Геометрия кроп-оверлея: отображаемый кадр + текущая рамка + размер
+/// региона в пикселях исходника (текст панели).
+#[allow(clippy::too_many_arguments)]
+fn sync_video_crop_ui(
+    ui: &MainWindow,
+    player: &Rc<RefCell<player::Player>>,
+    history: &Rc<RefCell<video_tools::VideoEditHistory>>,
+    editing: &Rc<RefCell<Option<video_tools::CropRect>>>,
+) {
+    let Some(disp) = video_display_rect(ui, player, history) else {
+        return;
+    };
+    let crop = *editing.borrow();
+    let rect = crop.map_or(disp, |c| video_tools::crop_to_rect(c, disp));
+    ui.set_video_crop_img_x(disp.x);
+    ui.set_video_crop_img_y(disp.y);
+    ui.set_video_crop_img_w(disp.w);
+    ui.set_video_crop_img_h(disp.h);
+    ui.set_video_crop_rect_x(rect.x);
+    ui.set_video_crop_rect_y(rect.y);
+    ui.set_video_crop_rect_w(rect.w);
+    ui.set_video_crop_rect_h(rect.h);
+    // Размер отображаемого региона в пикселях исходного кадра.
+    let (vw, vh, deg) = player.borrow().video_session().map_or(
+        (0u32, 0u32, 0.0f64),
+        |s| (s.info.width, s.info.height, s.info.rotation_deg),
+    );
+    let edits = history.borrow().current().clone();
+    let q = video_tools::combined_quarters(deg, edits.quarter_turns);
+    let (cw, ch) = crop.map_or((vw as f32, vh as f32), |c| {
+        let fr =
+            video_tools::crop_to_frame(c, q, edits.flip_h, edits.flip_v, vw, vh);
+        (fr.width(), fr.height())
+    });
+    ui.set_video_crop_size_text(
+        format!("{} × {} px", cw.round() as u32, ch.round() as u32).into(),
+    );
+}
 
 /// Размер файла в человекочитаемом виде (Б / КБ / МБ / ГБ).
 fn fmt_size(bytes: u64) -> String {
@@ -470,38 +600,93 @@ fn build_info_rows(
             }
         }
         router::MediaKind::Video => {
-            rows.push(info_header("Видео"));
+            rows.push(info_header("Контейнер и файл"));
             rows.push(info_row("Файл", file_name));
             rows.push(info_row("Путь", path.display().to_string()));
             if let Some(v) = video {
                 if !v.container.is_empty() {
                     rows.push(info_row("Контейнер", v.container.clone()));
                 }
-                if !v.vcodec.is_empty() {
-                    rows.push(info_row("Видеокодек", v.vcodec.clone()));
-                }
-                rows.push(info_row("Разрешение", format!("{} × {} px", v.width, v.height)));
-                if v.fps > 0.0 {
-                    rows.push(info_row("Частота кадров", format!("{:.3} FPS", v.fps)));
-                }
-                let pix = shown_pix_fmt.unwrap_or(v.pix_fmt.clone());
-                if !pix.is_empty() {
-                    rows.push(info_row("Пиксельный формат", pix.clone()));
-                }
-                if !v.color.is_empty() {
-                    rows.push(info_row("Цвет / HDR", v.color.clone()));
-                }
-                if let Some(hw) = video_hw {
-                    rows.push(info_row("HWAccel", hw_status(hw)));
-                }
-                if v.rotation_deg.abs() > 0.5 {
-                    rows.push(info_row("Поворот", format!("{}°", v.rotation_deg)));
-                }
                 if let Some(dur) = v.duration_us {
                     rows.push(info_row("Длительность", fmt_time(dur)));
                 }
                 rows.push(info_row("Битрейт", fmt_bitrate(v.bitrate_bps)));
 
+                // ---- Видеопоток: кодек/профиль, разрешение, цвет, HDR, HW ----
+                rows.push(info_header("Видеопоток"));
+                if !v.vcodec.is_empty() {
+                    rows.push(info_row("Кодек", v.vcodec.clone()));
+                }
+                if !v.profile.is_empty() {
+                    rows.push(info_row("Профиль", v.profile.clone()));
+                }
+                if v.level > 0 {
+                    rows.push(info_row("Уровень", format_level(v.level)));
+                }
+                rows.push(info_row("Разрешение", format!("{} × {} px", v.width, v.height)));
+                if v.sar > 0.0 && (v.sar - 1.0).abs() > 0.001 {
+                    rows.push(info_row(
+                        "SAR / DAR",
+                        format!(
+                            "{:.3} / {}",
+                            v.sar,
+                            aspect_ratio_str(
+                                (v.width as f64 * v.sar as f64).round() as u32,
+                                v.height
+                            )
+                        ),
+                    ));
+                } else {
+                    rows.push(info_row(
+                        "Соотношение сторон",
+                        aspect_ratio_str(v.width, v.height),
+                    ));
+                }
+                if v.fps > 0.0 {
+                    rows.push(info_row("Частота кадров", format!("{:.3} FPS", v.fps)));
+                }
+                let pix = shown_pix_fmt.unwrap_or(v.pix_fmt.clone());
+                if !pix.is_empty() {
+                    let depth = if v.bit_depth > 0 {
+                        format!(" ({} бит)", v.bit_depth)
+                    } else {
+                        String::new()
+                    };
+                    rows.push(info_row("Пиксельный формат", format!("{pix}{depth}")));
+                }
+                if !v.color.is_empty() {
+                    rows.push(info_row("Цветовое пространство", v.color.clone()));
+                }
+                rows.push(info_row("HDR-метаданные", v.hdr_meta.clone()));
+                if let Some(hw) = video_hw {
+                    rows.push(info_row("Декодирование", hw_status(hw)));
+                }
+                if v.rotation_deg.abs() > 0.5 {
+                    rows.push(info_row("Поворот (метаданные)", format!("{}°", v.rotation_deg)));
+                }
+
+                // ---- Аудиопоток текущей дорожки ----
+                if v.has_audio {
+                    rows.push(info_header("Аудиопоток"));
+                    if let Some(a) = audio {
+                        if !a.codec.is_empty() {
+                            rows.push(info_row("Кодек", a.codec.clone()));
+                        }
+                        rows.push(info_row(
+                            "Частота дискретизации",
+                            format!("{} Гц", a.sample_rate),
+                        ));
+                        rows.push(info_row("Каналы", fmt_channels(a.channels)));
+                        rows.push(info_row("Битрейт (примерно)", fmt_bitrate(a.bitrate())));
+                        for (label, value) in &a.tags {
+                            rows.push(info_row(label, value.clone()));
+                        }
+                    } else {
+                        rows.push(info_row("Дорожка", "инициализируется…"));
+                    }
+                }
+
+                // ---- Списки дорожек: аудио и субтитры (тип ASS/SRT/PGS) ----
                 if let Some(streams) = video_streams {
                     if !streams.audio.is_empty() {
                         rows.push(info_header("Аудиодорожки"));
@@ -553,13 +738,33 @@ fn audio_track_desc(s: &media::video_dec::StreamInfo) -> String {
     }
 }
 
-/// Описание субтитровой дорожки (кодек, язык).
+/// Уровень кодека в привычном виде (H.264/HEVC: 40 → «L4.0»; прочие — число).
+fn format_level(level: u32) -> String {
+    if (10..=620).contains(&level) && level.is_multiple_of(10) {
+        format!("L{}.{}", level / 10, level % 10)
+    } else {
+        format!("L{level}")
+    }
+}
+
+/// Описание субтитровой дорожки: тип (ASS/SRT/PGS/…), язык, название.
 fn sub_track_desc(s: &media::video_dec::StreamInfo) -> String {
+    let kind = match s.codec.as_str() {
+        "ass" | "ssa" => "ASS",
+        "subrip" => "SRT",
+        "mov_text" => "MOV_TEXT",
+        "hdmv_pgs_subtitle" => "PGS",
+        "dvd_subtitle" => "VOB",
+        _ => "",
+    };
     let mut parts = Vec::new();
+    if !kind.is_empty() {
+        parts.push(kind.to_string());
+    }
     if !s.language.is_empty() {
         parts.push(format!("[{}]", s.language));
     }
-    if !s.codec.is_empty() {
+    if !s.codec.is_empty() && kind.is_empty() {
         parts.push(s.codec.clone());
     }
     if !s.title.is_empty() {
@@ -1057,6 +1262,10 @@ fn arm_hud_hide(timer: &Rc<slint::Timer>, weak: &slint::Weak<MainWindow>) {    l
                 || ui.get_trans_popover_open()
                 || ui.get_view_popover_open()
                 || ui.get_file_popover_open()
+                || ui.get_video_crop_open()
+                || ui.get_video_color_open()
+                || ui.get_video_geo_open()
+                || ui.get_video_speed_open()
             {
                 // Курсор на панели управления или активная панель - отложить скрытие.
                 arm_hud_hide(&cb_timer, &cb_weak);
@@ -1068,17 +1277,22 @@ fn arm_hud_hide(timer: &Rc<slint::Timer>, weak: &slint::Weak<MainWindow>) {    l
     );
 }
 
-/// Один тик таймера видео (Repeating, 8 мс): субтитры, HUD-таймлайн (~30 Гц)
-/// и запрос перерисовки, когда кадр «на время» ([`render::video_pass::VideoPass::redraw_delay`]).
+/// Один тик таймера видео (Repeating, 8 мс): субтитры, петля A <-> B,
+/// HUD-таймлайн (~30 Гц) и запрос перерисовки, когда кадр «на время»
+/// ([`render::video_pass::VideoPass::redraw_delay`]).
 ///
 /// Тик не владеет планированием (без перевзвода цепочки): нестабильность
 /// SingleShot-цепочки давала дыры в BeforeRendering до 0.5-0.7 с. На
-/// паузе/конце `redraw_delay` возвращает `None` - redraw не запрашивается.
+/// паузе/конце `redraw_delay` возвращает `None` - redraw не запрашивается,
+/// а таймер останавливается (энергосбережение; шаг видео держит его сам).
 fn video_tick(
     renderer: &Rc<RefCell<render::Renderer>>,
     player: &Rc<RefCell<player::Player>>,
     weak: &slint::Weak<MainWindow>,
     hud_last: &Rc<Cell<Option<Instant>>>,
+    vloop_a: &Rc<Cell<Option<f32>>>,
+    vloop_b: &Rc<Cell<Option<f32>>>,
+    timer: &Rc<slint::Timer>,
 ) {
     let Some(ui) = weak.upgrade() else { return };
     // Чистый текст субтитров (Plain Text) - опрос в UI.
@@ -1089,6 +1303,24 @@ fn video_tick(
         .unwrap_or_default();
     if ui.get_subtitle_text() != text {
         ui.set_subtitle_text(text.into());
+    }
+    // Петля A <-> B на видео: достижение B -> перемотка на A (сброс
+    // Instant-часов и трека субтитров — как обычный seek). Аудио следует
+    // за тем же seek'ом (единый demux-поток), кольцо осушается.
+    if ui.get_has_video()
+        && let (Some(a_sec), Some(b_sec)) = (vloop_a.get(), vloop_b.get())
+        && a_sec < b_sec
+        && player.borrow().position_us().is_some_and(|p| {
+            p >= (b_sec as f64 * 1.0e6) as u64
+        })
+    {
+        let a_us = (a_sec as f64 * 1.0e6) as u64;
+        let _ = player.borrow_mut().seek(a_us);
+        renderer.borrow_mut().video_pass_mut().on_seek();
+        renderer.borrow_mut().video_pass_mut().on_sub_seek();
+        ui.set_position_sec(a_sec);
+        ui.set_position_text(fmt_time(a_us).into());
+        ui.window().request_redraw();
     }
     // HUD-таймлайн при активном видео: ~30 Гц (аудио-poll даёт лишь ~12 Гц -
     // бегунок прогресса прыгал рывками).
@@ -1108,10 +1340,16 @@ fn video_tick(
     // Перерисовка под момент показа следующего кадра: ZERO - кадр «на время»
     // или гейт старта; положительная - ждём (следующий тик проверит снова).
     let delay = renderer.borrow_mut().video_pass_mut().redraw_delay();
-    if let Some(delay) = delay
-        && delay.is_zero()
-    {
-        ui.window().request_redraw();
+    match delay {
+        Some(d) if d.is_zero() => {
+            ui.window().request_redraw();
+        }
+        None if !ui.get_playing() && !ui.get_video_crop_open() => {
+            // Пауза/конец и шаг не активен: таймер больше не нужен
+            // (0% CPU на паузе — инвариант энергосбережения).
+            timer.stop();
+        }
+        _ => {}
     }
 }
 
@@ -1805,6 +2043,17 @@ fn main() -> anyhow::Result<()> {
     // смене дорожки), полноэкранный режим.
     let video_prefs = Rc::new(RefCell::new(VideoPrefs::default()));
     let fullscreen = Rc::new(Cell::new(false));
+    // ---- Видео-инструменты: стек правок, кроп, геометрия панели ----
+    // Неразрушающий стек правок видео (undo/redo/сброс, «До/После»).
+    let video_history: Rc<RefCell<video_tools::VideoEditHistory>> =
+        Rc::new(RefCell::new(video_tools::VideoEditHistory::default()));
+    // Активная рамка кропа (редактирование; применяется по «Применить»).
+    let video_crop_editing: Rc<RefCell<Option<video_tools::CropRect>>> =
+        Rc::new(RefCell::new(None));
+    // Жест кропа: ручка + стартовая рамка + стартовая точка.
+    let video_crop_drag: Rc<RefCell<Option<VideoCropDrag>>> = Rc::new(RefCell::new(None));
+    // Пресет пропорций кропа (0 — свободно).
+    let video_crop_ratio: Rc<Cell<i32>> = Rc::new(Cell::new(0));
 
     // ---- Этап 3: контроллеры просмотра ----
     // Примитивы (кэши, каналы, aux-таймер) объявлены выше - до poll-цикла.
@@ -1976,12 +2225,19 @@ fn main() -> anyhow::Result<()> {
         let player = Rc::clone(&player);
         let weak = ui.as_weak();
         let hud_last = Rc::new(Cell::new(None::<Instant>));
+        let vloop_a = Rc::clone(&loop_a);
+        let vloop_b = Rc::clone(&loop_b);
         Rc::new(move || {
             let renderer = Rc::clone(&renderer);
             let player = Rc::clone(&player);
             let weak = weak.clone();
             let hud_last = Rc::clone(&hud_last);
-            let tick = move || video_tick(&renderer, &player, &weak, &hud_last);
+            let vloop_a = Rc::clone(&vloop_a);
+            let vloop_b = Rc::clone(&vloop_b);
+            let tick_timer = Rc::clone(&timer);
+            let tick = move || {
+                video_tick(&renderer, &player, &weak, &hud_last, &vloop_a, &vloop_b, &tick_timer)
+            };
             timer.start(slint::TimerMode::Repeated, Duration::from_millis(8), tick);
         })
     };
@@ -2050,6 +2306,11 @@ fn main() -> anyhow::Result<()> {
         let track_meta_pending = Rc::clone(&track_meta_pending);
         let track_jobs = track_jobs_tx.clone();
         let start_aux = Rc::clone(&start_aux);
+        let video_history = Rc::clone(&video_history);
+        let video_crop_editing = Rc::clone(&video_crop_editing);
+        let video_crop_drag = Rc::clone(&video_crop_drag);
+        let video_crop_ratio = Rc::clone(&video_crop_ratio);
+        let renderer = Rc::clone(&renderer);
         Rc::new(move |path: PathBuf| {
             let Some(ui) = ui.upgrade() else { return };
             tracing::info!(target: "app", path = %path.display(), "открытие медиафайла");
@@ -2184,6 +2445,30 @@ fn main() -> anyhow::Result<()> {
                     ui.set_audio_export_open(false);
                     ui.set_audio_tags_open(false);
                     ui.set_audio_cover_zoomed(false);
+                    // Панели видео-инструментов закрыты, правки сброшены
+                    // (новый файл — нейтральный стек; VideoPass.clear также
+                    // сбрасывает свои правки при подключении источника).
+                    ui.set_video_speed_open(false);
+                    ui.set_video_geo_open(false);
+                    ui.set_video_color_open(false);
+                    ui.set_video_crop_open(false);
+                    ui.set_video_compare_active(false);
+                    *video_crop_editing.borrow_mut() = None;
+                    *video_crop_drag.borrow_mut() = None;
+                    video_crop_ratio.set(0);
+                    ui.set_video_crop_ratio_index(0);
+                    ui.set_video_crop_size_text(String::new().into());
+                    video_history.borrow_mut().reset();
+                    sync_video_edits(&ui, &renderer, &video_history);
+                    // Петля A <-> B — состояние конкретного файла.
+                    loop_a.set(None);
+                    loop_b.set(None);
+                    ui.set_audio_has_loop_a(false);
+                    ui.set_audio_has_loop_b(false);
+                    ui.set_audio_loop_a_sec(0.0);
+                    ui.set_audio_loop_b_sec(0.0);
+                    ui.set_audio_loop_a_text("".into());
+                    ui.set_audio_loop_b_text("".into());
                     // Явная смена режима: старая картинка/обложка очищена.
                     renderer.borrow_mut().set_media_mode(render::ActiveMediaMode::Video);
                     renderer.borrow_mut().clear_image();
@@ -3637,6 +3922,582 @@ fn main() -> anyhow::Result<()> {
                 }
                 ui.set_audio_eq_preset(-1);
             }
+        });
+    }
+
+    // ---- Видео-режим: скорость, петля, шаг, геометрия, кроп, цвет ----
+    {
+        // Скорость 0.25x..4x: DSP (WSOLA/ресемпл) + пропорциональные часы.
+        // VideoPass делит медиа-интервал на скорость (wall_delay) — без
+        // тормозов на 2x-4x и спама кадров на 0.25x-0.5x.
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_video_set_speed(move |spd| {
+            let Some(ui) = weak.upgrade() else { return };
+            let spd = spd.clamp(video_tools::SPEED_MIN, video_tools::SPEED_MAX);
+            player.borrow().set_speed(spd);
+            ui.set_video_speed(spd);
+            ui.set_video_speed_text(format!("{spd:.2}x").into());
+        });
+    }
+    {
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_video_toggle_preserve_pitch(move |on| {
+            let Some(ui) = weak.upgrade() else { return };
+            player.borrow().set_preserve_pitch(on);
+            ui.set_audio_preserve_pitch(on);
+        });
+    }
+    {
+        // Петля A <-> B: точки в общих ячейках (маркеры на таймлайне HUD);
+        // зацикливание обслуживает video_tick (единый seek видео+аудио).
+        // SetLoop аудио-воркеру НЕ отправляется — иначе звук зациклился бы
+        // отдельно от видео.
+        let loop_a = Rc::clone(&loop_a);
+        let loop_b = Rc::clone(&loop_b);
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_video_set_point_a(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if loop_a.get().is_some() && loop_b.get().is_none() {
+                loop_a.set(None);
+                ui.set_audio_has_loop_a(false);
+                ui.set_audio_loop_a_sec(0.0);
+                ui.set_audio_loop_a_text("".into());
+            } else {
+                let us = player.borrow().position_us().unwrap_or(0);
+                let pos_sec = us as f32 / 1.0e6;
+                loop_a.set(Some(pos_sec));
+                ui.set_audio_has_loop_a(true);
+                ui.set_audio_loop_a_sec(pos_sec);
+                ui.set_audio_loop_a_text(fmt_time(us).into());
+            }
+        });
+    }
+    {
+        let loop_a = Rc::clone(&loop_a);
+        let loop_b = Rc::clone(&loop_b);
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        ui.on_video_set_point_b(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if loop_b.get().is_some() && loop_a.get().is_none() {
+                loop_b.set(None);
+                ui.set_audio_has_loop_b(false);
+                ui.set_audio_loop_b_sec(0.0);
+                ui.set_audio_loop_b_text("".into());
+            } else {
+                let us = player.borrow().position_us().unwrap_or(0);
+                let pos_sec = us as f32 / 1.0e6;
+                loop_b.set(Some(pos_sec));
+                ui.set_audio_has_loop_b(true);
+                ui.set_audio_loop_b_sec(pos_sec);
+                ui.set_audio_loop_b_text(fmt_time(us).into());
+            }
+        });
+    }
+    {
+        let loop_a = Rc::clone(&loop_a);
+        let loop_b = Rc::clone(&loop_b);
+        let weak = ui.as_weak();
+        ui.on_video_reset_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            loop_a.set(None);
+            loop_b.set(None);
+            ui.set_audio_has_loop_a(false);
+            ui.set_audio_has_loop_b(false);
+            ui.set_audio_loop_a_sec(0.0);
+            ui.set_audio_loop_b_sec(0.0);
+            ui.set_audio_loop_a_text("".into());
+            ui.set_audio_loop_b_text("".into());
+        });
+    }
+    {
+        // Покадровый шаг (+1/-1 кадр): пауза, seek конвейера к соседнему
+        // кадру (аудиокольцо осушается, аудиодекодер перематывается) и
+        // показ новейшего кадра <= цели в VideoPass (begin_step). Снятие
+        // с паузы стартует ровно с показанного кадра — без старых остатков
+        // PCM из rtrb.
+        let player = Rc::clone(&player);
+        let renderer = Rc::clone(&renderer);
+        let video_timer = Rc::clone(&video_timer);
+        let audio_timer = Rc::clone(&audio_timer);
+        let start_video_timer = Rc::clone(&start_video_timer);
+        let weak = ui.as_weak();
+        ui.on_video_step(move |dir| {
+            let Some(ui) = weak.upgrade() else { return };
+            if !ui.get_has_video() {
+                return;
+            }
+            // Шаг ставит видео на паузу (та же ветка, что у toggle-play).
+            if ui.get_playing() {
+                player.borrow_mut().pause();
+                ui.set_playing(false);
+                audio_timer.stop();
+                renderer.borrow_mut().video_pass_mut().on_pause_changed(true);
+                video_timer.stop();
+            }
+            let fps = player
+                .borrow()
+                .video_session()
+                .map_or(0.0, |s| s.info.fps);
+            let interval = video_tools::frame_interval_us(fps);
+            let cur = player.borrow().position_us().unwrap_or(0);
+            let dur_us = (ui.get_duration_sec() * 1.0e6) as u64;
+            let target = video_tools::step_target_us(cur, if dir < 0 { -1 } else { 1 }, interval);
+            if dir > 0 && dur_us > 0 && target >= dur_us {
+                return; // за концом потока кадров нет
+            }
+            let _ = player.borrow_mut().seek(target);
+            renderer.borrow_mut().video_pass_mut().on_seek();
+            renderer.borrow_mut().video_pass_mut().on_sub_seek();
+            renderer.borrow_mut().video_pass_mut().begin_step(target);
+            ui.set_position_sec(target as f32 / 1.0e6);
+            ui.set_position_text(fmt_time(target).into());
+            // Тик держится, пока шаг добирает кадры (затем сам остановится).
+            start_video_timer();
+            ui.window().request_redraw();
+        });
+    }
+    // Геометрия: поворот (четверти CW), отражения, аспект — без
+    // пересоздания VideoSession (GPU-only, uniform/crop libplacebo).
+    {
+        let history = Rc::clone(&video_history);
+        let renderer = Rc::clone(&renderer);
+        let weak = ui.as_weak();
+        ui.on_video_set_rotation(move |q| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cur = history.borrow().current().clone();
+            cur.quarter_turns = (q.clamp(0, 3) as u8) % 4;
+            history.borrow_mut().push_state(cur.clone());
+            sync_video_edits(&ui, &renderer, &history);
+        });
+    }
+    {
+        let history = Rc::clone(&video_history);
+        let renderer = Rc::clone(&renderer);
+        let weak = ui.as_weak();
+        ui.on_video_toggle_flip_h(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cur = history.borrow().current().clone();
+            cur.flip_h = !cur.flip_h;
+            history.borrow_mut().push_state(cur.clone());
+            sync_video_edits(&ui, &renderer, &history);
+        });
+    }
+    {
+        let history = Rc::clone(&video_history);
+        let renderer = Rc::clone(&renderer);
+        let weak = ui.as_weak();
+        ui.on_video_toggle_flip_v(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cur = history.borrow().current().clone();
+            cur.flip_v = !cur.flip_v;
+            history.borrow_mut().push_state(cur.clone());
+            sync_video_edits(&ui, &renderer, &history);
+        });
+    }
+    {
+        let history = Rc::clone(&video_history);
+        let renderer = Rc::clone(&renderer);
+        let weak = ui.as_weak();
+        ui.on_video_set_aspect(move |a| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cur = history.borrow().current().clone();
+            cur.aspect = video_tools::AspectMode::from_index(a);
+            history.borrow_mut().push_state(cur.clone());
+            sync_video_edits(&ui, &renderer, &history);
+        });
+    }
+    {
+        let history = Rc::clone(&video_history);
+        let renderer = Rc::clone(&renderer);
+        let weak = ui.as_weak();
+        ui.on_video_reset_geo(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cur = history.borrow().current().clone();
+            cur.quarter_turns = 0;
+            cur.flip_h = false;
+            cur.flip_v = false;
+            cur.aspect = video_tools::AspectMode::default();
+            history.borrow_mut().push_state(cur.clone());
+            sync_video_edits(&ui, &renderer, &history);
+        });
+    }
+    // Undo/Redo/Сброс стека правок видео.
+    {
+        let history = Rc::clone(&video_history);
+        let renderer = Rc::clone(&renderer);
+        let weak = ui.as_weak();
+        ui.on_video_undo(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if history.borrow_mut().undo().is_some() {
+                sync_video_edits(&ui, &renderer, &history);
+            }
+        });
+    }
+    {
+        let history = Rc::clone(&video_history);
+        let renderer = Rc::clone(&renderer);
+        let weak = ui.as_weak();
+        ui.on_video_redo(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if history.borrow_mut().redo().is_some() {
+                sync_video_edits(&ui, &renderer, &history);
+            }
+        });
+    }
+    {
+        let history = Rc::clone(&video_history);
+        let renderer = Rc::clone(&renderer);
+        let weak = ui.as_weak();
+        ui.on_video_reset_edits(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            history.borrow_mut().push_state(video_tools::VideoEdits::default());
+            sync_video_edits(&ui, &renderer, &history);
+        });
+    }
+    {
+        // «До/После»: удержание клавиши \ или кнопки тулбара.
+        let history = Rc::clone(&video_history);
+        let renderer = Rc::clone(&renderer);
+        let weak = ui.as_weak();
+        ui.on_video_compare_hold(move |on| {
+            let Some(ui) = weak.upgrade() else { return };
+            let has_edits = !history.borrow().current().is_neutral();
+            renderer.borrow_mut().video_pass_mut().set_compare(on && has_edits);
+            ui.set_video_compare_active(on && has_edits);
+            ui.window().request_redraw();
+        });
+    }
+    // Кроп видео: режим редактирования, жесты рамки, пресеты, применение.
+    {
+        let player = Rc::clone(&player);
+        let renderer = Rc::clone(&renderer);
+        let history = Rc::clone(&video_history);
+        let editing = Rc::clone(&video_crop_editing);
+        let drag = Rc::clone(&video_crop_drag);
+        let ratio = Rc::clone(&video_crop_ratio);
+        let weak = ui.as_weak();
+        ui.on_video_crop_toggle(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_video_crop_open() {
+                ui.set_video_crop_open(false);
+                *editing.borrow_mut() = None;
+                *drag.borrow_mut() = None;
+                sync_video_edits(&ui, &renderer, &history);
+            } else {
+                ui.set_video_speed_open(false);
+                ui.set_video_geo_open(false);
+                ui.set_video_color_open(false);
+                ui.set_video_crop_open(true);
+                ui.set_video_crop_ratio_index(ratio.get());
+                // Начальная рамка — текущий кроп (или весь кадр).
+                *editing.borrow_mut() = history.borrow().current().crop;
+                *drag.borrow_mut() = None;
+                // Рендер без кропа (без скачка размера при входе).
+                sync_video_edits(&ui, &renderer, &history);
+                sync_video_crop_ui(&ui, &player, &history, &editing);
+            }
+        });
+    }
+    {
+        let player = Rc::clone(&player);
+        let history = Rc::clone(&video_history);
+        let editing = Rc::clone(&video_crop_editing);
+        let drag = Rc::clone(&video_crop_drag);
+        let weak = ui.as_weak();
+        ui.on_video_crop_drag_start(move |x, y| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(disp) = video_display_rect(&ui, &player, &history) else { return };
+            let cur_rect = editing
+                .borrow()
+                .map_or(disp, |c| video_tools::crop_to_rect(c, disp));
+            // Хит-тест: углы -> стороны -> перенос; вне рамки — новое
+            // выделение от точки (ручка BottomRight).
+            let (handle, rect) = match video_tools::crop_hit_test(x, y, cur_rect) {
+                Some(h) => (h, cur_rect),
+                None => (
+                    video_tools::CropHandle::BottomRight,
+                    video_tools::Rect::new(
+                        x,
+                        y,
+                        video_tools::CROP_MIN_PX,
+                        video_tools::CROP_MIN_PX,
+                    ),
+                ),
+            };
+            *drag.borrow_mut() = Some(VideoCropDrag {
+                handle,
+                start: rect,
+                start_x: x,
+                start_y: y,
+            });
+        });
+    }
+    {
+        let player = Rc::clone(&player);
+        let history = Rc::clone(&video_history);
+        let editing = Rc::clone(&video_crop_editing);
+        let drag = Rc::clone(&video_crop_drag);
+        let ratio = Rc::clone(&video_crop_ratio);
+        let weak = ui.as_weak();
+        ui.on_video_crop_drag_move(move |x, y| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(disp) = video_display_rect(&ui, &player, &history) else { return };
+            let Some(d) = *drag.borrow() else { return };
+            let rect = video_tools::crop_apply_drag(
+                d.handle,
+                d.start,
+                x - d.start_x,
+                y - d.start_y,
+                disp,
+                video_tools::CROP_MIN_PX,
+                video_tools::crop_ratio_preset(ratio.get()),
+            );
+            *editing.borrow_mut() = Some(video_tools::rect_to_crop(rect, disp, disp.w, disp.h));
+            sync_video_crop_ui(&ui, &player, &history, &editing);
+        });
+    }
+    {
+        let player = Rc::clone(&player);
+        let renderer = Rc::clone(&renderer);
+        let history = Rc::clone(&video_history);
+        let editing = Rc::clone(&video_crop_editing);
+        let drag = Rc::clone(&video_crop_drag);
+        let weak = ui.as_weak();
+        ui.on_video_crop_drag_end(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            drag.borrow_mut().take();
+            // Итог жеста — новый шаг истории (dedup при отсутствии изменений).
+            let final_crop = *editing.borrow();
+            let mut cur = history.borrow().current().clone();
+            cur.crop = final_crop;
+            history.borrow_mut().push_state(cur.clone());
+            sync_video_edits(&ui, &renderer, &history);
+            sync_video_crop_ui(&ui, &player, &history, &editing);
+        });
+    }
+    {
+        let player = Rc::clone(&player);
+        let history = Rc::clone(&video_history);
+        let editing = Rc::clone(&video_crop_editing);
+        let ratio = Rc::clone(&video_crop_ratio);
+        let weak = ui.as_weak();
+        ui.on_video_crop_preset(move |i| {
+            let Some(ui) = weak.upgrade() else { return };
+            ratio.set(i.clamp(0, 4));
+            ui.set_video_crop_ratio_index(ratio.get());
+            let Some(disp) = video_display_rect(&ui, &player, &history) else { return };
+            let cur_rect = editing
+                .borrow()
+                .map_or(disp, |c| video_tools::crop_to_rect(c, disp));
+            let rect = video_tools::crop_preset_rect(
+                cur_rect,
+                video_tools::crop_ratio_preset(ratio.get()),
+                disp,
+            );
+            *editing.borrow_mut() = Some(video_tools::rect_to_crop(rect, disp, disp.w, disp.h));
+            sync_video_crop_ui(&ui, &player, &history, &editing);
+        });
+    }
+    {
+        let renderer = Rc::clone(&renderer);
+        let history = Rc::clone(&video_history);
+        let editing = Rc::clone(&video_crop_editing);
+        let drag = Rc::clone(&video_crop_drag);
+        let weak = ui.as_weak();
+        ui.on_video_crop_apply(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let final_crop = *editing.borrow();
+            let mut cur = history.borrow().current().clone();
+            cur.crop = final_crop;
+            history.borrow_mut().push_state(cur.clone());
+            ui.set_video_crop_open(false);
+            *editing.borrow_mut() = None;
+            *drag.borrow_mut() = None;
+            sync_video_edits(&ui, &renderer, &history);
+        });
+    }
+    {
+        let renderer = Rc::clone(&renderer);
+        let history = Rc::clone(&video_history);
+        let editing = Rc::clone(&video_crop_editing);
+        let drag = Rc::clone(&video_crop_drag);
+        let weak = ui.as_weak();
+        ui.on_video_crop_cancel(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_video_crop_open(false);
+            *editing.borrow_mut() = None;
+            *drag.borrow_mut() = None;
+            sync_video_edits(&ui, &renderer, &history);
+        });
+    }
+    // Цвет видео: живой драг (без записи шага — undo-шаг фиксируется на
+    // drag-end), ручной ввод, сброс параметра/всех.
+    {
+        let history = Rc::clone(&video_history);
+        let color_undo: Rc<RefCell<Option<VideoEdits>>> = Rc::new(RefCell::new(None));
+        ui.on_video_color_drag_start(move |_| {
+            // Состояние ДО движения — будущий undo-шаг.
+            *color_undo.borrow_mut() = Some(history.borrow().current().clone());
+        });
+    }
+    {
+        let history = Rc::clone(&video_history);
+        let renderer = Rc::clone(&renderer);
+        let color_undo: Rc<RefCell<Option<VideoEdits>>> = Rc::new(RefCell::new(None));
+        let weak = ui.as_weak();
+        ui.on_video_color_drag_end(move |_| {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(pre) = color_undo.borrow_mut().take() {
+                let cur = history.borrow().current().clone();
+                // Шаг истории: pre (до жеста) затем итоговый cur — undo
+                // возвращает pre, dedup не создаёт пустых шагов.
+                history.borrow_mut().push_state(pre);
+                history.borrow_mut().push_state(cur);
+            }
+            sync_video_edits(&ui, &renderer, &history);
+        });
+    }
+    {
+        let history = Rc::clone(&video_history);
+        let renderer = Rc::clone(&renderer);
+        let weak = ui.as_weak();
+        ui.on_video_color_changed(move |field, v| {
+            let Some(ui) = weak.upgrade() else { return };
+            let field = field.clamp(0, video_tools::COLOR_FIELDS as i32 - 1) as usize;
+            let mut cur = history.borrow().current().clone();
+            video_tools::set_color_field(&mut cur.color, field, v.clamp(0.0, 1.0));
+            // Живой предпросмотр без записи шага истории (push на drag-end).
+            history.borrow_mut().update_current(cur.clone());
+            renderer.borrow_mut().video_pass_mut().set_edits(cur.clone());
+            let (vals, texts) = video_color_models(&cur);
+            ui.set_video_color_values(slint::ModelRc::new(slint::VecModel::from(vals)));
+            ui.set_video_color_texts(slint::ModelRc::new(slint::VecModel::from(texts)));
+            ui.set_video_edited(!cur.is_neutral());
+            ui.window().request_redraw();
+        });
+    }
+    {
+        let history = Rc::clone(&video_history);
+        let renderer = Rc::clone(&renderer);
+        let weak = ui.as_weak();
+        ui.on_video_color_value_entered(move |field, text| {
+            let Some(ui) = weak.upgrade() else { return };
+            let field = field.clamp(0, video_tools::COLOR_FIELDS as i32 - 1) as usize;
+            let mut cur = history.borrow().current().clone();
+            if video_tools::set_color_value_text(&mut cur.color, field, &text) {
+                history.borrow_mut().push_state(cur.clone());
+                sync_video_edits(&ui, &renderer, &history);
+            }
+        });
+    }
+    {
+        let history = Rc::clone(&video_history);
+        let renderer = Rc::clone(&renderer);
+        let weak = ui.as_weak();
+        ui.on_video_color_reset_param(move |field| {
+            let Some(ui) = weak.upgrade() else { return };
+            let field = field.clamp(0, video_tools::COLOR_FIELDS as i32 - 1) as usize;
+            let mut cur = history.borrow().current().clone();
+            video_tools::reset_color_field(&mut cur.color, field);
+            history.borrow_mut().push_state(cur.clone());
+            sync_video_edits(&ui, &renderer, &history);
+        });
+    }
+    {
+        let history = Rc::clone(&video_history);
+        let renderer = Rc::clone(&renderer);
+        let weak = ui.as_weak();
+        ui.on_video_color_reset_all(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cur = history.borrow().current().clone();
+            cur.color = render::image_edit::ColorAdjustment::default();
+            history.borrow_mut().push_state(cur.clone());
+            sync_video_edits(&ui, &renderer, &history);
+        });
+    }
+    {
+        // Снимок кадра (F12 / кнопка / пункт меню): av_frame_ref в UI-потоке,
+        // конверсия libswscale + PNG строго в рабочем потоке (инвариант №3),
+        // сохранение рядом с видео (фолбэк — Изображения) + буфер обмена.
+        let renderer = Rc::clone(&renderer);
+        let current_media = Rc::clone(&current_media);
+        let show_toast = Rc::clone(&show_toast);
+        let weak = ui.as_weak();
+        ui.on_video_snapshot(move || {
+            let Some((path, kind)) = current_media.borrow().clone() else { return };
+            if kind != router::MediaKind::Video {
+                return;
+            }
+            let Some(capture) = renderer.borrow().video_pass().snapshot_capture() else {
+                tracing::info!(target: "video", "снимок: кадра пока нет");
+                return;
+            };
+            let file_name = media::snapshot::snapshot_file_name(Some(&path));
+            let dirs = media::snapshot::snapshot_dirs(Some(&path));
+            // Результат воркера -> главный поток: канал + короткий опрос
+            // (Rc-замыкания тоста не Send; таймер останавливается после
+            // первого результата — постоянных таймеров нет).
+            let (snap_tx, snap_rx) = crossbeam_channel::bounded::<anyhow::Result<PathBuf>>(1);
+            std::thread::spawn(move || {
+                let job = media::snapshot::SnapshotJob {
+                    frame: capture.frame,
+                    crop: capture.crop,
+                    quarters: capture.quarters,
+                    flip_h: capture.flip_h,
+                    flip_v: capture.flip_v,
+                    color: capture.color,
+                    file_name,
+                };
+                let outcome = (|| -> anyhow::Result<PathBuf> {
+                    // SAFETY: job.frame — ref'нутая копия кадра, перемещённая
+                    // в этот поток (единственный владелец).
+                    let png = unsafe { media::snapshot::render_snapshot_png(&job) }?;
+                    let saved = media::snapshot::write_png(&png, &job.file_name, &dirs)?;
+                    // Копия кадра в буфер обмена (PNG; без wl-copy/xclip — тихо).
+                    let _ = crate::clipboard::copy_image_png(&png);
+                    Ok(saved)
+                })();
+                let _ = snap_tx.send(outcome);
+            });
+            // Опрос результата в главном потоке. Таймер «утекает» (паттерн
+            // диагностических хуков: сброшенный Timer остановился бы до
+            // срабатывания); остановка — по первому результату.
+            let weak = weak.clone();
+            let show_toast = Rc::clone(&show_toast);
+            let poll: &'static slint::Timer = Box::leak(Box::new(slint::Timer::default()));
+            let stop_flag = Rc::new(Cell::new(false));
+            let stop_set = Rc::clone(&stop_flag);
+            poll.start(
+                slint::TimerMode::Repeated,
+                Duration::from_millis(100),
+                move || {
+                    if stop_set.get() {
+                        poll.stop();
+                        return;
+                    }
+                    match snap_rx.try_recv() {
+                        Ok(Ok(p)) => {
+                            stop_set.set(true);
+                            show_toast(&format!("Снимок кадра: {}", p.display()));
+                        }
+                        Ok(Err(err)) => {
+                            stop_set.set(true);
+                            tracing::error!(target: "video", error = %err, "снимок кадра не удался");
+                            if let Some(ui) = weak.upgrade() {
+                                ui.set_status_text(format!("Снимок: {err}").into());
+                            }
+                        }
+                        Err(crossbeam_channel::TryRecvError::Empty) => {}
+                        Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                            stop_set.set(true);
+                        }
+                    }
+                },
+            );
         });
     }
 
@@ -5561,6 +6422,33 @@ fn main() -> anyhow::Result<()> {
             ui.set_audio_cover_zoomed(true);
             tracing::info!(target: "app", "KOMA_PANEL=zoom: увеличенная обложка аудио");
         }
+        // Панели видео-режима (проверка вёрстки поверх кадра; HUD видим).
+        "video_speed" => {
+            ui.set_video_speed_open(true);
+            tracing::info!(target: "app", "KOMA_PANEL=video_speed: поповер скорости видео");
+        }
+        "video_geo" => {
+            ui.set_video_geo_open(true);
+            tracing::info!(target: "app", "KOMA_PANEL=video_geo: поповер геометрии видео");
+        }
+        "video_color" => {
+            ui.set_video_color_open(true);
+            tracing::info!(target: "app", "KOMA_PANEL=video_color: панель цвета видео");
+        }
+        "video_crop" => {
+            // Режим кропа: рамка — весь кадр (геометрия считается по
+            // метаданным, без ожидания отрисовки; окно видео по желанию).
+            ui.set_video_speed_open(false);
+            ui.set_video_geo_open(false);
+            ui.set_video_color_open(false);
+            ui.set_video_crop_open(true);
+            *video_crop_editing.borrow_mut() = None;
+            video_crop_ratio.set(0);
+            ui.set_video_crop_ratio_index(0);
+            sync_video_edits(&ui, &renderer, &video_history);
+            sync_video_crop_ui(&ui, &player, &video_history, &video_crop_editing);
+            tracing::info!(target: "app", "KOMA_PANEL=video_crop: кроп-оверлей видео");
+        }
         "settings" => {
             refresh_settings_panel(&ui, &video_prefs.borrow());
             ui.set_settings_open(true);
@@ -5595,6 +6483,65 @@ fn main() -> anyhow::Result<()> {
         }
         _ => {}
         }
+    }
+
+    // ---- Диагностический env-хук: KOMA_VIDEO_EDITS ----
+    // Стек правок видео на старте (проверка GPU-пассов без ввода):
+    // "rot=1,flip_h,aspect=4,crop=0.1,0.1,0.7,0.75,br=0.1,con=1.2,sat=1.3,
+    //  gam=1.1,exp=0.3,temp=0.4,tint=-0.2,sharp=0.8" (поворот/флипы/аспект/
+    //  кроп в нормированных координатах/цветовые поля 0..1 слайдера).
+    if let Some(spec) = std::env::var("KOMA_VIDEO_EDITS").ok().filter(|s| !s.is_empty()) {
+        let mut edits = VideoEdits::default();
+        let mut crop_fields = Vec::new();
+        for token in spec.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            let (key, val) = token.split_once('=').unwrap_or((token, ""));
+            match key {
+                "rot" => edits.quarter_turns = val.parse::<u8>().unwrap_or(0) % 4,
+                "flip_h" => edits.flip_h = true,
+                "flip_v" => edits.flip_v = true,
+                "aspect" => edits.aspect = video_tools::AspectMode::from_index(val.parse().unwrap_or(0)),
+                // Формат "crop=x0:y0:x1:y1" (двоеточия — запятые заняты
+                // разделителем токенов).
+                "crop" => crop_fields.extend(val.split(':').filter_map(|v| v.trim().parse::<f32>().ok())),
+                "br" => video_tools::set_color_field(&mut edits.color, 0, val.parse().unwrap_or(0.5)),
+                "con" => video_tools::set_color_field(&mut edits.color, 1, val.parse().unwrap_or(0.27)),
+                "sat" => video_tools::set_color_field(&mut edits.color, 2, val.parse().unwrap_or(0.333)),
+                "gam" => video_tools::set_color_field(&mut edits.color, 3, val.parse().unwrap_or(0.2)),
+                "exp" => video_tools::set_color_field(&mut edits.color, 4, val.parse().unwrap_or(0.5)),
+                "temp" => video_tools::set_color_field(&mut edits.color, 5, val.parse().unwrap_or(0.5)),
+                "tint" => video_tools::set_color_field(&mut edits.color, 6, val.parse().unwrap_or(0.5)),
+                "sharp" => video_tools::set_color_field(&mut edits.color, 7, val.parse().unwrap_or(0.0)),
+                _ => {}
+            }
+        }
+        if crop_fields.len() == 4 {
+            let (x0, y0, x1, y1) =
+                (crop_fields[0], crop_fields[1], crop_fields[2], crop_fields[3]);
+            if x1 > x0 && y1 > y0 {
+                edits.crop = Some(video_tools::CropRect::new(
+                    x0.clamp(0.0, 1.0),
+                    y0.clamp(0.0, 1.0),
+                    x1.clamp(0.0, 1.0),
+                    y1.clamp(0.0, 1.0),
+                ));
+            }
+        }
+        video_history.borrow_mut().push_state(edits.clone());
+        sync_video_edits(&ui, &renderer, &video_history);
+        tracing::info!(target: "app", spec, "KOMA_VIDEO_EDITS: правки видео на старте");
+    }
+
+    // ---- Диагностический env-хук: KOMA_VIDEO_SPEED=0.25..4.0 ----
+    // Скорость воспроизведения на старте (проверка WSOLA/ресемпла и
+    // деления wall_delay без ввода; тулбар/поповер отражают значение).
+    if let Ok(spec) = std::env::var("KOMA_VIDEO_SPEED")
+        && let Ok(spd) = spec.trim().parse::<f32>()
+    {
+        let spd = spd.clamp(video_tools::SPEED_MIN, video_tools::SPEED_MAX);
+        player.borrow().set_speed(spd);
+        ui.set_video_speed(spd);
+        ui.set_video_speed_text(format!("{spd:.2}x").into());
+        tracing::info!(target: "app", speed = spd, "KOMA_VIDEO_SPEED");
     }
 
     // ---- Диагностический env-хук: KOMA_DIAG=narrow - узкая компоновка ----

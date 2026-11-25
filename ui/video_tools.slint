@@ -1,0 +1,1298 @@
+// Видео-режим: стеклянный тулбар над HUD и панели инструментов — тот же
+// стиль, что у редактора изображений и аудио: GlassRect с GPU-блюром,
+// векторные SVG-иконки 2px (строгое вертикальное центрирование), тултипы,
+// анимация только по opacity (~150 мс, ease-out), поповеры строго над своей
+// кнопкой, вложенный has-hover (не закрываются под курсором), TouchArea на
+// фоне панелей перехватывает ввод (драг слайдеров не тащит окно).
+//
+// Состав: тулбар (пошагово / петля A-B / скорость / геометрия / кроп / цвет /
+// undo-redo-сброс-«До-После» / снимок кадра), поповер скорости (0.25x..4x),
+// поповер геометрии (поворот/отражение/аспект), панель цвета (8 слайдеров с
+// риской дефолта, двойным кликом сброса, редактируемыми числами и строкой-
+// подсказкой 13px) и интерактивный кроп-оверлей (рамка + 8 ручек + пресеты).
+
+import { GlassRect } from "image_tools.slint";
+import { CheckBox, LineEdit } from "std-widgets.slint";
+
+// Кнопка тулбара: SVG-иконка + тултип.
+component VideoToolButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> tooltip;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    out property <bool> has-hover: btn-ta.has-hover;
+    in property <bool> holdable: false;
+    callback clicked();
+    callback hold-changed(bool);
+
+    height: 36px;
+    width: 38px;
+    border-radius: 9px;
+    background: !root.enabled ? transparent
+        : root.active ? #7aa2ff2e
+        : btn-ta.has-hover ? #ffffff1c : transparent;
+    border-width: root.active ? 1px : 0px;
+    border-color: #7aa2ff66;
+
+    btn-ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => root.clicked();
+        pointer-event(ev) => {
+            if root.holdable {
+                if ev.kind == PointerEventKind.down {
+                    root.hold-changed(true);
+                }
+                if ev.kind == PointerEventKind.up {
+                    root.hold-changed(false);
+                }
+            }
+        }
+    }
+    // Строгое центрирование иконки внутри кнопки.
+    Image {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 18px;
+        height: 18px;
+        source: root.icon;
+        colorize: !root.enabled ? #505565
+            : root.active ? #a8c4ff : btn-ta.pressed ? #ffffff : #d8d8e4;
+    }
+}
+
+// Пилюля петли A/B: крупная цифра времени при установке точки.
+component VideoPillButton inherits Rectangle {
+    in property <string> label;
+    in property <string> tooltip;
+    in property <bool> active: false;
+    out property <bool> has-hover: btn-ta.has-hover;
+    callback clicked();
+
+    height: 36px;
+    width: Math.max(38px, pill-text.preferred-width + 18px);
+    border-radius: 18px;
+    background: root.active ? #7aa2ff2e : btn-ta.has-hover ? #ffffff1c : transparent;
+    border-width: 1px;
+    border-color: root.active ? #7aa2ff88 : (btn-ta.has-hover ? #ffffff33 : #ffffff18);
+
+    btn-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => root.clicked();
+    }
+    pill-text := Text {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        text: root.label;
+        font-size: 13px;
+        font-weight: 700;
+        color: root.active ? #a8c4ff : btn-ta.pressed ? #ffffff : #d8d8e4;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Разделитель групп тулбара.
+component VideoSep inherits Rectangle {
+    width: 1px;
+    height: 22px;
+    y: 7px;
+    background: #ffffff24;
+}
+
+// Горизонтальный слайдер с риской нейтрали (двойной клик — сброс).
+component VideoHSlider inherits Rectangle {
+    in property <float> value: 0.5; // 0..1
+    in property <float> center: -1.0;
+    out property <bool> has-hover: ta.has-hover;
+    callback changed(float);
+    callback reset_requested();
+    callback drag-start();
+    callback drag-end();
+
+    height: 28px;
+    min-width: 120px;
+    border-radius: 7px;
+    background: #ffffff14;
+    clip: true;
+    property <bool> dragging: false;
+
+    Rectangle {
+        x: 8px;
+        y: 12px;
+        width: parent.width - 16px;
+        height: 4px;
+        border-radius: 2px;
+        background: #ffffff2c;
+
+        Rectangle {
+            x: root.center >= 0 && root.value < root.center
+                ? (parent.width * root.value)
+                : (root.center >= 0 ? parent.width * root.center : 0px);
+            width: root.center >= 0
+                ? (parent.width * (root.value - root.center).abs())
+                : (parent.width * Math.clamp(root.value, 0, 1));
+            height: 100%;
+            border-radius: 2px;
+            background: #7aa2ff;
+        }
+    }
+
+    if root.center >= 0: Rectangle {
+        x: 8px + (parent.width - 16px) * root.center - 1px;
+        y: 7px;
+        width: 2px;
+        height: 14px;
+        border-radius: 1px;
+        background: #c8d4ff88;
+    }
+
+    Rectangle {
+        x: 8px + (parent.width - 16px) * Math.clamp(root.value, 0, 1) - 8px;
+        y: 6px;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: ta.pressed ? #ffffff : #e8ecff;
+        border-width: 1px;
+        border-color: #7aa2ff;
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: pointer;
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down {
+                root.dragging = true;
+                root.drag-start();
+                self.pick();
+            }
+            if ev.kind == PointerEventKind.up {
+                root.dragging = false;
+                root.drag-end();
+            }
+        }
+        moved => {
+            if root.dragging {
+                self.pick();
+            }
+        }
+        double-clicked => {
+            root.dragging = false;
+            root.reset_requested();
+        }
+
+        function pick() {
+            let w = parent.width - 16px;
+            if w > 0px {
+                let x_clamped = Math.clamp(self.mouse-x - 8px, 0px, w);
+                root.changed(Math.clamp(x_clamped / w, 0, 1));
+            }
+        }
+    }
+}
+
+// Редактируемое числовое значение (клик — компактный LineEdit, Enter).
+component VideoValueBox inherits Rectangle {
+    in property <string> text;
+    in-out property <bool> editing: false;
+    in-out property <string> edit-text;
+    out property <bool> has-hover: value-ta.has-hover;
+    callback committed(string);
+
+    width: 52px;
+    height: 28px;
+    border-radius: 5px;
+    background: value-ta.has-hover || root.editing ? #ffffff1c : transparent;
+    border-width: root.editing ? 1px : 0px;
+    border-color: #7aa2ff;
+
+    value-ta := TouchArea {
+        enabled: !root.editing;
+        clicked => {
+            root.edit-text = root.text;
+            root.editing = true;
+            edit-field.focus();
+        }
+    }
+    Text {
+        visible: !root.editing;
+        text: root.text;
+        font-size: 11px;
+        color: #f3f5fa;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    edit-field := LineEdit {
+        visible: root.editing;
+        font-size: 11px;
+        text <=> root.edit-text;
+        accepted => {
+            root.committed(self.text);
+            root.editing = false;
+        }
+    }
+}
+
+// Строка панели цвета: подпись + слайдер (зона клика 28px, риска дефолта,
+// двойной клик — сброс одного параметра) + редактируемое число.
+component VideoColorRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <float> value;      // позиция слайдера 0..1
+    in property <string> value-text;
+    in property <float> center-x: -1.0; // позиция риски нейтрали (<0 — нет)
+    callback changed(float);
+    callback reset-requested();
+    callback value-committed(string);
+    callback drag-start();
+    callback drag-end();
+    out property <bool> hovered: sl.has-hover || box.has-hover;
+
+    spacing: 8px;
+    Text {
+        width: 84px;
+        text: root.label;
+        font-size: 12px;
+        color: #b8bfce;
+        vertical-alignment: center;
+    }
+    sl := VideoHSlider {
+        horizontal-stretch: 1;
+        value: root.value;
+        center: root.center-x;
+        changed(v) => root.changed(v);
+        reset_requested => root.reset-requested();
+        drag-start => root.drag-start();
+        drag-end => root.drag-end();
+    }
+    box := VideoValueBox {
+        text: root.value-text;
+        committed(t) => root.value-committed(t);
+    }
+}
+
+// Чип пресета (пропорции аспекта/кропа).
+component VideoChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    out property <bool> has-hover: chip-ta.has-hover;
+    callback clicked();
+
+    height: 26px;
+    width: chip-text.preferred-width + 18px;
+    border-radius: 13px;
+    background: root.active ? #7aa2ff2e : chip-ta.has-hover ? #ffffff1c : #ffffff0d;
+    border-width: 1px;
+    border-color: root.active ? #7aa2ff : #ffffff2c;
+
+    chip-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => root.clicked();
+    }
+    chip-text := Text {
+        text: root.label;
+        font-size: 11px;
+        color: root.active ? #a8c4ff : #f3f5fa;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Тулбар видео: пошагово | петля A-B | скорость | геометрия | кроп | цвет |
+// undo/redo/сброс/«До-После» | снимок кадра. Адаптивность как у аудио:
+// Flickable со стрелками < / > на узком окне.
+// ---------------------------------------------------------------------------
+export component VideoToolbar inherits Rectangle {
+    in property <length> bar-max-width: 10000px;
+    in property <bool> speed-open: false;
+    in property <bool> geo-open: false;
+    in property <bool> color-open: false;
+    in property <bool> crop-open: false;
+    in property <bool> geo-active: false;
+    in property <bool> edited: false;
+    in property <bool> can-undo: false;
+    in property <bool> can-redo: false;
+    in property <bool> compare-active: false;
+    in property <string> speed-text: "1.00x";
+    in property <float> speed: 1.0;
+    property <bool> speed-not-1: (root.speed - 1.0).abs() > 0.02;
+    in property <bool> has-a: false;
+    in property <string> loop-a-text: "";
+    in property <bool> has-b: false;
+    in property <string> loop-b-text: "";
+
+    callback step-back();
+    callback step-fwd();
+    callback set-point-a();
+    callback set-point-b();
+    callback reset-loop();
+    callback toggle-speed();
+    callback toggle-geo();
+    callback toggle-color();
+    callback crop-toggle();
+    callback undo();
+    callback redo();
+    callback reset-edits();
+    callback compare-hold(bool);
+    callback snapshot();
+
+    out property <bool> ui-hover: bar-ta.has-hover;
+    out property <length> speed-btn-abs-x: spd-btn.absolute-position.x;
+    out property <length> speed-btn-w: spd-btn.width;
+    out property <length> geo-btn-abs-x: btn-geo.absolute-position.x;
+    out property <length> geo-btn-w: btn-geo.width;
+    out property <GlassRect> bar-rect: root.visible ? {
+        x: root.absolute-position.x / 1px,
+        y: root.absolute-position.y / 1px,
+        w: root.width / 1px,
+        h: root.height / 1px,
+        radius: 12,
+    } : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+
+    height: 48px;
+    width: Math.min(root.bar-max-width, bar-layout.preferred-width + 24px);
+    border-radius: 12px;
+    background: #0e1017c7;
+    border-width: 1px;
+    border-color: #ffffff29;
+    clip: true;
+
+    // Перехват ввода фоном панели: драг не тащит окно.
+    bar-ta := TouchArea {
+        width: 100%;
+        height: 100%;
+    }
+
+    property <bool> can-scroll-left: bar-flick.content-x < -4px;
+    property <bool> can-scroll-right: bar-flick.content-x > bar-flick.width - bar-layout.preferred-width + 4px;
+
+    // Тултипы (экспортируются для рендера на верхнем уровне main.slint).
+    out property <string> active-tooltip:
+        btn-back.has-hover ? btn-back.tooltip :
+        btn-fwd.has-hover ? btn-fwd.tooltip :
+        btn-la.has-hover ? btn-la.tooltip :
+        btn-lb.has-hover ? btn-lb.tooltip :
+        btn-rst.has-hover ? btn-rst.tooltip :
+        spd-ta.has-hover ? ("Скорость воспроизведения (" + root.speed-text + ")") :
+        btn-geo.has-hover ? btn-geo.tooltip :
+        btn-crop.has-hover ? btn-crop.tooltip :
+        btn-color.has-hover ? btn-color.tooltip :
+        btn-undo.has-hover ? btn-undo.tooltip :
+        btn-redo.has-hover ? btn-redo.tooltip :
+        btn-clear.has-hover ? btn-clear.tooltip :
+        btn-cmp.has-hover ? "Показать оригинал (удерживать \\)" :
+        btn-cam.has-hover ? btn-cam.tooltip : "";
+
+    out property <length> active-tooltip-center-x:
+        btn-back.has-hover ? (bar-flick.x + bar-flick.content-x + btn-back.x + btn-back.width / 2) :
+        btn-fwd.has-hover ? (bar-flick.x + bar-flick.content-x + btn-fwd.x + btn-fwd.width / 2) :
+        btn-la.has-hover ? (bar-flick.x + bar-flick.content-x + btn-la.x + btn-la.width / 2) :
+        btn-lb.has-hover ? (bar-flick.x + bar-flick.content-x + btn-lb.x + btn-lb.width / 2) :
+        btn-rst.has-hover ? (bar-flick.x + bar-flick.content-x + btn-rst.x + btn-rst.width / 2) :
+        spd-ta.has-hover ? (bar-flick.x + bar-flick.content-x + spd-btn.x + spd-btn.width / 2) :
+        btn-geo.has-hover ? (bar-flick.x + bar-flick.content-x + btn-geo.x + btn-geo.width / 2) :
+        btn-crop.has-hover ? (bar-flick.x + bar-flick.content-x + btn-crop.x + btn-crop.width / 2) :
+        btn-color.has-hover ? (bar-flick.x + bar-flick.content-x + btn-color.x + btn-color.width / 2) :
+        btn-undo.has-hover ? (bar-flick.x + bar-flick.content-x + btn-undo.x + btn-undo.width / 2) :
+        btn-redo.has-hover ? (bar-flick.x + bar-flick.content-x + btn-redo.x + btn-redo.width / 2) :
+        btn-clear.has-hover ? (bar-flick.x + bar-flick.content-x + btn-clear.x + btn-clear.width / 2) :
+        btn-cmp.has-hover ? (bar-flick.x + bar-flick.content-x + btn-cmp.x + btn-cmp.width / 2) :
+        btn-cam.has-hover ? (bar-flick.x + bar-flick.content-x + btn-cam.x + btn-cam.width / 2) : 0px;
+
+    bar-flick := Flickable {
+        x: 12px;
+        y: 6px;
+        width: parent.width - 24px;
+        height: 36px;
+        interactive: bar-layout.preferred-width > self.width;
+
+        bar-layout := HorizontalLayout {
+            spacing: 6px;
+
+            // Пошагово: −1 / +1 кадр (пауза включается автоматически).
+            btn-back := VideoToolButton {
+                icon: @image-url("icons/step-back.svg");
+                tooltip: "Назад на кадр (,)";
+                clicked => root.step-back();
+            }
+            btn-fwd := VideoToolButton {
+                icon: @image-url("icons/step-fwd.svg");
+                tooltip: "Вперёд на кадр (.)";
+                clicked => root.step-fwd();
+            }
+
+            VideoSep {}
+
+            // Петля A <-> B: пилюли с отображением времени точки.
+            btn-la := VideoPillButton {
+                label: root.loop-a-text != "" ? ("A " + root.loop-a-text) : "A";
+                tooltip: root.has-a ? ("Начало петли A: " + root.loop-a-text + " (сбросить)") : "Начало петли A (поставить)";
+                active: root.has-a;
+                clicked => root.set-point-a();
+            }
+            btn-lb := VideoPillButton {
+                label: root.loop-b-text != "" ? ("B " + root.loop-b-text) : "B";
+                tooltip: root.has-b ? ("Конец петли B: " + root.loop-b-text + " (сбросить)") : "Конец петли B (поставить)";
+                active: root.has-b;
+                clicked => root.set-point-b();
+            }
+            btn-rst := VideoToolButton {
+                icon: @image-url("icons/reset.svg");
+                tooltip: "Сбросить петлю A-B";
+                active: root.has-a && root.has-b;
+                enabled: root.has-a || root.has-b;
+                clicked => root.reset-loop();
+            }
+
+            VideoSep {}
+
+            // Скорость (кнопка открывает поповер 0.25x..4x).
+            spd-btn := Rectangle {
+                width: 62px;
+                height: 36px;
+                border-radius: 9px;
+                background: root.speed-open ? #7aa2ff2e : spd-ta.has-hover ? #ffffff1c : transparent;
+                border-width: root.speed-open || root.speed-not-1 ? 1px : 0px;
+                border-color: #7aa2ff66;
+
+                spd-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => root.toggle-speed();
+                }
+
+                HorizontalLayout {
+                    spacing: 5px;
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    alignment: center;
+                    Rectangle {
+                        width: 14px;
+                        height: 36px;
+                        Image {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            width: 14px;
+                            height: 14px;
+                            source: @image-url("icons/speed.svg");
+                            colorize: root.speed-open || root.speed-not-1 ? #a8c4ff : #d8d8e4;
+                        }
+                    }
+                    Text {
+                        text: root.speed-text;
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: root.speed-open || root.speed-not-1 ? #a8c4ff : #d8d8e4;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Геометрия: поворот / отражение / аспект (поповер).
+            btn-geo := VideoToolButton {
+                icon: @image-url("icons/rotate-cw.svg");
+                tooltip: "Геометрия: поворот, отражение, аспект";
+                active: root.geo-open || root.geo-active;
+                clicked => root.toggle-geo();
+            }
+
+            // Кроп видео (интерактивный оверлей).
+            btn-crop := VideoToolButton {
+                icon: @image-url("icons/crop.svg");
+                tooltip: "Кроп видео (без пересоздания сессии)";
+                active: root.crop-open;
+                clicked => root.crop-toggle();
+            }
+
+            // Цвет видео (панель коррекции).
+            btn-color := VideoToolButton {
+                icon: @image-url("icons/palette.svg");
+                tooltip: "Цвет видео (яркость, контраст, экспозиция…)";
+                active: root.color-open;
+                clicked => root.toggle-color();
+            }
+
+            VideoSep {}
+
+            // Undo/Redo/Сброс неразрушающего стека правок.
+            btn-undo := VideoToolButton {
+                icon: @image-url("icons/undo.svg");
+                tooltip: "Отменить правку";
+                enabled: root.can-undo;
+                clicked => root.undo();
+            }
+            btn-redo := VideoToolButton {
+                icon: @image-url("icons/redo.svg");
+                tooltip: "Повторить правку";
+                enabled: root.can-redo;
+                clicked => root.redo();
+            }
+            btn-clear := VideoToolButton {
+                icon: @image-url("icons/reset.svg");
+                tooltip: "Сбросить все правки видео";
+                enabled: root.edited;
+                clicked => root.reset-edits();
+            }
+            // «До/После»: удержание кнопки или клавиши \.
+            btn-cmp := VideoToolButton {
+                icon: @image-url("icons/compare.svg");
+                tooltip: "До/После (удерживать)";
+                active: root.compare-active;
+                holdable: true;
+                clicked => { root.compare-hold(!root.compare-active); }
+                hold-changed(on) => root.compare-hold(on);
+            }
+
+            VideoSep {}
+
+            // Снимок кадра в PNG (F12).
+            btn-cam := VideoToolButton {
+                icon: @image-url("icons/camera.svg");
+                tooltip: "Снимок кадра (F12)";
+                clicked => root.snapshot();
+            }
+        }
+    }
+
+    // Стрелки прокрутки узкого тулбара (тот же стиль, что у аудио).
+    if root.can-scroll-left: Rectangle {
+        x: 2px;
+        y: 6px;
+        width: 22px;
+        height: 36px;
+        border-radius: 6px;
+        background: #0e1017eb;
+        scroll-left-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                bar-flick.content-x = Math.min(bar-flick.content-x + 120px, 0px);
+            }
+        }
+        Text {
+            text: "‹";
+            font-size: 16px;
+            font-weight: 700;
+            color: scroll-left-ta.has-hover ? #ffffff : #a8c4ff;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.can-scroll-right: Rectangle {
+        x: parent.width - self.width - 2px;
+        y: 6px;
+        width: 22px;
+        height: 36px;
+        border-radius: 6px;
+        background: #0e1017eb;
+        scroll-right-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                bar-flick.content-x = Math.max(bar-flick.content-x - 120px, bar-flick.width - bar-layout.preferred-width);
+            }
+        }
+        Text {
+            text: "›";
+            font-size: 16px;
+            font-weight: 700;
+            color: scroll-right-ta.has-hover ? #ffffff : #a8c4ff;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Поповер скорости: 0.25x..4x, пресеты, слайдер, тумблер «Сохранять тон».
+// ---------------------------------------------------------------------------
+export component VideoSpeedPopover inherits Rectangle {
+    in property <bool> open: false;
+    in property <float> speed: 1.0;
+    in property <string> speed-text: "1.00x";
+    in property <bool> preserve-pitch: true;
+
+    callback close();
+    callback select-preset(float);
+    callback slider-changed(float);
+    callback reset-speed();
+    callback toggle-preserve-pitch(bool);
+
+    out property <bool> ui-hover: pop-ta.has-hover;
+    out property <GlassRect> pop-rect: root.visible ? {
+        x: root.absolute-position.x / 1px,
+        y: root.absolute-position.y / 1px,
+        w: root.width / 1px,
+        h: root.height / 1px,
+        radius: 12,
+    } : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+
+    opacity: root.open ? 1.0 : 0.0;
+    visible: self.opacity > 0.01;
+    animate opacity { duration: 150ms; easing: ease-out; }
+
+    border-radius: 12px;
+    background: #0f1118f5;
+    border-width: 1px;
+    border-color: #ffffff29;
+    width: 272px;
+    height: 162px;
+
+    // Перехват ввода фоном поповера (не тащит окно, не закрывает себя).
+    pop-ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        pointer-event(ev) => {}
+    }
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            Text {
+                text: "Скорость";
+                font-size: 13px;
+                font-weight: 700;
+                color: #e8e8f0;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Text {
+                text: root.speed-text;
+                font-size: 13px;
+                font-weight: 700;
+                color: #7aa2ff;
+                vertical-alignment: center;
+            }
+        }
+
+        // Пресеты (включая крайние 3.0x; 0.25x..4x — слайдером).
+        HorizontalLayout {
+            spacing: 5px;
+            alignment: space-between;
+            for p in [
+                { v: 0.5, t: "0.5x" },
+                { v: 0.75, t: "0.75x" },
+                { v: 1.0, t: "1.0x" },
+                { v: 1.25, t: "1.25x" },
+                { v: 1.5, t: "1.5x" },
+                { v: 2.0, t: "2.0x" },
+                { v: 3.0, t: "3.0x" },
+            ]: Rectangle {
+                height: 24px;
+                width: 32px;
+                border-radius: 5px;
+                background: (root.speed - p.v).abs() < 0.02 ? #7aa2ff33 : p-ta.has-hover ? #ffffff1c : #ffffff0a;
+                border-width: 1px;
+                border-color: (root.speed - p.v).abs() < 0.02 ? #7aa2ff88 : #ffffff14;
+                p-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => root.select-preset(p.v);
+                }
+                Text {
+                    text: p.t;
+                    font-size: 10px;
+                    color: (root.speed - p.v).abs() < 0.02 ? #ffffff : #c0c6d8;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // Плавный слайдер 0.25x..4x (нормализация: 0.25 + v * 3.75).
+        VideoHSlider {
+            value: (root.speed - 0.25) / 3.75;
+            center: (1.0 - 0.25) / 3.75; // риска на 1.0x
+            changed(v) => root.slider-changed(0.25 + v * 3.75);
+            reset_requested => root.reset-speed();
+        }
+
+        HorizontalLayout {
+            spacing: 6px;
+            cb := CheckBox {
+                text: "Сохранять высоту тона";
+                checked: root.preserve-pitch;
+                toggled => root.toggle-preserve-pitch(self.checked);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Поповер геометрии: поворот (4 режима), отражения, соотношение сторон.
+// ---------------------------------------------------------------------------
+export component VideoGeoPopover inherits Rectangle {
+    in property <bool> open: false;
+    in property <int> quarter-turns: 0;   // 0..3 (CW)
+    in property <bool> flip-h: false;
+    in property <bool> flip-v: false;
+    in property <int> aspect: 0;          // индекс AspectMode
+
+    callback close();
+    callback set-rotation(int);   // абсолют: 0/1/2/3 четверти
+    callback toggle-flip-h();
+    callback toggle-flip-v();
+    callback set-aspect(int);
+    callback reset-geo();
+
+    out property <bool> ui-hover: pop-ta.has-hover;
+    out property <GlassRect> pop-rect: root.visible ? {
+        x: root.absolute-position.x / 1px,
+        y: root.absolute-position.y / 1px,
+        w: root.width / 1px,
+        h: root.height / 1px,
+        radius: 12,
+    } : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+
+    opacity: root.open ? 1.0 : 0.0;
+    visible: self.opacity > 0.01;
+    animate opacity { duration: 150ms; easing: ease-out; }
+
+    border-radius: 12px;
+    background: #0f1118f5;
+    border-width: 1px;
+    border-color: #ffffff29;
+    width: 264px;
+    height: 306px;
+
+    pop-ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        pointer-event(ev) => {}
+    }
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            Text {
+                text: "Геометрия";
+                font-size: 13px;
+                font-weight: 700;
+                color: #e8e8f0;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            // Кнопка закрытия
+            Rectangle {
+                width: 26px;
+                height: 26px;
+                border-radius: 6px;
+                background: close-ta.has-hover ? #e055554d : transparent;
+                close-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => root.close();
+                }
+                Text {
+                    text: "×";
+                    font-size: 15px;
+                    color: #d8d8e4;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Text {
+            text: "Поворот";
+            font-size: 11px;
+            color: #8a92a8;
+            vertical-alignment: center;
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: space-between;
+            for r in [
+                { q: 0, t: "0°" },
+                { q: 1, t: "+90°" },
+                { q: 2, t: "180°" },
+                { q: 3, t: "-90°" },
+            ]: Rectangle {
+                height: 26px;
+                width: (parent.width - 18px) / 4;
+                border-radius: 13px;
+                background: root.quarter-turns == r.q ? #7aa2ff2e : gr-ta.has-hover ? #ffffff1c : #ffffff0d;
+                border-width: 1px;
+                border-color: root.quarter-turns == r.q ? #7aa2ff88 : #ffffff14;
+                gr-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => root.set-rotation(r.q);
+                }
+                Text {
+                    text: r.t;
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: root.quarter-turns == r.q ? #a8c4ff : #c0c6d8;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Text {
+            text: "Отражение";
+            font-size: 11px;
+            color: #8a92a8;
+            vertical-alignment: center;
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            VideoChip { label: "Горизонталь"; active: root.flip-h; clicked => root.toggle-flip-h(); }
+            VideoChip { label: "Вертикаль"; active: root.flip-v; clicked => root.toggle-flip-v(); }
+            Rectangle { horizontal-stretch: 1; }
+            VideoChip { label: "Сброс"; active: false; clicked => root.reset-geo(); }
+        }
+
+        Text {
+            text: "Соотношение сторон";
+            font-size: 11px;
+            color: #8a92a8;
+            vertical-alignment: center;
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: space-between;
+            VideoChip { label: "Авто"; active: root.aspect == 0; clicked => root.set-aspect(0); }
+            VideoChip { label: "16:9"; active: root.aspect == 1; clicked => root.set-aspect(1); }
+            VideoChip { label: "4:3"; active: root.aspect == 2; clicked => root.set-aspect(2); }
+            VideoChip { label: "21:9"; active: root.aspect == 3; clicked => root.set-aspect(3); }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            VideoChip { label: "1:1"; active: root.aspect == 4; clicked => root.set-aspect(4); }
+            VideoChip { label: "Заполнить окно"; active: root.aspect == 5; clicked => root.set-aspect(5); }
+            Rectangle { horizontal-stretch: 1; }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Панель цвета видео: 8 слайдеров (зона клика 28px, риска дефолта, двойной
+// клик — сброс параметра, редактируемые числа) + строка-подсказка 13px.
+// ---------------------------------------------------------------------------
+export component VideoColorPanel inherits Rectangle {
+    in property <bool> open: false;
+    // Позиции слайдеров 0..1 и тексты значений (индексы = video_tools::COLOR_FIELDS).
+    in property <[float]> values: [];
+    in property <[string]> texts: [];
+    in property <bool> edited: false;
+
+    callback close();
+    callback changed(int, float);
+    callback reset-param(int);
+    callback value-entered(int, string);
+    callback drag-start(int);
+    callback drag-end(int);
+    callback reset-all();
+
+    out property <bool> ui-hover: panel-ta.has-hover
+        || r0.hovered || r1.hovered || r2.hovered || r3.hovered
+        || r4.hovered || r5.hovered || r6.hovered || r7.hovered;
+    out property <GlassRect> panel-rect: root.visible ? {
+        x: root.absolute-position.x / 1px,
+        y: root.absolute-position.y / 1px,
+        w: root.width / 1px,
+        h: root.height / 1px,
+        radius: 14,
+    } : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+
+    height: 392px;
+    width: 420px;
+    border-radius: 14px;
+    background: #0f1118f5;
+    border-width: 1px;
+    border-color: #ffffff29;
+
+    opacity: root.open ? 1.0 : 0.0;
+    visible: self.opacity > 0.01;
+    animate opacity { duration: 150ms; easing: ease-out; }
+
+    // Перехват ввода фоном панели (драг слайдера не тащит окно).
+    panel-ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        pointer-event(ev) => {}
+    }
+
+    // Верхняя строка-подсказка 13px (по наведению на конкретный слайдер).
+    property <string> hint:
+        r0.hovered ? "Яркость: −1..+1, 0 — нейтрально (двойной клик — сброс)" :
+        r1.hovered ? "Контраст: 0.25..3.00, 1.00 — нейтрально" :
+        r2.hovered ? "Насыщенность: 0..3.00, 1.00 — нейтрально (0 — ч/б)" :
+        r3.hovered ? "Гамма: 0.25..4.00, 1.00 — нейтрально" :
+        r4.hovered ? "Экспозиция: −3..+3 EV, 0 — нейтрально" :
+        r5.hovered ? "Температура: −1 холодный..+1 тёплый, 0 — нейтрально" :
+        r6.hovered ? "Тинт: −1 зелёный..+1 маджента, 0 — нейтрально" :
+        r7.hovered ? "Резкость: 0..2, 0 — нейтрально (Unsharp Mask 3×3)" :
+        root.edited ? "Правки применяются на GPU без пересоздания сессии — «До/После»: удерживать \\" :
+        "Цвет видео: наведите на слайдер для описания, двойной клик — сброс";
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 8px;
+
+        // Шапка: заголовок + сброс всех + закрыть.
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "Цвет видео";
+                font-size: 14px;
+                font-weight: 700;
+                color: #e8e8f0;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Rectangle {
+                width: 56px;
+                height: 26px;
+                border-radius: 6px;
+                background: reset-ta.has-hover ? #ffffff1c : transparent;
+                border-width: 1px;
+                border-color: #ffffff1f;
+                reset-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    enabled: root.edited;
+                    clicked => root.reset-all();
+                }
+                Text {
+                    text: "Сбросить";
+                    font-size: 11px;
+                    color: root.edited ? #d8d8e4 : #6a6a78;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle {
+                width: 26px;
+                height: 26px;
+                border-radius: 6px;
+                background: close-ta.has-hover ? #e055554d : transparent;
+                close-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => root.close();
+                }
+                Text {
+                    text: "×";
+                    font-size: 15px;
+                    color: #d8d8e4;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // Строка-подсказка 13px.
+        Rectangle {
+            height: 28px;
+            border-radius: 6px;
+            background: #ffffff14;
+            border-width: 1px;
+            border-color: #ffffff18;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                Text {
+                    text: root.hint;
+                    font-size: 13px;
+                    font-weight: 500;
+                    color: #DCE2EE;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // 8 слайдеров (индексы = порядок в video_tools::COLOR_NAMES).
+        r0 := VideoColorRow {
+            label: "Яркость";
+            value: root.values[0];
+            value-text: root.texts[0];
+            center-x: 0.5;
+            changed(v) => root.changed(0, v);
+            reset-requested => root.reset-param(0);
+            value-committed(t) => root.value-entered(0, t);
+            drag-start => root.drag-start(0);
+            drag-end => root.drag-end(0);
+        }
+        r1 := VideoColorRow {
+            label: "Контраст";
+            value: root.values[1];
+            value-text: root.texts[1];
+            center-x: (1.0 - 0.25) / 2.75;
+            changed(v) => root.changed(1, v);
+            reset-requested => root.reset-param(1);
+            value-committed(t) => root.value-entered(1, t);
+            drag-start => root.drag-start(1);
+            drag-end => root.drag-end(1);
+        }
+        r2 := VideoColorRow {
+            label: "Насыщенность";
+            value: root.values[2];
+            value-text: root.texts[2];
+            center-x: 1.0 / 3.0;
+            changed(v) => root.changed(2, v);
+            reset-requested => root.reset-param(2);
+            value-committed(t) => root.value-entered(2, t);
+            drag-start => root.drag-start(2);
+            drag-end => root.drag-end(2);
+        }
+        r3 := VideoColorRow {
+            label: "Гамма";
+            value: root.values[3];
+            value-text: root.texts[3];
+            center-x: (1.0 - 0.25) / 3.75;
+            changed(v) => root.changed(3, v);
+            reset-requested => root.reset-param(3);
+            value-committed(t) => root.value-entered(3, t);
+            drag-start => root.drag-start(3);
+            drag-end => root.drag-end(3);
+        }
+        r4 := VideoColorRow {
+            label: "Экспозиция";
+            value: root.values[4];
+            value-text: root.texts[4];
+            center-x: 0.5;
+            changed(v) => root.changed(4, v);
+            reset-requested => root.reset-param(4);
+            value-committed(t) => root.value-entered(4, t);
+            drag-start => root.drag-start(4);
+            drag-end => root.drag-end(4);
+        }
+        r5 := VideoColorRow {
+            label: "Температура";
+            value: root.values[5];
+            value-text: root.texts[5];
+            center-x: 0.5;
+            changed(v) => root.changed(5, v);
+            reset-requested => root.reset-param(5);
+            value-committed(t) => root.value-entered(5, t);
+            drag-start => root.drag-start(5);
+            drag-end => root.drag-end(5);
+        }
+        r6 := VideoColorRow {
+            label: "Тинт";
+            value: root.values[6];
+            value-text: root.texts[6];
+            center-x: 0.5;
+            changed(v) => root.changed(6, v);
+            reset-requested => root.reset-param(6);
+            value-committed(t) => root.value-entered(6, t);
+            drag-start => root.drag-start(6);
+            drag-end => root.drag-end(6);
+        }
+        r7 := VideoColorRow {
+            label: "Резкость";
+            value: root.values[7];
+            value-text: root.texts[7];
+            center-x: 0.0;
+            changed(v) => root.changed(7, v);
+            reset-requested => root.reset-param(7);
+            value-committed(t) => root.value-entered(7, t);
+            drag-start => root.drag-start(7);
+            drag-end => root.drag-end(7);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Интерактивный кроп видео: затемнение, рамка + 8 ручек + сетка третей,
+// пресеты пропорций, размер и действия. Геометрия приходит из Rust в
+// логических пикселях окна (display rect кадра + рамка кропа).
+// ---------------------------------------------------------------------------
+export component VideoCropOverlay inherits Rectangle {
+    in property <bool> open: false;
+    visible: self.opacity > 0.01;
+    opacity: root.open ? 1.0 : 0.0;
+    animate opacity { duration: 150ms; easing: ease-out; }
+
+    in property <float> img-x;
+    in property <float> img-y;
+    in property <float> img-w;
+    in property <float> img-h;
+    in property <float> rect-x;
+    in property <float> rect-y;
+    in property <float> rect-w;
+    in property <float> rect-h;
+    in property <string> size-text;
+    in property <int> ratio-index: 0;
+    in property <bool> busy: false;
+
+    callback drag-start(float, float);
+    callback drag-move(float, float);
+    callback drag-end();
+    callback apply();
+    callback cancel();
+    callback preset(int);
+
+    background: transparent;
+
+    // Рамка (сокращения для читаемости).
+    property <length> rx: root.rect-x * 1px;
+    property <length> ry: root.rect-y * 1px;
+    property <length> rw: root.rect-w * 1px;
+    property <length> rh: root.rect-h * 1px;
+
+    // Вся область поглощает ввод (пан/зум кадра отключены в режиме кропа).
+    crop-ta := TouchArea {
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down {
+                root.drag-start(self.mouse-x / 1px, self.mouse-y / 1px);
+            }
+            if ev.kind == PointerEventKind.up {
+                root.drag-end();
+            }
+        }
+        moved => {
+            root.drag-move(self.mouse-x / 1px, self.mouse-y / 1px);
+        }
+    }
+
+    // Группа затемнения/рамки/ручек — в координатах отображаемого кадра.
+    Rectangle {
+        x: root.img-x * 1px;
+        y: root.img-y * 1px;
+        width: root.img-w * 1px;
+        height: root.img-h * 1px;
+
+        // Затемнение вне рамки: 4 полосы.
+        Rectangle {
+            x: 0; y: 0;
+            width: parent.width;
+            height: ry - root.img-y * 1px;
+            background: #96000000;
+        }
+        Rectangle {
+            x: 0;
+            y: ry - root.img-y * 1px + rh;
+            width: parent.width;
+            height: parent.height - (ry - root.img-y * 1px) - rh;
+            background: #96000000;
+        }
+        Rectangle {
+            x: 0;
+            y: ry - root.img-y * 1px;
+            width: rx - root.img-x * 1px;
+            height: rh;
+            background: #96000000;
+        }
+        Rectangle {
+            x: rx - root.img-x * 1px + rw;
+            y: ry - root.img-y * 1px;
+            width: parent.width - (rx - root.img-x * 1px) - rw;
+            height: rh;
+            background: #96000000;
+        }
+
+        // Сетка третей внутри рамки.
+        Rectangle { x: rx - root.img-x * 1px + rw / 3; y: ry - root.img-y * 1px; width: 1px; height: rh; background: #ffffff30; }
+        Rectangle { x: rx - root.img-x * 1px + 2 * rw / 3; y: ry - root.img-y * 1px; width: 1px; height: rh; background: #ffffff30; }
+        Rectangle { x: rx - root.img-x * 1px; y: ry - root.img-y * 1px + rh / 3; width: rw; height: 1px; background: #ffffff30; }
+        Rectangle { x: rx - root.img-x * 1px; y: ry - root.img-y * 1px + 2 * rh / 3; width: rw; height: 1px; background: #ffffff30; }
+
+        // Граница рамки.
+        Rectangle {
+            x: rx - root.img-x * 1px;
+            y: ry - root.img-y * 1px;
+            width: rw;
+            height: rh;
+            border-width: 1.5px;
+            border-color: #7aa2ff;
+            background: transparent;
+        }
+
+        // 8 ручек: 4 угла + 4 середины сторон (хит-тест — в Rust).
+        for c in [
+            {x: 0, y: 0}, {x: 1, y: 0}, {x: 0, y: 1}, {x: 1, y: 1},
+            {x: 0.5, y: 0}, {x: 0.5, y: 1}, {x: 0, y: 0.5}, {x: 1, y: 0.5},
+        ]: Rectangle {
+            x: rx - root.img-x * 1px + c.x * rw - (c.x == 0.5 || c.y == 0.5 ? 5px : 6px);
+            y: ry - root.img-y * 1px + c.y * rh - (c.x == 0.5 || c.y == 0.5 ? 5px : 6px);
+            width: c.x == 0.5 || c.y == 0.5 ? 10px : 12px;
+            height: c.x == 0.5 || c.y == 0.5 ? 10px : 12px;
+            border-radius: 3px;
+            background: #ffffff;
+            border-width: 1.5px;
+            border-color: #7aa2ff;
+        }
+    }
+
+    // Панель режима кропа: пресеты + размер + действия. Размещается в слоте
+    // тулбара (над HUD: 64px панель + 8px зазор) — HUD с таймлайном остаётся
+    // доступным во время кропа, панель не перекрывает его.
+    Rectangle {
+        x: (root.width - self.width) / 2;
+        y: root.height - self.height - (root.open ? 116px : 108px);
+        animate y { duration: 150ms; easing: ease-out; }
+        width: crop-controls.preferred-width + 20px;
+        height: 44px;
+        border-radius: 12px;
+        background: #0e1017c7;
+        border-width: 1px;
+        border-color: #ffffff29;
+
+        // Перехват ввода фоном панели действий.
+        TouchArea {}
+
+        crop-controls := HorizontalLayout {
+            padding: 8px;
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 6px;
+            alignment: center;
+
+            VideoChip { label: "Свободно"; active: root.ratio-index == 0; clicked => root.preset(0); }
+            VideoChip { label: "1:1"; active: root.ratio-index == 1; clicked => root.preset(1); }
+            VideoChip { label: "16:9"; active: root.ratio-index == 2; clicked => root.preset(2); }
+            VideoChip { label: "4:3"; active: root.ratio-index == 3; clicked => root.preset(3); }
+            VideoChip { label: "21:9"; active: root.ratio-index == 4; clicked => root.preset(4); }
+            Rectangle { width: 6px; }
+            Text {
+                text: root.size-text;
+                font-size: 12px;
+                color: #e8e8f0;
+                vertical-alignment: center;
+            }
+            Rectangle { width: 6px; }
+            Rectangle {
+                height: 30px;
+                width: apply-text.preferred-width + 24px;
+                border-radius: 7px;
+                background: root.busy ? #1e1e2c : (apply-ta.has-hover ? #4c74e8 : #3a5fd0);
+                apply-ta := TouchArea {
+                    enabled: !root.busy;
+                    mouse-cursor: pointer;
+                    clicked => root.apply();
+                }
+                apply-text := Text {
+                    text: "Применить";
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: #f3f5fa;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle {
+                height: 30px;
+                width: cancel-text.preferred-width + 24px;
+                border-radius: 7px;
+                background: cancel-ta.has-hover ? #ffffff1c : transparent;
+                border-width: 1px;
+                border-color: #ffffff1f;
+                cancel-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => root.cancel();
+                }
+                cancel-text := Text {
+                    text: "Отмена";
+                    font-size: 12px;
+                    color: #d8d8e4;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}

@@ -587,6 +587,10 @@ impl Renderer {
         // не pl_tex: уничтожаются напрямую в контексте до pl_opengl_destroy.
         if let Some(gl) = &self.gl {
             self.image_pass.destroy_gfx(gl);
+            // GL-ресурсы цветокоррекции видео (FBO/программы/VAO) — тоже
+            // собственные объекты, уничтожаются до pl_opengl_destroy.
+            // SAFETY: контекст current.
+            unsafe { self.video_pass.destroy_gfx(gl) };
         }
         self.image_pass.destroy_tex();
         self.video_pass.destroy_tex();

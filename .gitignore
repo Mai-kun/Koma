@@ -1,1 +1,12 @@
 /target
+
+# OS migration safety ignores
+target/
+bin/
+obj/
+node_modules/
+.venv/
+.env
+*.key
+*secret*
+appsettings.Development.json

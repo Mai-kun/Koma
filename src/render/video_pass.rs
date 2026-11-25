@@ -18,6 +18,7 @@
 //! текущий кадр остаётся отрисованным.
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
+use core::num::NonZeroU32;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,7 +35,12 @@ use super::placebo;
 use crate::audio::clock::AudioClock;
 use crate::media::subtitles::{SubBitmap, SubtitleEngine};
 use crate::media::video_dec::{ExternalSub, FrameMsg, SubEvent, VideoFrame, VideoInfo};
+use crate::render::image_edit::ColorAdjustment;
 use crate::settings::{self, Quality, SubMode};
+use crate::media::ffmpeg_lazy::ffi;
+use crate::video_tools::{
+    combined_quarters, crop_to_frame, dest_rect_edits, wall_delay_us, FrameRect, VideoEdits,
+};
 
 /// `GL_RGBA8` — внутренний формат target-обёртки (см. `pl_opengl_wrap_params`).
 const GL_RGBA8: c_int = 0x8058;
@@ -67,6 +73,12 @@ const ATLAS_MAX: i32 = 4096;
 const GATE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Период телеметрии рендера (каждый N-й отрисованный кадр).
 const RENDER_LOG_EVERY: u64 = 120;
+/// Дедлайн ожидания кадров покадрового шага: декодер добирает кадры после
+/// seek не мгновенно (ключевой кадр может быть далеко); по таймауту показ
+/// новейшего доступного кадра — шаг не может зависнуть.
+const STEP_TIMEOUT: Duration = Duration::from_millis(300);
+/// Интервал опроса кадров шага (redraw_delay при активном шаге).
+const STEP_POLL: u64 = 8_000;
 
 // C-глобалы libplacebo (пресеты рендера). В биндинги bindgen не попали
 // (allowlist `PL_.*` — верхний регистр), объявляем вручную; символы проверены
@@ -76,6 +88,369 @@ unsafe extern "C" {
     static pl_render_default_params: placebo::pl_render_params;
     static pl_render_fast_params: placebo::pl_render_params;
     static pl_render_high_quality_params: placebo::pl_render_params;
+}
+
+// ---------------------------------------------------------------------------
+// Цветокоррекция видео: uniform-проходы (по образцу проверенного gfx.rs)
+// ---------------------------------------------------------------------------
+
+/// RGBA8-таргет (GL-текстура + FBO) для пайплайна цветокоррекции.
+struct ColorRt {
+    tex: NonZeroU32,
+    fbo: NonZeroU32,
+    w: i32,
+    h: i32,
+}
+
+/// GL-инфраструктура цветокоррекции видео. Три программы (pre-пасс резкости
+/// Unsharp Mask 3×3, точечная цветокоррекция, копия на экран) компилируются
+/// ОДИН РАЗ; параметры драга идут через `glUniform` — никакой перекомпиляции
+/// шейдеров (требование NVIDIA-безопасности из gfx.rs: ветвления и
+/// texelFetch в шейдере отсутствуют, резкость — отдельным минимальным
+/// пассом). Применяется СТРОГО к видеокадру: субтитры libass рисуются
+/// отдельным вызовом `pl_render_image` ПОСЛЕ цвет-пасса
+/// (`skip_target_clearing`), UI — FemtoVG поверх всего.
+struct VideoColorGfx {
+    is_es: bool,
+    vao: Option<glow::NativeVertexArray>,
+    vbo: Option<glow::NativeBuffer>,
+    sharpen: Option<glow::NativeProgram>,
+    u_sharp_size: Option<glow::NativeUniformLocation>,
+    u_sharp_amt: Option<glow::NativeUniformLocation>,
+    color: Option<glow::NativeProgram>,
+    u_color: [Option<glow::NativeUniformLocation>; COLOR_UNIS],
+    copy: Option<glow::NativeProgram>,
+    rt_a: Option<ColorRt>,
+    rt_b: Option<ColorRt>,
+}
+
+/// uniform'ы цвет-пасса: 0 — текстура, 1..7 — параметры (порядок = запись).
+const COLOR_UNIS: usize = 8;
+const COLOR_UNI_NAMES: [&str; COLOR_UNIS] = [
+    "u_tex",
+    "u_exposure",
+    "u_brightness",
+    "u_contrast",
+    "u_saturation",
+    "u_gamma",
+    "u_temperature",
+    "u_tint",
+];
+
+/// Вершинный шейдер фуллскрин-квада (как в gfx.rs).
+const VS_QUAD: &str = r#"
+in vec2 a_pos;
+out vec2 v_uv;
+void main() {
+    v_uv = a_pos * 0.5 + 0.5;
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+"#;
+
+/// Копия в таргет (перенос кадра на экран; сэмплер — TEXTURE0).
+const FS_COPY: &str = r#"
+uniform sampler2D u_tex;
+in vec2 v_uv;
+out vec4 o_color;
+void main() { o_color = texture(u_tex, v_uv); }
+"#;
+
+/// Pre-пасс резкости (Unsharp Mask 3×3) — дословно проверенный FS_SHARPEN
+/// из gfx.rs (отдельный минимальный шейдер: девять выборок в одном шейдере
+/// с цветокоррекцией провоцировали ошибку компиляции NVIDIA).
+const FS_SHARPEN: &str = r#"
+uniform sampler2D u_tex;
+uniform vec2 u_size;
+uniform float u_sharpen;
+in vec2 v_uv;
+out vec4 o_color;
+
+void main() {
+    vec2 t = 1.0 / u_size;
+    vec4 s = texture(u_tex, v_uv);
+    vec3 c = s.rgb;
+    vec3 n0 = texture(u_tex, v_uv + vec2(-t.x, -t.y)).rgb;
+    vec3 n1 = texture(u_tex, v_uv + vec2( 0.0, -t.y)).rgb;
+    vec3 n2 = texture(u_tex, v_uv + vec2( t.x, -t.y)).rgb;
+    vec3 n3 = texture(u_tex, v_uv + vec2(-t.x,  0.0)).rgb;
+    vec3 n4 = texture(u_tex, v_uv + vec2( t.x,  0.0)).rgb;
+    vec3 n5 = texture(u_tex, v_uv + vec2(-t.x,  t.y)).rgb;
+    vec3 n6 = texture(u_tex, v_uv + vec2( 0.0,  t.y)).rgb;
+    vec3 n7 = texture(u_tex, v_uv + vec2( t.x,  t.y)).rgb;
+    vec3 blur = (c + n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7) / 9.0;
+    c = clamp(c + u_sharpen * (c - blur), 0.0, 1.0);
+    o_color = vec4(c, s.a);
+}
+"#;
+
+/// Точечная цветокоррекция видеокадра: формулы точь-в-точь повторяют
+/// CPU-экспорт (`ColorAdjustment::transform_rgb`, src/render/image_edit.rs)
+/// в подмножестве слайдеров панели «Цвет видео» — предпросмотр и снимок
+/// кадра идентичны. Порядок: экспозиция → яркость/контраст → насыщенность →
+/// температура → тинт → гамма → кламп.
+const FS_VCOLOR: &str = r#"
+uniform sampler2D u_tex;
+uniform float u_exposure;
+uniform float u_brightness;
+uniform float u_contrast;
+uniform float u_saturation;
+uniform float u_gamma;
+uniform float u_temperature;
+uniform float u_tint;
+in vec2 v_uv;
+out vec4 o_color;
+
+const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+void main() {
+    vec4 s = texture(u_tex, v_uv);
+    vec3 c = s.rgb;
+    c *= exp2(u_exposure);
+    c = u_contrast * c + u_brightness;
+    float luma = dot(c, LUMA);
+    c = mix(vec3(luma), c, u_saturation);
+    c.r *= 1.0 + 0.25 * u_temperature;
+    c.b *= 1.0 - 0.25 * u_temperature;
+    c.g *= 1.0 - 0.25 * u_tint;
+    c = pow(max(c, vec3(0.0)), vec3(1.0 / u_gamma));
+    o_color = vec4(clamp(c, 0.0, 1.0), s.a);
+}
+"#;
+
+impl VideoColorGfx {
+    /// Создать программы и таргеты (идемпотентно; пересоздание — при смене
+    /// размеров окна).
+    fn ensure(
+        &mut self,
+        gl: &glow::Context,
+        w: i32,
+        h: i32,
+    ) -> anyhow::Result<()> {
+        if w <= 0 || h <= 0 {
+            anyhow::bail!("цвет-пасс видео: нулевой viewport {w}x{h}");
+        }
+        // SAFETY: контекст current (BeforeRendering); все объекты — наши.
+        unsafe {
+            if self.vbo.is_none() {
+                let version = gl.get_parameter_string(glow::VERSION);
+                self.is_es = version.contains("ES");
+                let vao = gl
+                    .create_vertex_array()
+                    .map_err(|e| anyhow::anyhow!("vao цвет-пасса: {e}"))?;
+                let vbo = gl
+                    .create_buffer()
+                    .map_err(|e| anyhow::anyhow!("vbo цвет-пасса: {e}"))?;
+                gl.bind_vertex_array(Some(vao));
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+                let verts: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
+                gl.buffer_data_u8_slice(
+                    glow::ARRAY_BUFFER,
+                    core::slice::from_raw_parts(verts.as_ptr().cast(), 32),
+                    glow::STATIC_DRAW,
+                );
+                gl.enable_vertex_attrib_array(0);
+                gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 8, 0);
+                gl.bind_vertex_array(None);
+                gl.bind_buffer(glow::ARRAY_BUFFER, None);
+                let sharpen = Self::compile(gl, self.is_es, VS_QUAD, FS_SHARPEN)?;
+                let color = Self::compile(gl, self.is_es, VS_QUAD, FS_VCOLOR)?;
+                let copy = Self::compile(gl, self.is_es, VS_QUAD, FS_COPY)?;
+                self.u_sharp_size = gl.get_uniform_location(sharpen, "u_size");
+                self.u_sharp_amt = gl.get_uniform_location(sharpen, "u_sharpen");
+                self.u_color = COLOR_UNI_NAMES
+                    .iter()
+                    .map(|n| gl.get_uniform_location(color, n))
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .expect("число uniform'ов цвет-пасса");
+                self.vao = Some(vao);
+                self.vbo = Some(vbo);
+                self.sharpen = Some(sharpen);
+                self.color = Some(color);
+                self.copy = Some(copy);
+            }
+            let recreate = self.rt_a.as_ref().is_none_or(|rt| rt.w != w || rt.h != h);
+            if recreate {
+                if let Some(mut rt) = self.rt_a.take() {
+                    Self::drop_rt(gl, &mut rt);
+                }
+                if let Some(mut rt) = self.rt_b.take() {
+                    Self::drop_rt(gl, &mut rt);
+                }
+                self.rt_a = Some(Self::create_rt(gl, w, h)?);
+                self.rt_b = Some(Self::create_rt(gl, w, h)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Компиляция программы (как в gfx.rs; a_pos — location 0).
+    ///
+    /// SAFETY: контекст current.
+    unsafe fn compile(
+        gl: &glow::Context,
+        is_es: bool,
+        vs: &str,
+        fs: &str,
+    ) -> anyhow::Result<glow::NativeProgram> {
+        let version = if is_es {
+            "#version 300 es\nprecision mediump float;\n"
+        } else {
+            "#version 330 core\n"
+        };
+        let (vs, fs) = (format!("{version}{vs}"), format!("{version}{fs}"));
+        let shader = |kind: u32, src: &str| -> anyhow::Result<glow::NativeShader> {
+            // SAFETY: контекст current; новый шейдер.
+            let sh = unsafe { gl.create_shader(kind) }
+                .map_err(|e| anyhow::anyhow!("create_shader: {e}"))?;
+            unsafe {
+                gl.shader_source(sh, src);
+                gl.compile_shader(sh);
+                let ok = gl.get_shader_compile_status(sh);
+                let log = gl.get_shader_info_log(sh);
+                anyhow::ensure!(ok, "шейдер не скомпилился: {log}");
+            }
+            Ok(sh)
+        };
+        // SAFETY: только что созданные шейдеры; программа новая.
+        unsafe {
+            let vsh = shader(glow::VERTEX_SHADER, &vs)?;
+            let fsh = shader(glow::FRAGMENT_SHADER, &fs)?;
+            let program = gl
+                .create_program()
+                .map_err(|e| anyhow::anyhow!("create_program: {e}"))?;
+            gl.attach_shader(program, vsh);
+            gl.attach_shader(program, fsh);
+            gl.bind_attrib_location(program, 0, "a_pos");
+            gl.link_program(program);
+            gl.delete_shader(vsh);
+            gl.delete_shader(fsh);
+            anyhow::ensure!(
+                gl.get_program_link_status(program),
+                "линковка: {}",
+                gl.get_program_info_log(program)
+            );
+            Ok(program)
+        }
+    }
+
+    /// RGBA8-таргет (LINEAR/CLAMP) — упрощённый аналог gfx::create_rt.
+    ///
+    /// SAFETY: контекст current.
+    unsafe fn create_rt(gl: &glow::Context, w: i32, h: i32) -> anyhow::Result<ColorRt> {
+        unsafe {
+            let tex = gl
+                .create_texture()
+                .map_err(|e| anyhow::anyhow!("tex цвет-пасса: {e}"))?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                w,
+                h,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(None),
+            );
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            let fbo = gl
+                .create_framebuffer()
+                .map_err(|e| anyhow::anyhow!("FBO цвет-пасса: {e}"))?;
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(fbo));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(tex),
+                0,
+            );
+            let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            anyhow::ensure!(status == glow::FRAMEBUFFER_COMPLETE, "FBO неполон (0x{status:x})");
+            let (tex_nz, fbo_nz) = (
+                NonZeroU32::new(tex.0.get()),
+                NonZeroU32::new(fbo.0.get()),
+            );
+            let (Some(tex), Some(fbo)) = (tex_nz, fbo_nz) else {
+                anyhow::bail!("нулевые хэндлы цвет-пасса");
+            };
+            Ok(ColorRt { tex, fbo, w, h })
+        }
+    }
+
+    /// Освобождение таргета.
+    ///
+    /// SAFETY: контекст current.
+    unsafe fn drop_rt(gl: &glow::Context, rt: &mut ColorRt) {
+        unsafe {
+            gl.delete_framebuffer(glow::NativeFramebuffer(rt.fbo));
+            gl.delete_texture(glow::NativeTexture(rt.tex));
+        }
+    }
+
+    /// Полное освобождение (teardown).
+    ///
+    /// SAFETY: контекст current.
+    unsafe fn destroy(&mut self, gl: &glow::Context) {
+        unsafe {
+            if let Some(mut rt) = self.rt_a.take() {
+                Self::drop_rt(gl, &mut rt);
+            }
+            if let Some(mut rt) = self.rt_b.take() {
+                Self::drop_rt(gl, &mut rt);
+            }
+            if let Some(p) = self.sharpen.take() {
+                gl.delete_program(p);
+            }
+            if let Some(p) = self.color.take() {
+                gl.delete_program(p);
+            }
+            if let Some(p) = self.copy.take() {
+                gl.delete_program(p);
+            }
+            if let Some(b) = self.vbo.take() {
+                gl.delete_buffer(b);
+            }
+            if let Some(v) = self.vao.take() {
+                gl.delete_vertex_array(v);
+            }
+        }
+    }
+
+    /// Нарисовать квад активной программой.
+    ///
+    /// SAFETY: контекст current; программа/VAO привязаны вызывающим.
+    unsafe fn draw_quad(&self, gl: &glow::Context) {
+        unsafe {
+            if let Some(vao) = self.vao {
+                gl.bind_vertex_array(Some(vao));
+                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            }
+        }
+    }
+}
+
+impl Default for VideoColorGfx {
+    fn default() -> Self {
+        Self {
+            is_es: false,
+            vao: None,
+            vbo: None,
+            sharpen: None,
+            u_sharp_size: None,
+            u_sharp_amt: None,
+            color: None,
+            u_color: [None; COLOR_UNIS],
+            copy: None,
+            rt_a: None,
+            rt_b: None,
+        }
+    }
 }
 
 /// Источник кадров (хэндлы видеосессии, перенаправленные из main.rs).
@@ -126,22 +501,24 @@ struct Subtitles {
 }
 
 /// Спецификация плана пиксельного формата (для `pl_plane_data`).
-struct PlaneSpec {
+/// Раскладка переиспользуется снимком кадра (`media::snapshot`) для смещений
+/// хромы при кропе.
+pub(crate) struct PlaneSpec {
     /// Сдвиг размера плана (0 = полный, 1 = полсубдискретизации).
-    w_shift: u32,
-    h_shift: u32,
+    pub(crate) w_shift: u32,
+    pub(crate) h_shift: u32,
     /// Число компонентов плана.
-    components: usize,
+    pub(crate) components: usize,
     /// Соответствие компонентов каналов RGBA (R=0, G=1, B=2).
-    map: [c_int; 4],
+    pub(crate) map: [c_int; 4],
     /// Байт на пиксель (на компонент при interleaved).
-    pixel_stride: usize,
+    pub(crate) pixel_stride: usize,
     /// Бит на компонент (8 или 16).
-    bits: usize,
+    pub(crate) bits: usize,
 }
 
 /// Возвращает раскладку планов пиксельного формата (None — не поддержан).
-fn layout_for(pixfmt: av::AVPixelFormat) -> Option<Layout> {
+pub(crate) fn layout_for(pixfmt: av::AVPixelFormat) -> Option<Layout> {
     use av::AVPixelFormat as P;
     let layout = |planes: Vec<PlaneSpec>| Some(Layout { planes });
     match pixfmt {
@@ -221,8 +598,8 @@ impl PlaneSpec {
     }
 }
 
-struct Layout {
-    planes: Vec<PlaneSpec>,
+pub(crate) struct Layout {
+    pub(crate) planes: Vec<PlaneSpec>,
 }
 
 /// Безопасная конверсия `AVFrame.format` (c_int) в пиксельный формат:
@@ -412,6 +789,34 @@ fn rotation_of(deg: f64) -> c_int {
     }
 }
 
+/// Итоговая логическая ориентация (четверти CW: метаданные + пользователь)
+/// -> PL_ROTATION_N. Одна конвенция с [`rotation_of`].
+fn rotation_for(quarters: u8) -> c_int {
+    rotation_of(f64::from(quarters % 4) * 90.0)
+}
+
+/// Заявка покадрового шага: показать новейший декодированный кадр с
+/// `pts_us <= target` (после seek конвейера), с дедлайном ожидания.
+#[derive(Debug, Clone, Copy)]
+struct StepRequest {
+    target_pts: u64,
+    started: Instant,
+}
+
+/// Снимок кадра для экспорта (передаётся в `media::snapshot`).
+pub struct SnapshotCapture {
+    /// Ref'нутая копия показанного кадра.
+    pub frame: ffi::AvFrame,
+    /// Кроп в пикселях исходного кадра (None — весь кадр).
+    pub crop: Option<FrameRect>,
+    /// Итоговые четверти поворота (метаданные + пользовательские, CW).
+    pub quarters: u8,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    /// Цветокоррекция (нейтральная при «До/После»).
+    pub color: ColorAdjustment,
+}
+
 /// Видео-пасс. Живёт в `Renderer` (UI-поток), кадры приходят из очереди
 /// видеосессии.
 pub struct VideoPass {
@@ -467,6 +872,15 @@ pub struct VideoPass {
     /// Фактический пиксельный формат показанного кадра (панель «ⓘ»):
     /// после переноса hw-кадров это NV12/P010, а не «vaapi» из codecpar.
     shown_pix_fmt: Option<String>,
+    /// Неразрушающие правки (геометрия + цвет). «До/После» игнорирует их.
+    edits: VideoEdits,
+    /// Удержание «До/После» (`\`): рисуем кадр БЕЗ правок пользователя.
+    compare: bool,
+    /// Активный покадровый шаг (ожидание кадров нового поколения).
+    pending_step: Option<StepRequest>,
+    /// GL-инфраструктура цветокоррекции (создаётся лениво при первой правке
+    /// цвета; программы компилируются один раз).
+    color_gfx: VideoColorGfx,
 }
 
 impl VideoPass {
@@ -497,7 +911,68 @@ impl VideoPass {
             last_render: None,
             last_render_ms: 0,
             shown_pix_fmt: None,
+            edits: VideoEdits::default(),
+            compare: false,
+            pending_step: None,
+            color_gfx: VideoColorGfx::default(),
         }
+    }
+
+    /// Обновить правки (геометрия + цвет). Применяются на ближайшей
+    /// отрисовке без пересоздания VideoSession (GPU-only).
+    pub fn set_edits(&mut self, edits: VideoEdits) {
+        self.edits = edits;
+    }
+
+    /// Удержание «До/После»: отображать кадр без правок пользователя
+    /// (метаданные поворота сохраняются — это часть источника).
+    pub fn set_compare(&mut self, on: bool) {
+        self.compare = on;
+    }
+
+    /// Заявка покадрового шага: после seek конвейера показать новейший
+    /// декодированный кадр с `pts <= target`. Работает на паузе.
+    pub fn begin_step(&mut self, target_pts: u64) {
+        self.pending_step = Some(StepRequest {
+            target_pts,
+            started: Instant::now(),
+        });
+    }
+
+    /// Захват показанного кадра для снимка: `av_frame_ref` (дёшево, без
+    /// декодирования) + текущие правки. None — кадра нет / ref не удался.
+    pub fn snapshot_capture(&self) -> Option<SnapshotCapture> {
+        let cur = self.current.as_ref()?;
+        let mut frame = ffi::AvFrame::new();
+        // SAFETY: ref текущего кадра (он жив в self.current до возврата).
+        let code = unsafe { av::av_frame_ref(frame.as_mut_ptr(), cur.frame.frame.as_ptr()) };
+        if code < 0 {
+            tracing::warn!(target: "video", code, "снимок: av_frame_ref не удался");
+            return None;
+        }
+        let edits = if self.compare {
+            VideoEdits::default()
+        } else {
+            self.edits.clone()
+        };
+        let (w, h, meta_deg) = self
+            .source
+            .as_ref()
+            .map_or((0u32, 0u32, 0.0f64), |s| {
+                (s.info.width, s.info.height, s.info.rotation_deg)
+            });
+        let quarters = combined_quarters(meta_deg, edits.quarter_turns);
+        let crop = edits
+            .crop
+            .map(|c| crop_to_frame(c, quarters, edits.flip_h, edits.flip_v, w, h));
+        Some(SnapshotCapture {
+            frame,
+            crop,
+            quarters,
+            flip_h: edits.flip_h,
+            flip_v: edits.flip_v,
+            color: edits.color,
+        })
     }
 
     /// Дамп отрисованного кадра в PPM (диагностика; GL-контекст current).
@@ -690,6 +1165,21 @@ impl VideoPass {
         self.last_render = None;
         self.last_render_ms = 0;
         self.shown_pix_fmt = None;
+        // Правки и шаг — состояние конкретного файла: сбрасываются вместе с
+        // сессией (новое видео открывается с нейтральным стеком).
+        self.edits = VideoEdits::default();
+        self.compare = false;
+        self.pending_step = None;
+    }
+
+
+    /// Освободить GL-ресурсы цветокоррекции (teardown: контекст умирает).
+    /// Требует current-контекст — вызывается из `Renderer::teardown`.
+    ///
+    /// SAFETY: контекст current.
+    pub unsafe fn destroy_gfx(&mut self, gl: &glow::Context) {
+        // SAFETY: контекст current; объекты принадлежат пассу.
+        unsafe { self.color_gfx.destroy(gl) };
     }
 
     /// Освободить текстуры кэша планов и атлас субтитров
@@ -759,6 +1249,11 @@ impl VideoPass {
     ///   фиксированный тик.
     pub fn redraw_delay(&mut self) -> Option<Duration> {
         let src = self.source.as_ref()?;
+        // Покадровый шаг: опрашиваем конвейер, пока кадры нового поколения
+        // не добраны (шаг выполняется на паузе — до проверки user_pause).
+        if self.pending_step.is_some() {
+            return Some(Duration::from_micros(STEP_POLL));
+        }
         if self.user_pause {
             return None;
         }
@@ -781,10 +1276,12 @@ impl VideoPass {
         if head.pts_us <= clock_us.saturating_add(EARLY_SLACK_US) {
             Some(Duration::ZERO)
         } else {
-            // До показа головы: планирование к моменту `next_pts - clock`
-            // (с нижним пределом против спина и верхним — против сна мимо
-            // закончившегося видео).
-            let in_us = head.pts_us.saturating_sub(clock_us + EARLY_SLACK_US);
+            // До показа головы: медиа-интервал делится на скорость
+            // (wall_delay = (pts - clock) / speed): на 2x-4x перерисовки
+            // приходят чаще (без тормозов), на 0.25x-0.5x — реже (без спама
+            // лишними кадрами). Пределы — против спина и сна мимо конца.
+            let in_us =
+                wall_delay_us(head.pts_us, clock_us + EARLY_SLACK_US, clock.speed());
             Some(Duration::from_micros(in_us.clamp(4_000, 50_000)))
         }
     }
@@ -929,6 +1426,69 @@ impl VideoPass {
             }
         }
 
+        // ---- Покадровый шаг: новейший декодированный кадр <= target ----
+        // Шаг выполняется на паузе: seek конвейера (player.seek) инкременти-
+        // рует serial, аудиокольцо осушается и аудиодекодер перематывается —
+        // снятие с паузы стартует ровно с показанного кадра (без старых
+        // остатков PCM из rtrb). Здесь остаётся добрать кадры нового
+        // поколения и показать нужный.
+        if let Some(step) = self.pending_step {
+            // Дренаж конвейера без LOOKAHEAD-границ: очереди конечны
+            // (обратное давление демультиплексора); устаревшие поколения — дроп.
+            while let Ok(msg) = frame_rx.try_recv() {
+                match msg {
+                    FrameMsg::Frame(f) => {
+                        if f.serial == cur_serial {
+                            self.queue.push_back(f);
+                        } else {
+                            self.dropped += 1;
+                        }
+                    }
+                    FrameMsg::Eof => break,
+                }
+            }
+            let have_target = self.queue.iter().any(|f| f.pts_us >= step.target_pts);
+            if have_target || step.started.elapsed() >= STEP_TIMEOUT {
+                // Новейший кадр с pts <= target (порядок показа): предыдущие —
+                // дроп (быстрый показ, без размножения шага).
+                let mut idx = None;
+                for (i, f) in self.queue.iter().enumerate() {
+                    if f.pts_us <= step.target_pts {
+                        idx = Some(i);
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(i) = idx {
+                    self.dropped += i as u64;
+                    self.queue.drain(0..i);
+                    if let Some(f) = self.queue.pop_front() {
+                        let pts = f.pts_us;
+                        match self.display(gpu, f) {
+                            Ok(()) => {
+                                self.last_shown_pts =
+                                    self.current.as_ref().map(|c| c.frame.pts_us);
+                                // Часы — на позицию показанного кадра:
+                                // снятие с паузы продолжит с этой точки.
+                                clock.set_position_us(pts);
+                                tracing::debug!(
+                                    target: "video",
+                                    pts_us = pts,
+                                    target_us = step.target_pts,
+                                    timed_out = !have_target,
+                                    "видео: покадровый шаг"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::error!(target: "video", error = %err, "шаг: загрузка кадра не удалась")
+                            }
+                        }
+                    }
+                }
+                self.pending_step = None;
+            }
+        }
+
         // ---- Выкладка: показываем новейший кадр, «наступивший» по часам ----
         if !paused {
             let clock_us = clock.position_us();
@@ -1015,33 +1575,66 @@ impl VideoPass {
             );
         }
 
-        // Целевой фрейм: обёртка текущего FBO (см. ImagePass).
-        // SAFETY: gpu валиден, параметры корректны.
-        let target_tex: placebo::pl_tex = unsafe {
-            placebo::pl_opengl_wrap(
-                gpu,
-                &placebo::pl_opengl_wrap_params {
-                    texture: 0,
-                    framebuffer: fbo.max(0) as c_uint,
-                    width: vp_w,
-                    height: vp_h,
-                    depth: 0,
-                    target: 0,
-                    iformat: GL_RGBA8,
-                },
-            )
+        // ---- Геометрия правок (снимок значений: «До/После» — без правок) ----
+        let edits = if self.compare {
+            VideoEdits::default()
+        } else {
+            self.edits.clone()
         };
-        anyhow::ensure!(
-            !target_tex.is_null(),
-            "pl_opengl_wrap(fbo={fbo}, {vp_w}x{vp_h}) вернул NULL"
-        );
+        let meta_deg = self.source.as_ref().map_or(0.0, |s| s.info.rotation_deg);
+        let sar = self
+            .source
+            .as_ref()
+            .map_or(1.0, |s| if s.info.sar > 0.0 { s.info.sar } else { 1.0 });
+        let q = combined_quarters(meta_deg, edits.quarter_turns);
+        // SAFETY: чтение полей валидного кадра (размер для dest-прямоугольника).
+        let (frame_w, frame_h) = unsafe {
+            let f = &*cur.frame.frame.as_ptr();
+            (f.width.max(0) as f32, f.height.max(0) as f32)
+        };
+        let frame_crop = edits.crop.map(|c| {
+            crop_to_frame(c, q, edits.flip_h, edits.flip_v, frame_w as u32, frame_h as u32)
+        });
+        let (fw, fh) = frame_crop.as_ref().map_or((frame_w, frame_h), |c| {
+            (c.width(), c.height())
+        });
+        let dest = dest_rect_edits(fw, fh, sar, q, edits.aspect, vp_w as f32, vp_h as f32);
+        let color_active = !self.compare && edits.color != ColorAdjustment::default();
 
-        let result = unsafe { self.draw_frame(gpu, ctx.renderer, cur, target_tex, vp_w, vp_h) };
+        // Параметры рендера (пресет качества + тумблеры + хуки; указатель
+        // hooks копируется — user_hooks не меняются на время отрисовки).
+        let params = self.build_params();
+        // Копия tex-хэндлов кэша: build_image_frame возвращает самодостаточный
+        // pl_frame (без заёма self), дальше возможны &mut self вызовы.
+        let texs: Vec<placebo::pl_tex> = self.tex_cache.clone();
+        let image = unsafe { Self::build_image_frame(cur, &texs, q, frame_crop.as_ref())? };
 
-        // Обёрнутую target-текстуру уничтожаем после каждого кадра.
-        let mut t = target_tex;
-        // SAFETY: единственная обёртка этой текстуры.
-        unsafe { placebo::pl_tex_destroy(gpu, &mut t) };
+        let result = if color_active {
+            // Цветокоррекция активна: кадр без субтитров -> RT, uniform-пассы,
+            // субтитры поверх, копия на экран (draw_color_pipeline).
+            unsafe {
+                self.draw_color_pipeline(
+                    gl,
+                    ctx.renderer,
+                    gpu,
+                    image,
+                    params,
+                    vp_w,
+                    vp_h,
+                    fbo,
+                    dest,
+                    &edits.color,
+                )
+            }
+        } else {
+            // Прямой путь: одна отрисовка кадра с оверлеями субтитров.
+            let (ovl_ptr, ovl_num) = self.subs.as_ref().and_then(|s| s.overlays.as_ref()).map_or(
+                (core::ptr::null(), 0),
+                |o| (o.overlays.as_ptr(), o.overlays.len() as c_int),
+            );
+            // SAFETY: gpu/renderer валидны, GL current (guard выше).
+            unsafe { Self::draw_plain(ctx.renderer, gpu, &image, params, vp_w, vp_h, fbo, dest, self.icc, ovl_ptr, ovl_num) }
+        };
 
         result?;
         self.rendered += 1;
@@ -1386,24 +1979,44 @@ impl VideoPass {
 
         // ---- pl_overlay: по одному на битмап ----
         // Координаты — DST_FRAME (пиксели окна); масштаб от dest-прямоуголь-
-        // ника видео (видео масштабируется letterbox'ом, libass рендерит в
-        // координатах видео). Поворот видео (смена осей) оверлеями не
-        // отслеживается — редкий случай.
-        let (dx, dy, dw, dh) = match &self.source {
+        // ника ОТОБРАЖАЕМОГО (кропнутого) региона: субтитры libass рендерит
+        // в координатах исходного кадра, на экране показан только кроп —
+        // смещение на его начало в кадре и масштаб по его размеру. Поворот
+        // видео (смена осей) оверлеями не отслеживается — редкий случай.
+        let (dx, dy, dw, dh, off_x, off_y, fw, fh) = match &self.source {
             Some(src) => {
                 let info = &src.info;
                 let sar = if info.sar > 0.0 { info.sar } else { 1.0 };
-                let rot = rotation_of(info.rotation_deg);
-                dest_rect(info.width, info.height, sar, rot, vp_w, vp_h)
+                let edits = if self.compare {
+                    VideoEdits::default()
+                } else {
+                    self.edits.clone()
+                };
+                let q = combined_quarters(info.rotation_deg, edits.quarter_turns);
+                let crop = edits.crop.map(|c| {
+                    crop_to_frame(c, q, edits.flip_h, edits.flip_v, info.width, info.height)
+                });
+                let (fw, fh) = crop
+                    .as_ref()
+                    .map_or((info.width as f32, info.height as f32), |c| {
+                        (c.width(), c.height())
+                    });
+                let (dx, dy, dw, dh) = dest_rect_edits(
+                    fw,
+                    fh,
+                    sar,
+                    q,
+                    edits.aspect,
+                    vp_w,
+                    vp_h,
+                );
+                let (off_x, off_y) = crop.map_or((0.0, 0.0), |c| (c.x0, c.y0));
+                (dx, dy, dw, dh, off_x, off_y, fw, fh)
             }
-            None => (0.0, 0.0, 0.0, 0.0),
+            None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0),
         };
-        let (video_w, video_h) = self
-            .source
-            .as_ref()
-            .map_or((0.0, 0.0), |s| (s.info.width as f32, s.info.height as f32));
-        let sx = if video_w > 0.0 { dw / video_w } else { 1.0 };
-        let sy = if video_h > 0.0 { dh / video_h } else { 1.0 };
+        let sx = if fw > 0.0 { dw / fw } else { 1.0 };
+        let sy = if fh > 0.0 { dh / fh } else { 1.0 };
 
         for (b, (x, y)) in bitmaps.iter().zip(&positions) {
             if b.w == 0 || b.h == 0 {
@@ -1411,7 +2024,8 @@ impl VideoPass {
             }
             let [r, g, bl, a] = crate::media::subtitles::ass_color_to_rgba(b.color);
             // src — фрагмент атласа; dst — позиция битмапа в кадре (b.x/b.y
-            // от libass), масштабированная dest-прямоугольником видео.
+            // от libass), смещённая на начало кропа и масштабированная
+            // dest-прямоугольником отображаемого региона.
             overlays.parts.push(placebo::pl_overlay_part {
                 src: placebo::pl_rect2df {
                     x0: *x as f32,
@@ -1420,10 +2034,10 @@ impl VideoPass {
                     y1: (*y + b.h as i32) as f32,
                 },
                 dst: placebo::pl_rect2df {
-                    x0: dx + (b.x as f32) * sx,
-                    y0: dy + (b.y as f32) * sy,
-                    x1: dx + ((b.x + b.w as i32) as f32) * sx,
-                    y1: dy + ((b.y + b.h as i32) as f32) * sy,
+                    x0: dx + (b.x as f32 - off_x) * sx,
+                    y0: dy + (b.y as f32 - off_y) * sy,
+                    x1: dx + ((b.x + b.w as i32) as f32 - off_x) * sx,
+                    y1: dy + ((b.y + b.h as i32) as f32 - off_y) * sy,
                 },
                 color: [r, g, bl, a],
             });
@@ -1458,20 +2072,19 @@ impl VideoPass {
         Ok(())
     }
 
-    /// Отрисовка текущего кадра: сборка `pl_frame` (планы, колорметрия, HDR,
-    /// поворот), расчёт dest-прямоугольника (SAR + поворот) и `pl_render_image`.
+    /// Сборка `pl_frame` источника (планы, колорметрия, HDR, поворот, кроп).
+    /// Полностью самодостаточен по значениям (планы — копии tex-хэндлов
+    /// кэша), поэтому не удерживает заём `self` при дальнейших `&mut self`
+    /// вызовах пайплайна цветокоррекции.
     ///
     /// # Safety
-    /// GL-контекст current, `gpu`/`renderer` валидны, текстуры кадра загружены.
-    unsafe fn draw_frame(
-        &self,
-        _gpu: placebo::pl_gpu,
-        renderer: placebo::pl_renderer,
+    /// Кадр валиден (жив в `self.current`), `tex_cache` заполнен `display`.
+    unsafe fn build_image_frame(
         cur: &Current,
-        target_tex: placebo::pl_tex,
-        vp_w: i32,
-        vp_h: i32,
-    ) -> anyhow::Result<()> {
+        tex_cache: &[placebo::pl_tex],
+        quarters: u8,
+        frame_crop: Option<&FrameRect>,
+    ) -> anyhow::Result<placebo::pl_frame> {
         // SAFETY: кадр валиден (жив в `self.current`).
         let f = unsafe { &*cur.frame.frame.as_ptr() };
         let pixfmt_i = f.format;
@@ -1494,14 +2107,14 @@ impl VideoPass {
 
         // ---- pl_frame источника: планы (текстуры из кэша VideoPass) ----
         anyhow::ensure!(
-            self.tex_cache.len() >= spec.planes.len()
-                && self.tex_cache[..spec.planes.len()].iter().all(|t| !t.is_null()),
+            tex_cache.len() >= spec.planes.len()
+                && tex_cache[..spec.planes.len()].iter().all(|t| !t.is_null()),
             "текстуры планов не загружены (display не выполнен)"
         );
         let mut planes: [placebo::pl_plane; 4] = unsafe { zeroed() };
         for (i, spec) in spec.planes.iter().enumerate() {
             planes[i] = placebo::pl_plane {
-                texture: self.tex_cache[i],
+                texture: tex_cache[i],
                 flipped: false,
                 components: spec.components as c_int,
                 component_mapping: spec.map,
@@ -1517,7 +2130,25 @@ impl VideoPass {
         // SAFETY: кадр валиден.
         unsafe { map_hdr_metadata(cur.frame.frame.as_ptr(), &mut hdr) };
 
-        let image = placebo::pl_frame {
+        // Кроп источника: пиксели исходного (неповернутого) кадра. Флипы
+        // реализуются «отражённым» кропом (libplacebo: «This rect may be
+        // flipped»).
+        let crop = frame_crop.map_or(
+            placebo::pl_rect2df {
+                x0: 0.0,
+                y0: 0.0,
+                x1: width as f32,
+                y1: height as f32,
+            },
+            |c| placebo::pl_rect2df {
+                x0: c.x0,
+                y0: c.y0,
+                x1: c.x1,
+                y1: c.y1,
+            },
+        );
+
+        Ok(placebo::pl_frame {
             num_planes: spec.planes.len() as c_int,
             planes,
             repr: placebo::pl_color_repr {
@@ -1535,27 +2166,27 @@ impl VideoPass {
                 transfer: color_transfer(f.color_trc),
                 hdr,
             },
-            crop: placebo::pl_rect2df {
-                x0: 0.0,
-                y0: 0.0,
-                x1: width as f32,
-                y1: height as f32,
-            },
-            rotation: rotation_of(self.source.as_ref().map_or(0.0, |s| s.info.rotation_deg)),
+            crop,
+            rotation: rotation_for(quarters),
             ..unsafe { zeroed() }
-        };
+        })
+    }
 
-        // ---- Целевой фрейм: SDR-дисплей (sRGB), dest-прямоугольник ----
-        let (dx, dy, dw, dh) = dest_rect(
-            width,
-            height,
-            self.source.as_ref().map_or(1.0, |s| if s.info.sar > 0.0 { s.info.sar } else { 1.0 }),
-            rotation_of(self.source.as_ref().map_or(0.0, |s| s.info.rotation_deg)),
-            vp_w as f32,
-            vp_h as f32,
-        );
-
-        let target = placebo::pl_frame {
+    /// Целевой фрейм: SDR-дисплей (sRGB), dest-прямоугольник, оверлеи
+    /// субтитров (передаются значением — указатель на стабильный массив
+    /// `SubOverlays::overlays`).
+    #[allow(clippy::too_many_arguments)]
+    fn build_target(
+        target_tex: placebo::pl_tex,
+        _vp_w: i32,
+        _vp_h: i32,
+        dest: (f32, f32, f32, f32),
+        icc: Option<placebo::pl_icc_object>,
+        overlays_ptr: *const placebo::pl_overlay,
+        overlays_num: c_int,
+    ) -> placebo::pl_frame {
+        let (dx, dy, dw, dh) = dest;
+        placebo::pl_frame {
             num_planes: 1,
             planes: [
                 placebo::pl_plane {
@@ -1586,7 +2217,7 @@ impl VideoPass {
                 hdr: unsafe { zeroed() },
             },
             // ICC-профиль монитора (если загружен в настройках).
-            icc: self.icc.unwrap_or_else(core::ptr::null),
+            icc: icc.unwrap_or_else(core::ptr::null),
             crop: placebo::pl_rect2df {
                 x0: dx,
                 y0: dy,
@@ -1595,20 +2226,15 @@ impl VideoPass {
             },
             rotation: placebo::PL_ROTATION_0 as i32,
             // Субтитровый слой libass (может быть пуст — Off/PlainText).
-            overlays: self
-                .subs
-                .as_ref()
-                .and_then(|s| s.overlays.as_ref())
-                .map_or(core::ptr::null(), |o| o.overlays.as_ptr()),
-            num_overlays: self
-                .subs
-                .as_ref()
-                .and_then(|s| s.overlays.as_ref())
-                .map_or(0, |o| o.overlays.len() as c_int),
+            overlays: overlays_ptr,
+            num_overlays: overlays_num,
             ..unsafe { zeroed() }
-        };
+        }
+    }
 
-        // ---- Параметры рендера: пресет качества + тумблеры ----
+    /// Параметры рендера: пресет качества + тумблеры + пользовательские
+    /// шейдеры (указатели копируются — список стабилен на время вызова).
+    fn build_params(&self) -> placebo::pl_render_params {
         let mut params: placebo::pl_render_params = match settings::global().quality() {
             Quality::Fast => unsafe { core::ptr::read(std::ptr::addr_of!(pl_render_fast_params)) },
             Quality::Default => {
@@ -1629,15 +2255,320 @@ impl VideoPass {
             params.hooks = self.user_hooks.as_ptr();
             params.num_hooks = self.user_hooks.len() as c_int;
         }
+        params
+    }
 
-        // Основной кадр с оверлеями субтитров (target.overlays): libplacebo
-        // рисует их поверх выкладки в том же проходе. Отдельный вызов с
-        // image=NULL не подходит — он очищает target перед рисованием
-        // (clear_target в draw_empty_overlays).
+    /// Прямой путь: одна отрисовка кадра с оверлеями субтитров в текущий
+    /// FBO (прежнее поведение — без цветокоррекции).
+    ///
+    /// # Safety
+    /// GL-контекст current, `gpu`/`renderer` валидны, текстуры загружены,
+    /// `overlays_ptr` живёт до конца вызова.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_plain(
+        renderer: placebo::pl_renderer,
+        gpu: placebo::pl_gpu,
+        image: &placebo::pl_frame,
+        params: placebo::pl_render_params,
+        vp_w: i32,
+        vp_h: i32,
+        fbo: i32,
+        dest: (f32, f32, f32, f32),
+        icc: Option<placebo::pl_icc_object>,
+        overlays_ptr: *const placebo::pl_overlay,
+        overlays_num: c_int,
+    ) -> anyhow::Result<()> {
+        // Целевой фрейм: обёртка текущего FBO (см. ImagePass).
+        // SAFETY: gpu валиден, параметры корректны.
+        let target_tex: placebo::pl_tex = unsafe {
+            placebo::pl_opengl_wrap(
+                gpu,
+                &placebo::pl_opengl_wrap_params {
+                    texture: 0,
+                    framebuffer: fbo.max(0) as c_uint,
+                    width: vp_w,
+                    height: vp_h,
+                    depth: 0,
+                    target: 0,
+                    iformat: GL_RGBA8,
+                },
+            )
+        };
+        anyhow::ensure!(
+            !target_tex.is_null(),
+            "pl_opengl_wrap(fbo={fbo}, {vp_w}x{vp_h}) вернул NULL"
+        );
+        let target = Self::build_target(
+            target_tex,
+            vp_w,
+            vp_h,
+            dest,
+            icc,
+            overlays_ptr,
+            overlays_num,
+        );
         // Проверяем возвращаемый bool! Подробности ошибки напишет libplacebo
         // через C-колбэк pl_log_params -> tracing.
-        let ok = unsafe { placebo::pl_render_image(renderer, &image, &target, &params) };
+        let ok = unsafe { placebo::pl_render_image(renderer, image, &target, &params) };
+        // Обёрнутую target-текстуру уничтожаем после каждого кадра.
+        let mut t = target_tex;
+        // SAFETY: единственная обёртка этой текстуры.
+        unsafe { placebo::pl_tex_destroy(gpu, &mut t) };
         anyhow::ensure!(ok, "pl_render_image вернул false (см. лог libplacebo выше)");
+        Ok(())
+    }
+
+    /// Отрисовка с активной цветокоррекцией: кадр БЕЗ субтитров -> rt_a,
+    /// [резкость rt_a -> rt_b], цвет-пасс -> другой RT (scissor по dest —
+    /// letterbox не окрашивается), субтитры поверх готового кадра отдельным
+    /// вызовом (`skip_target_clearing`), копия результата на экран.
+    /// Все параметры — `glUniform` (перекомпиляции при драге нет).
+    ///
+    /// # Safety
+    /// GL-контекст current, `gpu`/`renderer` валидны, текстуры загружены.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_color_pipeline(
+        &mut self,
+        gl: &glow::Context,
+        renderer: placebo::pl_renderer,
+        gpu: placebo::pl_gpu,
+        image: placebo::pl_frame,
+        params: placebo::pl_render_params,
+        vp_w: i32,
+        vp_h: i32,
+        screen_fbo: i32,
+        dest: (f32, f32, f32, f32),
+        color: &ColorAdjustment,
+    ) -> anyhow::Result<()> {
+        // Ленивая инициализация программ/таргетов под окно.
+        // SAFETY: контекст current (BeforeRendering).
+        unsafe {
+            if let Err(err) = self.color_gfx.ensure(gl, vp_w, vp_h) {
+                tracing::warn!(target: "video", error = %err, "цвет-пасс: инициализация не удалась — кадр без коррекции");
+                // Откат на прямой путь (кадр с субтитрами, без коррекции).
+                let (ovl_ptr, ovl_num) = self
+                    .subs
+                    .as_ref()
+                    .and_then(|s| s.overlays.as_ref())
+                    .map_or((core::ptr::null(), 0), |o| {
+                        (o.overlays.as_ptr(), o.overlays.len() as c_int)
+                    });
+                return Self::draw_plain(
+                    renderer,
+                    gpu,
+                    &image,
+                    params,
+                    vp_w,
+                    vp_h,
+                    screen_fbo,
+                    dest,
+                    self.icc,
+                    ovl_ptr,
+                    ovl_num,
+                );
+            }
+        }
+
+        // ---- 1. Кадр (без субтитров) -> rt_a ----
+        let (rt_a_tex, rt_a_fbo) = {
+            let rt = self.color_gfx.rt_a.as_ref().expect("ensure создал rt_a");
+            (rt.tex.get(), rt.fbo.get())
+        };
+        // SAFETY: gpu валиден; обёртка уничтожается ниже.
+        let rt_tex_wrap = unsafe {
+            placebo::pl_opengl_wrap(
+                gpu,
+                &placebo::pl_opengl_wrap_params {
+                    texture: rt_a_tex,
+                    framebuffer: rt_a_fbo,
+                    width: vp_w,
+                    height: vp_h,
+                    depth: 0,
+                    target: 0,
+                    iformat: GL_RGBA8,
+                },
+            )
+        };
+        anyhow::ensure!(!rt_tex_wrap.is_null(), "пл_opengl_wrap(rt_a) вернул NULL");
+        let target = Self::build_target(
+            rt_tex_wrap,
+            vp_w,
+            vp_h,
+            dest,
+            self.icc,
+            core::ptr::null(),
+            0,
+        );
+        // SAFETY: renderer/gpu валидны; GL current.
+        let ok = unsafe { placebo::pl_render_image(renderer, &image, &target, &params) };
+        let mut w = rt_tex_wrap;
+        // SAFETY: единственная обёртка rt_a.
+        unsafe { placebo::pl_tex_destroy(gpu, &mut w) };
+        anyhow::ensure!(ok, "pl_render_image(rt_a) вернул false");
+
+        // ---- 2. GL-проходы (резкость + цвет) ----
+        // scissor по dest-прямоугольнику: коррекция не окрашивает letterbox
+        // (при Fill-аспекте клампится в окно).
+        let (dx, dy, dw, dh) = dest;
+        let sc_x = (dx.floor().max(0.0)) as i32;
+        let sc_y = ((vp_h as f32 - dy - dh).floor().max(0.0)) as i32;
+        let sc_w = (dw.ceil().min(vp_w as f32 - sc_x as f32).max(0.0)) as i32;
+        let sc_h = (dh.ceil().min(vp_h as f32 - sc_y as f32).max(0.0)) as i32;
+        let sharpen = color.sharpen.clamp(0.0, 2.0);
+        let gfx = &mut self.color_gfx;
+        // SAFETY: контекст current; программы/RT созданы ensure.
+        unsafe {
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::BLEND);
+            if sharpen > 0.001 {
+                // Pre-пасс резкости: rt_a -> rt_b (u_sharpen = 0 — копия).
+                gl.bind_framebuffer(
+                    glow::DRAW_FRAMEBUFFER,
+                    Some(glow::NativeFramebuffer(gfx.rt_b.as_ref().expect("rt_b").fbo)),
+                );
+                gl.viewport(0, 0, vp_w, vp_h);
+                gl.enable(glow::SCISSOR_TEST);
+                gl.scissor(sc_x, sc_y, sc_w, sc_h);
+                let prog = gfx.sharpen.expect("программа резкости");
+                gl.use_program(Some(prog));
+                if let Some(loc) = &gfx.u_sharp_size {
+                    gl.uniform_2_f32(Some(loc), vp_w as f32, vp_h as f32);
+                }
+                if let Some(loc) = &gfx.u_sharp_amt {
+                    gl.uniform_1_f32(Some(loc), sharpen);
+                }
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(
+                    glow::TEXTURE_2D,
+                    Some(glow::NativeTexture(gfx.rt_a.as_ref().expect("rt_a").tex)),
+                );
+                gfx.draw_quad(gl);
+            }
+            // Цвет-пасс: источник (rt_b при резкости, иначе rt_a) -> другой RT.
+            let src_tex = if sharpen > 0.001 {
+                gfx.rt_b.as_ref().expect("rt_b").tex
+            } else {
+                gfx.rt_a.as_ref().expect("rt_a").tex
+            };
+            let dst_rt = if sharpen > 0.001 {
+                gfx.rt_a.as_ref().expect("rt_a")
+            } else {
+                gfx.rt_b.as_ref().expect("rt_b")
+            };
+            gl.bind_framebuffer(
+                glow::DRAW_FRAMEBUFFER,
+                Some(glow::NativeFramebuffer(dst_rt.fbo)),
+            );
+            gl.viewport(0, 0, vp_w, vp_h);
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(sc_x, sc_y, sc_w, sc_h);
+            let prog = gfx.color.expect("программа цвета");
+            gl.use_program(Some(prog));
+            for (i, val) in [
+                0.0_f32,
+                color.exposure,
+                color.brightness,
+                color.contrast,
+                color.saturation,
+                color.gamma,
+                color.temperature,
+                color.tint,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if i == 0 {
+                    continue; // сэмплер — TEXTURE0 по умолчанию
+                }
+                if let Some(loc) = &gfx.u_color[i] {
+                    gl.uniform_1_f32(Some(loc), val);
+                }
+            }
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(glow::NativeTexture(src_tex)));
+            gfx.draw_quad(gl);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.use_program(None);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+        let final_tex = if sharpen > 0.001 {
+            self.color_gfx.rt_a.as_ref().expect("rt_a").tex
+        } else {
+            self.color_gfx.rt_b.as_ref().expect("rt_b").tex
+        };
+        let final_fbo = if sharpen > 0.001 {
+            self.color_gfx.rt_a.as_ref().expect("rt_a").fbo
+        } else {
+            self.color_gfx.rt_b.as_ref().expect("rt_b").fbo
+        };
+
+        // ---- 3. Субтитры поверх готового кадра (только оверлеи) ----
+        let overlays = self.subs.as_ref().and_then(|s| s.overlays.as_ref());
+        if let Some(ovl) = overlays {
+            // SAFETY: gpu валиден; обёртка уничтожается ниже.
+            let ov_tex_wrap = unsafe {
+                placebo::pl_opengl_wrap(
+                    gpu,
+                    &placebo::pl_opengl_wrap_params {
+                        texture: final_tex.get(),
+                        framebuffer: final_fbo.get(),
+                        width: vp_w,
+                        height: vp_h,
+                        depth: 0,
+                        target: 0,
+                        iformat: GL_RGBA8,
+                    },
+                )
+            };
+            if !ov_tex_wrap.is_null() {
+                let target = Self::build_target(
+                    ov_tex_wrap,
+                    vp_w,
+                    vp_h,
+                    dest,
+                    None,
+                    ovl.overlays.as_ptr(),
+                    ovl.overlays.len() as c_int,
+                );
+                // skip_target_clearing в params: draw_empty_overlays не
+                // перерисовывает фон (готовый кадр цвет-пасса сохраняется).
+                let mut ov_params = params;
+                ov_params.skip_target_clearing = true;
+                // SAFETY: renderer валиден; GL current; оверлеи живы.
+                unsafe {
+                    let ok = placebo::pl_render_image(
+                        renderer,
+                        core::ptr::null(),
+                        &target,
+                        &ov_params,
+                    );
+                    let mut w = ov_tex_wrap;
+                    placebo::pl_tex_destroy(gpu, &mut w);
+                    if !ok {
+                        tracing::warn!(target: "video", "субтитры поверх цвет-пасса не отрисовались");
+                    }
+                }
+            }
+        }
+
+        // ---- 4. Копия результата на экран ----
+        // SAFETY: контекст current; состояние восстанавливает GlStateGuard.
+        unsafe {
+            // FBO 0 — дефолтный фреймбуфер (None в glow): на композиторах
+            // без offscreen-сцены текущий FBO именно нулевой.
+            let screen = u32::try_from(screen_fbo.max(0)).ok().and_then(NonZeroU32::new);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, screen.map(glow::NativeFramebuffer));
+            gl.viewport(0, 0, vp_w, vp_h);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::BLEND);
+            let prog = self.color_gfx.copy.expect("программа копии");
+            gl.use_program(Some(prog));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(glow::NativeTexture(final_tex)));
+            self.color_gfx.draw_quad(gl);
+            gl.use_program(None);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
         Ok(())
     }
 
@@ -1724,60 +2655,9 @@ impl Drop for VideoPass {
     }
 }
 
-/// Aspect-fit прямоугольник видео в окне с учётом SAR и поворота
-/// (физические пиксели, y вниз).
-fn dest_rect(w: u32, h: u32, sar: f32, rotation: c_int, win_w: f32, win_h: f32) -> (f32, f32, f32, f32) {
-    // Поворот на 90/270 меняет местами размеры отображения.
-    let rotated = rotation == placebo::PL_ROTATION_90 as i32
-        || rotation == placebo::PL_ROTATION_270 as i32;
-    let (dw_px, dh_px) = if rotated {
-        (h as f32, w as f32)
-    } else {
-        (w as f32, h as f32)
-    };
-    // SAR: пиксель растянут по ширине (DAR = W*sar / H).
-    let aw = dw_px * sar;
-    let ah = dh_px;
-    let scale = if aw > 0.0 && ah > 0.0 {
-        (win_w / aw).min(win_h / ah)
-    } else {
-        1.0
-    };
-    let dw = aw * scale;
-    let dh = ah * scale;
-    ((win_w - dw) / 2.0, (win_h - dh) / 2.0, dw, dh)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dest_rect_aspect_fit_centered() {
-        // 1920x1080 в 1280x720: точный fit по ширине и высоте.
-        let (dx, dy, dw, dh) = dest_rect(1920, 1080, 1.0, placebo::PL_ROTATION_0 as i32, 1280.0, 720.0);
-        assert_eq!((dx, dy), (0.0, 0.0));
-        assert_eq!((dw, dh), (1280.0, 720.0));
-
-        // 640x360 (16:9) в квадратном окне: letterbox сверху/снизу.
-        let (dx, dy, dw, dh) = dest_rect(640, 360, 1.0, placebo::PL_ROTATION_0 as i32, 720.0, 720.0);
-        assert_eq!(dx, 0.0);
-        assert!((dy - 157.5).abs() < 0.01, "dy={dy}");
-        assert!((dw - 720.0).abs() < 0.01, "dw={dw}");
-        assert!((dh - 405.0).abs() < 0.01, "dh={dh}");
-
-        // SAR 2.0: удвоенная ширина отображения.
-        let (dx, _dy, dw, dh) = dest_rect(100, 100, 2.0, placebo::PL_ROTATION_0 as i32, 400.0, 100.0);
-        assert!((dw - 200.0).abs() < 0.01, "dw={dw}");
-        assert!((dx - 100.0).abs() < 0.01);
-        assert!((dh - 100.0).abs() < 0.01);
-
-        // Поворот 90: 1920x1080 отображается как 1080x1920, fit в окно
-        // 1000x2000 по ширине: scale = 1000/1080, dh = 1920*1000/1080.
-        let (_dx, _dy, dw, dh) = dest_rect(1920, 1080, 1.0, placebo::PL_ROTATION_90 as i32, 1000.0, 2000.0);
-        assert!((dw - 1000.0).abs() < 0.01, "dw={dw}");
-        assert!((dh - 1777.78).abs() < 0.5, "dh={dh}");
-    }
 
     #[test]
     fn rotation_maps_degrees_to_quarter_turns() {
@@ -1787,6 +2667,10 @@ mod tests {
         assert_eq!(rotation_of(180.0), placebo::PL_ROTATION_180 as i32);
         assert_eq!(rotation_of(270.0), placebo::PL_ROTATION_270 as i32);
         assert_eq!(rotation_of(360.0), placebo::PL_ROTATION_0 as i32);
+        // Итоговая ориентация из четвертей — та же конвенция.
+        assert_eq!(rotation_for(0), placebo::PL_ROTATION_0 as i32);
+        assert_eq!(rotation_for(1), placebo::PL_ROTATION_90 as i32);
+        assert_eq!(rotation_for(3), placebo::PL_ROTATION_270 as i32);
     }
 
     #[test]

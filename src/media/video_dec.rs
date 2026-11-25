@@ -98,6 +98,16 @@ pub struct VideoInfo {
     pub container: String,
     /// Имя видеокодека (avcodec_get_name).
     pub vcodec: String,
+    /// Профиль кодека (avcodec_profile_name, например «High 4:4:4
+    /// Predictive»); пусто — FFmpeg не знает профиль.
+    pub profile: String,
+    /// Уровень кодека (целый AVCodecContext.level, например 40 = Level 4.0).
+    pub level: u32,
+    /// Глубина цвета первого компонента пиксельного формата (8/10/12/16).
+    pub bit_depth: u32,
+    /// Статус HDR-метаданных потока: «Mastering + CLL», «Mastering», «CLL»,
+    /// «нет» (side data codecpar'а на момент открытия).
+    pub hdr_meta: String,
     /// Имя пиксельного формата потока (av_get_pix_fmt_name).
     pub pix_fmt: String,
     /// Общий битрейт контейнера, бит/с (если указан).
@@ -1240,6 +1250,56 @@ fn demux_thread(
                 (*par).color_space,
             )
         };
+        // Профиль/уровень кодека (панель «ⓘ») — из контекста декодера.
+        // SAFETY: валидный контекст декодера.
+        let (profile_str, level) = unsafe {
+            let ctx = &*video_codec.as_ptr();
+            let name = av::avcodec_profile_name(ctx.codec_id, ctx.profile);
+            let profile = if name.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(name).to_string_lossy().into_owned()
+            };
+            (profile, u32::try_from(ctx.level.max(0)).unwrap_or(0))
+        };
+        // Глубина цвета первого компонента пиксельного формата.
+        let bit_depth = unsafe {
+            let depth = crate::render::video_pass::pixfmt_from_int(par_pix_fmt).and_then(|pf| {
+                let desc = av::av_pix_fmt_desc_get(pf);
+                if desc.is_null() || (*desc).nb_components == 0 {
+                    None
+                } else {
+                    Some((*desc).comp[0].depth)
+                }
+            });
+            depth.and_then(|d| u32::try_from(d).ok()).unwrap_or(0)
+        };
+        // HDR-метаданные потока: side data codecpar'а (Mastering/CLL).
+        let hdr_meta = {
+            let has = |kind: av::AVPacketSideDataType| -> bool {
+                // SAFETY: чтение side data параметров валидного потока.
+                let sd = unsafe {
+                    let par = (*fmt.stream(video_index)).codecpar;
+                    av::av_packet_side_data_get(
+                        (*par).coded_side_data,
+                        (*par).nb_coded_side_data,
+                        kind,
+                    )
+                };
+                !sd.is_null()
+            };
+            let (mdm, cll) = (
+                has(av::AVPacketSideDataType::AV_PKT_DATA_MASTERING_DISPLAY_METADATA),
+                has(av::AVPacketSideDataType::AV_PKT_DATA_CONTENT_LIGHT_LEVEL),
+            );
+            match (mdm, cll) {
+                (true, true) => "Mastering + CLL",
+                (true, false) => "Mastering",
+                (false, true) => "CLL",
+                _ => "нет",
+            }
+            .to_string()
+        };
         let info = VideoInfo {
             width: u32::try_from(width).unwrap_or(0),
             height: u32::try_from(height).unwrap_or(0),
@@ -1263,6 +1323,10 @@ fn demux_thread(
                 let id = unsafe { (*video_codec.as_ptr()).codec_id };
                 codec_id_name(id)
             },
+            profile: profile_str,
+            level,
+            bit_depth,
+            hdr_meta,
             pix_fmt: pix_fmt_name(par_pix_fmt),
             bitrate_bps: {
                 // SAFETY: чтение поля валидного контейнера.

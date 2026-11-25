@@ -65,7 +65,7 @@ pub struct DspSharedParams {
     bands_bits: [AtomicU32; 10],
     /// Включён ли эквалайзер.
     eq_enabled: AtomicBool,
-    /// Скорость воспроизведения (0.5 .. 2.0), f32::to_bits().
+    /// Скорость воспроизведения (0.25 .. 4.0), f32::to_bits().
     speed_bits: AtomicU32,
     /// Сохранять высоту тона при смене скорости (WSOLA).
     preserve_pitch: AtomicBool,
@@ -160,7 +160,7 @@ impl DspSharedParams {
     }
 
     pub fn set_speed(&self, speed: f32) {
-        let clamped = speed.clamp(0.5, 2.0);
+        let clamped = speed.clamp(0.25, 4.0);
         self.speed_bits.store(clamped.to_bits(), Ordering::Relaxed);
         self.version.fetch_add(1, Ordering::Release);
     }
@@ -437,7 +437,11 @@ impl WsolaTimeStretch {
     }
 
     pub fn set_speed(&mut self, speed: f32) {
-        self.speed = speed.clamp(0.5, 2.0);
+        // Диапазон расширён до 0.25x..4x (видео-режим): окно 1024 сэмпла
+        // (~21 мс) сохраняет разборчивость WSOLA на краях; буферы растут
+        // пропорционально (на 4x — потребление 2048 кадров за вывод 512,
+        // на 0.25x — вывод 512 из 128), переполнения нет.
+        self.speed = speed.clamp(0.25, 4.0);
     }
 
     /// Обработка порции стерео PCM: читает входные сэмплы, выдаёт растянутые/сжатые в `out`.
@@ -549,7 +553,7 @@ impl ResampleTimeStretch {
     }
 
     pub fn set_speed(&mut self, speed: f32) {
-        self.speed = speed.clamp(0.5, 2.0);
+        self.speed = speed.clamp(0.25, 4.0);
     }
 
     pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {

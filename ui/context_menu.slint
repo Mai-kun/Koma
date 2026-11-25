@@ -47,14 +47,23 @@ export component ContextMenu inherits Rectangle {
     in property <float> cursor-x: 0.0; // логические px окна
     in property <float> cursor-y: 0.0;
     in property <bool> is-audio: false;
+    in property <bool> is-video: false;
 
     // Режим изображений
     in property <bool> filmstrip-open: false;
     in property <bool> slideshow-running: false;
     in property <bool> edited: false;
 
-    // Режим аудио
+    // Режим видео
     in property <bool> playing: false;
+    in property <bool> video-speed-open: false;
+    in property <bool> video-geo-active: false;
+    in property <bool> video-color-open: false;
+    in property <bool> video-crop-open: false;
+    in property <int> video-quarter-turns: 0;
+    in property <int> video-aspect: 0;
+
+    // Режим аудио
     in property <int> repeat-mode: 0; // 0: Off, 1: Track, 2: All
     in property <bool> shuffle: false;
     in property <bool> eq-open: false;
@@ -92,6 +101,16 @@ export component ContextMenu inherits Rectangle {
     callback eyedropper();
     callback filmstrip();
     callback slideshow();
+
+    // Действия видео
+    callback video-step-forward();
+    callback video-step-back();
+    callback video-speed();
+    callback video-geometry();
+    callback video-crop();
+    callback video-color();
+    callback video-snapshot();
+    callback video-toggle-subs();
 
     // Файловые и общие действия
     callback rename();
@@ -189,8 +208,34 @@ export component ContextMenu inherits Rectangle {
                 CtxItem { label: "Настройки"; hint: "C"; clicked => { root.settings(); root.close-requested(); } }
             }
 
+            // Меню видео-режима
+            if root.is-video: VerticalLayout {
+                spacing: 2px;
+
+                CtxItem { label: "Открыть файл…"; hint: "O"; clicked => { root.open-file(); root.close-requested(); } }
+                CtxItem { label: root.playing ? "Пауза" : "Продолжить"; hint: "Space"; clicked => { root.toggle-play(); root.close-requested(); } }
+                CtxItem { label: "Шаг +1 кадр"; hint: "."; clicked => { root.video-step-forward(); root.close-requested(); } }
+                CtxItem { label: "Шаг −1 кадр"; hint: ","; clicked => { root.video-step-back(); root.close-requested(); } }
+                Rectangle { height: 1px; background: #ffffff24; }
+                CtxItem { label: "Скорость"; active: root.video-speed-open; clicked => { root.video-speed(); root.close-requested(); } }
+                CtxItem {
+                    label: root.video-quarter-turns != 0 ? ("Поворот: " + (root.video-quarter-turns == 1 ? "+90°" : root.video-quarter-turns == 2 ? "180°" : "-90°")) : "Поворот / Аспект";
+                    active: root.video-geo-active || root.video-aspect != 0;
+                    clicked => { root.video-geometry(); root.close-requested(); }
+                }
+                CtxItem { label: "Кроп видео"; active: root.video-crop-open; clicked => { root.video-crop(); root.close-requested(); } }
+                CtxItem { label: "Цвет видео"; active: root.video-color-open; clicked => { root.video-color(); root.close-requested(); } }
+                CtxItem { label: "Снимок кадра"; hint: "F12"; clicked => { root.video-snapshot(); root.close-requested(); } }
+                CtxItem { label: "Переключить субтитры"; hint: "S"; clicked => { root.video-toggle-subs(); root.close-requested(); } }
+                Rectangle { height: 1px; background: #ffffff24; }
+                CtxItem { label: "Показать в папке"; clicked => { root.show-folder(); root.close-requested(); } }
+                Rectangle { height: 1px; background: #ffffff24; }
+                CtxItem { label: "Характеристики"; hint: "I"; clicked => { root.info(); root.close-requested(); } }
+                CtxItem { label: "Настройки"; hint: "C"; clicked => { root.settings(); root.close-requested(); } }
+            }
+
             // Меню режима изображений
-            if !root.is-audio: VerticalLayout {
+            if !root.is-audio && !root.is-video: VerticalLayout {
                 spacing: 2px;
 
                 CtxItem { label: "Открыть файл…"; hint: "O"; clicked => { root.open-file(); root.close-requested(); } }

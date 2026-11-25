@@ -19,6 +19,7 @@ import { SettingsOverlay } from "settings.slint";
 import { InfoPanel, InfoRow } from "info.slint";
 import { ImageToolbar, CropOverlay, ResizePanel, SavePanel, OverwritePanel, RenamePanel, BatchPanel, GlassRect } from "image_tools.slint";
 import { AudioToolbar, SpeedPopover, EqualizerPanel, SpectrumVisualizer, WaveformView, AudioEditPanel, AudioExportModal, AudioTagEditorModal, WaveformPoint, VolumePopover } from "audio_tools.slint";
+import { VideoToolbar, VideoSpeedPopover, VideoGeoPopover, VideoColorPanel, VideoCropOverlay } from "video_tools.slint";
 import { Filmstrip, FilmstripItem } from "filmstrip.slint";
 import { AudioPlaylistPanel, TrackRow } from "audio_playlist.slint";
 import { ContextMenu } from "context_menu.slint";
@@ -94,13 +95,16 @@ export component MainWindow inherits Window {
     // Автоскрытие HUD: true - панель управления видна.
     in-out property <bool> hud-visible: true;
     // Курсор над панелью управления, тулбаром/панелями редактора, лентой
-    // миниатюр, панелью «Треки» или аудио-панелями (не скрывать HUD, пока true).
+    // миниатюр, панелью «Треки», аудио- или видео-панелями (не скрывать HUD).
     in property <bool> hud-hover: hud.hud-hover || toolbar.ui-hover || filmstrip.strip-hover
         || audio-toolbar.ui-hover || audio-speed-pop.ui-hover || audio-eq-panel.ui-hover
         || audio-edit-panel.ui-hover || audio-export-modal.ui-hover || audio-tag-modal.ui-hover
         || audio-list-panel.ui-hover
+        || video-toolbar.ui-hover || video-speed-pop.ui-hover || video-geo-pop.ui-hover
+        || video-color-panel.ui-hover
         || vol-popover.has-hover || root.audio-vol-open
-        || root.audio-speed-open || root.audio-eq-open || root.audio-edit-open || root.audio-export-open || root.audio-tags-open;
+        || root.audio-speed-open || root.audio-eq-open || root.audio-edit-open || root.audio-export-open || root.audio-tags-open
+        || root.video-speed-open || root.video-geo-open || root.video-color-open || root.video-crop-open;
     // Панель настроек открыта.
     in-out property <bool> settings-open: false;
     // Панель «Характеристики медиа» открыта (клавиша I / ⓘ в HUD).
@@ -193,6 +197,38 @@ export component MainWindow inherits Window {
     in property <[TrackRow]> audio-list-items: [];
     in property <int> audio-list-current: 0;
     in-out property <int> audio-list-mode: 0; // 0 - названия, 1 - обложки
+
+    // ---- Видео-режим (тулбар над HUD, клавиши ./, F12, \) ----
+    in property <float> video-speed: 1.0;
+    in property <string> video-speed-text: "1.00x";
+    in-out property <bool> video-speed-open: false;
+    in-out property <bool> video-geo-open: false;
+    in-out property <bool> video-color-open: false;
+    in-out property <bool> video-crop-open: false;
+    in property <bool> video-geo-active: false;  // есть геометрические правки
+    in property <bool> video-edited: false;      // есть любые правки
+    in property <bool> video-can-undo: false;
+    in property <bool> video-can-redo: false;
+    in-out property <bool> video-compare-active: false;
+    in property <int> video-quarter-turns: 0;
+    in property <bool> video-flip-h: false;
+    in property <bool> video-flip-v: false;
+    in property <int> video-aspect: 0;
+    // Панель цвета: позиции слайдеров 0..1 + тексты значений (8 полей).
+    in property <[float]> video-color-values: [0.5, 0.75, 0.333333, 0.2, 0.5, 0.5, 0.5, 0.0];
+    in property <[string]> video-color-texts: ["+0.00", "1.00", "1.00", "1.00", "+0.00", "+0.00", "+0.00", "0.00"];
+    // Кроп-оверлей: геометрия в логических пикселях окна.
+    in property <float> video-crop-img-x: 0.0;
+    in property <float> video-crop-img-y: 0.0;
+    in property <float> video-crop-img-w: 0.0;
+    in property <float> video-crop-img-h: 0.0;
+    in property <float> video-crop-rect-x: 0.0;
+    in property <float> video-crop-rect-y: 0.0;
+    in property <float> video-crop-rect-w: 0.0;
+    in property <float> video-crop-rect-h: 0.0;
+    in property <string> video-crop-size-text: "";
+    in property <int> video-crop-ratio-index: 0;
+    in property <bool> video-crop-busy: false;
     // Свойства панели настроек (проксирование в SettingsOverlay).
     in property <[string]> audio-tracks: [];
     in-out property <int> audio-track-index: 0;
@@ -527,6 +563,40 @@ export component MainWindow inherits Window {
     // Панель «Треки»: тумблер (кнопка/клавиша T/пункт меню) и клик по строке.
     callback audio-list-toggle();
     callback audio-list-item-clicked(string);
+
+    // ---- Коллбэки видео-режима ----
+    callback video-step(int);          // +1/-1 кадр (ставит на паузу)
+    callback video-set-point-a();
+    callback video-set-point-b();
+    callback video-reset-loop();
+    callback video-set-speed(float);
+    callback video-toggle-preserve-pitch(bool);
+    callback video-toggle-speed();
+    callback video-toggle-geo();
+    callback video-toggle-color();
+    callback video-set-rotation(int);  // абсолют: четверти 0..3
+    callback video-toggle-flip-h();
+    callback video-toggle-flip-v();
+    callback video-set-aspect(int);
+    callback video-reset-geo();
+    callback video-crop-toggle();
+    callback video-crop-apply();
+    callback video-crop-cancel();
+    callback video-crop-preset(int);
+    callback video-crop-drag-start(float, float);
+    callback video-crop-drag-move(float, float);
+    callback video-crop-drag-end();
+    callback video-color-changed(int, float);
+    callback video-color-reset-param(int);
+    callback video-color-value-entered(int, string);
+    callback video-color-drag-start(int);
+    callback video-color-drag-end(int);
+    callback video-color-reset-all();
+    callback video-undo();
+    callback video-redo();
+    callback video-reset-edits();
+    callback video-compare-hold(bool);
+    callback video-snapshot();
 
     // Есть ли вообще контент (картинка или аудио): для заглушки HUD.
     property <bool> has-media: root.has-image || root.has-audio || root.has-video;
@@ -1351,6 +1421,166 @@ export component MainWindow inherits Window {
         item-clicked(path) => { root.audio-list-item-clicked(path); }
     }
 
+    // ---- Видео-режим: стеклянный тулбар над HUD + панели инструментов ----
+    // Тулбар по центру над HUD (HUD: 52px + 12px снизу); скрывается вместе
+    // с HUD, панелями настроек/характеристик и кроп-оверлеем.
+    property <bool> video-toolbar-shown: root.is-video && root.hud-visible
+        && !root.settings-open && !root.info-open && !root.video-crop-open
+        && !root.video-color-open && !root.video-geo-open && !root.video-speed-open;
+
+    video-toolbar := VideoToolbar {
+        visible: root.is-video && root.hud-visible
+            && !root.settings-open && !root.info-open && !root.video-crop-open;
+        bar-max-width: Math.max(0px, parent.width - 24px);
+        x: Math.round(((parent.width - self.width) / 2) / 1px) * 1px;
+        y: Math.round((parent.height - 64px - 8px - self.height) / 1px) * 1px;
+
+        speed: root.video-speed;
+        speed-text: root.video-speed-text;
+        speed-open: root.video-speed-open;
+        geo-open: root.video-geo-open;
+        color-open: root.video-color-open;
+        crop-open: root.video-crop-open;
+        geo-active: root.video-geo-active;
+        edited: root.video-edited;
+        can-undo: root.video-can-undo;
+        can-redo: root.video-can-redo;
+        compare-active: root.video-compare-active;
+        has-a: root.audio-has-loop-a;
+        loop-a-text: root.audio-loop-a-text;
+        has-b: root.audio-has-loop-b;
+        loop-b-text: root.audio-loop-b-text;
+
+        step-back => { root.video-step(-1); }
+        step-fwd => { root.video-step(1); }
+        set-point-a => root.video-set-point-a();
+        set-point-b => root.video-set-point-b();
+        reset-loop => root.video-reset-loop();
+        toggle-speed => {
+            root.video-speed-open = !root.video-speed-open;
+            if root.video-speed-open { root.video-geo-open = false; }
+        }
+        toggle-geo => {
+            root.video-geo-open = !root.video-geo-open;
+            if root.video-geo-open { root.video-speed-open = false; }
+        }
+        toggle-color => { root.video-color-open = !root.video-color-open; }
+        crop-toggle => { root.video-crop-toggle(); }
+        undo => root.video-undo();
+        redo => root.video-redo();
+        reset-edits => root.video-reset-edits();
+        compare-hold(on) => root.video-compare-hold(on);
+        snapshot => root.video-snapshot();
+    }
+
+    // Тултипы кнопок видео-тулбара (тот же рендер, что у аудио).
+    if root.is-video && root.hud-visible && video-toolbar.visible
+        && video-toolbar.active-tooltip != ""
+        && !root.video-speed-open && !root.video-geo-open
+        && !root.video-color-open && !root.settings-open && !root.info-open: Rectangle {
+        z: 90;
+        x: Math.round(Math.clamp(video-toolbar.x + video-toolbar.active-tooltip-center-x - self.width / 2, 8px, parent.width - self.width - 8px) / 1px) * 1px;
+        y: Math.round((video-toolbar.y - self.height - 8px) / 1px) * 1px;
+        height: 26px;
+        width: video-tip-text.preferred-width + 20px;
+        border-radius: 6px;
+        background: #12151ff5;
+        border-width: 1px;
+        border-color: #3a4258;
+        drop-shadow-blur: 8px;
+        drop-shadow-color: #00000088;
+
+        video-tip-text := Text {
+            x: Math.round(((parent.width - self.width) / 2) / 1px) * 1px;
+            y: Math.round(((parent.height - self.height) / 2) / 1px) * 1px;
+            text: video-toolbar.active-tooltip;
+            font-size: 12px;
+            font-weight: 500;
+            color: #f3f5fa;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    // Поповер скорости видео (строго над кнопкой скорости).
+    video-speed-pop := VideoSpeedPopover {
+        open: root.is-video && root.video-speed-open && !root.settings-open && !root.info-open;
+        x: Math.clamp(video-toolbar.speed-btn-abs-x + video-toolbar.speed-btn-w / 2 - self.width / 2, 12px, Math.max(12px, parent.width - self.width - 12px));
+        y: Math.max(12px, video-toolbar.y - self.height - 8px);
+        speed: root.video-speed;
+        speed-text: root.video-speed-text;
+        preserve-pitch: root.audio-preserve-pitch;
+
+        close => { root.video-speed-open = false; }
+        select-preset(p) => root.video-set-speed(p);
+        slider-changed(v) => root.video-set-speed(v);
+        reset-speed => root.video-set-speed(1.0);
+        toggle-preserve-pitch(on) => root.video-toggle-preserve-pitch(on);
+    }
+
+    // Поповер геометрии (строго над кнопкой геометрии).
+    video-geo-pop := VideoGeoPopover {
+        open: root.is-video && root.video-geo-open && !root.settings-open && !root.info-open;
+        x: Math.clamp(video-toolbar.geo-btn-abs-x + video-toolbar.geo-btn-w / 2 - self.width / 2, 12px, Math.max(12px, parent.width - self.width - 12px));
+        y: Math.max(12px, video-toolbar.y - self.height - 8px);
+        quarter-turns: root.video-quarter-turns;
+        flip-h: root.video-flip-h;
+        flip-v: root.video-flip-v;
+        aspect: root.video-aspect;
+
+        close => { root.video-geo-open = false; }
+        set-rotation(q) => { root.video-set-rotation(q); }
+        toggle-flip-h => { root.video-toggle-flip-h(); }
+        toggle-flip-v => { root.video-toggle-flip-v(); }
+        set-aspect(a) => { root.video-set-aspect(a); }
+        reset-geo => { root.video-reset-geo(); }
+    }
+
+    // Панель цвета видео (над тулбаром; поповеры закрываются).
+    video-color-panel := VideoColorPanel {
+        open: root.is-video && root.video-color-open && !root.settings-open && !root.info-open;
+        width: Math.min(420px, parent.width - 24px);
+        x: (parent.width - self.width) / 2;
+        y: Math.max(12px, video-toolbar.y - self.height - 8px);
+        values: root.video-color-values;
+        texts: root.video-color-texts;
+        edited: root.video-edited;
+
+        close => { root.video-color-open = false; }
+        changed(f, v) => root.video-color-changed(f, v);
+        reset-param(f) => root.video-color-reset-param(f);
+        value-entered(f, t) => root.video-color-value-entered(f, t);
+        drag-start(f) => root.video-color-drag-start(f);
+        drag-end(f) => root.video-color-drag-end(f);
+        reset-all => root.video-color-reset-all();
+    }
+
+    // Кроп видео: оверлей поверх кадра (тулбар скрыт в этом режиме).
+    VideoCropOverlay {
+        open: root.is-video && root.video-crop-open;
+        width: 100%;
+        height: 100%;
+
+        img-x: root.video-crop-img-x;
+        img-y: root.video-crop-img-y;
+        img-w: root.video-crop-img-w;
+        img-h: root.video-crop-img-h;
+        rect-x: root.video-crop-rect-x;
+        rect-y: root.video-crop-rect-y;
+        rect-w: root.video-crop-rect-w;
+        rect-h: root.video-crop-rect-h;
+        size-text: root.video-crop-size-text;
+        ratio-index: root.video-crop-ratio-index;
+        busy: root.video-crop-busy;
+
+        drag-start(x, y) => root.video-crop-drag-start(x, y);
+        drag-move(x, y) => root.video-crop-drag-move(x, y);
+        drag-end => root.video-crop-drag-end();
+        apply => root.video-crop-apply();
+        cancel => root.video-crop-cancel();
+        preset(i) => root.video-crop-preset(i);
+    }
+
     // Вертикальный поповер громкости над иконкой динамика
     vol-popover := VolumePopover {
         visible: (root.is-audio || root.is-video) && root.hud-visible && self.opacity > 0.01;
@@ -1457,6 +1687,21 @@ export component MainWindow inherits Window {
         h: audio-list-panel.opacity > 0.05 ? audio-list-panel.height / 1px : 0,
         radius: 14,
     } : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+
+    // Видео-режим: стеклянные плашки тулбара, поповеров скорости/геометрии
+    // и панели цвета (координаты через absolute-position, radius * scale).
+    in property <GlassRect> glass-video-bar-rect: root.is-video && root.hud-visible
+        && !root.settings-open && !root.info-open && !root.video-crop-open
+        ? video-toolbar.bar-rect : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+    in property <GlassRect> glass-video-speed-rect: root.is-video && root.video-speed-open
+        && !root.settings-open && !root.info-open ? video-speed-pop.pop-rect
+        : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+    in property <GlassRect> glass-video-geo-rect: root.is-video && root.video-geo-open
+        && !root.settings-open && !root.info-open ? video-geo-pop.pop-rect
+        : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
+    in property <GlassRect> glass-video-color-rect: root.is-video && root.video-color-open
+        && !root.settings-open && !root.info-open ? video-color-panel.panel-rect
+        : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
 
     // Режим кропа: оверлей затемнения + рамка (поверх тулбара - он скрыт).
     CropOverlay {
@@ -1760,13 +2005,14 @@ export component MainWindow inherits Window {
         }
     }
 
-    // Контекстное меню ПКМ (просмотр и аудио): у курсора, не вылезает за окно.
+    // Контекстное меню ПКМ (просмотр, аудио и видео): у курсора.
     if root.ctx-open: ContextMenu {
         width: 100%;
         height: 100%;
         cursor-x: root.ctx-x;
         cursor-y: root.ctx-y;
         is-audio: root.is-audio;
+        is-video: root.is-video;
 
         filmstrip-open: root.filmstrip-open;
         slideshow-running: root.slideshow-running;
@@ -1780,6 +2026,13 @@ export component MainWindow inherits Window {
         edit-open: root.audio-edit-open;
         tags-open: root.audio-tags-open;
         list-open: root.audio-list-open;
+
+        video-speed-open: root.video-speed-open;
+        video-geo-active: root.video-geo-active;
+        video-color-open: root.video-color-open;
+        video-crop-open: root.video-crop-open;
+        video-quarter-turns: root.video-quarter-turns;
+        video-aspect: root.video-aspect;
 
         close-requested => { root.ctx-open = false; }
         reposition(x, y) => { root.ctx-x = x; root.ctx-y = y; }
@@ -1798,6 +2051,21 @@ export component MainWindow inherits Window {
         toggle-edit => root.audio-toggle-edit();
         toggle-tags => root.audio-toggle-tags();
         toggle-list => root.audio-list-toggle();
+
+        video-step-forward => { root.video-step(1); }
+        video-step-back => { root.video-step(-1); }
+        video-speed => {
+            root.video-speed-open = !root.video-speed-open;
+            root.video-geo-open = false;
+        }
+        video-geometry => {
+            root.video-geo-open = !root.video-geo-open;
+            root.video-speed-open = false;
+        }
+        video-crop => { root.video-crop-toggle(); }
+        video-color => { root.video-color-open = !root.video-color-open; }
+        video-snapshot => root.video-snapshot();
+        video-toggle-subs => root.cycle-sub-mode();
 
         copy-image => root.copy-image();
         rotate-cw => root.rotate-image(true);
@@ -1850,6 +2118,14 @@ export component MainWindow inherits Window {
                     root.overwrite-cancel();
                 } else if root.audio-cover-zoomed {
                     root.audio-cover-zoomed = false;
+                } else if root.video-crop-open {
+                    root.video-crop-cancel();
+                } else if root.video-color-open {
+                    root.video-color-open = false;
+                } else if root.video-geo-open {
+                    root.video-geo-open = false;
+                } else if root.video-speed-open {
+                    root.video-speed-open = false;
                 } else if root.audio-export-open {
                     root.audio-export-open = false;
                 } else if root.audio-tags-open {
@@ -1975,11 +2251,30 @@ export component MainWindow inherits Window {
                 root.crop-apply();
                 return accept;
             }
-            // \ (удержание): временно показать оригинал («До/После»).
-            if root.has-image && e.text == "\\" {
-                if !root.compare-active {
+            // \ (удержание): временно показать оригинал («До/После») —
+            // фото и видео (видео: кадр без правок, метаданные поворота —
+            // часть источника).
+            if (root.has-image || root.has-video) && e.text == "\\" {
+                if root.has-video {
+                    if !root.video-compare-active {
+                        root.video-compare-hold(true);
+                    }
+                } else if !root.compare-active {
                     root.compare-hold(true);
                 }
+                return accept;
+            }
+            // F12: снимок кадра видео в PNG (рядом с видео или в Изображениях).
+            if root.has-video && e.text == Key.F12 {
+                root.video-snapshot();
+                return accept;
+            }
+            // Покадровый шаг видео: `.` — +1 кадр, `,` — −1 кадр
+            // (и русская раскладка: «ю»/«б»). Шаг ставит видео на паузу.
+            if root.has-video
+                && (e.text == "." || e.text == ">" || e.text == "ю" || e.text == "Ю"
+                    || e.text == "," || e.text == "<" || e.text == "б" || e.text == "Б") {
+                root.video-step((e.text == "." || e.text == ">" || e.text == "ю" || e.text == "Ю") ? 1 : -1);
                 return accept;
             }
             // ---- Редактор изображений: R/Shift+R, H, V, 1, X ----
@@ -2106,6 +2401,10 @@ export component MainWindow inherits Window {
         }
         // Отпускание \: вернуть правки («До/После» выключается).
         key-released(e) => {
+            if root.has-video && e.text == "\\" && root.video-compare-active {
+                root.video-compare-hold(false);
+                return accept;
+            }
             if root.has-image && e.text == "\\" && root.compare-active {
                 root.compare-hold(false);
                 return accept;
