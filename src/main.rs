@@ -1384,6 +1384,16 @@ fn video_tick(
     }
 }
 
+#[derive(Clone)]
+enum LeaveImage {
+    Open(PathBuf),
+    Step(isize),
+    Track(isize),
+    Thumbnail(PathBuf),
+    Delete,
+    Close,
+}
+
 fn main() -> anyhow::Result<()> {
     // Условный ноль времени старта: первая строка main(). Далее все фазы
     // старта фиксируются лёгкими метками prof::mark (breakdown печатается
@@ -1959,6 +1969,9 @@ fn main() -> anyhow::Result<()> {
     //    разрешения для прокси 4K/7K+.
     let repeat_timer = Rc::new(slint::Timer::default());
     let switch_image: Rc<dyn Fn(PathBuf, bool)> = {
+        let editor = Rc::clone(&editor);
+        let current_media = Rc::clone(&current_media);
+        let upgrade = Rc::clone(&upgrade_timer);
         let playlist = Rc::clone(&playlist);
         let thumbs = Rc::clone(&thumbs);
         let thumb_in_flight = Rc::clone(&thumb_in_flight);
@@ -1977,6 +1990,11 @@ fn main() -> anyhow::Result<()> {
         Rc::new(move |path: PathBuf, is_rapid: bool| {
             let t0 = Instant::now();
             let t_ui0 = Instant::now();
+            image_generation.fetch_add(1, Ordering::SeqCst);
+            upgrade.stop();
+            editor.borrow_mut().reset_for_new_file();
+            renderer.borrow_mut().clear_image();
+            *current_media.borrow_mut() = None;
             if let Some(pl_ui) = ui.upgrade() {
                 // При каждом переключении сразу обновляем заголовок и подсветку ленты в O(1):
                 pl_ui.set_file_title(path.display().to_string().into());
@@ -2066,7 +2084,47 @@ fn main() -> anyhow::Result<()> {
     *open_image_slot.borrow_mut() = Some(Rc::clone(&open_image));
 
     // Навигация стрелками ←/→ (режим фото): соседнее изображение папки.
+    let fs_busy = Rc::new(Cell::new(false));
+    let pending_leave = Rc::new(RefCell::new(None));
+    let discarding = Rc::new(Cell::new(false));
+    // Decide before moving the playlist cursor or invalidating the current document.
+    let can_leave: Rc<dyn Fn(LeaveImage) -> bool> = {
+        let pending = Rc::clone(&pending_leave);
+        let discard = Rc::clone(&discarding);
+        let editor = Rc::clone(&editor);
+        let busy = Rc::clone(&fs_busy);
+        let weak = ui.as_weak();
+        Rc::new(move |action| {
+            let Some(ui) = weak.upgrade() else {
+                return false;
+            };
+            if pending.borrow().is_some() {
+                return false;
+            }
+            if busy.get()
+                || editor.borrow().is_busy()
+                || (matches!(action, LeaveImage::Close) && ui.get_audio_export_exporting())
+            {
+                ui.set_status_text("Дождитесь завершения операции".into());
+                return false;
+            }
+            if matches!(action, LeaveImage::Close) {
+                ui.set_rename_open(false);
+                ui.set_overwrite_open(false);
+            } else if ui.get_rename_open() || ui.get_overwrite_open() || ui.get_save_open() {
+                return false;
+            }
+            if !discard.get() && editor.borrow().is_dirty() {
+                tracing::info!(target:"app", "unsaved image transition held");
+                *pending.borrow_mut() = Some(action);
+                ui.set_unsaved_open(true);
+                return false;
+            }
+            true
+        })
+    };
     let nav_image: Rc<dyn Fn(isize)> = {
+        let can_leave = Rc::clone(&can_leave);
         let playlist = Rc::clone(&playlist);
         let switch_image = Rc::clone(&switch_image);
         let last_nav_time = Rc::new(Cell::new(
@@ -2075,6 +2133,9 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(Instant::now),
         ));
         Rc::new(move |dir: isize| {
+            if !can_leave(LeaveImage::Step(dir)) {
+                return;
+            }
             let next = {
                 let mut pl = playlist.borrow_mut();
                 pl.step_kind(dir, router::MediaKind::Image).cloned()
@@ -2108,7 +2169,7 @@ fn main() -> anyhow::Result<()> {
         },
     }
     let (fs_tx, fs_rx) = crossbeam_channel::bounded::<FsEvent>(4);
-    let fs_busy = Rc::new(Cell::new(false));
+
     // Файлы, выбранные для пакета («Выбрать файлы…»).
     let batch_files: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
     let (batch_tx, batch_rx) = crossbeam_channel::bounded::<batch::BatchEvent>(64);
@@ -2216,6 +2277,8 @@ fn main() -> anyhow::Result<()> {
     // редактора/диалоги или уход из режима фото ставят на паузу.
     // `open_image` определяется раньше контроллеров - через слот выше.
     let start_slideshow: Rc<dyn Fn()> = {
+        let editor = Rc::clone(&editor);
+        let busy = Rc::clone(&fs_busy);
         let timer = Rc::clone(&slideshow_timer);
         let weak = ui.as_weak();
         let playlist = Rc::clone(&playlist);
@@ -2229,6 +2292,8 @@ fn main() -> anyhow::Result<()> {
                 3 => 10_000,
                 _ => 3000,
             };
+            let editor = Rc::clone(&editor);
+            let busy = Rc::clone(&busy);
             let tick_timer = Rc::clone(&timer);
             let weak2 = weak.clone();
             let playlist2 = Rc::clone(&playlist);
@@ -2243,7 +2308,11 @@ fn main() -> anyhow::Result<()> {
                         return;
                     };
                     // Пауза: открытые панели или уход из режима фото.
-                    let panel_open = ui.get_crop_open()
+                    let panel_open = editor.borrow().is_dirty()
+                        || editor.borrow().is_busy()
+                        || busy.get()
+                        || ui.get_unsaved_open()
+                        || ui.get_crop_open()
                         || ui.get_color_open()
                         || ui.get_resize_open()
                         || ui.get_save_open()
@@ -2377,6 +2446,7 @@ fn main() -> anyhow::Result<()> {
                 .borrow_mut()
                 .set_media_mode(render::ActiveMediaMode::Image);
             // Редактор: новый файл - сброс undo/режимов.
+            renderer.borrow_mut().clear_image();
             editor.borrow_mut().reset_for_new_file();
             // Панель «ⓘ»: источник - изображение, аудио-характеристик нет.
             *current_media.borrow_mut() = Some((path.to_path_buf(), router::MediaKind::Image));
@@ -2388,6 +2458,11 @@ fn main() -> anyhow::Result<()> {
 
     // Открытие медиафайла: классификация, плейлист, декод/воспроизведение.
     let open_path: Rc<dyn Fn(PathBuf)> = {
+        let can_leave = Rc::clone(&can_leave);
+        let generation = Arc::clone(&image_generation);
+        let repeat = Rc::clone(&repeat_timer);
+        let upgrade = Rc::clone(&upgrade_timer);
+        let editor = Rc::clone(&editor);
         let show_image_ui = Rc::clone(&show_image_ui);
         let ui = ui.as_weak();
         let renderer = Rc::clone(&renderer);
@@ -2418,8 +2493,20 @@ fn main() -> anyhow::Result<()> {
         let renderer = Rc::clone(&renderer);
         Rc::new(move |path: PathBuf| {
             let Some(ui) = ui.upgrade() else { return };
+            if !can_leave(LeaveImage::Open(path.clone())) {
+                return;
+            }
+            let kind = router::classify(&path);
+            if kind.is_none() {
+                ui.set_status_text("Неподдерживаемый тип файла".into());
+                return;
+            }
+            generation.fetch_add(1, Ordering::SeqCst);
+            repeat.stop();
+            upgrade.stop();
+            editor.borrow_mut().reset_for_new_file();
             tracing::info!(target: "app", path = %path.display(), "открытие медиафайла");
-            match router::classify(&path) {
+            match kind {
                 Some(router::MediaKind::Image) => {
                     ui.set_audio_has_waveform(false);
                     ui.set_audio_waveform_points(slint::ModelRc::new(slint::VecModel::default()));
@@ -2685,10 +2772,15 @@ fn main() -> anyhow::Result<()> {
     // Смена трека плейлиста (Next/Prev/окончание трека). Изображения -
     // через кэш предзагрузки (мгновенно), аудио/видео - штатное открытие.
     let advance_track: Rc<dyn Fn(isize)> = {
+        let can_leave = Rc::clone(&can_leave);
         let playlist = Rc::clone(&playlist);
         let open_path = Rc::clone(&open_path);
+        let weak = ui.as_weak();
         let open_image = Rc::clone(&open_image);
         Rc::new(move |dir| {
+            if !can_leave(LeaveImage::Track(dir)) {
+                return;
+            }
             let next = {
                 let mut pl = playlist.borrow_mut();
                 if dir >= 0 {
@@ -2699,7 +2791,11 @@ fn main() -> anyhow::Result<()> {
             };
             if let Some(file) = next {
                 match file.kind {
-                    router::MediaKind::Image => open_image(file.path),
+                    router::MediaKind::Image
+                        if weak.upgrade().is_some_and(|u| u.get_has_image()) =>
+                    {
+                        open_image(file.path)
+                    }
                     _ => open_path(file.path),
                 }
             }
@@ -3361,9 +3457,52 @@ fn main() -> anyhow::Result<()> {
             }
         });
     }
-    ui.on_close_requested(|| {
-        let _ = slint::quit_event_loop();
-    });
+    {
+        let guard = Rc::clone(&can_leave);
+        ui.on_close_requested(move || {
+            if guard(LeaveImage::Close) {
+                let _ = slint::quit_event_loop();
+            }
+        });
+        let guard = Rc::clone(&can_leave);
+        ui.window().on_close_requested(move || {
+            if guard(LeaveImage::Close) {
+                slint::CloseRequestResponse::HideWindow
+            } else {
+                slint::CloseRequestResponse::KeepWindowShown
+            }
+        });
+        let weak = ui.as_weak();
+        let open = Rc::clone(&open_path);
+        let nav = Rc::clone(&nav_image);
+        let advance = Rc::clone(&advance_track);
+        ui.on_unsaved_choice(move |choice| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(action) = pending_leave.borrow_mut().take() else {
+                return;
+            };
+            ui.set_unsaved_open(false);
+            tracing::info!(target:"app", choice, "unsaved image decision");
+            match choice {
+                1 => ui.invoke_save_requested(),
+                2 => {
+                    discarding.set(true);
+                    match action {
+                        LeaveImage::Open(p) => open(p),
+                        LeaveImage::Step(d) => nav(d),
+                        LeaveImage::Track(d) => advance(d),
+                        LeaveImage::Thumbnail(p) => {
+                            ui.invoke_filmstrip_clicked(p.to_string_lossy().as_ref().into())
+                        }
+                        LeaveImage::Delete => ui.invoke_delete_file(),
+                        LeaveImage::Close => ui.invoke_close_requested(),
+                    }
+                    discarding.set(false);
+                }
+                _ => {}
+            }
+        });
+    }
     {
         let weak = ui.as_weak();
         ui.on_no_frame_changed(move |no_frame| {
@@ -5884,7 +6023,11 @@ fn main() -> anyhow::Result<()> {
         let switch_image = Rc::clone(&switch_image);
         let thumbs = Rc::clone(&thumbs);
         let weak = ui.as_weak();
+        let can_leave = Rc::clone(&can_leave);
         ui.on_filmstrip_clicked(move |path| {
+            if !can_leave(LeaveImage::Thumbnail(PathBuf::from(path.as_str()))) {
+                return;
+            }
             let Some(ui) = weak.upgrade() else { return };
             let path = PathBuf::from(path.as_str());
             if playlist.borrow_mut().jump_to(&path) {
@@ -5967,6 +6110,7 @@ fn main() -> anyhow::Result<()> {
     // воркер → событие → aux-цикл → UI). Отдельное замыкание - им же
     // пользуется диагностический хук KOMA_FS=trash.
     let delete_current: Rc<dyn Fn()> = {
+        let can_leave = Rc::clone(&can_leave);
         let editor = Rc::clone(&editor);
         let current_media = Rc::clone(&current_media);
         let fs_tx = fs_tx.clone();
@@ -5983,6 +6127,9 @@ fn main() -> anyhow::Result<()> {
             let Some(version) = editor.borrow().file_version() else {
                 return;
             };
+            if !can_leave(LeaveImage::Delete) {
+                return;
+            }
             fs_busy.set(true);
             pause();
             let tx = fs_tx.clone();

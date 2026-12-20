@@ -406,6 +406,8 @@ export component MainWindow inherits Window {
     callback minimize-requested();
     callback maximize-requested();
     callback close-requested();
+    in-out property <bool> unsaved-open;
+    callback unsaved-choice(int);
     callback no-frame-changed(bool);
     callback start-drag();
     // Ввод изображения: factor - множитель зума, координаты - логические px.
@@ -2091,6 +2093,10 @@ export component MainWindow inherits Window {
     // Esc - закрыть открытую панель.
     FocusScope {
         key-pressed(e) => {
+            if root.unsaved-open {
+                if e.text == Key.Escape { root.unsaved-choice(0); }
+                return accept;
+            }
             // Esc: закрыть открытую панель/режим (контекстное меню, окно
             // форматов пипетки, поповеры, кроп, ресайз, сохранение, диалоги,
             // настройки, характеристики) или выйти из полного экрана.
@@ -2412,5 +2418,31 @@ export component MainWindow inherits Window {
             return reject;
         }
         init => self.focus();
+    }
+    if root.unsaved-open: Rectangle {
+        background: #0009;
+        TouchArea {}
+        Rectangle {
+            width: min(420px, parent.width);
+            height: 148px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: #24252a;
+            border-radius: 12px;
+            VerticalLayout {
+                padding: 14px;
+                spacing: 12px;
+                Text { text: "Сохранить изменения изображения?"; color: white; font-size: 16px; horizontal-alignment: center; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    for label[idx] in ["Отмена", "Сохранить как…", "Отбросить"]: Rectangle {
+                        background: button.has-hover ? #555968 : #383b45;
+                        border-radius: 6px;
+                        Text { text: label; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                        button := TouchArea { clicked => { root.unsaved-choice(idx); } }
+                    }
+                }
+            }
+        }
     }
 }
