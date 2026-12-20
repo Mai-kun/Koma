@@ -63,6 +63,7 @@ unsafe extern "C" fn get_proc_addr_trampoline(
 pub struct PlaceboContext {
     log: placebo::pl_log,
     gl: placebo::pl_opengl,
+    cache: placebo::pl_cache,
     pub gpu: placebo::pl_gpu,
     pub renderer: placebo::pl_renderer,
 }
@@ -75,7 +76,10 @@ impl PlaceboContext {
 
     /// Создание контекста. Вызывается из `RenderingState::RenderingSetup`,
     /// когда GL-контекст Slint current (оттуда же приходит GL-loader).
-    pub fn new(get_proc_address: &dyn Fn(&CStr) -> *const c_void) -> anyhow::Result<Self> {
+    pub fn new(
+        get_proc_address: &dyn Fn(&CStr) -> *const c_void,
+        dither: Option<Vec<u8>>,
+    ) -> anyhow::Result<Self> {
         tracing::info!(target: "render", api_ver = placebo::PL_API_VER, "инициализация libplacebo");
 
         let log_params = placebo::pl_log_params {
@@ -99,6 +103,7 @@ impl PlaceboContext {
         let mut ctx = Self {
             log,
             gl: core::ptr::null_mut(),
+            cache: core::ptr::null(),
             gpu: core::ptr::null_mut(),
             renderer: core::ptr::null_mut(),
         };
@@ -125,6 +130,17 @@ impl PlaceboContext {
         anyhow::ensure!(!gpu.is_null(), "pl_opengl: pl_gpu недоступен");
 
         ctx.gpu = gpu;
+        if let Some(bytes) = dither.filter(|data| !data.is_empty()) {
+            ctx.cache = new_cache();
+            // SAFETY: only this process's libplacebo serialization is accepted.
+            // The context keeps the cache alive until after GL teardown.
+            unsafe {
+                if placebo::pl_cache_load(ctx.cache, bytes.as_ptr(), bytes.len()) > 0 {
+                    placebo::pl_gpu_set_cache(gpu, ctx.cache);
+                    crate::prof::mark_once("video: dither cache attached");
+                }
+            }
+        }
         let renderer = unsafe { placebo::pl_renderer_create(log, gpu) };
         ctx.renderer = renderer;
         anyhow::ensure!(!renderer.is_null(), "pl_renderer_create вернул NULL");
@@ -150,6 +166,9 @@ impl Drop for PlaceboContext {
             if !self.gl.is_null() {
                 placebo::pl_opengl_destroy(&mut self.gl);
             }
+            if !self.cache.is_null() {
+                placebo::pl_cache_destroy(&mut self.cache);
+            }
             placebo::pl_log_destroy(&mut self.log);
         }
         tracing::info!(target: "render", "libplacebo: контекст уничтожен");
@@ -165,3 +184,80 @@ trait Zeroed: Copy {
     }
 }
 impl Zeroed for placebo::pl_opengl_params {}
+
+// The standard blue-noise LUT is CPU-generated and independent of the GL
+// context. Use libplacebo's own cache key and generator. A different preset
+// or a slow worker simply misses and lets the renderer generate its own LUT.
+const CACHE_LIMIT: usize = 64 * 1024;
+
+fn new_cache() -> placebo::pl_cache {
+    // SAFETY: all callbacks and the optional log default to NULL.
+    unsafe {
+        let params = placebo::pl_cache_params {
+            max_total_size: CACHE_LIMIT,
+            max_object_size: CACHE_LIMIT,
+            ..core::mem::zeroed()
+        };
+        placebo::pl_cache_create(&params)
+    }
+}
+
+/// CPU-only dummy backend. No GL entry points or shared native objects.
+fn prepare_dither() -> Vec<u8> {
+    use core::ptr::{null, null_mut};
+    let mut bytes = vec![0; CACHE_LIMIT];
+    let mut cache = new_cache();
+    // SAFETY: the dummy backend accepts NULL defaults. The shader object
+    // starts at NULL and is destroyed while its owning dummy GPU is live.
+    // Only the serialized, bounded cache leaves this worker.
+    unsafe {
+        let mut gpu = placebo::pl_gpu_dummy_create(null(), null());
+        if !gpu.is_null() {
+            placebo::pl_gpu_set_cache(gpu, cache);
+            let params = placebo::pl_shader_params {
+                gpu,
+                ..core::mem::zeroed()
+            };
+            let mut shader = placebo::pl_shader_alloc(null(), &params);
+            if !shader.is_null() {
+                let mut state = null_mut();
+                placebo::pl_shader_dither(shader, 8, &mut state, null());
+                placebo::pl_shader_free(&mut shader);
+                placebo::pl_shader_obj_destroy(&mut state);
+            }
+            placebo::pl_gpu_dummy_destroy(&mut gpu);
+        }
+        let size = placebo::pl_cache_save(cache, bytes.as_mut_ptr(), bytes.len());
+        placebo::pl_cache_destroy(&mut cache);
+        bytes.truncate(if size <= CACHE_LIMIT { size } else { 0 });
+    }
+    bytes
+}
+
+pub fn start_dither() -> Option<std::sync::mpsc::Receiver<Vec<u8>>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("video-dither".into())
+        .spawn(move || {
+            crate::prof::mark_once("video: begin dither preparation");
+            let _ = tx.send(prepare_dither());
+            crate::prof::mark_once("video: end dither preparation");
+        })
+        .ok()?;
+    Some(rx)
+}
+
+#[cfg(test)]
+#[test]
+fn dither_cache_round_trip() {
+    let bytes = prepare_dither();
+    assert!(bytes.len() <= CACHE_LIMIT);
+    let mut cache = new_cache();
+    // SAFETY: byte slice is a serialization by the same libplacebo.
+    let loaded = unsafe {
+        let count = placebo::pl_cache_load(cache, bytes.as_ptr(), bytes.len());
+        placebo::pl_cache_destroy(&mut cache);
+        count
+    };
+    assert!(loaded > 0);
+}

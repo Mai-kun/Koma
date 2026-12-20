@@ -56,6 +56,7 @@ pub struct Renderer {
     video_pass: video_pass::VideoPass,
     mode: ActiveMediaMode,
     ctx: Option<context::PlaceboContext>,
+    dither: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
     gl: Option<glow::Context>,
     first_underlay_logged: bool,
     /// Первый `AfterRendering` обработан (breakdown старта напечатан).
@@ -77,6 +78,10 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    pub fn prepare_video(&mut self) {
+        self.dither = context::start_dither();
+    }
+
     pub fn new() -> Self {
         // Диагностика: KOMA_DUMP=путь.png — glReadPixels underlay-кадра в PNG
         // и завершение процесса (автоматическая проверка трансформаций).
@@ -106,6 +111,7 @@ impl Renderer {
             video_pass: video_pass::VideoPass::new(),
             mode: ActiveMediaMode::Empty,
             ctx: None,
+            dither: None,
             gl: None,
             first_underlay_logged: false,
             first_frame_done: false,
@@ -267,7 +273,8 @@ impl Renderer {
         self.image_pass.set_max_tex_size(max_tex_size);
         tracing::info!(target: "render", max_tex_size, "GL_MAX_TEXTURE_SIZE");
 
-        match context::PlaceboContext::new(&|name: &CStr| get_proc_address(name)) {
+        let dither = self.dither.take().and_then(|rx| rx.try_recv().ok());
+        match context::PlaceboContext::new(&|name: &CStr| get_proc_address(name), dither) {
             Ok(ctx) => {
                 self.gl = Some(gl);
                 self.ctx = Some(ctx);

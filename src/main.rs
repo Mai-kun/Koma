@@ -1472,6 +1472,10 @@ fn main() -> anyhow::Result<()> {
         }))
     };
     let video_cli = cli_kind == Some(router::MediaKind::Video);
+    let mut initial_renderer = render::Renderer::new();
+    if video_cli {
+        initial_renderer.prepare_video();
+    }
     let defer_device = video_cli && cfg!(windows) && settings::global().hwaccel();
     let early_video = if video_cli && !defer_device {
         open_video()
@@ -1551,7 +1555,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     // ---- Рендер-пайплайн (libplacebo underlay) ----
-    let renderer = Rc::new(RefCell::new(render::Renderer::new()));
+    let renderer = Rc::new(RefCell::new(initial_renderer));
     // Слабая ссылка на окно: геометрия стеклянных панелей + индикатор масштаба.
     renderer.borrow_mut().set_ui(ui.as_weak());
     // Редактор изображений: undo/воркеры/оркестрация (см. image_editor.rs).

@@ -13,6 +13,7 @@ use anyhow::{Context, Result};
 
 const PLACEBO_HEADERS: &[&str] = &[
     "libplacebo/opengl.h",
+    "libplacebo/dummy.h",
     "libplacebo/renderer.h",
     "libplacebo/utils/upload.h",
     "libplacebo/shaders/custom.h",
