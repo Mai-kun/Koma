@@ -5099,6 +5099,10 @@ fn main() -> anyhow::Result<()> {
         let weak = ui.as_weak();
         ui.on_audio_edit_open_export(move || {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_audio_export_exporting() {
+                ui.set_audio_export_open(true);
+                return;
+            }
             let formats = audio::export::get_available_export_formats();
             let format_labels: Vec<slint::SharedString> =
                 formats.iter().map(|f| f.label().into()).collect();
@@ -5171,6 +5175,9 @@ fn main() -> anyhow::Result<()> {
         let weak = ui.as_weak();
         ui.on_audio_export_start(move || {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_audio_export_exporting() {
+                return;
+            }
             let out_path = PathBuf::from(ui.get_audio_export_path().as_str());
             let formats = export_formats.borrow();
             let fmt_idx = ui.get_audio_export_selected_format() as usize;
@@ -5251,8 +5258,7 @@ fn main() -> anyhow::Result<()> {
                 cancel.store(true, Ordering::Relaxed);
             }
             if let Some(ui) = weak.upgrade() {
-                ui.set_audio_export_status("Отменено".into());
-                ui.set_audio_export_exporting(false);
+                ui.set_audio_export_status("Отмена…".into());
             }
         });
     }
