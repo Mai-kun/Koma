@@ -1,0 +1,152 @@
+# Testing Koma
+
+## Wave 01.1 application checks
+
+Use [the recovery report](WAVE-01.1.md) for results, [color verification](COLOR_PIPELINE.md) for the capture contract and [performance](PERFORMANCE.md) for timing definitions. Wave 01 results below are historical. The locked package has no selectable project features. The local winit patch stays enabled.
+
+### Windows reproduction
+
+Use the [MSVC prefix](../BUILDING.md) and a usable accelerated desktop. The pinned Windows FFmpeg is an LGPL build without libx265. Generate the fixture in WSL using a separate FFmpeg with libx265 and ffprobe. Use fresh output filenames. Run from the repository root. Start a clean PowerShell session with no KOMA_* overrides.
+
+```powershell
+$mgr = Join-Path $env:LOCALAPPDATA 'BuildMgr\buildmgr.exe'
+. ./scripts/enter_msvc.ps1 target/msvc
+cargo fmt --all -- --check
+& $mgr run --agent codex cargo check --locked --all-targets
+& $mgr run --agent codex cargo test --locked
+& $mgr run --agent codex cargo clippy --locked --all-targets -- -D warnings
+& $mgr run --agent codex cargo build --locked --release
+```
+
+Stop on a nonzero result and inspect diagnostics. Cargo 1.100.1 here writes generated bindings under `target/{debug,release}/build/{media-player,ffmpeg-sys-next}/<hash>/out/`. Check the suffix on the log constructor, struct layouts, pointer constness and the DLL names. Windows MSVC uses an 8 MiB main thread stack reserve with default commit. Use dumpbin /headers to check that an old binary has not been reused.
+
+```powershell
+$dir = Join-Path $PWD 'target/wave011'
+New-Item -ItemType Directory -Force $dir | Out-Null
+wsl.exe -- python3 scripts/color_fixture.py target/wave011/fixture.mkv
+$env:KOMA_REPRO_FILE = Join-Path $dir 'fixture.mkv'
+$env:KOMA_WIN = '800x600'
+$env:KOMA_DUMP_FRAME = '0'
+$env:KOMA_NO_CLIPBOARD = '1'
+$env:RUST_LOG = 'info'
+foreach ($mode in 'sw','hw') {
+    $env:KOMA_DECODER_SW = if ($mode -eq 'sw') { '1' } else { $null }
+    $env:KOMA_DUMP = Join-Path $dir "$mode.png"
+    & ./target/release/media-player.exe $env:KOMA_REPRO_FILE
+    if ($LASTEXITCODE) { throw "Launch failed for $mode" }
+    python scripts/check_main10.py $env:KOMA_DUMP
+    if ($LASTEXITCODE) { throw "Capture failed for $mode" }
+}
+$env:KOMA_DUMP = $null
+```
+
+Check the log for actual `backend="software" output_format=yuv420p10le` or `backend="d3d11va" output_format=p010le` fields. Missing hardware is a separate outcome. The hardware assertion in `koma_main10_session` fails if fallback occurs. Use a fresh name per capture. F12 reads the current decoded frame. Press twice and run `python scripts/check_main10.py --snapshot PATH1 PATH2`. KOMA_NO_CLIPBOARD skips writing to the system clipboard during F12 tests. KOMA_SHOT=N counts successful video renders from 1. KOMA_SHOT_PATH specifies a PPM file. KOMA_DUMP_FRAME=N skips N successful media renders before PNG capture. KOMA_DUMP_UI_FRAME uses AfterRendering with KOMA_DUMP_UI. Use only one auto-exit capture per run.
+
+### Additional media checks
+
+Use a prebuilt test executable from the same locked test run and set KOMA_REPRO_FILE to the absolute fixture path. Run each name with `TEST_EXE NAME --ignored --nocapture`. Confirm exactly one test executed. If compilation is needed, use `& $mgr run --agent codex cargo test --locked NAME -- --ignored --nocapture` on this workstation.
+
+- Run koma_decoder_monotonic, koma_main10_session and koma_repro_pipeline in both modes. Remove KOMA_DECODER_SW for hardware. The short clip exercises EOF without a seek.
+- For a seek, generate a 12 s 640×360 testsrc2 clip at 24 fps with libx264, GOP 96, two or three B frames, AAC 48 kHz and an embedded SubRip cue spanning 0–10 s. Repeat koma_repro_pipeline with KOMA_REPRO_NOSEEK absent. The harness seeks to 7 s after 2 s and requires short clips to drain. Run snapshot_first_frame on this detailed clip for crop, rotation and PNG size.
+- Generate FLAC, MP3, Vorbis Ogg and AAC M4A from a 12 s stereo 48 kHz sine. Set KOMA_TEST_AUDIO_DIR and run real_formats_decode_and_seek. The checked-in 472-byte tests/fixtures/cover.flac contains 100 ms of silence and one 16×16 test pattern. The cover test runs unconditionally.
+- Use disposable media for PageDown/PageUp switching, F11, resize, Space, arrow seeks, rapid F12 and teardown. Check the content of subtitle captures. Check the first new frame after seek against the target, including backward and paused seeks. Log distinct PTS with `RUST_LOG=info,koma_frame=trace`. Compare KOMA_VIDEO_EDITS=br=0.7,sat=0.5,sharp=0.2 with neutral and KOMA_PANEL=video_color. Repeat image navigation with KOMA_NAV=12, KOMA_NAV_MS=400 and KOMA_NAV_EXIT=1. KOMA_MAX_TEX=256 forces tiling on a 1280×720 image.
+
+## Wave 01 evidence
+
+Baseline on 2026-12-20, branch `dev`, HEAD `13b6302eb39e1620eedcbfcc29f15df7588b1c85`. Initial status had only untracked `ROADMAP.md` and `archive.zip`. Three reviewers worked in read-only batches covering groups 02–06, 07–10, 11–14 and documentation inventory. The coordinator covered build, fixtures, integration and documentation. After contract review the color reviewer changed only snapshot.rs. The coordinator owned video_pass.rs throughout.
+
+- Windows 11 Pro 10.0.26300, NVIDIA GeForce GTX 1660 SUPER, driver 32.0.16.1088. rustc 1.100.1 (20ddd0171), LLVM 23.1.5, Cargo 1.100.1 (3acc79c0c), only the Windows MSVC x86-64 target installed. Locked ffmpeg-sys-next 9.1.1. No configured FFMPEG_DIR, LIBPLACEBO_DIR or LIBASS_DIR, no default MSYS2 or vcpkg prefix, no pkg-config in PATH.
+- WSL2 Ubuntu 24.04, libplacebo 6.338.2, libass 0.17.1, libavcodec 60.31.102, libavformat 60.16.100, libavutil 58.29.100, libswscale 7.5.100. No WSL Cargo in PATH. FFmpeg and ffprobe 6.1.1-3ubuntu5 were unpacked to a temporary directory after matching Ubuntu's package SHA-256. No system installation.
+- [Native contract](DESIGN.md) checked against installed headers and the script's pinned upstream sources. Windows generated binding compatibility remains unverified.
+
+### Commands and results
+
+| Command | Outcome |
+| --- | --- |
+| `git status --short --branch`, `git rev-parse HEAD`, `rustc -Vv`, `cargo -V`, `cargo metadata --locked --no-deps --format-version 1` | Exit 0 |
+| `cargo check --locked` | Exit 101 during ffmpeg-sys-next discovery. FFMPEG_DIR unset, vcpkg found no FFmpeg, pkg-config executable missing. BuildMgr queue 0.017 s, admission 3.892 s, runtime 2334.78 s. Koma code was never type-checked. |
+| `cargo test --locked` | Not run. The same mandatory Windows FFmpeg build script blocks test compilation. |
+| `cargo clippy --locked --all-targets -- -D warnings` | Exit 101, same missing FFmpeg error. BuildMgr queue 165.322 s, admission 2.291 s, runtime 6.96 s. Clippy never reached application code. |
+| `cargo build --locked --release` and Koma GPU smoke | Not run. Missing native Windows development prefixes. |
+| `git diff --check` and `rustfmt --edition 2024 --emit stdout` per changed Rust file | Exit 0. Parser checks only. |
+| WSL `python3 -` calling installed libplacebo and libswscale via ctypes | Exit 0 for each calculation below |
+| `python3 scripts/color_fixture.py NEW_FILE.mkv` and software decode | Exit 0. See the decode comparison below. |
+| Native reference probe below | First build exit 0. BuildMgr queue 1476.485 s, admission 2.457 s, runtime 4.15 s. First run exit 2. GLES rejected host-readable texture creation. Switched to an EGL pbuffer and direct FBO readback. Rebuild exit 0, queue 528.568 s, admission 0.769 s, runtime 34.18 s. Both final executions exited 0. |
+
+No successful Koma launch means no before/after startup, idle, frame pacing, resident memory, screenshot or audio measurements. No app performance claim follows from a standalone probe.
+
+## Original build and verification
+
+From the repository on this Windows workstation, use balanced BuildMgr. Set up compatible native headers and libraries using [BUILDING.md](../BUILDING.md) first.
+
+```powershell
+$mgr = '%LOCALAPPDATA%/BuildMgr/buildmgr.exe'
+& $mgr run --agent codex cargo check --locked
+& $mgr run --agent codex cargo test --locked
+& $mgr run --agent codex cargo clippy --locked --all-targets -- -D warnings
+& $mgr run --agent codex cargo build --locked --release
+```
+
+On native Linux run the Cargo commands directly. Inspect `target/.../build/media-player-*/out/{placebo,libass}_bindings.rs` and `ffmpeg-sys-next-*/out/bindings.rs` before adjusting FFI. Check both header versions and loaded library versions. On this host prefix local WSL compilation with BuildMgr too.
+
+## Color reproduction
+
+The measured baseline isolates the defect with the old renderer's inferred 16/16/0 UNORM encoding. WSL libplacebo `pl_color_repr_decode` was evaluated on nonlinear BT.709 limited-range triples divided by 65535. Clamp the transformed values to [0,1] and round to bytes. With explicit 16/10/0 the normalization multiplier was 64. With 16/10/6 and each P010 word shifted left six, it was 1.
+
+| Planar Y, Cb, Cr | Baseline RGB | Corrected planar and P010 RGB | Independent BT.709 reference |
+| --- | --- | --- | --- |
+| 64, 512, 512 | 0, 76, 0 | 0, 0, 0 | 0, 0, 0 |
+| 940, 512, 512 | 0, 80, 0 | 255, 255, 255 | 255, 255, 255 |
+| 504, 512, 512 | 0, 78, 0 | 128, 128, 128 | 128, 128, 128 |
+| 324, 360, 800 | 0, 76, 0 | 205, 45, 0 | 205, 45, 0 |
+
+For the reference, use Y′ = (Y − 64)/876, Cb′ = (Cb − 512)/896 and Cr′ = (Cr − 512)/896. R′ = Y′ + 1.5748 Cr′, B′ = Y′ + 1.8556 Cb′ and G′ = (Y′ − 0.2126 R′ − 0.0722 B′)/0.7152. Clamp before rounding. This isolates matrix and normalization. It does not model a display profile.
+
+The native swscale check converted a 16×8 YUV444P patch (100, 90, 190) with 32-byte input pitch to RGBA. Defaults and limited 601 both yielded (197, 62, 21). Explicit limited 709 yielded (209, 73, 18), full 709 yielded (198, 78, 29). All channels were within two codes. The Rust snapshot tests repeat this experiment and cover reversed RGB rows and odd P010 crops.
+
+### Repeatable artifacts
+
+`scripts/color_fixture.py` requires Python 3 and FFmpeg CLI with libx265 and ffprobe. Use a new destination. The script generates 48 frames of 256×192 Main 10 HEVC, verifies tags and checks first-frame patch centers within two ten-bit codes. It sets left chroma, limited BT.709 matrix, BT.709 primaries and sRGB transfer to isolate the conversion.
+
+```sh
+python3 scripts/color_fixture.py /tmp/koma-709.mkv
+ffmpeg -v error -threads 1 -i /tmp/koma-709.mkv -f null -
+```
+
+The local trial artifact is `target/wave01/koma-709-main10.mkv` (ignored build output). `ffprobe -count_frames` exited 0 with 48 frames. Recreate it with the generator after cleaning. Container bytes can vary across encodes. The original 256×128 trial failed CUDA setup because the decoder requires at least 144 lines. The final 256×192 fixture passed ffprobe tags. First-frame luma at the four centers was 64, 941, 504 and 324. Chroma matched the requested codes. On the same WSL host, run the following against a new fixture with fresh output paths.
+
+```sh
+ffmpeg -v error -n -threads 1 -filter_threads 1 -i /tmp/koma-709.mkv -vf format=p010le -f rawvideo /tmp/koma-sw.raw
+ffmpeg -v error -n -threads 1 -filter_threads 1 -hwaccel cuda -hwaccel_output_format cuda -i /tmp/koma-709.mkv -vf hwdownload,format=p010le -f rawvideo /tmp/koma-cuda.raw
+cmp /tmp/koma-sw.raw /tmp/koma-cuda.raw
+```
+
+Measured using the same options with `pipe:1` and Python byte comparison. Software and CUDA exited 0 with identical 7,077,888 bytes each (48 frames). VA-API with `-hwaccel vaapi -hwaccel_device /dev/dri/renderD128 -hwaccel_output_format vaapi` initially exited 251 without a driver. A temporary copy of Ubuntu mesa-va-drivers 25.2.8-0ubuntu0.24.04.5, matched against the package digest and linked to installed libgallium, enabled the d3d12 driver. With `LIBVA_DRIVERS_PATH` pointing to that temporary dri directory, `LIBVA_DRIVER_NAME=d3d12 GALLIUM_DRIVER=d3d12 MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA LD_LIBRARY_PATH=/usr/lib/wsl/lib`, VA-API exited 0 and matched all software bytes. Mesa warned it failed to retrieve device information, but verbose FFmpeg reported VA-API 1.20 on the GTX 1660 SUPER. After hwdownload, showinfo confirmed P010LE, left chroma, TV range, BT.709 matrix and primaries, and sRGB transfer. Software `scale=in_color_matrix=bt709:in_range=tv,format=rgb24` returned (0,0,0), (253,253,253), (126,126,126), (202,44,0) at first-frame centers. These FFmpeg results are independent of Koma's own hardware negotiation, copy and rendering paths. Native D3D11VA remains untested.
+
+The optional C probe constructs AVFrames directly, runs libplacebo on an EGL pbuffer and samples the centers of four patches. It isolates the old planar bit setting and P010 byte step, then uses the native descriptor mapper as a reference. It checks swscale independently. It does not load Koma or decode hardware frames. The probe allows software GL explicitly. Koma disables software GL.
+
+```powershell
+& $mgr run --agent codex wsl.exe -d TsundokuPhase33B -- gcc -std=c11 -O1 -Wall -Wextra scripts/color_probe.c -o /var/tmp/koma-color-probe -lplacebo -lavcodec -lavformat -lavutil -lswscale -lEGL -lGLESv2 -lm
+wsl.exe -d TsundokuPhase33B -- env EGL_PLATFORM=surfaceless LP_NUM_THREADS=1 /var/tmp/koma-color-probe
+wsl.exe -d TsundokuPhase33B -- env EGL_PLATFORM=x11 GALLIUM_DRIVER=d3d12 MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA LD_LIBRARY_PATH=/usr/lib/wsl/lib LP_NUM_THREADS=1 /var/tmp/koma-color-probe
+```
+
+### Offscreen results
+
+Maximum absolute RGB error across the four patch centers, in eight-bit codes. The legacy column reproduces the relevant upload settings in C. The reference column uses libplacebo's native AVFrame mapper. No ICC, tone mapping, user hooks, correction passes or subtitles were involved. The tolerance was three codes to allow rounding and dither.
+
+| Input | Legacy → reference texture formats | NVIDIA GLES 3.1 legacy → reference | llvmpipe GLES 3.2 legacy → reference |
+| --- | --- | --- | --- |
+| YUV420P10LE | R16 × 3 → R16 × 3 | 255 → 1 | 255 → 1 |
+| P010LE | R16 + R16 → R16 + RG16 | 230 → 1 | 230 → 1 |
+| NV12 control | R8 + RG8 → R8 + RG8 | 0 → 0 | 1 → 1 |
+
+The NVIDIA run used Mesa 25.2.8 over WSL D3D12. EGL warned that DRI3 was unavailable. GL_RENDERER identified D3D12 (NVIDIA GeForce GTX 1660 SUPER). Software GL used llvmpipe LLVM 20.1.2. Legacy planar white was (0,80,0) on both, corrected white (255,255,255). Default swscale's maximum error fell from 16 to 3 with explicit coefficients in all three formats. The NV12 control shows that incomplete upload metadata alone did not establish a visible NV12 defect on this host. These probes cannot verify Koma's Rust bindings or its Slint framebuffer.
+
+## Application acceptance checklist
+
+1. Set `KOMA_REPRO_FILE` to the generated clip. Run `cargo test --locked koma_decoder_monotonic -- --ignored --nocapture` with `KOMA_DECODER_SW=1`, then with that variable removed. This override now applies to the app and the three decoder tests. Confirm actual decoder, surface type, transferred format and side data. Run `koma_repro_pipeline` and `snapshot_first_frame` as separate ignored tests. The snapshot test expects a detailed file with a large PNG, so use a non-uniform sample for that test.
+2. Start the app with the same clip and a clean, neutral configuration. Disable ICC, custom hooks and corrections. `KOMA_SHOT=N` defaults to `koma-shot-N.ppm` in the system temporary directory. Use a free path. Sample patch interiors at native scale and compare against the table with a three-code per-channel tolerance for output quantization and dither. Measure raw PNG separately. Record actual metadata and inspect chroma edges with left and centered variants. Do not equate constant-patch results with spatial alignment.
+3. Repeat with compare held, non-neutral edits, ICC and known HDR metadata separately. Use an independently color-managed reference for each transfer and tone map. Test BT.601 SD, untagged HD, full range, odd dimensions, padded and reversed rows, NV21, P016 and RGB. Check GL state before and after the underlay, including failed uploads.
+4. Record cold and warm runs separately on the same host, build profile, driver, clip and window size. With `RUST_LOG=info`, collect at least ten runs and report median and p95. `src/prof.rs` measures main entry to first AfterRendering. Record first presented media and audible output separately. Startup targets are 15–25 ms for photos/audio and 35–50 ms for video. Measure 60 seconds of idle CPU, wakeups and resident memory after background work settles, paused and empty. Compare to the same HEAD baseline with identical instrumentation.
+5. Exercise the [audit cases](ROADMAP.md) on disposable copies. Report each platform and backend separately, including VA-API, D3D11VA, native Windows, Wayland and X11.
