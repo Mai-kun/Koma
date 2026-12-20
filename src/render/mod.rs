@@ -234,6 +234,7 @@ impl Renderer {
             return;
         };
 
+        crate::prof::mark_once("render: begin RenderingSetup");
         // glow: жадно резолвим все указатели сразу (замыкание Slint валидно
         // только внутри этого коллбэка).
         // SAFETY: GL-контекст current на этом потоке в RenderingSetup.
@@ -303,6 +304,9 @@ impl Renderer {
         if self.video_pass.has_video() {
             match self.video_pass.render(ctx, gl) {
                 Ok(true) => {
+                    if !self.first_underlay_logged {
+                        crate::prof::mark_once("render: first media underlay submitted");
+                    }
                     self.maybe_dump(gl, &self.dump_path, &self.dump_frames);
                     if !self.first_underlay_logged {
                         self.first_underlay_logged = true;
@@ -320,6 +324,9 @@ impl Renderer {
 
         match self.image_pass.render(ctx, gl) {
             Ok(true) => {
+                if !self.first_underlay_logged {
+                    crate::prof::mark_once("render: first media underlay submitted");
+                }
                 self.maybe_dump(gl, &self.dump_path, &self.dump_frames);
                 if !self.first_underlay_logged {
                     self.first_underlay_logged = true;

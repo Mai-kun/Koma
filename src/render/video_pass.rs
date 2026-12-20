@@ -1901,6 +1901,9 @@ impl VideoPass {
             plane.shift_y = if spec.h_shift > 0 { sy } else { 0.0 };
         }
 
+        if !self.first_displayed {
+            crate::prof::mark_once("video: first upload complete");
+        }
         self.current = Some(Current {
             frame,
             planes,

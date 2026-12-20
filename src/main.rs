@@ -7337,6 +7337,7 @@ fn main() -> anyhow::Result<()> {
         tracing::info!(target: "app", "KOMA_SLIDESHOW=1: слайдшоу после первого кадра");
     }
 
+    prof::mark("ui: entering event loop");
     ui.run()?;
     Ok(())
 }

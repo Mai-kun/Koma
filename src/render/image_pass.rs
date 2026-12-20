@@ -2162,6 +2162,9 @@ impl ImagePass {
             break;
         }
 
+        if self.last_upload_duration.is_none() {
+            crate::prof::mark_once("image: first upload complete");
+        }
         self.uploaded_key = Some(key);
         self.last_upload_duration = Some(t_upload_start.elapsed());
         Ok(())
