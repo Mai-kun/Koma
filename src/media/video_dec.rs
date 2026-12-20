@@ -28,7 +28,7 @@
 //!   декодер, полные очереди пакетов — демультиплексор (естественный сон
 //!   всех потоков на паузе).
 //!
-//! Seek: демультиплексор инкрементирует `serial` и перематывает контейнер;
+//! Seek: UI инкрементирует `serial`, demux перематывает контейнер;
 //! декодеры сбрасываются по факту прихода пакета нового поколения (serial
 //! монотонно растёт — гонок нет), потребители отбрасывают кадры старых
 //! поколений. Субтитры перематывать не нужно: события подаются в libass с
@@ -201,22 +201,19 @@ pub struct VideoFrame {
 /// Сообщения очереди кадров: кадр или конец потока.
 pub enum FrameMsg {
     Frame(VideoFrame),
-    Eof,
+    Eof(u64),
 }
 
-/// Команды демультиплексору.
-#[derive(Debug)]
-pub enum DemuxCommand {
-    /// Перемотка, мкс.
-    Seek(u64),
-    /// Остановить конвейер (потоки завершаются).
-    Stop,
+/// EOF must obey the same seek invalidation as ordinary packets.
+pub enum PacketMsg {
+    Data(OwnedPacket),
+    Eof(u64),
 }
 
 /// Инициализированные части аудиоконвейера (передаются в UI-поток после
 /// открытия; декодер работает в существующем потоке `player`).
 pub struct AudioStreamInit {
-    pub pkt_rx: Receiver<Option<OwnedPacket>>,
+    pub pkt_rx: Receiver<PacketMsg>,
     pub codec: ffi::AvCodecCtx,
     pub swr: ffi::Swr,
     pub sample_rate: u32,
@@ -248,7 +245,7 @@ struct SessionInit {
 /// по каналу; декодирование выполняется в существующем потоке `player`
 /// (тот же `AudioOutput`/`AudioClock`), реализуя трейт [`AudioDecoder`].
 pub struct ChannelAudioDecoder {
-    pkt_rx: Receiver<Option<OwnedPacket>>,
+    pkt_rx: Receiver<PacketMsg>,
     codec: ffi::AvCodecCtx,
     swr: ffi::Swr,
     frame: ffi::AvFrame,
@@ -402,7 +399,7 @@ impl AudioDecoder for ChannelAudioDecoder {
                         continue;
                     }
                     match self.pkt_rx.recv_timeout(AUDIO_POLL) {
-                        Ok(Some(mut owned)) => {
+                        Ok(PacketMsg::Data(mut owned)) => {
                             // Устаревший пакет (backlog до seek): сверка с
                             // ТЕКУЩИМ serial отбрасывает его сразу — иначе
                             // после перемотки в кольцо попадает до ~5 с
@@ -429,7 +426,10 @@ impl AudioDecoder for ChannelAudioDecoder {
                                 );
                             }
                         }
-                        Ok(None) => {
+                        Ok(PacketMsg::Eof(generation)) => {
+                            if generation != self.serial.load(Ordering::Acquire) {
+                                continue;
+                            }
                             self.src_eof = true;
                         }
                         // Нет пакетов — пустой Progress: поток декодирования
@@ -468,13 +468,13 @@ impl AudioDecoder for ChannelAudioDecoder {
 
 /// Видеосессия: хэндл UI-потока над демультиплексором и декодерами.
 pub struct VideoSession {
-    ctrl_tx: Sender<DemuxCommand>,
+    seek_us: Arc<AtomicU64>,
     /// Очередь готовых кадров (потребитель — VideoPass в UI-потоке).
     pub frame_rx: Receiver<FrameMsg>,
     /// Счётчик поколений (потребитель отбрасывает кадры старых поколений).
     pub serial: Arc<AtomicU64>,
-    /// Флаг конца видео (кадровое поколение EOF, ставится видео-потоком).
-    pub eof: Arc<AtomicBool>,
+    /// Last generation drained by the video decoder. MAX means none.
+    pub eof: Arc<AtomicU64>,
     /// Флаг остановки сессии: видео-поток проверяет его при забитом кадровом
     /// буфере (иначе Drop с join повис бы на заблокированной отправке).
     quit: Arc<AtomicBool>,
@@ -504,19 +504,20 @@ impl VideoSession {
         // Инвариант №2: инициализация FFmpeg строго здесь.
         ffmpeg_lazy::FfmpegRuntime::get().map_err(|e| anyhow::anyhow!("ffmpeg: {e}"))?;
 
-        let (ctrl_tx, ctrl_rx) = bounded::<DemuxCommand>(16);
+        let seek_us = Arc::new(AtomicU64::new(0));
         let (ready_tx, ready_rx) = bounded::<Result<SessionInit, String>>(1);
         let (frame_tx, frame_rx) = bounded::<FrameMsg>(FRAME_QUEUE);
-        let (video_pkt_tx, video_pkt_rx) = bounded::<Option<OwnedPacket>>(VIDEO_PKT_QUEUE);
-        let (audio_pkt_tx, audio_pkt_rx) = bounded::<Option<OwnedPacket>>(AUDIO_PKT_QUEUE);
+        let (video_pkt_tx, video_pkt_rx) = bounded::<PacketMsg>(VIDEO_PKT_QUEUE);
+        let (audio_pkt_tx, audio_pkt_rx) = bounded::<PacketMsg>(AUDIO_PKT_QUEUE);
         let (sub_tx, sub_rx) = bounded::<SubEvent>(SUB_EVENT_QUEUE);
         let serial = Arc::new(AtomicU64::new(0));
-        let eof = Arc::new(AtomicBool::new(false));
+        let eof = Arc::new(AtomicU64::new(u64::MAX));
         let quit = Arc::new(AtomicBool::new(false));
         let hw_flag = Arc::new(AtomicBool::new(false));
 
         let demux_path = path.to_path_buf();
         let demux_join = {
+            let seek_us = Arc::clone(&seek_us);
             let serial = Arc::clone(&serial);
             let eof = Arc::clone(&eof);
             let quit = Arc::clone(&quit);
@@ -527,7 +528,7 @@ impl VideoSession {
                     demux_thread(
                         &demux_path,
                         output_rate,
-                        ctrl_rx,
+                        seek_us,
                         ready_tx,
                         frame_tx,
                         video_pkt_tx,
@@ -576,7 +577,7 @@ impl VideoSession {
         );
 
         Ok(Self {
-            ctrl_tx,
+            seek_us,
             frame_rx,
             serial,
             eof,
@@ -595,19 +596,20 @@ impl VideoSession {
 
     /// Перемотка: инкремент поколения + seek демультиплексора.
     pub fn seek(&self, pos_us: u64) {
-        let _ = self.ctrl_tx.send(DemuxCommand::Seek(pos_us));
+        // Single UI producer. Publish the destination before invalidating queued work.
+        self.seek_us.store(pos_us, Ordering::Relaxed);
+        self.serial.fetch_add(1, Ordering::Release);
     }
 
     /// Конец видео-потока (для авто-переключения трека, если нет аудио).
     pub fn is_ended(&self) -> bool {
-        self.eof.load(Ordering::Relaxed)
+        self.eof.load(Ordering::Acquire) == self.serial.load(Ordering::Acquire)
     }
 }
 
 impl Drop for VideoSession {
     fn drop(&mut self) {
         self.quit.store(true, Ordering::Relaxed);
-        let _ = self.ctrl_tx.send(DemuxCommand::Stop);
         // Гарантия инварианта «старые потоки завершены ДО старта новой
         // сессии»: VideoSession::open вызывается только после drop прежней
         // сессии (player.play_video -> stop_video). Телеметрия: долгий join
@@ -670,10 +672,10 @@ fn video_thread(
     mut codec: ffi::AvCodecCtx,
     mut codec_params: ffi::AvCodecParams,
     mut hw: bool,
-    pkt_rx: Receiver<Option<OwnedPacket>>,
+    pkt_rx: Receiver<PacketMsg>,
     frame_tx: Sender<FrameMsg>,
     serial: Arc<AtomicU64>,
-    eof: Arc<AtomicBool>,
+    eof: Arc<AtomicU64>,
     quit: Arc<AtomicBool>,
     hw_flag: Arc<AtomicBool>,
     time_base: av::AVRational,
@@ -682,7 +684,7 @@ fn video_thread(
     let mut frame = ffi::AvFrame::new();
     let mut pool = hwaccel::HwFramePool::new();
     let mut my_serial = serial.load(Ordering::Relaxed);
-    let mut eof_sent = false;
+    let mut eof_sent = None;
     let mut decode_errors: u32 = 0;
     /// Порог подряд идущих ошибок декодирования до отката на софт.
     const HW_ERROR_LIMIT: u32 = 60;
@@ -901,8 +903,8 @@ fn video_thread(
 
     loop {
         match pkt_rx.recv() {
-            Ok(Some(mut owned)) => {
-                eof_sent = false;
+            Ok(PacketMsg::Data(mut owned)) => {
+                eof_sent = None;
                 // Устаревший пакет: seek уже сдвинул serial, а очередь пакетов
                 // ещё полна пакетов прежнего поколения (FIFO, до ~256 штук).
                 // Сверка с ТЕКУЩИМ serial (а не с защёлкнутым my_serial)
@@ -1001,10 +1003,13 @@ fn video_thread(
                     fallback_to_sw!("хронические ошибки hw-декодирования");
                 }
             }
-            Ok(None) => {
+            Ok(PacketMsg::Eof(generation)) => {
+                if generation != serial.load(Ordering::Acquire) {
+                    continue;
+                }
                 // Маркер конца потока: сброс декодера и дренаж кадров.
-                if !eof_sent {
-                    eof_sent = true;
+                if eof_sent != Some(generation) {
+                    eof_sent = Some(generation);
                     // SAFETY: null-пакет = сброс декодера.
                     let code =
                         unsafe { av::avcodec_send_packet(codec.as_mut_ptr(), core::ptr::null()) };
@@ -1012,8 +1017,10 @@ fn video_thread(
                         tracing::warn!(target: "video", code, "ffmpeg: сброс видеодекодера (EOF)");
                     }
                     drain_frames!(break);
-                    eof.store(true, Ordering::Relaxed);
-                    let _ = frame_tx.send(FrameMsg::Eof);
+                    eof.store(generation, Ordering::Release);
+                    if !send_frame(&frame_tx, FrameMsg::Eof(generation), &quit) {
+                        return;
+                    }
                 }
             }
             Err(crossbeam_channel::RecvError) => return, // конвейер остановлен
@@ -1027,14 +1034,12 @@ fn video_thread(
 /// буфер забит (рендер не выгребает — диагностика фризов).
 fn send_frame(
     frame_tx: &Sender<FrameMsg>,
-    msg: FrameMsg,
+    mut msg: FrameMsg,
     quit: &std::sync::atomic::AtomicBool,
 ) -> bool {
-    let mut msg = Some(msg);
     let t0 = Instant::now();
     loop {
-        match frame_tx.try_send(msg.take().expect("сообщение кадра не потреблено"))
-        {
+        match frame_tx.try_send(msg) {
             Ok(()) => {
                 let wait = t0.elapsed();
                 if wait > Duration::from_millis(20) {
@@ -1047,7 +1052,7 @@ fn send_frame(
                 return true;
             }
             Err(crossbeam_channel::TrySendError::Full(m)) => {
-                msg = Some(m);
+                msg = m;
                 if quit.load(Ordering::Relaxed) {
                     return false;
                 }
@@ -1064,17 +1069,17 @@ fn send_frame(
 fn demux_thread(
     path: &Path,
     output_rate: u32,
-    ctrl_rx: Receiver<DemuxCommand>,
+    seek_us: Arc<AtomicU64>,
     ready_tx: Sender<Result<SessionInit, String>>,
     frame_tx: Sender<FrameMsg>,
-    video_pkt_tx: Sender<Option<OwnedPacket>>,
-    video_pkt_rx: Receiver<Option<OwnedPacket>>,
-    audio_pkt_tx: Sender<Option<OwnedPacket>>,
-    audio_pkt_rx: Receiver<Option<OwnedPacket>>,
+    video_pkt_tx: Sender<PacketMsg>,
+    video_pkt_rx: Receiver<PacketMsg>,
+    audio_pkt_tx: Sender<PacketMsg>,
+    audio_pkt_rx: Receiver<PacketMsg>,
     sub_tx: Sender<SubEvent>,
     sub_rx: Receiver<SubEvent>,
     serial: Arc<AtomicU64>,
-    eof: Arc<AtomicBool>,
+    eof: Arc<AtomicU64>,
     quit: Arc<AtomicBool>,
     hw_flag: Arc<AtomicBool>,
     opts: VideoOpenOptions,
@@ -1218,7 +1223,7 @@ fn demux_thread(
                     (codec_name, tags)
                 };
                 AudioStreamInit {
-                    pkt_rx: audio_pkt_rx,
+                    pkt_rx: audio_pkt_rx.clone(),
                     codec,
                     swr,
                     sample_rate: u32::try_from(sample_rate).unwrap_or(output_rate),
@@ -1460,62 +1465,50 @@ fn demux_thread(
     let mut just_seeked = false;
     // Staging видеопакетов при полном канале (развязка с аудио — см. ниже).
     let mut video_staging: VecDeque<OwnedPacket> = VecDeque::new();
-    let mut stop = false; // локальный флаг остановки (имя не `quit`: Arc-флаг
-    // сессии с тем же смыслом передан в route-функции)
-
-    loop {
-        // Команды UI-потока.
-        loop {
-            match ctrl_rx.try_recv() {
-                Ok(DemuxCommand::Seek(us)) => {
-                    serial.fetch_add(1, Ordering::Relaxed);
-                    eof.store(false, Ordering::Relaxed);
-                    fmt_eof = false;
-                    // Seek по видеопотоку (BACKWARD — до ключевого кадра).
-                    // SAFETY: контекст/индексы валидны.
-                    let mut seek_code: core::ffi::c_int;
-                    unsafe {
-                        let stream = fmt.stream(parts.video_index);
-                        let ts = av::av_rescale_q(
-                            us as i64,
-                            av::AVRational {
-                                num: 1,
-                                den: 1_000_000,
-                            },
-                            (*stream).time_base,
-                        );
-                        seek_code = av::av_seek_frame(
-                            fmt.as_mut_ptr(),
-                            parts.video_index as i32,
-                            ts,
-                            av::AVSEEK_FLAG_BACKWARD,
-                        );
-                        if seek_code < 0 {
-                            // Фолбэк: seek в единицах AV_TIME_BASE (мкс).
-                            seek_code = av::av_seek_frame(
-                                fmt.as_mut_ptr(),
-                                -1,
-                                us as i64,
-                                av::AVSEEK_FLAG_BACKWARD,
-                            );
-                        }
-                    }
-                    just_seeked = true;
-                    tracing::debug!(target: "video", pos_us = us, code = seek_code, "demux: перемотка");
-                }
-                Ok(DemuxCommand::Stop) => {
-                    stop = true;
-                    break;
-                }
-                Err(crossbeam_channel::TryRecvError::Empty) => break,
-                Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                    stop = true;
-                    break;
+    // Never stamp packets read before av_seek_frame with the new generation.
+    let mut generation = 0;
+    while !quit.load(Ordering::Relaxed) {
+        let requested = serial.load(Ordering::Acquire);
+        if requested != generation {
+            generation = requested;
+            let us = seek_us.load(Ordering::Relaxed);
+            video_staging.clear();
+            // Demux is the only sender. All buffered audio still belongs to
+            // the old generation, and a paused consumer cannot drain it.
+            while audio_pkt_rx.try_recv().is_ok() {}
+            pending = None;
+            fmt_eof = false;
+            // Seek по видеопотоку (BACKWARD — до ключевого кадра).
+            // SAFETY: контекст/индексы валидны.
+            let mut seek_code: core::ffi::c_int;
+            unsafe {
+                let stream = fmt.stream(parts.video_index);
+                let ts = av::av_rescale_q(
+                    (us as i64).saturating_add(parts.base_us),
+                    av::AVRational {
+                        num: 1,
+                        den: 1_000_000,
+                    },
+                    (*stream).time_base,
+                );
+                seek_code = av::av_seek_frame(
+                    fmt.as_mut_ptr(),
+                    parts.video_index as i32,
+                    ts,
+                    av::AVSEEK_FLAG_BACKWARD,
+                );
+                if seek_code < 0 {
+                    // Фолбэк: seek в единицах AV_TIME_BASE (мкс).
+                    seek_code = av::av_seek_frame(
+                        fmt.as_mut_ptr(),
+                        -1,
+                        (us as i64).saturating_add(parts.base_us),
+                        av::AVSEEK_FLAG_BACKWARD,
+                    );
                 }
             }
-        }
-        if stop {
-            break;
+            just_seeked = true;
+            tracing::debug!(target: "video", pos_us = us, code = seek_code, "demux: перемотка");
         }
 
         if fmt_eof {
@@ -1530,20 +1523,22 @@ fn demux_thread(
             if code != AVERROR_EOF {
                 tracing::warn!(target: "video", code, "demux: av_read_frame (остановка потока)");
             }
-            // Конец файла: сначала дренаж staging видео (порядок пакетов),
-            // затем маркер EOF декодерам и флаг конца видео (ставит
-            // demux-поток — не зависит от дренирования кадровой очереди
-            // рендером, который может быть приостановлен композитором).
+            // Drain in FIFO order, unless a newer seek superseded these packets.
             while let Some(owned) = video_staging.pop_front() {
-                route_owned(&video_pkt_tx, owned, &quit);
+                if generation != serial.load(Ordering::Acquire) {
+                    break;
+                }
+                route_owned(&video_pkt_tx, owned, &quit, &serial);
             }
-            send_eof_marker(&video_pkt_tx, &quit);
-            send_eof_marker(&audio_pkt_tx, &quit);
+            if generation != serial.load(Ordering::Acquire) {
+                continue;
+            }
+            send_eof_marker(&video_pkt_tx, &quit, generation, &serial);
+            send_eof_marker(&audio_pkt_tx, &quit, generation, &serial);
             // Последнее текстовое событие: показать ещё 4 с.
             if let Some((prev_start, kind)) = pending.take() {
                 flush_pending(prev_start, kind, prev_start + 4_000_000, &sub_tx);
             }
-            eof.store(true, Ordering::Relaxed);
             fmt_eof = true;
             continue;
         }
@@ -1572,15 +1567,11 @@ fn demux_thread(
                     "demux: первый видеопакет после перемотки"
                 );
             }
-            let owned = OwnedPacket::from_pkt(serial.load(Ordering::Relaxed), &mut pkt);
-            route_video(&video_pkt_tx, owned, &mut video_staging, &quit);
+            let owned = OwnedPacket::from_pkt(generation, &mut pkt);
+            route_video(&video_pkt_tx, owned, &mut video_staging, &quit, &serial);
         } else if Some(idx) == parts.audio_index {
-            route_packet(
-                &audio_pkt_tx,
-                serial.load(Ordering::Relaxed),
-                &mut pkt,
-                &quit,
-            );
+            let owned = OwnedPacket::from_pkt(generation, &mut pkt);
+            route_owned(&audio_pkt_tx, owned, &quit, &serial);
         } else if Some(idx) == parts.sub_index
             && let Some(sub_ctx) = sub_codec.as_mut()
         {
@@ -1632,36 +1623,25 @@ fn demux_thread(
     }
 }
 
-/// Отправка маркера EOF в очередь пакетов: ждём места (маркер терять нельзя),
-/// остановка сессии проверяется по флагу `quit`. ВАЖНО: команды из `ctrl_rx`
-/// здесь не читаются — попытка «выловить» Stop среди команд поглощала Seek,
-/// и перемотка терялась (часы уже передвинуты, demux продолжает старую
-/// позицию). Флаг `quit` выставляется до отправки Stop в Drop сессии.
-fn send_eof_marker(tx: &Sender<Option<OwnedPacket>>, quit: &AtomicBool) {
-    loop {
-        match tx.try_send(None) {
-            Ok(()) => return,
-            Err(crossbeam_channel::TrySendError::Full(_)) => {
-                if quit.load(Ordering::Relaxed) {
-                    return;
-                }
-                std::thread::park_timeout(Duration::from_millis(2));
-            }
-            Err(crossbeam_channel::TrySendError::Disconnected(_)) => return,
+fn send_eof_marker(tx: &Sender<PacketMsg>, quit: &AtomicBool, generation: u64, serial: &AtomicU64) {
+    while !quit.load(Ordering::Relaxed) && generation == serial.load(Ordering::Acquire) {
+        match tx.send_timeout(PacketMsg::Eof(generation), Duration::from_millis(2)) {
+            Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => continue,
+            _ => break,
         }
     }
 }
 
 /// Flush staging в канал (столько, сколько помещается; строго FIFO).
-fn flush_staging(tx: &Sender<Option<OwnedPacket>>, staging: &mut VecDeque<OwnedPacket>) {
+fn flush_staging(tx: &Sender<PacketMsg>, staging: &mut VecDeque<OwnedPacket>) {
     while let Some(owned) = staging.pop_front() {
-        match tx.try_send(Some(owned)) {
+        match tx.try_send(PacketMsg::Data(owned)) {
             Ok(()) => {}
-            Err(crossbeam_channel::TrySendError::Full(Some(owned))) => {
+            Err(crossbeam_channel::TrySendError::Full(PacketMsg::Data(owned))) => {
                 staging.push_front(owned);
                 return;
             }
-            Err(crossbeam_channel::TrySendError::Full(None))
+            Err(crossbeam_channel::TrySendError::Full(PacketMsg::Eof(_)))
             | Err(crossbeam_channel::TrySendError::Disconnected(_)) => return,
         }
     }
@@ -1676,20 +1656,21 @@ fn flush_staging(tx: &Sender<Option<OwnedPacket>>, staging: &mut VecDeque<OwnedP
 /// АСИНХРОННО между flush и try_send) и декодер получает пакеты не в
 /// порядке потока — кадры вне порядка показа («отмотки»).
 fn route_video(
-    tx: &Sender<Option<OwnedPacket>>,
+    tx: &Sender<PacketMsg>,
     owned: OwnedPacket,
     staging: &mut VecDeque<OwnedPacket>,
     quit: &AtomicBool,
+    serial: &AtomicU64,
 ) {
     loop {
         if staging.is_empty() {
-            match tx.try_send(Some(owned)) {
+            match tx.try_send(PacketMsg::Data(owned)) {
                 Ok(()) => return,
-                Err(crossbeam_channel::TrySendError::Full(Some(o))) => {
+                Err(crossbeam_channel::TrySendError::Full(PacketMsg::Data(o))) => {
                     staging.push_back(o);
                     return;
                 }
-                Err(crossbeam_channel::TrySendError::Full(None))
+                Err(crossbeam_channel::TrySendError::Full(PacketMsg::Eof(_)))
                 | Err(crossbeam_channel::TrySendError::Disconnected(_)) => return,
             }
         }
@@ -1699,7 +1680,7 @@ fn route_video(
             if staging.len() < VIDEO_STAGING_QUEUE {
                 continue;
             }
-            if quit.load(Ordering::Relaxed) {
+            if quit.load(Ordering::Relaxed) || owned.serial != serial.load(Ordering::Acquire) {
                 return; // пакет теряется — конвейер останавливается
             }
             std::thread::park_timeout(Duration::from_millis(2));
@@ -1714,10 +1695,15 @@ fn route_video(
 /// `try_send` + короткий сон; остановка сессии — по флагу `quit` (не по
 /// вычитыванию команд: см. [`send_eof_marker`]). Телеметрия: длительное
 /// ожидание места = обратное давление очереди (диагностика фризов).
-fn route_owned(tx: &Sender<Option<OwnedPacket>>, mut owned: OwnedPacket, quit: &AtomicBool) {
+fn route_owned(
+    tx: &Sender<PacketMsg>,
+    mut owned: OwnedPacket,
+    quit: &AtomicBool,
+    serial: &AtomicU64,
+) {
     let t0 = Instant::now();
     loop {
-        match tx.try_send(Some(owned)) {
+        match tx.try_send(PacketMsg::Data(owned)) {
             Ok(()) => {
                 let wait = t0.elapsed();
                 if wait > Duration::from_millis(10) {
@@ -1731,10 +1717,10 @@ fn route_owned(tx: &Sender<Option<OwnedPacket>>, mut owned: OwnedPacket, quit: &
             }
             Err(crossbeam_channel::TrySendError::Full(p)) => {
                 match p {
-                    Some(o) => owned = o,
-                    None => return, // не отправляем маркер EOF повторно
+                    PacketMsg::Data(o) => owned = o,
+                    PacketMsg::Eof(_) => return, // не отправляем маркер EOF повторно
                 }
-                if quit.load(Ordering::Relaxed) {
+                if quit.load(Ordering::Relaxed) || owned.serial != serial.load(Ordering::Acquire) {
                     return; // пакет теряется — конвейер останавливается
                 }
                 std::thread::park_timeout(Duration::from_millis(2));
@@ -1742,18 +1728,6 @@ fn route_owned(tx: &Sender<Option<OwnedPacket>>, mut owned: OwnedPacket, quit: &
             Err(crossbeam_channel::TrySendError::Disconnected(_)) => return,
         }
     }
-}
-
-/// Отправка пакета из demux-цикла: обёртка [`route_owned`] с захватом
-/// поколения на момент чтения пакета.
-fn route_packet(
-    tx: &Sender<Option<OwnedPacket>>,
-    serial: u64,
-    pkt: &mut ffi::AvPacket,
-    quit: &AtomicBool,
-) {
-    let owned = OwnedPacket::from_pkt(serial, pkt);
-    route_owned(tx, owned, quit);
 }
 
 /// Части, вычисленные при открытии (внутренние).
@@ -2259,6 +2233,25 @@ fn send_ass_parts(start_us: i64, end_us: i64, parts: &[String], sub_tx: &Sender<
 mod tests {
     use super::*;
 
+    #[test]
+    fn eof_send_stops_when_frame_queue_is_full() {
+        let (tx, _rx) = bounded(1);
+        assert!(send_frame(&tx, FrameMsg::Eof(0), &AtomicBool::new(false)));
+        assert!(!send_frame(&tx, FrameMsg::Eof(0), &AtomicBool::new(true)));
+    }
+
+    #[test]
+    fn seek_interrupts_blocked_eof_and_invalidates_old_generation() {
+        let (tx, rx) = bounded(1);
+        let serial = AtomicU64::new(1);
+        let quit = AtomicBool::new(false);
+        tx.send(PacketMsg::Eof(0)).unwrap();
+        send_eof_marker(&tx, &quit, 0, &serial);
+        assert!(matches!(rx.try_recv(), Ok(PacketMsg::Eof(0))));
+        send_eof_marker(&tx, &quit, 1, &serial);
+        assert!(matches!(rx.try_recv(), Ok(PacketMsg::Eof(1))));
+    }
+
     /// Минимальный тест декодера: открыть hw (или sw) декодер, подать все
     /// пакеты без pacing'а, проверить монотонность выхода. Изолирует пайп-
     /// лайн от декодера (`KOMA_DECODER_SW=1` — программный декодер).
@@ -2363,7 +2356,7 @@ mod tests {
         let path =
             std::env::var("KOMA_REPRO_FILE").unwrap_or_else(|_| "/tmp/koma_hevc_test.mp4".into());
         let opts = VideoOpenOptions {
-            hwaccel: true,
+            hwaccel: std::env::var_os("KOMA_DECODER_SW").is_none(),
             ..Default::default()
         };
         let mut session = VideoSession::open(Path::new(&path), 48_000, opts).expect("видео-сессия");
@@ -2379,12 +2372,23 @@ mod tests {
         // (обратное давление как в реальном воспроизведении, audio-master).
         let mut wall = Instant::now();
         // Перемотка в середину GOP через ~2 с (как клик по таймлайну).
-        let mut seeked = false;
+        let mut seek_pending = std::env::var_os("KOMA_REPRO_NOSEEK").is_none()
+            && session
+                .info
+                .duration_us
+                .is_none_or(|duration| duration > 7_000_000);
+        let mut min_serial = 0;
+        let mut drained = false;
         while t0.elapsed() < Duration::from_secs(25) {
-            let noseek = std::env::var("KOMA_REPRO_NOSEEK").is_ok();
-            if !seeked && !noseek && t0.elapsed() > Duration::from_secs(2) {
-                seeked = true;
+            if seek_pending && t0.elapsed() > Duration::from_secs(2) {
+                seek_pending = false;
+                min_serial = session.serial.load(Ordering::Relaxed) + 1;
+                queue.clear();
+                drained = false;
                 session.seek(7_000_000);
+                if let Some(decoder) = &mut audio {
+                    decoder.seek(7_000_000).expect("audio seek");
+                }
                 // Часы перезапускаются с позиции seek'а (как player.seek).
                 wall = Instant::now()
                     .checked_sub(Duration::from_secs_f64(7.0))
@@ -2405,15 +2409,12 @@ mod tests {
                     if gap > 100_000 {
                         gaps_over_100ms += 1;
                     }
-                    if f.pts_us < prev {
-                        tracing::warn!(target: "video", prev_us = prev, pts_us = f.pts_us, "koma_repro: регрессия pts показанных кадров");
-                    }
+                    assert!(f.pts_us >= prev, "PTS: {prev} -> {}", f.pts_us);
                 }
                 last_shown_pts = Some(f.pts_us);
                 tracing::debug!(target: "repro", n = shown, pts_us = f.pts_us, "pop");
             }
             // Pull: очередь сессии -> буфер показа (LOOKAHEAD, как VideoPass).
-            let cur_serial = session.serial.load(Ordering::Relaxed);
             loop {
                 if queue.len() >= 12 {
                     break;
@@ -2423,18 +2424,25 @@ mod tests {
                 }
                 match session.frame_rx.try_recv() {
                     Ok(FrameMsg::Frame(f)) => {
-                        if f.serial == cur_serial {
+                        if f.serial >= min_serial {
                             queue.push_back(f);
                         }
                     }
-                    Ok(FrameMsg::Eof) | Err(_) => break,
+                    Ok(FrameMsg::Eof(generation)) => {
+                        drained = generation == min_serial;
+                        break;
+                    }
+                    Err(crossbeam_channel::TryRecvError::Empty) => break,
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        panic!("video disconnected")
+                    }
                 }
             }
             // Дренаж аудио (иначе audio-очередь забьёт demux).
             if let Some(a) = audio.as_mut() {
-                let _ = a.decode_next_packet(&mut pcm);
+                a.decode_next_packet(&mut pcm).expect("audio decode");
             }
-            if session.eof.load(Ordering::Relaxed) && queue.is_empty() {
+            if drained && queue.is_empty() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(4));
@@ -2447,6 +2455,19 @@ mod tests {
             elapsed = ?t0.elapsed(),
             "koma_repro: прогон завершён (интервалы показа по pts)"
         );
-        drop(queue);
+        if session
+            .info
+            .duration_us
+            .is_some_and(|duration| duration < 20_000_000)
+        {
+            assert!(
+                drained && queue.is_empty(),
+                "short fixture timed out before EOF"
+            );
+        }
+        assert!(
+            shown > 0 && last_shown_pts.is_some(),
+            "no frames shown in final generation"
+        );
     }
 }

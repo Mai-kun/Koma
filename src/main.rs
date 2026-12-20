@@ -3700,6 +3700,10 @@ fn main() -> anyhow::Result<()> {
                 let pos = player.position_us().unwrap_or(0);
                 if dur_us > 0 && pos.saturating_add(500_000) >= dur_us {
                     let _ = player.seek(0);
+                    if player.has_video() {
+                        renderer.borrow_mut().video_pass_mut().on_seek();
+                        renderer.borrow_mut().video_pass_mut().on_sub_seek();
+                    }
                     ui.set_position_sec(0.0);
                     ui.set_position_text("0:00".into());
                 }
@@ -3730,6 +3734,7 @@ fn main() -> anyhow::Result<()> {
         let player = Rc::clone(&player);
         let renderer = Rc::clone(&renderer);
         let weak = ui.as_weak();
+        let start_video_timer = Rc::clone(&start_video_timer);
         ui.on_seek_to(move |sec| {
             let Some(ui) = weak.upgrade() else { return };
             // Не перематывать ЗА конец потока: клик по таймлайну у самой
@@ -3746,6 +3751,9 @@ fn main() -> anyhow::Result<()> {
             // пересборка трека субтитров (дубли перемотанного диапазона).
             renderer.borrow_mut().video_pass_mut().on_seek();
             renderer.borrow_mut().video_pass_mut().on_sub_seek();
+            if player.borrow().has_video() {
+                start_video_timer();
+            }
             ui.set_position_sec(sec.max(0.0));
             ui.set_position_text(fmt_time(us).into());
             ui.window().request_redraw();

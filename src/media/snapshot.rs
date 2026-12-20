@@ -630,7 +630,7 @@ mod integration {
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
             .with_test_writer()
             .try_init();
-        let mut session = VideoSession::open(
+        let session = VideoSession::open(
             std::path::Path::new(&path),
             48_000,
             crate::media::video_dec::VideoOpenOptions {
@@ -640,15 +640,13 @@ mod integration {
         )
         .expect("видео-сессия");
         // Первый кадр из очереди (конвейер декодирует без часов).
-        let frame = loop {
-            match session
-                .frame_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-            {
-                Ok(crate::media::video_dec::FrameMsg::Frame(f)) => break f,
-                Ok(crate::media::video_dec::FrameMsg::Eof) => panic!("EOF до первого кадра"),
-                Err(err) => panic!("кадр не получен: {err}"),
-            }
+        let frame = match session
+            .frame_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+        {
+            Ok(crate::media::video_dec::FrameMsg::Frame(f)) => f,
+            Ok(crate::media::video_dec::FrameMsg::Eof(_)) => panic!("EOF до первого кадра"),
+            Err(err) => panic!("кадр не получен: {err}"),
         };
         // Кроп 1/4 кадра + поворот 90° CW + умеренная цветокоррекция.
         let (w, h) = {

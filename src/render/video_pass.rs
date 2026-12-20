@@ -475,7 +475,7 @@ pub struct VideoSource {
     pub has_audio_stream: bool,
     pub info: VideoInfo,
     /// Флаг конца видео (из сессии).
-    pub ended: Arc<std::sync::atomic::AtomicBool>,
+    pub ended: Arc<AtomicU64>,
     /// Путь файла (для логов).
     pub path: PathBuf,
 }
@@ -1149,7 +1149,7 @@ impl VideoPass {
     pub fn is_ended(&self) -> bool {
         self.source
             .as_ref()
-            .is_some_and(|s| s.ended.load(Ordering::Relaxed))
+            .is_some_and(|s| s.ended.load(Ordering::Acquire) == s.serial.load(Ordering::Acquire))
     }
 
     /// Информация о видео (для UI).
@@ -1168,6 +1168,12 @@ impl VideoPass {
     /// Уведомление о seek: сброс локальных `Instant`-часов и монотонности
     /// показа (позиция после seek может быть ниже прежней).
     pub fn on_seek(&mut self) {
+        self.queue.clear();
+        self.current = None;
+        self.pending_step = None;
+        if let Some(source) = &self.source {
+            self.begin_step(source.clock.position_us());
+        }
         self.wall_last = None;
         self.last_shown_pts = None;
     }
@@ -1301,8 +1307,14 @@ impl VideoPass {
         let src = self.source.as_ref()?;
         // Покадровый шаг: опрашиваем конвейер, пока кадры нового поколения
         // не добраны (шаг выполняется на паузе — до проверки user_pause).
-        if self.pending_step.is_some() {
-            return Some(Duration::from_micros(STEP_POLL));
+        if let Some(step) = self.pending_step {
+            return Some(
+                if !src.frame_rx.is_empty() || step.started.elapsed() >= STEP_TIMEOUT {
+                    Duration::ZERO
+                } else {
+                    Duration::from_micros(STEP_POLL)
+                },
+            );
         }
         if self.user_pause {
             return None;
@@ -1312,14 +1324,19 @@ impl VideoPass {
             return Some(Duration::ZERO);
         }
         let clock = Arc::clone(&src.clock);
-        let ended = Arc::clone(&src.ended);
+        let ended = self.is_ended();
+        let delivered = !src.frame_rx.is_empty();
         if clock.is_paused() {
             return None;
         }
         self.advance_wall();
         if self.queue.is_empty() {
             // Кадров нет: если видео не закончилось — опрашиваем дальше.
-            return (!ended.load(Ordering::Relaxed)).then_some(Duration::from_millis(8));
+            return if delivered {
+                Some(Duration::ZERO)
+            } else {
+                (!ended).then_some(Duration::from_millis(8))
+            };
         }
         let clock_us = clock.position_us();
         let head = self.queue.front()?;
@@ -1429,7 +1446,7 @@ impl VideoPass {
         // целиком, а переполнение вытесняло самый ранний (ближайший к
         // показу) кадр — декодер убегал на секунды вперёд, и видео
         // замирало до подхода часов (см. телеметрию ahead_us).
-        if !paused || self.gate.is_some() {
+        if (!paused || self.gate.is_some()) && self.pending_step.is_none() {
             loop {
                 if self.queue.len() >= REORDER_CAP {
                     break;
@@ -1448,7 +1465,7 @@ impl VideoPass {
                         }
                         self.queue.push_back(f);
                     }
-                    Ok(FrameMsg::Eof) => break,
+                    Ok(FrameMsg::Eof(_)) => break,
                     Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
                 }
             }
@@ -1493,14 +1510,20 @@ impl VideoPass {
             // (обратное давление демультиплексора); устаревшие поколения — дроп.
             while let Ok(msg) = frame_rx.try_recv() {
                 match msg {
-                    FrameMsg::Frame(f) => {
-                        if f.serial == cur_serial {
-                            self.queue.push_back(f);
-                        } else {
-                            self.dropped += 1;
+                    FrameMsg::Frame(f) if f.serial == cur_serial => {
+                        // Only the last frame before the target and the first
+                        // at/after it are needed, even for long GOPs.
+                        if f.pts_us <= step.target_pts {
+                            self.queue.clear();
+                        }
+                        let reached = f.pts_us >= step.target_pts;
+                        self.queue.push_back(f);
+                        if reached {
+                            break;
                         }
                     }
-                    FrameMsg::Eof => break,
+                    FrameMsg::Eof(generation) if generation == cur_serial => break,
+                    _ => self.dropped += 1,
                 }
             }
             let have_target = self.queue.iter().any(|f| f.pts_us >= step.target_pts);
@@ -1515,7 +1538,7 @@ impl VideoPass {
                         break;
                     }
                 }
-                if let Some(i) = idx {
+                if let Some(i) = idx.or_else(|| (!self.queue.is_empty()).then_some(0)) {
                     self.dropped += i as u64;
                     self.queue.drain(0..i);
                     if let Some(f) = self.queue.pop_front() {
@@ -1525,7 +1548,9 @@ impl VideoPass {
                                 self.last_shown_pts = self.current.as_ref().map(|c| c.frame.pts_us);
                                 // Часы — на позицию показанного кадра:
                                 // снятие с паузы продолжит с этой точки.
-                                clock.set_position_us(pts);
+                                if paused {
+                                    clock.set_position_us(pts);
+                                }
                                 tracing::debug!(
                                     target: "video",
                                     pts_us = pts,
@@ -1545,7 +1570,7 @@ impl VideoPass {
         }
 
         // ---- Выкладка: показываем новейший кадр, «наступивший» по часам ----
-        if !paused {
+        if !paused && self.pending_step.is_none() {
             let clock_us = clock.position_us();
             // Индекс новейшего кадра с pts <= clock + slack (ранние — ждут).
             let mut due = None;
