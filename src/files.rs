@@ -186,9 +186,10 @@ impl StagedFile {
         let _lock = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
         let permissions = fs::symlink_metadata(target)?.permissions();
         anyhow::ensure!(!permissions.readonly(), "файл только для чтения");
-        let replacement = self.check(path)?;
+        self.check(path)?;
         fs::set_permissions(path, permissions)?;
         version.verify(target)?;
+        let replacement = self.check(path)?;
         fs::rename(path, target)?;
         self.path = None;
         Ok(replacement)
@@ -390,6 +391,7 @@ fn trash_into(trash_dir: &Path, path: &Path, version: FileVersion) -> anyhow::Re
             .and_then(|_| metadata.sync_all());
         drop(metadata);
         written?;
+        reservation.version = Some(reservation.check(&restore)?);
         let _lock = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
         reservation.check(&restore)?;
         version.verify(path)?;
