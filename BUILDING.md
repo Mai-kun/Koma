@@ -1,7 +1,6 @@
 # Сборка Koma (media-player)
 
-Проект собирается на Linux (динамическая линковка через `pkg-config`) и
-Windows (статическая линковка урезанных FFmpeg / libplacebo / libass).
+Для Linux используются системные библиотеки через `pkg-config`. Для Windows x64 ниже описана локальная сборка MSVC с DLL и исторические варианты статической линковки.
 
 Целевые метрики холодного старта: **15–25 мс** фото/аудио, **35–50 мс** видео.
 Профиль старта печатается в лог после первого кадра (`tracing`, target
@@ -23,7 +22,7 @@ Arch / CachyOS:
 sudo pacman -S --needed \
   rust \
   pkgconf clang meson \
-  ffmpeg \
+  ffmpeg alsa-lib \
   libplacebo libass \
   fontconfig freetype2 harfbuzz fribidi \
   glu # libGL
@@ -33,7 +32,7 @@ Debian/Ubuntu (имена пакетов могут отличаться):
 
 ```sh
 sudo apt install build-essential pkg-config clang libssl-dev \
-  libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libavfilter-dev \
+  libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libavfilter-dev libavdevice-dev libswscale-dev libasound2-dev \
   libplacebo-dev libass-dev libfontconfig1-dev libfreetype-dev \
   libharfbuzz-dev libfribidi-dev
 ```
@@ -45,7 +44,7 @@ sudo apt install build-essential pkg-config clang libssl-dev \
 ### Сборка
 
 ```sh
-cargo build --release
+cargo build --locked --release
 ```
 
 `build.rs` ищет `libplacebo`/`libass` через `pkg-config`, генерирует биндинги
@@ -77,7 +76,7 @@ ls -lh target/release/media-player
 
 - Slint `default-features = false` (отсечены accessibility → zbus/ksni ~4 МБ,
   software-renderer);
-- `rfd` только `gtk3` (отсечён xdg-portal/ashpd ~0.8 МБ);
+- на Linux GTK3 загружается через `libloading`, а `rfd` используется на других платформах;
 - `zune-image` без psd/exif/serde (~0.9 МБ), с `simd`/`threads` для скорости
   декодирования.
 
@@ -90,11 +89,45 @@ RUST_LOG=info ./target/release/media-player photo.jpg
 
 ---
 
-## Windows (статическая сборка FFmpeg/libplacebo/libass)
+## Windows x64, MSVC и динамические библиотеки
 
-Существует два пути. Базовый — MSYS2/MinGW через готовый скрипт
-[`scripts/build_windows_deps.ps1`](scripts/build_windows_deps.ps1); MSVC —
-вручную (раздел ниже).
+Для проверки Wave 01.1 используйте Rust x86_64-pc-windows-msvc, Visual Studio 2022 Build Tools (C++ x64, Windows SDK), Python 3.14+ с поддержкой zstd и встроенные заголовки Clang 18. Нужен каталог lib/clang/18/include, содержащий stddef.h. На этой машине заголовки уже были в WSL. На другой машине можно использовать соответствующий каталог LLVM 18 для Windows. Файлы остаются в локальном префиксе проекта. Не смешивайте библиотеки x64, ARM64 и MinGW .a в одной сборке MSVC.
+
+[Манифест](scripts/msvc-packages.json) фиксирует SHA-256 для [FFmpeg 8.1.4 shared LGPL](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-12-19-13-21), [libclang 18](https://pypi.org/project/libclang/18.1.1/) и пакетов MSYS2 UCRT64, включая [libplacebo](https://packages.msys2.org/package/mingw-w64-ucrt-x86_64-libplacebo) и [libass](https://packages.msys2.org/package/mingw-w64-ucrt-x86_64-libass). Сохраните кэш packages для повторной сборки. При исчезновении архива из репозитория понадобится копия с тем же хэшем. Сценарий не вызывает pacman, vcpkg или системный установщик. Это префикс разработки. Лицензии и состав дистрибутива ещё требуют проверки.
+
+Запустите из корня проекта в PowerShell. Задайте CLANG_HEADERS путём к каталогу выше. Вместо python можно использовать полный путь к интерпретатору. На этой рабочей станции импортные библиотеки и сборки запускает BuildMgr. На машинах без него вызывайте lib.exe и Cargo напрямую.
+
+```powershell
+$mgr = Join-Path $env:LOCALAPPDATA 'BuildMgr\buildmgr.exe'
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+$vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+if (!$vs) { throw 'MSVC x64 tools missing' }
+$vc = Get-ChildItem "$vs\VC\Tools\MSVC" -Directory | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+$libExe = Join-Path $vc.FullName 'bin\Hostx64\x64\lib.exe'
+$prefix = Join-Path $PWD 'target\msvc'
+python scripts/setup_msvc.py $prefix --clang-headers "$env:CLANG_HEADERS"
+if ($LASTEXITCODE) { throw 'Native setup failed' }
+foreach ($name in 'placebo','ass') {
+    & $mgr run --agent codex $libExe /nologo /machine:x64 "/def:$prefix\ucrt64\lib\$name.def" "/out:$prefix\ucrt64\lib\$name.lib"
+    if ($LASTEXITCODE) { throw "Import library failed for $name" }
+}
+. ./scripts/enter_msvc.ps1 $prefix
+& $mgr run --agent codex cargo check --locked --all-targets
+if ($LASTEXITCODE) { throw 'Cargo check failed' }
+& $mgr run --agent codex cargo build --locked --release
+if ($LASTEXITCODE) { throw 'Release build failed' }
+.\target\release\media-player.exe
+```
+
+В новом сеансе PowerShell повторите только подключение префикса через `. ./scripts/enter_msvc.ps1 .\target\msvc`. Команда настраивает FFMPEG_DIR, LIBPLACEBO_DIR, LIBASS_DIR, LIBCLANG_PATH, BINDGEN_EXTRA_CLANG_ARGS и PATH текущего процесса. Для тестов и запуска нужны оба каталога bin. Для пересоздания файлов .def у уже распакованных DLL доступен режим --defs-only.
+
+Для диагностики проверьте `rustc -Vv`, `cargo metadata --locked --no-deps --format-version 1`, `Get-Command ffmpeg` и `& (Join-Path $vc.FullName 'bin\Hostx64\x64\dumpbin.exe') /dependents .\target\release\media-player.exe`. Проверяйте и вложенные зависимости, включая zlib1.dll. В этом комплекте ABI libavcodec, libavformat, libavdevice — 62, libavfilter — 11, libavutil — 60, libswscale — 9, libswresample — 6. ffmpeg-sys-next 9.1.1 генерирует биндинги по заголовкам конкретной сборки. Номер версии крейта не задаёт версию FFmpeg. Вызовы libav в приложении остаются ленивыми, но загрузчик Windows ищет DLL уже при запуске. libplacebo 7.387.0 экспортирует pl_log_create_387. Не подменяйте DLL файлом другой версии.
+
+## Windows, альтернативные статические сборки
+
+На локальном Windows запускайте компиляцию через BuildMgr по [инструкции](docs/TESTING.md). Версии из скрипта требуют проверки с текущим Cargo.lock. Подготовка MSYS2 и сборка нативных библиотек в скрипте объединены. Не запускайте его поверх существующего префикса без проверки настроек.
+
+Статическая линковка для MinGW и MSVC не проверена в Wave 01.1. Установку пакетов и сборку в историческом скрипте нельзя запускать как вложенные задания BuildMgr.
 
 ### Вариант A: MSYS2 / MinGW (скрипт)
 
@@ -131,7 +164,7 @@ RUST_LOG=info ./target/release/media-player photo.jpg
    $env:LIBASS_DIR      = "C:\koma-deps"
    $env:LIBPLACEBO_STATIC = "1"
    $env:LIBASS_STATIC     = "1"
-   cargo build --release --target x86_64-pc-windows-gnu
+   cargo build --locked --release --target x86_64-pc-windows-gnu
    ```
 
    `FFMPEG_DIR`/`LIBPLACEBO_DIR`/`LIBASS_DIR` читает `build.rs`: `<DIR>\include`
@@ -156,12 +189,9 @@ RUST_LOG=info ./target/release/media-player photo.jpg
    `CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded` (статический CRT).
 3. Переменные окружения те же: `FFMPEG_DIR`, `LIBPLACEBO_DIR`, `LIBASS_DIR`,
    `LIBPLACEBO_STATIC=1`, `LIBASS_STATIC=1`; сборка
-   `cargo build --release --target x86_64-pc-windows-msvc`.
+   `cargo build --locked --release --target x86_64-pc-windows-msvc`.
 
-> bindgen-заголовки (`libplacebo/*.h`, `ass/ass.h`) обязательны в
-> `<DIR>\include`; FFmpeg-заголовки нужны даже для сборок без видео — их
-> использует `<libplacebo/utils/libav.h>` при генерации биндингов
-> (сами типы в биндинги не попадают — см. `build.rs`).
+> `build.rs` использует `libplacebo/utils/upload.h` и `ass/ass.h`. Заголовки FFmpeg нужны `ffmpeg-sys-next`. В текущем Cargo.lock включены avdevice и avfilter. Перед использованием урезанного префикса проверьте наличие библиотек и заголовков всех семи компонентов.
 
 ### Конфигурация урезанного FFmpeg (справка)
 
@@ -190,7 +220,5 @@ RUST_LOG=info ./target/release/media-player photo.jpg
 ## Профилирование холодного старта
 
 Breakdown печатается автоматически после первого кадра (target `startup`).
-Метрики для сравнения — 15–25 мс (фото/аудио), 35–50 мс (видео). Скан
-плейлиста выполняется в фоновом потоке после первого кадра и в первый кадр
-не попадает. Чтобы увидеть фазы, которых не было (FFmpeg, обложки), откройте
+Метрики для сравнения — 15–25 мс (фото/аудио), 35–50 мс (видео). Скан плейлиста выполняется в фоне и может начаться до первого кадра. Первый AfterRendering не гарантирует показ декодированного видео. Чтобы увидеть фазы, которых не было (FFmpeg, обложки), откройте
 соответствующий файл; каждая фаза помечается однократно (`mark_once`).
