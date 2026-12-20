@@ -136,6 +136,8 @@ pub fn run(
         }));
     }
 
+    // The dispatcher must wake if every worker exits during a blocked send.
+    drop(job_rx);
     // Раздача заданий: отмена проверяется до отправки каждого файла.
     for f in files {
         if progress.cancelled() {
@@ -230,8 +232,7 @@ fn process_one_inner(options: &BatchOptions, path: &Path) -> anyhow::Result<()> 
         straighten_auto,
     )?;
 
-    let target = unique_target(options, path)?;
-    std::fs::write(&target, bytes)?;
+    let target = publish_unique(options, path, &bytes)?;
     tracing::info!(target: "app", from = %path.display(), to = %target.display(), "пакет: файл экспортирован");
     Ok(())
 }
@@ -239,20 +240,29 @@ fn process_one_inner(options: &BatchOptions, path: &Path) -> anyhow::Result<()> 
 /// Целевой путь: out_dir/<stem><suffix>.<ext>, коллизии — « (2)», « (3)».
 /// Исходники не перезаписываются: имя, совпадающее с исходником, тоже
 /// считается коллизией.
-fn unique_target(options: &BatchOptions, src: &Path) -> anyhow::Result<PathBuf> {
-    std::fs::create_dir_all(&options.out_dir)?;
+fn publish_unique(options: &BatchOptions, src: &Path, bytes: &[u8]) -> anyhow::Result<PathBuf> {
     let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
     let ext = options.format.extension();
-    let base = format!("{stem}{}.{ext}", options.suffix);
-    let mut target = options.out_dir.join(&base);
-    let mut n = 1;
-    while target.exists() {
-        n += 1;
-        target = options
-            .out_dir
-            .join(format!("{stem}{} ({n}).{ext}", options.suffix));
+    let base = format!("{stem}{}", options.suffix);
+    anyhow::ensure!(
+        crate::files::valid_file_name(&format!("{base}.{ext}")),
+        "недопустимый суффикс"
+    );
+    std::fs::create_dir_all(&options.out_dir)?;
+    let mut target = options.out_dir.join(format!("{base}.{ext}"));
+    let mut stage = crate::files::StagedFile::bytes(&target, bytes)?;
+    for n in 2u64.. {
+        match stage.publish_new(&target) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                target = options.out_dir.join(format!("{base} ({n}).{ext}"));
+            }
+            result => {
+                result?;
+                return Ok(target);
+            }
+        }
     }
-    Ok(target)
+    anyhow::bail!("нет свободного имени")
 }
 
 #[cfg(test)]
@@ -297,22 +307,47 @@ mod tests {
     /// Целевые имена: суффикс + расширение формата, коллизии « (2)».
     #[test]
     fn unique_target_suffix_and_collisions() {
-        let dir = std::env::temp_dir().join("koma-test-batch-target");
+        let dir = crate::files::test_dir();
         let out = dir.join("out");
         std::fs::create_dir_all(&out).unwrap();
         let options = opts(vec![], out.clone());
         let src = dir.join("photo.jpg");
         std::fs::write(&src, b"x").unwrap();
 
-        let t1 = unique_target(&options, &src).unwrap();
+        let t1 = publish_unique(&options, &src, b"data").unwrap();
         assert_eq!(t1.file_name().unwrap(), "photo_edited.png");
-        std::fs::write(&t1, b"").unwrap();
-        let t2 = unique_target(&options, &src).unwrap();
+        let t2 = publish_unique(&options, &src, b"data").unwrap();
         assert_eq!(t2.file_name().unwrap(), "photo_edited (2).png");
-        std::fs::write(&t2, b"").unwrap();
-        let t3 = unique_target(&options, &src).unwrap();
+        let t3 = publish_unique(&options, &src, b"data").unwrap();
         assert_eq!(t3.file_name().unwrap(), "photo_edited (3).png");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn concurrent_duplicate_stems_preserve_every_output_and_source() {
+        let dir = crate::files::test_dir();
+        let mut options = opts(vec![], dir.clone());
+        options.suffix.clear();
+        let src = dir.join("a.png");
+        std::fs::write(&src, b"original").unwrap();
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0u8..8)
+                .map(|id| {
+                    let opts = &options;
+                    let path = &src;
+                    scope.spawn(move || (id, publish_unique(opts, path, &[id]).unwrap()))
+                })
+                .collect();
+            for job in jobs {
+                let (id, output) = job.join().unwrap();
+                assert_eq!(std::fs::read(output).unwrap(), [id]);
+            }
+        });
+        assert_eq!(std::fs::read(&src).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 9);
+        options.suffix = "/../outside".into();
+        assert!(publish_unique(&options, &src, b"bad").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Правила ресайза: длинная сторона уменьшает пропорционально, апскейл
@@ -354,7 +389,7 @@ mod tests {
     /// прогресс дошёл до total, Finished без отмены; исходники на месте.
     #[test]
     fn batch_run_exports_all_files() {
-        let dir = std::env::temp_dir().join("koma-test-batch-run");
+        let dir = crate::files::test_dir();
         let out = dir.join("out");
         std::fs::create_dir_all(&dir).unwrap();
         let a = tiny_png(&dir, "a.png");
@@ -391,7 +426,7 @@ mod tests {
     /// Отмена: флаг взводится до запуска — файлов не появляется.
     #[test]
     fn batch_run_cancelled_skips_work() {
-        let dir = std::env::temp_dir().join("koma-test-batch-cancel");
+        let dir = crate::files::test_dir();
         let out = dir.join("out");
         std::fs::create_dir_all(&dir).unwrap();
         let a = tiny_png(&dir, "a.png");
@@ -415,7 +450,7 @@ mod tests {
     /// Ресайз пакета: LongSide уменьшает результат.
     #[test]
     fn batch_run_with_resize() {
-        let dir = std::env::temp_dir().join("koma-test-batch-resize");
+        let dir = crate::files::test_dir();
         let out = dir.join("out");
         std::fs::create_dir_all(&dir).unwrap();
         // 8×4 источник.
