@@ -2054,7 +2054,13 @@ fn main() -> anyhow::Result<()> {
 
     // ---- Этап 3: файловые операции (корзина / переименование) ----
     // События файловых операций: воркер → aux-таймер → UI.
+    let tag_source = Rc::new(RefCell::new(None));
     enum FsEvent {
+        Tags {
+            path: PathBuf,
+            saved: bool,
+            result: anyhow::Result<audio::tags::AudioMetadataTags>,
+        },
         Trashed {
             old: PathBuf,
             result: anyhow::Result<PathBuf>,
@@ -3010,6 +3016,7 @@ fn main() -> anyhow::Result<()> {
         let track_meta_in_flight = Rc::clone(&track_meta_in_flight);
         let track_res_rx = track_res_rx.clone();
         let track_jobs = track_jobs_tx.clone();
+        let tag_source = Rc::clone(&tag_source);
         let aux_poll: Rc<dyn Fn()> = Rc::new(move || {
             let Some(ui) = ui.upgrade() else { return };
             let mut filmstrip_dirty = false;
@@ -3079,11 +3086,76 @@ fn main() -> anyhow::Result<()> {
             while let Ok(ev) = fs_rx.try_recv() {
                 fs_busy.set(false);
                 match ev {
+                    FsEvent::Tags {
+                        path,
+                        saved,
+                        result,
+                    } => {
+                        if !current_media
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|(p, _)| *p == path)
+                        {
+                            continue;
+                        }
+                        if saved {
+                            match result {
+                                Ok(tags) => {
+                                    ui.set_audio_tags_open(false);
+                                    show_toast("Теги успешно сохранены");
+                                    if !tags.title.is_empty() {
+                                        ui.set_audio_track_title(tags.title.as_str().into());
+                                        ui.set_track_title(tags.title.as_str().into());
+                                    }
+                                    if !tags.artist.is_empty() {
+                                        ui.set_audio_artist(tags.artist.as_str().into());
+                                    }
+                                    if !tags.album.is_empty() {
+                                        ui.set_audio_album(tags.album.as_str().into());
+                                    }
+                                    if !tags.year.is_empty() {
+                                        ui.set_audio_year(tags.year.as_str().into());
+                                    }
+                                    refresh_info_panel(
+                                        &ui,
+                                        &renderer,
+                                        &player,
+                                        &current_media,
+                                        &audio_info,
+                                        &gps_slot,
+                                    );
+                                }
+                                Err(e) => {
+                                    show_toast(&format!("Ошибка сохранения тегов: {e}"));
+                                }
+                            }
+                        } else {
+                            match result {
+                                Ok(tags) => {
+                                    *tag_source.borrow_mut() = Some((path.clone(), tags.version));
+                                    ui.set_audio_tags_title(tags.title.as_str().into());
+                                    ui.set_audio_tags_artist(tags.artist.as_str().into());
+                                    ui.set_audio_tags_album(tags.album.as_str().into());
+                                    ui.set_audio_tags_album_artist(
+                                        tags.album_artist.as_str().into(),
+                                    );
+                                    ui.set_audio_tags_year(tags.year.as_str().into());
+                                    ui.set_audio_tags_track(tags.track_number.as_str().into());
+                                    ui.set_audio_tags_genre(tags.genre.as_str().into());
+                                    ui.set_audio_tags_open(true);
+                                }
+                                Err(e) => {
+                                    show_toast(&format!("Не удалось прочитать теги: {e}"));
+                                }
+                            }
+                        }
+                    }
                     FsEvent::Trashed { old, result } => {
                         prefetch_cache.invalidate(&old);
                         thumbs.borrow_mut().remove(&old);
                         match result {
                             Ok(_) => {
+                                editor.borrow_mut().reset_for_new_file();
                                 let next = playlist.borrow_mut().remove(&old).cloned();
                                 show_toast("Перемещено в корзину");
                                 filmstrip_dirty = true;
@@ -5281,7 +5353,9 @@ fn main() -> anyhow::Result<()> {
     // ---- Редактор тегов аудио ----
     {
         let current_media = Rc::clone(&current_media);
-        let show_toast = Rc::clone(&show_toast);
+        let tx = fs_tx.clone();
+        let start = Rc::clone(&start_aux);
+        let busy = Rc::clone(&fs_busy);
         let weak = ui.as_weak();
         ui.on_audio_toggle_tags(move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -5289,25 +5363,22 @@ fn main() -> anyhow::Result<()> {
                 ui.set_audio_tags_open(false);
                 return;
             }
-            let media_binding = current_media.borrow();
-            let Some((path, _)) = media_binding.as_ref() else {
+            let Some((path, _)) = current_media.borrow().clone() else {
                 return;
             };
-            match audio::tags::AudioMetadataTags::read_from_file(path) {
-                Ok(tags) => {
-                    ui.set_audio_tags_title(tags.title.as_str().into());
-                    ui.set_audio_tags_artist(tags.artist.as_str().into());
-                    ui.set_audio_tags_album(tags.album.as_str().into());
-                    ui.set_audio_tags_album_artist(tags.album_artist.as_str().into());
-                    ui.set_audio_tags_year(tags.year.as_str().into());
-                    ui.set_audio_tags_track(tags.track_number.as_str().into());
-                    ui.set_audio_tags_genre(tags.genre.as_str().into());
-                    ui.set_audio_tags_open(true);
-                }
-                Err(e) => {
-                    show_toast(&format!("Не удалось прочитать теги: {e}"));
-                }
+            if busy.replace(true) {
+                return;
             }
+            let tx = tx.clone();
+            start();
+            std::thread::spawn(move || {
+                let result = audio::tags::AudioMetadataTags::read_from_file(&path);
+                let _ = tx.send(FsEvent::Tags {
+                    path,
+                    result,
+                    saved: false,
+                });
+            });
         });
     }
     {
@@ -5368,18 +5439,23 @@ fn main() -> anyhow::Result<()> {
     }
     {
         let current_media = Rc::clone(&current_media);
-        let renderer = Rc::clone(&renderer);
-        let player = Rc::clone(&player);
-        let audio_info = Rc::clone(&audio_info);
-        let gps_slot = Rc::clone(&gps_slot);
-        let show_toast = Rc::clone(&show_toast);
+        let tx = fs_tx.clone();
+        let start = Rc::clone(&start_aux);
+        let busy = Rc::clone(&fs_busy);
         let weak = ui.as_weak();
         ui.on_audio_tags_save(move || {
             let Some(ui) = weak.upgrade() else { return };
             let Some((path, _)) = current_media.borrow().clone() else {
                 return;
             };
+            let Some((source, version)) = tag_source.borrow().clone() else {
+                return;
+            };
+            if source != path {
+                return;
+            }
             let tags = audio::tags::AudioMetadataTags {
+                version,
                 title: ui.get_audio_tags_title().trim().to_string(),
                 artist: ui.get_audio_tags_artist().trim().to_string(),
                 album: ui.get_audio_tags_album().trim().to_string(),
@@ -5388,36 +5464,20 @@ fn main() -> anyhow::Result<()> {
                 track_number: ui.get_audio_tags_track().trim().to_string(),
                 genre: ui.get_audio_tags_genre().trim().to_string(),
             };
-            match tags.save_to_file(&path) {
-                Ok(()) => {
-                    ui.set_audio_tags_open(false);
-                    show_toast("Теги успешно сохранены");
-                    if !tags.title.is_empty() {
-                        ui.set_audio_track_title(tags.title.as_str().into());
-                        ui.set_track_title(tags.title.as_str().into());
-                    }
-                    if !tags.artist.is_empty() {
-                        ui.set_audio_artist(tags.artist.as_str().into());
-                    }
-                    if !tags.album.is_empty() {
-                        ui.set_audio_album(tags.album.as_str().into());
-                    }
-                    if !tags.year.is_empty() {
-                        ui.set_audio_year(tags.year.as_str().into());
-                    }
-                    refresh_info_panel(
-                        &ui,
-                        &renderer,
-                        &player,
-                        &current_media,
-                        &audio_info,
-                        &gps_slot,
-                    );
-                }
-                Err(e) => {
-                    show_toast(&format!("Ошибка сохранения тегов: {e}"));
-                }
+            if busy.replace(true) {
+                return;
             }
+            ui.set_audio_tags_open(false);
+            let tx = tx.clone();
+            start();
+            std::thread::spawn(move || {
+                let result = tags.save_to_file(&path).map(|_| tags);
+                let _ = tx.send(FsEvent::Tags {
+                    path,
+                    result,
+                    saved: true,
+                });
+            });
         });
     }
 
@@ -6579,29 +6639,7 @@ fn main() -> anyhow::Result<()> {
                 sync_audio_edit_ui(&ui, &audio_edit_history.borrow(), dur);
                 tracing::info!(target: "app", "KOMA_PANEL=edit: редактор аудио Trim/Fade");
             }
-            "tags" => {
-                if let Some((path, _)) = current_media.borrow().as_ref() {
-                    if let Ok(tags) = audio::tags::AudioMetadataTags::read_from_file(path) {
-                        ui.set_audio_tags_title(tags.title.as_str().into());
-                        ui.set_audio_tags_artist(tags.artist.as_str().into());
-                        ui.set_audio_tags_album(tags.album.as_str().into());
-                        ui.set_audio_tags_album_artist(tags.album_artist.as_str().into());
-                        ui.set_audio_tags_year(tags.year.as_str().into());
-                        ui.set_audio_tags_track(tags.track_number.as_str().into());
-                        ui.set_audio_tags_genre(tags.genre.as_str().into());
-                    }
-                } else {
-                    ui.set_audio_tags_title("Koma Test Track".into());
-                    ui.set_audio_tags_artist("Antigravity".into());
-                    ui.set_audio_tags_album("Test Album".into());
-                    ui.set_audio_tags_album_artist("Antigravity".into());
-                    ui.set_audio_tags_year("2026".into());
-                    ui.set_audio_tags_track("1".into());
-                    ui.set_audio_tags_genre("Electronic".into());
-                }
-                ui.set_audio_tags_open(true);
-                tracing::info!(target: "app", "KOMA_PANEL=tags: диалог тегов аудио");
-            }
+            "tags" => ui.invoke_audio_toggle_tags(),
             "export" => {
                 let formats = audio::export::get_available_export_formats();
                 let format_labels: Vec<slint::SharedString> =

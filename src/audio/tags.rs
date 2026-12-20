@@ -3,14 +3,17 @@
 //! Читает и записывает метаданные (Title, Artist, Album, Album Artist, Year,
 //! Track Number, Genre) напрямую в файл без перекодирования аудиопотока и без FFmpeg.
 
+use crate::files::{FileVersion, StagedFile};
 use lofty::config::WriteOptions;
 use lofty::prelude::*;
 use lofty::probe::Probe;
 use lofty::tag::{ItemKey, Tag};
+use std::io::Seek;
 use std::path::Path;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AudioMetadataTags {
+    pub version: Option<FileVersion>,
     pub title: String,
     pub artist: String,
     pub album: String,
@@ -23,11 +26,16 @@ pub struct AudioMetadataTags {
 impl AudioMetadataTags {
     /// Прочитать теги из аудиофайла.
     pub fn read_from_file(path: &Path) -> anyhow::Result<Self> {
+        let version = FileVersion::read(path)?;
         let tagged_file = Probe::open(path)?.read()?;
+        version.verify(path)?;
         let tag = tagged_file
             .primary_tag()
             .or_else(|| tagged_file.first_tag());
-        let mut meta = Self::default();
+        let mut meta = Self {
+            version: Some(version),
+            ..Self::default()
+        };
         if let Some(tag) = tag {
             if let Some(t) = tag.title() {
                 meta.title = t.to_string();
@@ -62,13 +70,19 @@ impl AudioMetadataTags {
 
     /// Записать обновлённые теги в аудиофайл без перезаписи аудиодорожки.
     pub fn save_to_file(&self, path: &Path) -> anyhow::Result<()> {
+        let version = self
+            .version
+            .ok_or_else(|| anyhow::anyhow!("заново откройте теги"))?;
+        version.verify(path)?;
         let mut tagged_file = Probe::open(path)?.read()?;
         let tag_type = tagged_file.primary_tag_type();
         let tag = match tagged_file.tag_mut(tag_type) {
             Some(t) => t,
             None => {
                 tagged_file.insert_tag(Tag::new(tag_type));
-                tagged_file.tag_mut(tag_type).unwrap()
+                tagged_file
+                    .tag_mut(tag_type)
+                    .ok_or_else(|| anyhow::anyhow!("формат тегов не поддерживается"))?
             }
         };
 
@@ -119,7 +133,13 @@ impl AudioMetadataTags {
             tag.set_genre(self.genre.clone());
         }
 
-        tag.save_to_path(path, WriteOptions::default())?;
+        StagedFile::write(path, |file, _| {
+            std::io::copy(&mut std::fs::File::open(path)?, file)?;
+            file.rewind()?;
+            tag.save_to(file, WriteOptions::default())?;
+            Ok(())
+        })?
+        .replace(path, version)?;
         Ok(())
     }
 }
@@ -130,7 +150,7 @@ mod tests {
 
     #[test]
     fn test_tags_roundtrip() {
-        let temp_dir = std::env::temp_dir().join("koma_tags_test");
+        let temp_dir = crate::files::test_dir();
         let _ = std::fs::create_dir_all(&temp_dir);
         let test_file = temp_dir.join("test_tags.wav");
 
@@ -145,6 +165,7 @@ mod tests {
         .expect("write test wav");
 
         let initial_tags = AudioMetadataTags {
+            version: Some(FileVersion::read(&test_file).unwrap()),
             title: "Test Track".into(),
             artist: "Test Artist".into(),
             album: "Test Album".into(),
@@ -163,6 +184,9 @@ mod tests {
         assert_eq!(read_tags.artist, "Test Artist");
         assert_eq!(read_tags.album, "Test Album");
 
+        let edited = std::fs::read(&test_file).unwrap();
+        assert!(initial_tags.save_to_file(&test_file).is_err());
+        assert_eq!(std::fs::read(&test_file).unwrap(), edited);
         let _ = std::fs::remove_file(&test_file);
         let _ = std::fs::remove_dir(&temp_dir);
     }
