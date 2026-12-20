@@ -416,13 +416,17 @@ mod tests {
     use super::*;
 
     fn test_frame(format: av::AVPixelFormat) -> ffi::AvFrame {
+        sized_test_frame(format, 16, 8)
+    }
+
+    fn sized_test_frame(format: av::AVPixelFormat, width: i32, height: i32) -> ffi::AvFrame {
         crate::media::ffmpeg_lazy::FfmpegRuntime::get().expect("FFmpeg");
         let mut frame = ffi::AvFrame::new();
         // SAFETY: пустой кадр, формат и размеры заданы перед выделением памяти.
         unsafe {
             let f = &mut *frame.as_mut_ptr();
-            f.width = 16;
-            f.height = 8;
+            f.width = width;
+            f.height = height;
             f.format = format as i32;
             assert_eq!(av::av_frame_get_buffer(f, 32), 0);
         }
@@ -434,7 +438,7 @@ mod tests {
         use av::{AVColorRange as R, AVColorSpace as S};
         let mut frame = test_frame(av::AVPixelFormat::AV_PIX_FMT_YUV444P);
         // Опорный YCbCr (100, 90, 190). RGB вычислен по коэффициентам
-        // Kr/Kb для BT.601 и BT.709, допуск на округление swscale — 2 кода.
+        // Kr/Kb для BT.601, BT.709 и BT.2020 NCL, допуск swscale — 2 кода.
         // SAFETY: все три плана YUV444P имеют размер 16×8.
         unsafe {
             let f = &mut *frame.as_mut_ptr();
@@ -448,8 +452,11 @@ mod tests {
         }
         for (matrix, range, expected) in [
             (S::AVCOL_SPC_SMPTE170M, R::AVCOL_RANGE_MPEG, [197, 62, 21]),
+            (S::AVCOL_SPC_SMPTE170M, R::AVCOL_RANGE_JPEG, [187, 69, 33]),
             (S::AVCOL_SPC_BT709, R::AVCOL_RANGE_MPEG, [209, 73, 18]),
             (S::AVCOL_SPC_BT709, R::AVCOL_RANGE_JPEG, [198, 78, 29]),
+            (S::AVCOL_SPC_BT2020_NCL, R::AVCOL_RANGE_MPEG, [202, 65, 16]),
+            (S::AVCOL_SPC_BT2020_NCL, R::AVCOL_RANGE_JPEG, [191, 71, 29]),
         ] {
             // SAFETY: кадр заполнен, метаданные меняются только между конверсиями.
             let (rgba, _, _) = unsafe {
@@ -465,6 +472,68 @@ mod tests {
                     );
                 }
                 assert_eq!(pixel[3], 255);
+            }
+        }
+    }
+
+    #[test]
+    fn odd_main10_snapshots_apply_matrix_without_display_tone_mapping() {
+        use av::{AVColorSpace as S, AVColorTransferCharacteristic as T, AVPixelFormat as P};
+        for format in [P::AV_PIX_FMT_YUV420P10LE, P::AV_PIX_FMT_P010LE] {
+            let mut frame = sized_test_frame(format, 17, 9);
+            // Последняя полоса scripts/color_fixture.py. При нечётных размерах
+            // кадра каждая плоскость цветности содержит ceil(17/2) × ceil(9/2).
+            // SAFETY: av_frame_get_buffer выделил строки с выравниванием 32.
+            unsafe {
+                let f = &mut *frame.as_mut_ptr();
+                f.color_range = av::AVColorRange::AVCOL_RANGE_MPEG;
+                let packed = format == P::AV_PIX_FMT_P010LE;
+                for (i, code) in [324u16, 360, 800].into_iter().enumerate() {
+                    let (width, height) = if i == 0 { (17, 9) } else { (9, 5) };
+                    let plane = if packed { i.min(1) } else { i };
+                    let value = if packed { code << 6 } else { code };
+                    for y in 0..height {
+                        let row = f.data[plane].add(y * f.linesize[plane] as usize);
+                        for x in 0..width {
+                            let word = if packed && i > 0 { x * 2 + i - 1 } else { x };
+                            row.add(2 * word)
+                                .cast::<[u8; 2]>()
+                                .write(value.to_le_bytes());
+                        }
+                    }
+                }
+            }
+            // F12 сохраняет нелинейные RGB-коды без ICC и HDR-тонмаппинга.
+            for (matrix, trc, expected) in [
+                (S::AVCOL_SPC_BT709, T::AVCOL_TRC_IEC61966_2_1, [205, 45, 0]),
+                (
+                    S::AVCOL_SPC_BT2020_NCL,
+                    T::AVCOL_TRC_SMPTE2084,
+                    [197, 36, 0],
+                ),
+                (
+                    S::AVCOL_SPC_BT2020_NCL,
+                    T::AVCOL_TRC_ARIB_STD_B67,
+                    [197, 36, 0],
+                ),
+            ] {
+                // SAFETY: метаданные меняются только между конверсиями.
+                let (rgba, w, h) = unsafe {
+                    (*frame.as_mut_ptr()).colorspace = matrix;
+                    (*frame.as_mut_ptr()).color_trc = trc;
+                    snapshot_rgba(&frame, None).expect("RGBA")
+                };
+                assert_eq!((w, h, rgba.len()), (17, 9, 17 * 9 * 4));
+                for pixel in rgba.as_chunks::<4>().0 {
+                    assert!(
+                        pixel[..3]
+                            .iter()
+                            .zip(expected)
+                            .all(|(a, b)| a.abs_diff(b) <= 3),
+                        "{format:?} {trc:?} {pixel:?} expected {expected:?}"
+                    );
+                    assert_eq!(pixel[3], 255);
+                }
             }
         }
     }
@@ -627,9 +696,9 @@ mod integration {
     /// Интеграционный тест снимка (как koma_decoder_monotonic — с реальным
     /// FFmpeg): первый кадр `KOMA_REPRO_FILE` конвертируется в RGBA8,
     /// ориентируется, корректируется и кодируется в PNG родного разрешения.
-    /// Прогон: `cargo test -- --ignored snapshot_first_frame -- --nocapture`
+    /// Прогон: `cargo test --locked snapshot_first_frame -- --ignored --nocapture`
     #[test]
-    #[ignore]
+    #[ignore = "KOMA_REPRO_FILE: detailed video with even dimensions"]
     fn snapshot_first_frame() {
         use crate::{
             media::video_dec::VideoSession, render::image_edit::ColorAdjustment, video_tools,
