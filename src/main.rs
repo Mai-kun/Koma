@@ -1385,6 +1385,9 @@ fn main() -> anyhow::Result<()> {
     // старта фиксируются лёгкими метками prof::mark (breakdown печатается
     // после первого завершённого кадра - см. Renderer::notify).
     prof::init();
+    if std::env::var_os("KOMA_DECODER_SW").is_some() {
+        settings::global().set_hwaccel(false);
+    }
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -4581,7 +4584,9 @@ fn main() -> anyhow::Result<()> {
                     let png = unsafe { media::snapshot::render_snapshot_png(&job) }?;
                     let saved = media::snapshot::write_png(&png, &job.file_name, &dirs)?;
                     // Копия кадра в буфер обмена (PNG; без wl-copy/xclip — тихо).
-                    let _ = crate::clipboard::copy_image_png(&png);
+                    if std::env::var_os("KOMA_NO_CLIPBOARD").is_none() {
+                        let _ = crate::clipboard::copy_image_png(&png);
+                    }
                     Ok(saved)
                 })();
                 let _ = snap_tx.send(outcome);
