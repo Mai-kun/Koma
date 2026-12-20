@@ -53,7 +53,13 @@ fn main() -> Result<()> {
         println!("cargo:rerun-if-env-changed={var}");
     }
 
-    let include_dirs = if std::env::var("TARGET")?.contains("windows") {
+    let target = std::env::var("TARGET")?;
+    if target.ends_with("windows-msvc") {
+        // Slint window construction overflows the default 1 MiB main stack.
+        // Reserve virtual space only. The linker keeps the default commit size.
+        println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+    }
+    let include_dirs = if target.contains("windows") {
         setup_windows()?
     } else {
         setup_pkgconfig()?
