@@ -5967,6 +5967,7 @@ fn main() -> anyhow::Result<()> {
     // воркер → событие → aux-цикл → UI). Отдельное замыкание - им же
     // пользуется диагностический хук KOMA_FS=trash.
     let delete_current: Rc<dyn Fn()> = {
+        let editor = Rc::clone(&editor);
         let current_media = Rc::clone(&current_media);
         let fs_tx = fs_tx.clone();
         let fs_busy = Rc::clone(&fs_busy);
@@ -5979,12 +5980,15 @@ fn main() -> anyhow::Result<()> {
             if kind != router::MediaKind::Image || fs_busy.get() {
                 return;
             }
+            let Some(version) = editor.borrow().file_version() else {
+                return;
+            };
             fs_busy.set(true);
             pause();
             let tx = fs_tx.clone();
             start_aux();
             std::thread::spawn(move || {
-                let result = files::trash_file(&path);
+                let result = files::trash_file(&path, version);
                 let _ = tx.send(FsEvent::Trashed { old: path, result });
             });
         })

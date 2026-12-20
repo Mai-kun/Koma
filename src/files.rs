@@ -248,25 +248,32 @@ pub(crate) fn rename_image(path: &Path, target: &Path, version: FileVersion) -> 
 }
 
 /// Переместить файл в системную корзину. Возвращает новое расположение.
-pub fn trash_file(path: &Path) -> anyhow::Result<PathBuf> {
+pub fn trash_file(path: &Path, version: FileVersion) -> anyhow::Result<PathBuf> {
+    let path = &std::path::absolute(path)?;
+    version.verify(path)?;
     // Порядок: домашняя XDG-корзина (та же ФС — переименование) → корзина
     // того же монтирования `<mount>/.Trash-$uid` (спецификация XDG) →
     // фоллбэк `gio trash` (GVFS, перекрёстные устройства).
     let Some(home) = home_trash_dir() else {
-        return gio_trash(path);
+        return gio_trash(path, version);
     };
-    match trash_into(&home, path) {
+    match trash_into(&home, path, version) {
         Ok(moved) => Ok(moved),
-        Err(home_err) => {
+        Err(home_err)
+            if home_err
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::CrossesDevices) =>
+        {
             // Другое устройство: корзина на корне монтирования файла.
             if let Some(trash) = mount_trash_dir(path)
-                && let Ok(moved) = trash_into(&trash, path)
+                && let Ok(moved) = trash_into(&trash, path, version)
             {
                 return Ok(moved);
             }
-            gio_trash(path)
+            gio_trash(path, version)
                 .map_err(|gio_err| anyhow::anyhow!("корзина: {home_err:#}; gio: {gio_err:#}"))
         }
+        Err(err) => Err(err),
     }
 }
 
@@ -308,7 +315,7 @@ fn home_trash_dir() -> Option<PathBuf> {
 /// Переместить `path` в корзину `trash_dir` по XDG-спецификации:
 /// `files/<имя>` + `info/<имя>.trashinfo` (путь и время удаления).
 /// Коллизии имён разрешаются суффиксом «.2», «.3», …
-fn trash_into(trash_dir: &Path, path: &Path) -> anyhow::Result<PathBuf> {
+fn trash_into(trash_dir: &Path, path: &Path, version: FileVersion) -> anyhow::Result<PathBuf> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -318,60 +325,56 @@ fn trash_into(trash_dir: &Path, path: &Path) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(&files)?;
     std::fs::create_dir_all(&info)?;
 
-    // Свободное имя: files/a.jpg занят → a.2.jpg (расширение сохраняется).
-    let stem = Path::new(name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(name);
-    let ext = Path::new(name).extension().and_then(|s| s.to_str());
-    let mut target = files.join(name);
-    let mut n = 1;
-    while target.exists()
-        || info
-            .join(format!(
-                "{}.trashinfo",
-                target.file_name().and_then(|n| n.to_str()).unwrap_or(name)
-            ))
-            .exists()
-    {
-        n += 1;
-        let suffixed = match ext {
-            Some(e) => format!("{stem}.{n}.{e}"),
-            None => format!("{stem}.{n}"),
-        };
-        target = files.join(suffixed);
-    }
-    let target_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(name)
-        .to_string();
-
-    std::fs::rename(path, &target).map_err(|err| {
-        // EXDEV (другое устройство) и прочее — наверх, к фоллбэку gio.
-        anyhow::anyhow!("rename в {}: {err}", files.display())
-    })?;
-
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let ext = path.extension().and_then(|s| s.to_str());
+    let original = path.canonicalize()?;
+    let original = original
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("путь не в UTF-8"))?;
     let trashinfo = format!(
         "[Trash Info]\nPath={}\nDeletionDate={}\n",
-        percent_encode(
-            &path
-                .canonicalize()
-                .unwrap_or_else(|_| path.to_path_buf())
-                .display()
-                .to_string()
-        ),
+        percent_encode(original),
         deletion_date(),
     );
-    std::fs::write(info.join(format!("{target_name}.trashinfo")), trashinfo)?;
-    Ok(target)
+    for n in 1u64.. {
+        let candidate = match (n, ext) {
+            (1, _) => name.to_owned(),
+            (_, Some(e)) => format!("{stem}.{n}.{e}"),
+            _ => format!("{stem}.{n}"),
+        };
+        let target = files.join(&candidate);
+        let restore = info.join(format!("{candidate}.trashinfo"));
+        let mut metadata = match File::create_new(&restore) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            result => result?,
+        };
+        let mut reservation = StagedFile(Some(restore));
+        let written = metadata
+            .write_all(trashinfo.as_bytes())
+            .and_then(|_| metadata.sync_all());
+        drop(metadata);
+        written?;
+        let _lock = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+        version.verify(path)?;
+        match move_new(path, &target) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+            Ok(()) => {
+                reservation.0 = None;
+                return Ok(target);
+            }
+        }
+    }
+    anyhow::bail!("нет свободного имени в корзине")
 }
 
 /// Фоллбэк `gio trash`: перекрёстные устройства, GVFS-монтирования.
-fn gio_trash(path: &Path) -> anyhow::Result<PathBuf> {
+fn gio_trash(path: &Path, version: FileVersion) -> anyhow::Result<PathBuf> {
     if !crate::paths::which("gio") {
         anyhow::bail!("gio не найден в PATH");
     }
+    let _lock = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+    version.verify(path)?;
     let status = std::process::Command::new("gio")
         .arg("trash")
         .arg(path)
@@ -587,17 +590,47 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn failed_trash_metadata_cannot_move_the_source() {
+        let dir = test_dir();
+        let trash = dir.join("Trash");
+        fs::create_dir(&trash).unwrap();
+        fs::write(trash.join("info"), b"blocked").unwrap();
+        let path = dir.join("picture.png");
+        fs::write(&path, b"original").unwrap();
+        assert!(trash_into(&trash, &path, FileVersion::read(&path).unwrap()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        assert_eq!(fs::read_dir(trash.join("files")).unwrap().count(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn trash_rolls_back_reserved_metadata_when_the_source_changes() {
+        let dir = test_dir();
+        let trash = dir.join("Trash");
+        let path = dir.join("same.png");
+        fs::write(&path, b"old").unwrap();
+        let version = FileVersion::read(&path).unwrap();
+        fs::write(&path, b"new data").unwrap();
+        assert!(trash_into(&trash, &path, version).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"new data");
+        assert_eq!(fs::read_dir(trash.join("info")).unwrap().count(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// XDG-корзина: файл переехал в files/, рядом .trashinfo с Path и
     /// DeletionDate; исходного файла больше нет.
     #[test]
     fn trash_moves_file_and_writes_trashinfo() {
-        let dir = std::env::temp_dir().join("koma-test-trash");
+        let dir = test_dir();
         let trash = dir.join("Trash");
         std::fs::create_dir_all(&dir).unwrap();
         let photo = dir.join("фото лето.jpg");
         std::fs::write(&photo, b"jpeg-bytes").unwrap();
 
-        let moved = trash_into(&trash, &photo).expect("файл перемещён в корзину");
+        let abs = photo.canonicalize().unwrap();
+        let moved = trash_into(&trash, &photo, FileVersion::read(&photo).unwrap())
+            .expect("файл перемещён в корзину");
         assert!(moved.starts_with(trash.join("files")));
         assert_eq!(moved.file_name().unwrap(), "фото лето.jpg");
         assert!(!photo.exists(), "исходного файла больше нет");
@@ -605,7 +638,10 @@ mod tests {
         let info_path = trash.join("info/фото лето.jpg.trashinfo");
         let info = std::fs::read_to_string(&info_path).unwrap();
         assert!(info.starts_with("[Trash Info]\n"), "{info}");
-        assert!(info.contains("Path="), "{info}");
+        assert!(
+            info.contains(&format!("Path={}\n", percent_encode(abs.to_str().unwrap()))),
+            "{info}"
+        );
         // Дата в формате ISO 8601.
         let date_line = info
             .lines()
@@ -621,14 +657,14 @@ mod tests {
     /// Коллизия имён: второй файл с тем же именем получает суффикс.
     #[test]
     fn trash_resolves_name_collisions() {
-        let dir = std::env::temp_dir().join("koma-test-trash-collide");
+        let dir = test_dir();
         let trash = dir.join("Trash");
         std::fs::create_dir_all(&dir).unwrap();
         let a = dir.join("img.png");
         std::fs::write(&a, b"one").unwrap();
-        let first = trash_into(&trash, &a).unwrap();
+        let first = trash_into(&trash, &a, FileVersion::read(&a).unwrap()).unwrap();
         std::fs::write(&a, b"two").unwrap();
-        let second = trash_into(&trash, &a).unwrap();
+        let second = trash_into(&trash, &a, FileVersion::read(&a).unwrap()).unwrap();
 
         assert_ne!(first, second, "имена в files/ различаются");
         assert!(first.exists() && second.exists());
