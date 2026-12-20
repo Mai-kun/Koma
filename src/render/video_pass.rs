@@ -1352,6 +1352,7 @@ impl VideoPass {
     /// отрисован.
     pub fn render(&mut self, ctx: &PlaceboContext, gl: &glow::Context) -> anyhow::Result<bool> {
         let t_render = Instant::now();
+        let guard = GlStateGuard::new(gl);
         // gpu/шейдеры/ICC до заёма `self.source` (update_* требуют &mut self).
         let gpu = ctx.gpu;
         if self.gpu.is_none() {
@@ -1409,8 +1410,6 @@ impl VideoPass {
         }
         self.last_clock_us = Some(clock.position_us());
 
-        // Кадр-страж: сохранить состояние FemtoVG; на выходе восстановить.
-        let guard = GlStateGuard::new(gl);
         let viewport = guard.viewport();
         let fbo = guard.current_fbo();
         let (vp_w, vp_h) = (viewport[2], viewport[3]);
