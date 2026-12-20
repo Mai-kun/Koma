@@ -7,7 +7,7 @@ use std::path::PathBuf;
 /// Открыть один файл. `filters` — пары (имя фильтра, расширения без точки).
 pub fn pick_file(title: &str, filters: &[(&str, &[&str])]) -> Option<PathBuf> {
     let mut fd = rfd::FileDialog::new().set_title(title);
-    for (name, exts) in filters {
+    for &(name, exts) in filters {
         fd = fd.add_filter(name, exts);
     }
     fd.pick_file()
@@ -16,7 +16,7 @@ pub fn pick_file(title: &str, filters: &[(&str, &[&str])]) -> Option<PathBuf> {
 /// Открыть несколько файлов.
 pub fn pick_files(title: &str, filters: &[(&str, &[&str])]) -> Vec<PathBuf> {
     let mut fd = rfd::FileDialog::new().set_title(title);
-    for (name, exts) in filters {
+    for &(name, exts) in filters {
         fd = fd.add_filter(name, exts);
     }
     fd.pick_files().unwrap_or_default()
@@ -27,7 +27,7 @@ pub fn save_file(title: &str, filters: &[(&str, &[&str])], default_name: &str) -
     let mut fd = rfd::FileDialog::new()
         .set_title(title)
         .set_file_name(default_name);
-    for (name, exts) in filters {
+    for &(name, exts) in filters {
         fd = fd.add_filter(name, exts);
     }
     fd.save_file()

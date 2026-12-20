@@ -9,6 +9,7 @@
 //!   `libgtk-3.so.0` НЕ попадает в DT_NEEDED бинарника;
 //! - **прочие платформы** (Windows/macOS): `rfd` — IFileDialog / NSOpenPanel.
 
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]
@@ -71,4 +72,4 @@ pub(crate) fn glob_pattern(ext: &str) -> String {
 #[cfg(not(target_os = "linux"))]
 mod rfd_backend;
 #[cfg(not(target_os = "linux"))]
-pub use rfd_backend::{pick_dir, pick_file, pick_files};
+pub use rfd_backend::{pick_dir, pick_file, pick_files, save_file};
