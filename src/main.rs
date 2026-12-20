@@ -1210,7 +1210,10 @@ fn spawn_prefetch(
 
 /// Замер VmRSS текущего процесса из /proc/self/status.
 fn log_vm_rss(tag: &str) {
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+    if cfg!(target_os = "linux")
+        && tracing::enabled!(tracing::Level::DEBUG)
+        && let Ok(status) = std::fs::read_to_string("/proc/self/status")
+    {
         for line in status.lines() {
             if line.starts_with("VmRSS:") {
                 tracing::info!(target: "app", "[RAM] {tag}: {line}");
@@ -1444,9 +1447,26 @@ fn main() -> anyhow::Result<()> {
     let image_generation = Arc::new(AtomicU64::new(0));
     let (decode_tx, decode_rx) = crossbeam_channel::bounded::<(u64, DecodeResult)>(4);
     let cli_arg = std::env::args().nth(1).map(PathBuf::from);
-    let early_decode = cli_arg
-        .as_ref()
-        .is_some_and(|p| router::classify(p) == Some(router::MediaKind::Image));
+    let cli_kind = cli_arg.as_deref().and_then(router::classify);
+    let early_decode = cli_kind == Some(router::MediaKind::Image);
+    prof::mark("main: CLI classified");
+    // On Windows a concurrent D3D11 device open can stall GL window
+    // creation even after the decoder has timed out to software. Let Slint
+    // finish creating its window before entering the hardware driver.
+    let open_video = || {
+        let path = cli_arg.as_ref()?.clone();
+        let opts = VideoPrefs::default().to_options();
+        Some(std::thread::spawn(move || {
+            media::video_dec::VideoSession::open(&path, 48_000, opts)
+        }))
+    };
+    let video_cli = cli_kind == Some(router::MediaKind::Video);
+    let defer_device = video_cli && cfg!(windows) && settings::global().hwaccel();
+    let early_video = if video_cli && !defer_device {
+        open_video()
+    } else {
+        None
+    };
     if early_decode {
         let path = cli_arg.clone().expect("проверено выше");
         let tx = decode_tx.clone();
@@ -1503,16 +1523,21 @@ fn main() -> anyhow::Result<()> {
             .expect("spawn image-decoder");
     }
 
+    prof::mark("ui: begin Slint window");
     let ui = MainWindow::new()?;
     log_vm_rss("пустое окно");
-    prof::mark("ui: окно Slint создано (включая компиляцию UI)");
+    prof::mark("ui: окно Slint создано");
+    let early_video = RefCell::new(if defer_device {
+        open_video()
+    } else {
+        early_video
+    });
 
-    let audio_device = audio::output::AudioOutput::default_device_name();
-    prof::mark("audio: имя устройства по умолчанию (cpal)");
-    tracing::info!(
-        device = audio_device.as_deref().unwrap_or("<нет>"),
-        "аудиовыход по умолчанию"
-    );
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        std::thread::spawn(
+            || tracing::debug!(device = ?audio::output::AudioOutput::default_device_name(), "default output"),
+        );
+    }
 
     // ---- Рендер-пайплайн (libplacebo underlay) ----
     let renderer = Rc::new(RefCell::new(render::Renderer::new()));
@@ -2710,7 +2735,11 @@ fn main() -> anyhow::Result<()> {
                         prefs.path = Some(path.clone());
                     }
                     let opts = video_prefs.borrow().to_options();
-                    let opened = player.borrow_mut().play_video(&path, opts, None);
+                    let opened = player.borrow_mut().play_video(
+                        &path,
+                        opts,
+                        early_video.borrow_mut().take(),
+                    );
                     match opened {
                         Ok(info) => {
                             ui.set_has_audio(info.has_audio);
@@ -6693,6 +6722,7 @@ fn main() -> anyhow::Result<()> {
             // таймера опроса результата.
             start_poll();
             show_image_ui(&path);
+            poll();
         } else {
             open_path(path);
         }

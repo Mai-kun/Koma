@@ -210,14 +210,17 @@ impl Renderer {
             slint::RenderingState::RenderingTeardown => self.teardown(),
             // Завершённый кадр (включая UI-слой FemtoVG поверх underlay).
             slint::RenderingState::AfterRendering => {
-                if !self.first_frame_done {
+                let first = !self.first_frame_done;
+                if first {
                     self.first_frame_done = true;
                     crate::prof::mark("render: первый AfterRendering (кадр завершён)");
-                    crate::prof::print_summary_once();
                 }
                 if self.first_underlay_logged && self.ctx.is_some() && !self.first_media_done {
                     self.first_media_done = true;
                     crate::prof::mark("render: first media AfterRendering");
+                }
+                if first {
+                    crate::prof::print_summary_once();
                 }
                 self.maybe_dump_ui();
             }
