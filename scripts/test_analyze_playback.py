@@ -9,6 +9,13 @@ def draw(pts, clock, drops, serial=0):
 
 
 class PlaybackTest(unittest.TestCase):
+    def test_detects_repeating_intervals_from_monotonic_time(self):
+        times = [0, 1000, 9000, 26000, 51000, 59000, 76000, 101000, 110000]
+        log = "".join(draw(i, i, 0).rstrip() + f" elapsed_us={t}\n" for i, t in enumerate(times))
+        stats = analyze(log, 1, 8)
+        self.assertAlmostEqual(stats["lag3"], 1)
+        self.assertEqual((stats["under_10ms"], stats["over_24ms"]), (2, 2))
+
     def test_hardware_rejects_mixed_and_fallback_paths(self):
         sw = 'backend="software" output_format=yuv420p'
         hw = 'backend="d3d11va" output_format=nv12'

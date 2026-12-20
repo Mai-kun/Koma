@@ -56,6 +56,12 @@ def analyze(text, start, end):
     if not selected:
         raise ValueError("No media progress")
     backend = re.findall(r'backend="([^"]+)".*output_format=(\w+)', text)
+    intervals = [(b["time"] - a["time"]) / 1000 for a, b in zip(selected, selected[1:])]
+    # A 10 ms output callback and a 60 Hz video clock realign every
+    # three frames. Also expose short/long counts to quantify the amplitude.
+    lag3 = None
+    if len(intervals) >= 5 and len(set(intervals[:-3])) > 1 and len(set(intervals[3:])) > 1:
+        lag3 = statistics.correlation(intervals[:-3], intervals[3:])
     return dict(
         backend=backend, errors=text.count(" ERROR "), startup_drops=prev["dropped"],
         draws=len(steady), changed_pts=len(selected), repeats=len(steady)-len(selected),
@@ -64,8 +70,8 @@ def analyze(text, start, end):
         monotonic="elapsed_us" in prev,
         observed_wall_s=(steady[-1]["time"] - prev["time"]) / 1_000_000,
         abs_clock_ms=distribution([abs(r["clock_us"] - r["pts_us"]) / 1000 for r in selected]),
-        interval_ms=distribution([(b["time"] - a["time"]) / 1000
-                                  for a, b in zip(selected, selected[1:])]),
+        interval_ms=distribution(intervals), lag3=lag3,
+        under_10ms=sum(dt < 10 for dt in intervals), over_24ms=sum(dt > 24 for dt in intervals),
         render_us=distribution([r["render_us"] for r in steady if "render_us" in r]),
         upload_us=distribution([r["upload_us"] for r in steady if "upload_us" in r]),
         empty_after_draw=(sum(r["queue"] == r["pending"] == 0 for r in steady)
