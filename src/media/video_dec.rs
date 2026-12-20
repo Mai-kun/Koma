@@ -1138,13 +1138,20 @@ fn demux_thread(
             (tb, st, fr, sar, rotation)
         };
 
+        if quit.load(Ordering::Acquire) {
+            return Err("открытие отменено".into());
+        }
         // Видео-декодер: аппаратный с бесшовным откатом или программный.
         // SAFETY: копия параметров валидного потока для возможного отката.
         let mut video_params =
             unsafe { ffi::AvCodecParams::copy_from_stream((*video_stream).codecpar) }
                 .map_err(|e| e.to_string())?;
         let (mut video_codec, hw_active) = if opts.hwaccel {
-            hwaccel::open_decoder(video_params.as_mut_ptr()).map_err(|e| e.to_string())?
+            crate::prof::mark_once("video: device open started");
+            let result =
+                hwaccel::open_decoder(&mut video_params, &quit).map_err(|e| e.to_string())?;
+            crate::prof::mark_once("video: device open or software fallback complete");
+            result
         } else {
             let codec = ffi::AvCodecCtx::open_decoder(video_stream).map_err(|e| e.to_string())?;
             (codec, false)
@@ -2339,7 +2346,7 @@ mod tests {
             // SAFETY: параметры валидного потока.
             let mut params = unsafe { ffi::AvCodecParams::copy_from_stream((*stream).codecpar) }
                 .expect("params");
-            hwaccel::open_decoder(params.as_mut_ptr()).expect("hw decoder")
+            hwaccel::open_decoder(&mut params, &AtomicBool::new(false)).expect("hw decoder")
         };
         unsafe { (*codec.as_mut_ptr()).pkt_timebase = tb };
         let mut frame = ffi::AvFrame::new();
