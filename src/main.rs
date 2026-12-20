@@ -1544,7 +1544,9 @@ fn main() -> anyhow::Result<()> {
     // Слабая ссылка на окно: геометрия стеклянных панелей + индикатор масштаба.
     renderer.borrow_mut().set_ui(ui.as_weak());
     // Редактор изображений: undo/воркеры/оркестрация (см. image_editor.rs).
-    let editor = image_editor::ImageEditor::new(Rc::clone(&renderer), ui.as_weak());
+    let fs_busy = Rc::new(Cell::new(false));
+    let editor =
+        image_editor::ImageEditor::new(Rc::clone(&renderer), ui.as_weak(), Rc::clone(&fs_busy));
     // Плейлист объявлен до poll-цикла: готовые сканы из фонового потока
     // применяются в poll/audio_poll (см. spawn_playlist_scan).
     let playlist: Rc<RefCell<router::Playlist>> =
@@ -2135,7 +2137,6 @@ fn main() -> anyhow::Result<()> {
     *open_image_slot.borrow_mut() = Some(Rc::clone(&open_image));
 
     // Навигация стрелками ←/→ (режим фото): соседнее изображение папки.
-    let fs_busy = Rc::new(Cell::new(false));
     let pending_leave = Rc::new(RefCell::new(None));
     let discarding = Rc::new(Cell::new(false));
     // Decide before moving the playlist cursor or invalidating the current document.

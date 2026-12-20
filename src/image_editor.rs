@@ -12,7 +12,7 @@
 //!   есть задачи);
 //! - чистая математика трансформаций - `render/image_edit.rs` (юнит-тесты).
 
-use std::cell::{Ref, RefCell, RefMut};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
@@ -102,6 +102,7 @@ enum CropDrag {
 pub struct ImageEditor {
     renderer: Rc<RefCell<Renderer>>,
     ui: slint::Weak<crate::MainWindow>,
+    fs_busy: Rc<Cell<bool>>,
     weak_self: Weak<RefCell<ImageEditor>>,
     /// Состояния ПЕРЕД каждой операцией в пределах бюджета памяти.
     undo: Vec<EditSnapshot>,
@@ -155,11 +156,13 @@ impl ImageEditor {
     pub fn new(
         renderer: Rc<RefCell<Renderer>>,
         ui: slint::Weak<crate::MainWindow>,
+        fs_busy: Rc<Cell<bool>>,
     ) -> Rc<RefCell<Self>> {
         let (tx, rx) = crossbeam_channel::bounded::<EditResult>(8);
         let editor = Rc::new(RefCell::new(Self {
             renderer,
             ui,
+            fs_busy,
             weak_self: Weak::new(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -270,8 +273,14 @@ impl ImageEditor {
         }
     }
 
+    // Rotation and color may coalesce during a bake. Never accept them while
+    // showing the original or waiting for the file to move or disappear.
+    fn edits_frozen(&self) -> bool {
+        self.fs_busy.get() || self.compare_saved.is_some()
+    }
+
     fn push_undo(&mut self) {
-        if self.compare_saved.is_some() {
+        if self.edits_frozen() {
             return;
         }
         // Отдельная переменная: временный RefMut не должен жить до вызова
@@ -439,7 +448,7 @@ impl ImageEditor {
     /// Быстрые нажатия коалесцируются: пока воркер занят, копится целевая
     /// ориентация, выпекается только итог.
     pub fn transform(&mut self, op: fn(Orientation) -> Orientation) {
-        if self.compare_saved.is_some() {
+        if self.edits_frozen() {
             return;
         }
         // «Текущая» ориентация: накопленная, либо летящая в воркере, либо
@@ -667,7 +676,7 @@ impl ImageEditor {
 
     /// Применить значение параметра (общий хвост слайдера/ввода/сброса).
     fn apply_color_value(&mut self, field: usize, value: f32) {
-        if self.compare_saved.is_some() {
+        if self.edits_frozen() {
             return;
         }
         if field == 12 {
@@ -685,7 +694,7 @@ impl ImageEditor {
 
     /// Чекбокс «Автообрезка углов» (поворот): один шаг в undo-стеке.
     pub fn set_straighten_auto(&mut self, on: bool) {
-        if self.compare_saved.is_some() {
+        if self.edits_frozen() {
             return;
         }
         self.push_undo();
@@ -697,7 +706,7 @@ impl ImageEditor {
 
     /// Кнопка «Сбросить цвет» (только цветокоррекция целиком).
     pub fn reset_color(&mut self) {
-        if self.compare_saved.is_some() {
+        if self.edits_frozen() {
             return;
         }
         self.push_undo();
@@ -722,7 +731,7 @@ impl ImageEditor {
     /// 4 Тёплая плёнка, 5 Холодный тон, 6 Мягкий (Matte). Один пресет -
     /// один шаг в undo-стеке.
     pub fn apply_preset(&mut self, index: i32) {
-        if self.compare_saved.is_some() {
+        if self.edits_frozen() {
             return;
         }
         let mut c = ColorAdjustment::default();
@@ -797,7 +806,7 @@ impl ImageEditor {
     /// «Вставить коррекцию» (Ctrl+Shift+V): применить к текущему фото
     /// (один шаг в undo-стеке).
     pub fn paste_correction(&mut self) {
-        if self.compare_saved.is_some() {
+        if self.edits_frozen() {
             return;
         }
         let Some(clip) = self.clipboard_edit else {
@@ -1118,6 +1127,9 @@ impl ImageEditor {
     }
 
     pub fn crop_apply(&mut self) {
+        if self.is_busy() {
+            return;
+        }
         let Some(before) = self.crop_undo.take() else {
             return;
         };
@@ -1127,8 +1139,7 @@ impl ImageEditor {
             return;
         };
         let (w, h) = (current.img.width, current.img.height);
-        if self.is_busy()
-            || !current.img.same_pixels(&before.img)
+        if !current.img.same_pixels(&before.img)
             || (w, h) != (before.img.width, before.img.height)
             || current.crop != before.crop
         {
@@ -1740,7 +1751,10 @@ impl ImageEditor {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.tasks > 0 || self.pending_orient.is_some() || self.in_flight_target.is_some()
+        self.fs_busy.get()
+            || self.tasks > 0
+            || self.pending_orient.is_some()
+            || self.in_flight_target.is_some()
     }
 
     pub fn file_version(&self) -> Option<crate::files::FileVersion> {
@@ -1926,6 +1940,9 @@ impl ImageEditor {
     /// Кроп/цвет применяются ДО поворотов: результат bake несёт кроп из
     /// снапшота на момент запуска воркера - иначе он перезапишет поздний кроп.
     pub fn apply_diag_edits(&mut self, spec: &str) {
+        if self.edits_frozen() {
+            return;
+        }
         let tokens: Vec<&str> = spec.split(';').collect();
         let is_transform = |t: &&str| t.starts_with("rot") || t.starts_with("flip");
         for token in tokens.iter().filter(|t| !is_transform(t)) {
@@ -2655,9 +2672,41 @@ mod tests {
     }
 
     #[test]
+    fn pending_file_move_freezes_edits_until_worker_returns() {
+        let renderer = Rc::new(RefCell::new(Renderer::new()));
+        let busy = Rc::new(Cell::new(false));
+        let editor = ImageEditor::new(renderer, slint::Weak::default(), Rc::clone(&busy));
+        let mut ed = editor.borrow_mut();
+        ed.pass().set_decoded(test_edit().img);
+        ed.apply_preset(1);
+        let before = ed.pass().edit_snapshot().unwrap();
+        ed.crop_undo = Some(before.clone());
+        ed.drag_rect = Some((0.0, 0.0, 2.0, 2.0));
+
+        busy.set(true);
+        ed.transform(Orientation::rotated_cw);
+        ed.begin_color_edit();
+        ed.apply_color_value(0, 0.2);
+        ed.reset_color();
+        ed.apply_preset(2);
+        ed.crop_apply();
+        ed.undo();
+
+        busy.set(false);
+        assert!(!ed.is_busy());
+        assert_eq!(ed.undo.len(), 1);
+        assert!(same_edit(&before, &ed.pass().edit_snapshot().unwrap()));
+        assert!(ed.is_dirty());
+        // A failed move keeps the in-progress crop usable.
+        ed.crop_apply();
+        assert_eq!(ed.pass().crop(), Some(Rect::new(0, 0, 2, 2)));
+        assert_eq!(ed.undo.len(), 2);
+    }
+
+    #[test]
     fn comparison_cannot_publish_a_bake_over_restored_edits() {
         let renderer = Rc::new(RefCell::new(Renderer::new()));
-        let editor = ImageEditor::new(renderer, slint::Weak::default());
+        let editor = ImageEditor::new(renderer, slint::Weak::default(), Rc::default());
         let mut ed = editor.borrow_mut();
         ed.pass().set_decoded(test_edit().img);
         ed.push_undo();
@@ -2677,7 +2726,7 @@ mod tests {
     #[test]
     fn rotation_invalidates_portrait_crop_before_resize() {
         let renderer = Rc::new(RefCell::new(Renderer::new()));
-        let editor = ImageEditor::new(renderer, slint::Weak::default());
+        let editor = ImageEditor::new(renderer, slint::Weak::default(), Rc::default());
         let mut ed = editor.borrow_mut();
         ed.pass().set_decoded(DecodedImage {
             width: 600,
@@ -2710,7 +2759,7 @@ mod tests {
     #[test]
     fn missing_proxy_source_releases_copy_guard() {
         let renderer = Rc::new(RefCell::new(Renderer::new()));
-        let editor = ImageEditor::new(renderer, slint::Weak::default());
+        let editor = ImageEditor::new(renderer, slint::Weak::default(), Rc::default());
         let mut ed = editor.borrow_mut();
         let dir = crate::files::test_dir();
         ed.pass().set_decoded(DecodedImage {
@@ -2730,7 +2779,7 @@ mod tests {
     #[test]
     fn undo_redo_restore_same_size_bakes_and_saved_revision() {
         let renderer = Rc::new(RefCell::new(Renderer::new()));
-        let editor = ImageEditor::new(renderer, slint::Weak::default());
+        let editor = ImageEditor::new(renderer, slint::Weak::default(), Rc::default());
         let mut ed = editor.borrow_mut();
         let original = test_edit().img;
         ed.pass().set_decoded(original.clone());
@@ -2766,7 +2815,7 @@ mod tests {
         let source = dir.join("фото.png");
         let copy = dir.join("copy.png");
         let renderer = Rc::new(RefCell::new(Renderer::new()));
-        let editor = ImageEditor::new(renderer, slint::Weak::default());
+        let editor = ImageEditor::new(renderer, slint::Weak::default(), Rc::default());
         let mut ed = editor.borrow_mut();
         ed.pass().set_decoded(test_edit().img);
         ed.export_to(source.clone(), ExportFormat::Png, 90, false);
@@ -2816,7 +2865,7 @@ mod tests {
         proxy.proxy_height = 1;
         proxy.pixels = Arc::new(Pixels::U8(vec![0; 4]));
         let renderer = Rc::new(RefCell::new(Renderer::new()));
-        let editor = ImageEditor::new(renderer, slint::Weak::default());
+        let editor = ImageEditor::new(renderer, slint::Weak::default(), Rc::default());
         let mut ed = editor.borrow_mut();
         ed.pass().set_decoded(proxy);
         ed.push_undo();
