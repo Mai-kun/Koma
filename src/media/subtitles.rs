@@ -291,11 +291,12 @@ impl SubtitleEngine {
         unsafe { ffi::ass_set_frame_size(renderer.ptr(), w, h) };
     }
 
-    /// Публичная пересборка трека (после перемотки: дубли событий повторно
-    /// считанного диапазона устраняются пересозданием трека из сохранённых
-    /// строк).
-    pub fn rebuild(&mut self) {
-        self.rebuild_track();
+    /// Demux repopulates embedded cues for the new generation.
+    pub fn reset_after_seek(&mut self) {
+        if let Some(SubSource::Container { lines, .. }) = &mut self.source {
+            lines.clear();
+            self.rebuild_track();
+        }
     }
 
     /// Пересборка трека из источника (смена режима, новый источник).

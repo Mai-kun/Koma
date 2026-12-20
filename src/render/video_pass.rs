@@ -1135,8 +1135,12 @@ impl VideoPass {
     /// считанных повторно после отката позиции) и дренаж канала.
     pub fn on_sub_seek(&mut self) {
         let Some(subs) = &mut self.subs else { return };
-        while subs.events.try_recv().is_ok() {}
-        subs.engine.rebuild();
+        // The channel may already contain new-generation cues.
+        subs.plain_text = None;
+        subs.engine.reset_after_seek();
+        if let Some(overlay) = subs.overlays.take() {
+            self.pending_tex.push(overlay.atlas);
+        }
     }
 
     /// Чистый текст субтитров текущего кадра (PlainText — для Slint UI).
@@ -1927,7 +1931,13 @@ impl VideoPass {
         subs.engine.set_mode(settings::global().sub_mode());
         let mode = subs.engine.mode();
         while let Ok(ev) = subs.events.try_recv() {
-            subs.engine.feed_event(ev.line);
+            if self
+                .source
+                .as_ref()
+                .is_some_and(|src| ev.serial == src.serial.load(Ordering::Acquire))
+            {
+                subs.engine.feed_event(ev.line);
+            }
         }
 
         match mode {

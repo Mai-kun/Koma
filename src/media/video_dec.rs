@@ -31,8 +31,7 @@
 //! Seek: UI инкрементирует `serial`, demux перематывает контейнер;
 //! декодеры сбрасываются по факту прихода пакета нового поколения (serial
 //! монотонно растёт — гонок нет), потребители отбрасывают кадры старых
-//! поколений. Субтитры перематывать не нужно: события подаются в libass с
-//! абсолютными временами и выбираются рендером по текущему времени.
+//! поколений. События встроенных субтитров также несут номер поколения.
 
 use core::ffi::{CStr, c_char, c_int};
 use std::collections::VecDeque;
@@ -143,6 +142,7 @@ pub struct StreamLists {
 /// Декодированное субтитровое событие (строка `Dialogue: ...` с абсолютными
 /// временами в тексте; демультиплексор готовит её из пакета контейнера).
 pub struct SubEvent {
+    pub serial: u64,
     pub line: String,
 }
 
@@ -1484,6 +1484,10 @@ fn demux_thread(
             // the old generation, and a paused consumer cannot drain it.
             while audio_pkt_rx.try_recv().is_ok() {}
             pending = None;
+            if let Some((codec, _)) = sub_codec.as_mut() {
+                // SAFETY: the demux thread exclusively owns this decoder.
+                unsafe { av::avcodec_flush_buffers(codec.as_mut_ptr()) };
+            }
             fmt_eof = false;
             // Seek по видеопотоку (BACKWARD — до ключевого кадра).
             // SAFETY: контекст/индексы валидны.
@@ -1544,7 +1548,13 @@ fn demux_thread(
             send_eof_marker(&audio_pkt_tx, &quit, generation, &serial);
             // Последнее текстовое событие: показать ещё 4 с.
             if let Some((prev_start, kind)) = pending.take() {
-                flush_pending(prev_start, kind, prev_start + 4_000_000, &sub_tx);
+                flush_pending(
+                    prev_start,
+                    kind,
+                    prev_start.saturating_add(4_000_000),
+                    &sub_tx,
+                    generation,
+                );
             }
             fmt_eof = true;
             continue;
@@ -1602,7 +1612,7 @@ fn demux_thread(
                 let pkt_dur_us = {
                     let (dur, tb) = unsafe {
                         let p = &*pkt.as_ptr();
-                        (p.duration, sub_codec.as_ref().expect("проверено выше").1)
+                        (p.duration, sub_ctx.1)
                     };
                     if dur > 0 {
                         // SAFETY: чистая арифметика libavutil.
@@ -1620,7 +1630,14 @@ fn demux_thread(
                         0
                     }
                 };
-                decode_subtitle(&sub, pkt_dur_us, parts.base_us, &sub_tx, &mut pending);
+                decode_subtitle(
+                    &sub,
+                    pkt_dur_us,
+                    parts.base_us,
+                    &sub_tx,
+                    generation,
+                    &mut pending,
+                );
                 // SAFETY: sub освобождается после обработки.
                 unsafe { av::avsubtitle_free(&mut sub) };
             }
@@ -2118,20 +2135,23 @@ fn decode_subtitle(
     pkt_dur_us: i64,
     base_us: i64,
     sub_tx: &Sender<SubEvent>,
+    serial: u64,
     pending: &mut Option<(i64, PendingKind)>,
 ) {
-    let start_us = if sub.pts != AV_NOPTS_VALUE && sub.pts >= 0 {
-        sub.pts - base_us
+    let start_us = if sub.pts != AV_NOPTS_VALUE {
+        sub.pts.saturating_sub(base_us)
     } else {
         return;
     };
-    if start_us < 0 {
+    if start_us.saturating_add(pkt_dur_us) <= 0 && pkt_dur_us > 0 {
         return;
     }
+    let end_us = start_us.saturating_add(pkt_dur_us);
+    let start_us = start_us.max(0);
 
     // Предыдущее событие завершается стартом следующего.
     if let Some((prev_start, kind)) = pending.take() {
-        flush_pending(prev_start, kind, start_us, sub_tx);
+        flush_pending(prev_start, kind, start_us, sub_tx, serial);
     }
 
     let mut ass_parts: Vec<String> = Vec::new();
@@ -2163,17 +2183,16 @@ fn decode_subtitle(
         }
     });
     for line in direct {
-        let _ = sub_tx.try_send(SubEvent { line });
+        let _ = sub_tx.try_send(SubEvent { serial, line });
     }
 
     // Длительность известна (BlockDuration) — отправка немедленно.
     if pkt_dur_us > 0 {
-        let end_us = start_us + pkt_dur_us;
         if !ass_parts.is_empty() {
-            send_ass_parts(start_us, end_us, &ass_parts, sub_tx);
+            send_ass_parts(start_us, end_us, &ass_parts, sub_tx, serial);
         } else if !text_parts.is_empty() {
             let line = srt_to_ass_dialogue(start_us as u64, end_us as u64, &text_parts.join("\n"));
-            let _ = sub_tx.try_send(SubEvent { line });
+            let _ = sub_tx.try_send(SubEvent { serial, line });
         }
         return;
     }
@@ -2196,13 +2215,19 @@ enum PendingKind {
 }
 
 /// Отправка завершённого события с реконструкцией `Dialogue:`-строки.
-fn flush_pending(start_us: i64, kind: PendingKind, end_us: i64, sub_tx: &Sender<SubEvent>) {
-    let end_us = end_us.max(start_us + 500_000); // минимум 0.5 с показа
+fn flush_pending(
+    start_us: i64,
+    kind: PendingKind,
+    end_us: i64,
+    sub_tx: &Sender<SubEvent>,
+    serial: u64,
+) {
+    let end_us = end_us.max(start_us.saturating_add(500_000)); // минимум 0.5 с показа
     match kind {
-        PendingKind::Ass(parts) => send_ass_parts(start_us, end_us, &parts, sub_tx),
+        PendingKind::Ass(parts) => send_ass_parts(start_us, end_us, &parts, sub_tx, serial),
         PendingKind::Text(lines) => {
             let line = srt_to_ass_dialogue(start_us as u64, end_us as u64, &lines.join("\n"));
-            let _ = sub_tx.try_send(SubEvent { line });
+            let _ = sub_tx.try_send(SubEvent { serial, line });
         }
     }
 }
@@ -2213,7 +2238,13 @@ fn flush_pending(start_us: i64, kind: PendingKind, end_us: i64, sub_tx: &Sender<
 /// FFmpeg кладёт в rect.ass поля блока с ReadOrder первым полем
 /// («Ro,Layer,Style,…»); если второе поле — число (Layer), ReadOrder
 /// отбрасывается.
-fn send_ass_parts(start_us: i64, end_us: i64, parts: &[String], sub_tx: &Sender<SubEvent>) {
+fn send_ass_parts(
+    start_us: i64,
+    end_us: i64,
+    parts: &[String],
+    sub_tx: &Sender<SubEvent>,
+    serial: u64,
+) {
     let ts_start = subtitles::ass_timestamp(start_us as u64);
     let ts_end = subtitles::ass_timestamp(end_us as u64);
     for part in parts {
@@ -2232,13 +2263,29 @@ fn send_ass_parts(start_us: i64, end_us: i64, parts: &[String], sub_tx: &Sender<
             (first, rest)
         };
         let line = format!("Dialogue: {layer},{ts_start},{ts_end},{fields}");
-        let _ = sub_tx.try_send(SubEvent { line });
+        let _ = sub_tx.try_send(SubEvent { serial, line });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subtitles_carry_demux_generation_through_pending_and_eof() {
+        let (tx, rx) = bounded(2);
+        flush_pending(0, PendingKind::Text(vec!["old".into()]), 2_000_000, &tx, 7);
+        flush_pending(
+            0,
+            PendingKind::Ass(vec!["0,0,Default,,0,0,0,,new".into()]),
+            3_000_000,
+            &tx,
+            8,
+        );
+        let events: Vec<_> = rx.try_iter().filter(|event| event.serial == 8).collect();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].line.ends_with("new"));
+    }
 
     #[test]
     fn eof_send_stops_when_frame_queue_is_full() {
