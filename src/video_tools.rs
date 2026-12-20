@@ -1049,8 +1049,10 @@ mod tests {
 
     #[test]
     fn color_reset_field() {
-        let mut c = ColorAdjustment::default();
-        c.contrast = 2.5;
+        let mut c = ColorAdjustment {
+            contrast: 2.5,
+            ..Default::default()
+        };
         reset_color_field(&mut c, 1);
         assert!((c.contrast - 1.0).abs() < 1e-4);
         reset_color_field(&mut c, 0);
@@ -1062,8 +1064,10 @@ mod tests {
     #[test]
     fn history_undo_redo_dedup() {
         let mut h = VideoEditHistory::new(VideoEdits::default());
-        let mut s1 = VideoEdits::default();
-        s1.quarter_turns = 1;
+        let s1 = VideoEdits {
+            quarter_turns: 1,
+            ..Default::default()
+        };
         h.push_state(s1.clone());
         assert!(h.can_undo());
         assert!(!h.can_redo());
@@ -1086,8 +1090,10 @@ mod tests {
 
         // Новая правка после undo обрезает redo-ветку.
         let _ = h.undo();
-        let mut s3 = VideoEdits::default();
-        s3.crop = Some(CropRect::new(0.0, 0.0, 0.5, 0.5));
+        let s3 = VideoEdits {
+            crop: Some(CropRect::new(0.0, 0.0, 0.5, 0.5)),
+            ..Default::default()
+        };
         h.push_state(s3.clone());
         assert_eq!(*h.current(), s3);
         assert!(!h.can_redo());

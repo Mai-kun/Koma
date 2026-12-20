@@ -296,11 +296,7 @@ mod tests {
 
         let max_level = levels.iter().copied().fold(0.0_f32, f32::max);
         // При 0 dBFS пиковый уровень должен быть живым и в пределах 0.8..1.0, не упираясь всеми полосами в потолок
-        assert!(
-            max_level >= 0.8 && max_level <= 1.0,
-            "max_level: {}",
-            max_level
-        );
+        assert!((0.8..=1.0).contains(&max_level), "max_level: {}", max_level);
         // Не все полосы должны быть 1.0 (не сплошная стена)
         let count_ceiling = levels.iter().filter(|&&v| v > 0.99).count();
         assert!(
