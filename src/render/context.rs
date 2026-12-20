@@ -34,8 +34,8 @@ unsafe extern "C" fn placebo_log_cb(
 
 /// Обёртка для `proc_ctx`: указатель на конкретный Sized-тип — тонкий указатель,
 /// безопасно кастуется в обе стороны.
-struct ProcCtx {
-    loader: &'static dyn Fn(&CStr) -> *const c_void,
+struct ProcCtx<'a> {
+    loader: &'a dyn Fn(&CStr) -> *const c_void,
 }
 
 /// Адаптер `pl_opengl_params.get_proc_addr_ex` -> замыкание Slint
@@ -48,11 +48,9 @@ unsafe extern "C" fn get_proc_addr_trampoline(
     proc_ctx: *mut c_void,
     procname: *const c_char,
 ) -> placebo::pl_voidfunc_t {
-    // SAFETY: proc_ctx указывает на `ProcCtx`, утёкший в кучу через
-    // `Box::leak` (живёт до конца процесса — намеренно, см. `new`);
-    // procname — валидная C-строка на время вызова.
+    // SAFETY: the caller keeps the loader alive throughout GL initialization.
     unsafe {
-        let ctx = &*(proc_ctx as *const ProcCtx);
+        let ctx = &*(proc_ctx as *const ProcCtx<'_>);
         let name = CStr::from_ptr(procname);
         let ptr = (ctx.loader)(name);
         // pl_voidfunc_t = Option<unsafe extern "C" fn()>; библиотека приводит
@@ -98,32 +96,26 @@ impl PlaceboContext {
         anyhow::ensure!(!log.is_null(), "pl_log_create вернул NULL");
         crate::prof::mark_once("render: pl_log_create");
 
-        let params = {
-            // Трансмутация `'a`-ссылки в `'static` — единственный способ
-            // передать trait object через C-коллбэк. Фактически безопасно:
-            // Slint гарантирует валидность `get_proc_address` на время
-            // коллбэка `set_rendering_notifier`, а libplacebo вызывает loader
-            // только внутри `pl_opengl_create` (жадное разрешение символов).
-            // Fat pointer копируется как есть — без промежуточного стекового
-            // замыкания, чьё время жизни короче заявленного.
-            let loader: &'static dyn Fn(&CStr) -> *const c_void =
-                unsafe { core::mem::transmute(get_proc_address) };
-            // `Box::leak`: ProcCtx обязан гарантированно пережить вызов
-            // `pl_opengl_create`. Стековая локаль здесь неприемлема: на этой
-            // конфигурации rustc/LLVM удалял запись её содержимого перед
-            // вызовом (segfault в release при первом же вызове loader'а).
-            // Утечка ~24 байт на RenderingSetup — осознанный компромисс.
-            let proc_ctx: &'static ProcCtx = Box::leak(Box::new(ProcCtx { loader }));
-            placebo::pl_opengl_params {
-                get_proc_addr_ex: Some(get_proc_addr_trampoline),
-                proc_ctx: proc_ctx as *const ProcCtx as *mut c_void,
-                debug: true,
-                allow_software: false,
-                ..Zeroed::zeroed()
-            }
+        let mut ctx = Self {
+            log,
+            gl: core::ptr::null_mut(),
+            gpu: core::ptr::null_mut(),
+            renderer: core::ptr::null_mut(),
         };
-        // SAFETY: `params` живёт до конца вызова; `proc_ctx` — до конца процесса.
+        // libplacebo resolves GL functions synchronously in pl_opengl_create.
+        // Keep the address stable through the call without extending Slint's borrow.
+        let proc_ctx = Box::new(ProcCtx {
+            loader: get_proc_address,
+        });
+        let params = placebo::pl_opengl_params {
+            get_proc_addr_ex: Some(get_proc_addr_trampoline),
+            proc_ctx: core::ptr::from_ref(&*proc_ctx).cast_mut().cast(),
+            debug: true,
+            allow_software: false,
+            ..Zeroed::zeroed()
+        };
         let gl = unsafe { placebo::pl_opengl_create(log, &params) };
+        ctx.gl = gl;
         anyhow::ensure!(!gl.is_null(), "pl_opengl_create вернул NULL");
         crate::prof::mark_once("render: pl_opengl_create (жадное разрешение GL-символов)");
 
@@ -132,7 +124,9 @@ impl PlaceboContext {
         let gpu = unsafe { (*gl).gpu };
         anyhow::ensure!(!gpu.is_null(), "pl_opengl: pl_gpu недоступен");
 
+        ctx.gpu = gpu;
         let renderer = unsafe { placebo::pl_renderer_create(log, gpu) };
+        ctx.renderer = renderer;
         anyhow::ensure!(!renderer.is_null(), "pl_renderer_create вернул NULL");
         crate::prof::mark_once("render: pl_renderer_create");
 
@@ -140,12 +134,7 @@ impl PlaceboContext {
         let (major, minor) = unsafe { ((*gl).major, (*gl).minor) };
         tracing::info!(target: "render", major, minor, "libplacebo: GL-бэкенд и renderer готовы");
 
-        Ok(Self {
-            log,
-            gl,
-            gpu,
-            renderer,
-        })
+        Ok(ctx)
     }
 }
 
@@ -155,8 +144,12 @@ impl Drop for PlaceboContext {
         // до этого — см. порядок полей `Renderer` и `ImagePass::destroy`.
         // SAFETY: единственный владелец всех трёх хэндлов.
         unsafe {
-            placebo::pl_renderer_destroy(&mut self.renderer);
-            placebo::pl_opengl_destroy(&mut self.gl);
+            if !self.renderer.is_null() {
+                placebo::pl_renderer_destroy(&mut self.renderer);
+            }
+            if !self.gl.is_null() {
+                placebo::pl_opengl_destroy(&mut self.gl);
+            }
             placebo::pl_log_destroy(&mut self.log);
         }
         tracing::info!(target: "render", "libplacebo: контекст уничтожен");
