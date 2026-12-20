@@ -17,7 +17,8 @@ pub fn percent_decode(s: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            && let Some(pair) = s.get(i + 1..i + 3)
+            && let Ok(b) = u8::from_str_radix(pair, 16)
         {
             out.push(b);
             i += 3;
@@ -29,6 +30,11 @@ pub fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn is_drive_path(path: &str) -> bool {
+    cfg!(windows)
+        && matches!(path.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic())
+}
+
 /// Строка вывода диалога/буфера обмена → локальный путь: `file://`-URL
 /// (с percent-encoding и пустым/`localhost`-хостом) или обычный путь.
 /// Пустые строки, комментарии uri-list (`#…`) и прочие URI-схемы — `None`.
@@ -38,10 +44,19 @@ pub fn uri_or_plain_path(line: &str) -> Option<String> {
         return None;
     }
     if let Some(rest) = line.strip_prefix("file://") {
-        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+        let rest = rest
+            .strip_prefix("localhost")
+            .filter(|s| s.starts_with('/'))
+            .unwrap_or(rest);
         let decoded = percent_decode(rest);
-        (!decoded.is_empty()).then_some(decoded)
-    } else if line.starts_with('/') {
+        #[cfg(windows)]
+        if let Some(path) = decoded.strip_prefix('/')
+            && is_drive_path(path)
+        {
+            return Some(path.to_owned());
+        }
+        (decoded.starts_with('/') || is_drive_path(&decoded)).then_some(decoded)
+    } else if line.starts_with('/') || is_drive_path(line) {
         Some(line.to_string())
     } else {
         None
@@ -91,6 +106,20 @@ mod tests {
             Some("/tmp/plain.flac")
         );
         assert_eq!(uri_or_plain_path("https://example.com/x"), None);
+        assert_eq!(uri_or_plain_path("file://remote/tmp/x"), None);
+        assert_eq!(percent_decode("/%a中"), "/%a中");
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                uri_or_plain_path(r"C:\music\a.flac").as_deref(),
+                Some(r"C:\music\a.flac")
+            );
+            assert_eq!(
+                uri_or_plain_path("file:///C:/test%201.png").as_deref(),
+                Some("C:/test 1.png")
+            );
+            assert_eq!(uri_or_plain_path("C:relative.png"), None);
+        }
         assert_eq!(uri_or_plain_path("   "), None);
         // Комментарии запрещены спецификацией uri-list.
         assert_eq!(uri_or_plain_path("# comment line"), None);
