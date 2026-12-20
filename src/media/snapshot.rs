@@ -10,11 +10,11 @@
 //! `av_frame_ref` (дёшево, без декодирования), а вся конверсия и запись на
 //! диск выполняются в выделенном потоке.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use ffmpeg_sys_next as av;
 
+use crate::files::{StagedFile, valid_file_name};
 use crate::media::ffmpeg_lazy::ffi;
 use crate::render::image_edit::ColorAdjustment;
 use crate::render::video_pass::{full_range, pixfmt_from_int, source_matrix};
@@ -369,38 +369,43 @@ pub fn snapshot_dirs(video_path: Option<&Path>) -> Vec<PathBuf> {
 
 /// Записать PNG в первую доступную папку (запись = проверка записываемости).
 /// Возвращает путь к файлу.
-pub fn write_png(png: &[u8], file_name: &str, dirs: &[PathBuf]) -> std::io::Result<PathBuf> {
+pub fn write_png(png: &[u8], file_name: &str, dirs: &[PathBuf]) -> anyhow::Result<PathBuf> {
     use std::io::ErrorKind;
-    let stem = file_name.strip_suffix(".png").unwrap_or(file_name);
-    let mut last_error = std::io::Error::other("нет доступной папки для снимка");
-    for dir in dirs {
+
+    anyhow::ensure!(valid_file_name(file_name), "недопустимое имя снимка");
+    let publish = |dir: &Path| -> anyhow::Result<PathBuf> {
         let mut path = dir.join(file_name);
-        for suffix in 1.. {
-            match std::fs::File::create_new(&path) {
-                Ok(mut file) => {
-                    if let Err(err) = file.write_all(png) {
-                        drop(file);
-                        let _ = std::fs::remove_file(&path);
-                        return Err(err);
-                    }
-                    return Ok(path);
-                }
+        let mut stage = StagedFile::bytes(&path, png)?;
+        let stem = file_name.strip_suffix(".png").unwrap_or(file_name);
+        // При совпадении имён повторяем только публикацию готового PNG.
+        for suffix in 1..=u32::MAX {
+            match stage.publish_new(&path) {
+                Ok(()) => return Ok(path),
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => {
                     path = dir.join(format!("{stem}-{suffix}.png"));
                 }
-                Err(err)
-                    if matches!(
-                        err.kind(),
+                Err(err) => return Err(err.into()),
+            }
+        }
+        anyhow::bail!("нет свободного имени для снимка")
+    };
+    let mut last_error = anyhow::anyhow!("нет доступной папки для снимка");
+    for dir in dirs {
+        match publish(dir) {
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<std::io::Error>()
+                        .map(std::io::Error::kind),
+                    Some(
                         ErrorKind::NotFound
                             | ErrorKind::PermissionDenied
                             | ErrorKind::ReadOnlyFilesystem
-                    ) =>
-                {
-                    last_error = err;
-                    break;
-                }
-                Err(err) => return Err(err),
+                    )
+                ) =>
+            {
+                last_error = err
             }
+            result => return result,
         }
     }
     Err(last_error)
@@ -599,9 +604,14 @@ mod tests {
         let name = format!("koma-snap-test-{}.png", std::process::id());
         let mut cand = vec![PathBuf::from("/nonexistent-dir-xyz")];
         cand.push(std::env::temp_dir());
-        let path = write_png(b"png", &name, &cand).expect("запись снимка");
+        // Несколько F12 за одну секунду запускают независимые рабочие потоки.
+        let (path, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| write_png(b"png", &name, &cand).expect("запись снимка"));
+            let second = write_png(b"second", &name, &cand).expect("повторный снимок");
+            (first.join().unwrap(), second)
+        });
         assert_eq!(path.parent(), Some(std::env::temp_dir().as_path()));
-        let second = write_png(b"second", &name, &cand).expect("повторный снимок");
+        assert_eq!(path.parent(), second.parent());
         assert_ne!(path, second);
         assert_eq!(std::fs::read(&path).unwrap(), b"png");
         assert_eq!(std::fs::read(&second).unwrap(), b"second");
