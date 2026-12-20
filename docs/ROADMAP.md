@@ -2,6 +2,19 @@
 
 Evidence refers to baseline `13b6302eb39e1620eedcbfcc29f15df7588b1c85` before local edits. Line numbers are for that revision. See [testing](TESTING.md) for what actually ran. The original top-level planning file and archive are untouched. P0 blocks release, P1 affects correctness or usability and P2 covers lower-priority robustness. Reproduction steps below are proposed checks unless linked to a measurement.
 
+## Wave 01.2 verification pending
+
+Use the [current evidence](WAVE-01.2.md) for results. The following tables preserve earlier findings and reproductions. Keep Wave 02 closed until the P0 checks and [performance targets](PERFORMANCE.md) pass.
+
+Windows x64 passed the locked gates, 253 ordinary tests and 18 fixture invocations. The final startup runs completed 120/120 launches, including 40 confirmed D3D11VA transfers after sequencing Slint component creation ahead of device open. Three intermediate launches stalled despite decoder fallback. Keep late native calls under review. All three startup targets were missed. Investigate 60 fps and variable-rate drops, output latency and the remaining file and edit transition risks in the [acceptance record](WAVE-01.2.md).
+
+| Area | Implementation and remaining verification |
+| --- | --- |
+| 02–06 | Hardware open can time out to software. Recovery retains a bounded compressed GOP. Exercise late device return, transfer failure with oversized GOPs, real hardware switches and retained snapshot references. Keep ICC, HDR, chroma edges and GL state checks open. |
+| 07–10 | Seek serials, interruptible demux, audio drain acknowledgements and speed-tagged stereo pairs address stale output. Verify real device onset, nonzero starts, track switches, subtitle overlap, paused EOF, loops and repeated shutdown. |
+| 11–14 | Native image revisions survive upload. Dirty transitions, staged outputs, source checks and trash metadata protect mutations. Exercise delayed selection, proxy upgrades, undo after save, external file changes and failed writes on disposable data. Verify recovery on each filesystem and native OS integration separately. |
+| 01, 15–16 | Repeat locked builds and application runs on supported systems. Compare client pixels, playback drift, navigation and retained memory under matched conditions. |
+
 ## Wave 01.1 — Windows recovery and verification
 
 The [verification record](WAVE-01.1.md) supersedes the earlier evidence for the tested Windows configuration only. Keep the Wave 01 tables below as the original audit, with line numbers relative to the original HEAD. Wave 02 has not started.
