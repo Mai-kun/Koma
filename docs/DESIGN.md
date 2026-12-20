@@ -1,0 +1,40 @@
+# Rendering and playback decisions
+
+## Shared underlay
+
+Slint owns the window and GL context. The transparent root lets the image or video pass draw before FemtoVG. A second swapchain would break ordering. GlStateGuard must cover setup work inside the render callback as well as drawing. The renderer must release borrowed texture views before replacing their backing storage. The GL state audit remains open for non-active units and failure paths.
+
+## Video input contract
+
+The allowlist in `src/render/video_pass.rs` limits the descriptor mapper to known, byte-aligned storage with uniform depth. `AVPixFmtDescriptor` is authoritative for plane index, step in bytes, component offset, shift and depth. Round subsampled dimensions up and validate row pitch. Negative linesizes address the last physical row first. Upload from the lowest address and set the flip flag. The cached texture owns storage. Keep libplacebo's returned sampling map until the next upload.
+
+| Format | Effective storage | libplacebo sample depth / color depth / shift |
+| --- | --- | --- |
+| NV12 / NV21 | 8-bit Y, two-byte UV / VU | 8 / 8 / 0 |
+| YUV420P10LE, planar 422/444 and GBRP10LE | 16-bit words, low ten bits | 16 / 10 / 0 |
+| P010LE | 16-bit Y, four-byte UV pair, high ten bits | 16 / 10 / 6 |
+| P016LE | Same step as P010, all bits used | 16 / 16 / 0 |
+| RGB24 / BGR24 | Three ordered bytes | 8 / 8 / 0 |
+
+An R16 UNORM sample divides a stored word by 65535. With limited levels, planar ten-bit codes require a factor of 64, while P010 already carries that left shift. Full range uses the full code maximum. Leave normalization to libplacebo and check sampled precision at upload.
+
+**Metadata policy.** Prefer explicit MPEG or JPEG range. Untagged RGB, gray and YUVJ default to full, other YUV to limited. RGB uses the identity system. Supported YUV matrices include 601, 709, SMPTE 240M and BT.2020 CL/NCL. Missing or unsupported YUV matrices use 709 at width ≥1280 or height >576, otherwise 601. This is a fallback and can misidentify unusual content. Chroma location defaults to left, with offsets applied only on subsampled axes. SMPTE 431 and 432 distinguish DCI-P3 and Display P3. PQ, HLG, sRGB, linear and explicit gamma values have mappings. Other transfers use BT.1886. Mastering luminance uses the rational in cd/m². Verify stream side data separately from frame metadata.
+
+The target is full-range RGB with BT.709 primaries and sRGB transfer. Display ICC is optional. libplacebo handles conversion to SDR. Neutral adjustments and compare bypass the extra color passes. Active edits use intermediate textures, then overlays. Compare can change geometry too. Never infer HDR display output from a PQ source.
+
+## Capture boundary
+
+F12 takes a reference to the current decoded frame. A worker converts via swscale to full-resolution RGBA, then crops, orients, applies CPU color math and encodes PNG. Converting before an odd crop preserves the full-frame chroma phase at the cost of a full RGBA buffer. The pool must leave referenced storage untouched. The snapshot shares SDR matrix and range selection but omits display ICC, GPU tone mapping, user shaders, sharpening and subtitle overlays. BT.2020 CL is approximated by NCL in swscale. RGB conversions can ignore range flags. A PNG is not evidence of display parity.
+
+## Timing and future decisions
+
+Audio consumption is the playback reference. Silent video uses a wall clock. The design calls for bounded queues, generation changes on seek and event-driven redraw on delivery or deadlines. See [open discrepancies](ROADMAP.md) before relying on frame accuracy.
+
+Proposed decisions for later review include a single generation for selection and worker results, immutable image revisions through export, and a shared safe output publication protocol. These proposals have no implementation status in this wave.
+
+## Native sources checked
+
+The legacy MinGW script pins the references below. Wave 01.1 uses [MSVC DLLs](../BUILDING.md) with generated bindings. The [7.387 OpenGL loader](https://raw.githubusercontent.com/haasn/libplacebo/v7.387.0/src/opengl/context.c) resolves function pointers during creation. Koma keeps the Slint callback wrapper alive through that call. See [color validation](COLOR_PIPELINE.md). Runtime versions can differ. Check the installed headers and generated bindings for each target.
+
+- [FFmpeg descriptors](https://raw.githubusercontent.com/FFmpeg/FFmpeg/n7.1.1/libavutil/pixdesc.c), [frame properties](https://raw.githubusercontent.com/FFmpeg/FFmpeg/n7.1.1/libavutil/frame.h) and [swscale](https://raw.githubusercontent.com/FFmpeg/FFmpeg/n7.1.1/libswscale/swscale.h)
+- [libplacebo bit encoding](https://raw.githubusercontent.com/haasn/libplacebo/v7.351.0/src/include/libplacebo/colorspace.h), [normalization and chroma](https://raw.githubusercontent.com/haasn/libplacebo/v7.351.0/src/colorspace.c), [texture selection](https://raw.githubusercontent.com/haasn/libplacebo/v7.351.0/src/utils/upload.c), [renderer inference](https://raw.githubusercontent.com/haasn/libplacebo/v7.351.0/src/renderer.c) and [reference AVFrame mapper](https://raw.githubusercontent.com/haasn/libplacebo/v7.351.0/src/include/libplacebo/utils/libav_internal.h)
