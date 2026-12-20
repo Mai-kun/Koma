@@ -1365,6 +1365,7 @@ fn video_tick(
     // Instant-часов и трека субтитров — как обычный seek). Аудио следует
     // за тем же seek'ом (единый demux-поток), кольцо осушается.
     if ui.get_has_video()
+        && ui.get_playing()
         && let (Some(a_sec), Some(b_sec)) = (vloop_a.get(), vloop_b.get())
         && a_sec < b_sec
         && player
@@ -2709,7 +2710,7 @@ fn main() -> anyhow::Result<()> {
                         prefs.path = Some(path.clone());
                     }
                     let opts = video_prefs.borrow().to_options();
-                    let opened = player.borrow_mut().play_video(&path, opts);
+                    let opened = player.borrow_mut().play_video(&path, opts, None);
                     match opened {
                         Ok(info) => {
                             ui.set_has_audio(info.has_audio);
@@ -2868,6 +2869,12 @@ fn main() -> anyhow::Result<()> {
                 ui.set_position_text("0:00".into());
                 ui.set_playing(true);
                 let _ = player.borrow_mut().restart();
+                if player.borrow().has_video() {
+                    let mut renderer = renderer.borrow_mut();
+                    renderer.video_pass_mut().on_seek();
+                    renderer.video_pass_mut().on_sub_seek();
+                    ui.window().request_redraw();
+                }
                 return;
             }
             let next_target = playlist
@@ -2955,13 +2962,16 @@ fn main() -> anyhow::Result<()> {
             // (приостановленный рендер не переключает трек).
             {
                 let p = player.borrow();
-                if p.has_video() && !p.video_has_audio() && p.video_ended() {
+                if p.has_video()
+                    && (!p.video_has_audio() || p.clock().is_some_and(|c| c.audio_ended()))
+                    && p.video_ended()
+                    && ui.get_playing()
+                {
                     let dur_us = (ui.get_duration_sec() * 1.0e6) as u64;
                     let pos_us = p.position_us().unwrap_or(0);
-                    let near_end = dur_us == 0 || pos_us.saturating_add(1_000_000) >= dur_us;
+                    let near_end = dur_us == 0 || pos_us.saturating_add(20_000) >= dur_us;
                     if near_end {
                         drop(p);
-                        timer.stop();
                         ui.set_playing(false);
                         track_ended();
                         return;
@@ -2972,7 +2982,7 @@ fn main() -> anyhow::Result<()> {
             // События собираем под коротким borrow: обработка (track_ended →
             // advance → open_path) сама берёт player.borrow_mut() - RefCell
             // не должен быть занят.
-            let events: Vec<player::AudioEvent> = player.borrow().events().try_iter().collect();
+            let events: Vec<player::AudioEvent> = player.borrow().events().collect();
             for ev in events {
                 match ev {
                     player::AudioEvent::Started {
@@ -2982,7 +2992,12 @@ fn main() -> anyhow::Result<()> {
                         cover,
                         info,
                     } => {
-                        let dur = duration_us.unwrap_or(0);
+                        let dur = player
+                            .borrow()
+                            .video_session()
+                            .and_then(|v| v.info.duration_us)
+                            .or(duration_us)
+                            .unwrap_or(0);
                         ui.set_duration_sec(dur as f32 / 1.0e6);
                         ui.set_duration_text(fmt_time(dur).into());
 
@@ -3038,9 +3053,15 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                     player::AudioEvent::Error(msg) => {
+                        player.borrow_mut().pause();
+                        renderer
+                            .borrow_mut()
+                            .video_pass_mut()
+                            .on_pause_changed(true);
                         ui.set_status_text(format!("Аудио: {msg}").into());
                         ui.set_playing(false);
                     }
+                    player::AudioEvent::Ended if player.borrow().has_video() => {}
                     player::AudioEvent::Ended => track_ended(),
                 }
             }
@@ -3059,13 +3080,12 @@ fn main() -> anyhow::Result<()> {
             }
 
             // Воспроизведение выделения в редакторе: возврат на trim_start при достижении trim_end
-            if ui.get_playing() && ui.get_audio_edit_playing_selection() {
+            if ui.get_playing() && !ui.get_has_video() && ui.get_audio_edit_playing_selection() {
                 let cur = audio_edit_history.borrow().current().clone();
                 let end_us = (cur.trim_end_sec * 1.0e6) as u64;
                 let start_us = (cur.trim_start_sec * 1.0e6) as u64;
-                if let Some(pos_us) = player.borrow().position_us()
-                    && pos_us >= end_us
-                {
+                let position = player.borrow().position_us();
+                if position.is_some_and(|us| us >= end_us) {
                     let _ = player.borrow_mut().seek(start_us);
                     ui.set_position_sec(cur.trim_start_sec as f32);
                     ui.set_position_text(fmt_time(start_us).into());
@@ -3074,6 +3094,7 @@ fn main() -> anyhow::Result<()> {
 
             // Таймлайн - только когда HUD видим и трек играет.
             if ui.get_playing()
+                && !ui.get_has_video()
                 && ui.get_hud_visible()
                 && let Some(us) = player.borrow().position_us()
             {
@@ -4131,7 +4152,10 @@ fn main() -> anyhow::Result<()> {
             }
             let a_us = loop_a.get().map(|s| (s * 1.0e6) as u64);
             let b_us = loop_b.get().map(|s| (s * 1.0e6) as u64);
-            player.borrow().set_loop(a_us, b_us);
+            // Video loops must seek the demuxer and the audio clock together.
+            if !player.borrow().has_video() {
+                player.borrow().set_loop(a_us, b_us);
+            }
         });
     }
     {
@@ -4156,7 +4180,10 @@ fn main() -> anyhow::Result<()> {
             }
             let a_us = loop_a.get().map(|s| (s * 1.0e6) as u64);
             let b_us = loop_b.get().map(|s| (s * 1.0e6) as u64);
-            player.borrow().set_loop(a_us, b_us);
+            // Video loops must seek the demuxer and the audio clock together.
+            if !player.borrow().has_video() {
+                player.borrow().set_loop(a_us, b_us);
+            }
         });
     }
     {

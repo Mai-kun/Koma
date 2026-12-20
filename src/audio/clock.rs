@@ -16,15 +16,20 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[derive(Debug)]
 pub struct AudioClock {
+    // UI invalidates the old audio immediately. The worker requests a drain
+    // only once it has stopped producing that generation of audio.
+    generation: AtomicU64,
+    drain_request: AtomicU64,
+    drained: AtomicU64,
+    ended: AtomicU64,
     /// Сырая позиция трека: сумма поданных в устройство кадров, мкс.
-    /// RT-колбэк — единственный писатель (fetch_add/store, Relaxed).
+    /// RT-колбэк либо таймер видео без звука, при перемотке сбрасывается.
     position_us: AtomicU64,
-    /// Оценочная задержка буфера: объём PCM, уже поданного в кольцо, но ещё
-    /// не воспроизведённого, мкс. Обновляется RT-колбэком каждый вызов.
+    /// Задержка устройства. Заполнение очереди декодера здесь не учитывается.
     latency_us: AtomicU64,
     /// Последнее отданное «слышимое» значение (max-дисциплина): гарантирует
     /// монотонность `position_us()` между seek. Пишется любым читателем
-    /// (CAS-free, конфликтующие записи безвредны — обе хранят максимум).
+    /// через CAS, чтобы опоздавший читатель не перезаписал новое значение.
     displayed_us: AtomicU64,
     /// Пауза: RT-колбэк выводит тишину и не продвигает часы.
     paused: AtomicBool,
@@ -36,6 +41,10 @@ pub struct AudioClock {
 impl Default for AudioClock {
     fn default() -> Self {
         Self {
+            generation: AtomicU64::new(0),
+            drain_request: AtomicU64::new(0),
+            drained: AtomicU64::new(0),
+            ended: AtomicU64::new(u64::MAX),
             position_us: AtomicU64::new(0),
             latency_us: AtomicU64::new(0),
             displayed_us: AtomicU64::new(0),
@@ -54,14 +63,19 @@ impl AudioClock {
     /// буфера, строго монотонная между вызовами [`Self::set_position_us`]
     /// (регресс латентности не откатывает часы назад — позиция держится).
     pub fn position_us(&self) -> u64 {
+        let prev = self.displayed_us.load(Ordering::Acquire);
         let cur = self
             .position_us
             .load(Ordering::Relaxed)
             .saturating_sub(self.latency_us.load(Ordering::Relaxed));
-        let prev = self.displayed_us.load(Ordering::Relaxed);
         if cur > prev {
-            self.displayed_us.store(cur, Ordering::Relaxed);
-            cur
+            match self
+                .displayed_us
+                .compare_exchange(prev, cur, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => cur,
+                Err(updated) => updated,
+            }
         } else {
             prev
         }
@@ -70,12 +84,93 @@ impl AudioClock {
     /// Установить позицию (seek / старт трека): сбрасывает и монотонный
     /// максимум — новая позиция ниже прежней отдаётся сразу. RT-безопасно.
     pub fn set_position_us(&self, us: u64) {
-        self.position_us.store(us, Ordering::Relaxed);
+        self.position_us.store(us, Ordering::Release);
         // Максимум сбрасывается на «слышимую» позицию (с текущей латент-
         // ностью), а не на сырую — иначе до первого движения часов position_us
         // вернула бы сырую позицию, игнорируя латентность буфера.
         let audible = us.saturating_sub(self.latency_us.load(Ordering::Relaxed));
-        self.displayed_us.store(audible, Ordering::Relaxed);
+        self.displayed_us.store(audible, Ordering::Release);
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn invalidate(&self, pos_us: u64) -> u64 {
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.set_latency_us(0);
+        self.set_position_us(pos_us);
+        generation
+    }
+
+    /// A loop is initiated by the decoder. A newer UI seek takes priority.
+    pub fn begin_loop(&self, generation: u64) -> bool {
+        self.generation
+            .compare_exchange(
+                generation,
+                generation + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Called after the callback has stopped and drained the previous loop.
+    pub fn finish_loop(&self, generation: u64, us: u64) {
+        let pos = self.position_us.load(Ordering::Acquire);
+        let displayed = self.displayed_us.load(Ordering::Acquire);
+        if self.generation() == generation
+            && self
+                .position_us
+                .compare_exchange(pos, us, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            let _ = self.displayed_us.compare_exchange(
+                displayed,
+                us,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    pub fn request_drain(&self, generation: u64) {
+        self.drain_request.store(generation, Ordering::Release);
+    }
+
+    pub fn can_drain(&self, generation: u64) -> bool {
+        self.drain_request.load(Ordering::Acquire) == generation
+    }
+
+    pub fn acknowledge_drain(&self, generation: u64) {
+        self.drained.store(generation, Ordering::Release);
+    }
+
+    pub fn drained(&self, generation: u64) -> bool {
+        self.drained.load(Ordering::Acquire) == generation
+    }
+
+    pub fn mark_audio_ended(&self, generation: u64) {
+        self.ended.store(generation, Ordering::Release);
+    }
+
+    pub fn audio_ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire) == self.generation()
+    }
+
+    /// One attempt only. A concurrent seek owns the new position.
+    pub fn advance_output(&self, generation: u64, delta_us: u64) -> bool {
+        let pos = self.position_us.load(Ordering::Acquire);
+        self.generation() == generation
+            && self
+                .position_us
+                .compare_exchange(
+                    pos,
+                    pos.saturating_add(delta_us),
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
     }
 
     /// Оценочная задержка буфера, мкс (для UI-диагностики/логов).
@@ -109,7 +204,11 @@ impl AudioClock {
 
     /// Установить множитель скорости воспроизведения (0.25x .. 4.0x).
     pub fn set_speed(&self, speed: f32) {
-        let clamped = speed.clamp(0.25, 4.0);
+        let clamped = if speed.is_finite() {
+            speed.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
         self.speed.store(clamped.to_bits(), Ordering::Relaxed);
     }
 
@@ -121,11 +220,11 @@ impl AudioClock {
 
     /// Пауза: RT-колбэк выводит тишину и не продвигает часы.
     pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Relaxed);
+        self.paused.store(paused, Ordering::Release);
     }
 
     pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::Relaxed)
+        self.paused.load(Ordering::Acquire)
     }
 }
 

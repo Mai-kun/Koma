@@ -50,6 +50,96 @@ impl VolumeState {
     }
 }
 
+/// A stereo pair and the speed at which DSP produced it are indivisible.
+/// Speed changes can reach the head of the queue partway through a callback.
+#[derive(Clone, Copy, Debug)]
+pub struct OutputFrame {
+    pub samples: [f32; 2],
+    pub speed: f32,
+}
+
+struct Callback {
+    audio: rtrb::Consumer<OutputFrame>,
+    viz: rtrb::Producer<f32>,
+    gain: f32,
+    saw_data: bool,
+    remainder_us: f64,
+    channels: usize,
+    sample_rate: u32,
+}
+
+impl Callback {
+    /// Returns true for an empty callback after playback has started.
+    fn fill(
+        &mut self,
+        data: &mut [f32],
+        clock: &AudioClock,
+        volume: &VolumeState,
+        visualize: bool,
+    ) -> bool {
+        data.fill(0.0);
+        let generation = clock.generation();
+        if !clock.drained(generation) {
+            // The producer can still be writing old frames until it requests
+            // this drain. Never acknowledge a different (e.g. newer) seek.
+            if clock.can_drain(generation) {
+                let avail = self.audio.slots();
+                if let Ok(chunk) = self.audio.read_chunk(avail) {
+                    chunk.commit_all();
+                    self.gain = 0.0;
+                    self.saw_data = false;
+                    self.remainder_us = 0.0;
+                    clock.acknowledge_drain(generation);
+                }
+            }
+            return false;
+        }
+        if clock.is_paused() || clock.audio_ended() {
+            return false;
+        }
+        let count = self.audio.slots().min(data.len() / self.channels);
+        if count == 0 {
+            return self.saw_data;
+        }
+        let target = if volume.muted() { 0.0 } else { volume.volume() };
+        let Ok(chunk) = self.audio.read_chunk(count) else {
+            return false;
+        };
+        let (first, second) = chunk.as_slices();
+        let mut media_frames = 0.0;
+        for (src, dst) in first
+            .iter()
+            .chain(second)
+            .zip(data.chunks_exact_mut(self.channels))
+        {
+            self.gain += (target - self.gain) * GAIN_STEP;
+            let [l, r] = src.samples.map(|sample| sample * self.gain);
+            let mono = (l + r) * 0.5;
+            if visualize {
+                let _ = self.viz.push(mono);
+            }
+            if self.channels == 1 {
+                dst[0] = mono;
+            } else {
+                dst[0] = l;
+                dst[1] = r;
+            }
+            media_frames += f64::from(src.speed);
+        }
+        // Publish time before freeing slots. The worker detects EOF by
+        // observing an empty ring and may hand the clock to the renderer.
+        let elapsed = self.remainder_us + media_frames * 1_000_000.0 / f64::from(self.sample_rate);
+        let whole = elapsed.round();
+        self.remainder_us = elapsed - whole;
+        if !clock.advance_output(generation, whole as u64) {
+            data.fill(0.0);
+        }
+        chunk.commit_all();
+        self.saw_data = true;
+        false
+    }
+}
+
 /// Выходной аудиопоток cpal. Владеет consumer-концом ring buffer (внутри
 /// RT-колбэка) и аудио-часами (общими с потоком декодирования и UI).
 pub struct AudioOutput {
@@ -58,9 +148,6 @@ pub struct AudioOutput {
     stream: cpal::Stream,
     clock: Arc<AudioClock>,
     volume: Arc<VolumeState>,
-    /// Запрос осушения кольца (seek/стоп): RT-колбэк вычитывает и выбрасывает
-    /// всё, что в нём осталось.
-    clear_flag: Arc<AtomicBool>,
     /// Счётчик пустых RT-колбэков при играющем (не на паузе) треке —
     /// телеметрия недогрузов кольца; инкрементируется в RT-колбэке (атомик),
     /// читается из UI-потока. Считает только при взведённом `armed` (трек
@@ -80,7 +167,7 @@ impl AudioOutput {
     /// вывода. Возвращает выход и producer-конец SPSC-кольца для потока
     /// декодирования (производитель всегда пишет interleaved stereo f32
     /// на частоте устройства).
-    pub fn new() -> anyhow::Result<(Self, rtrb::Producer<f32>)> {
+    pub fn new() -> anyhow::Result<(Self, rtrb::Producer<OutputFrame>)> {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
@@ -98,131 +185,42 @@ impl AudioOutput {
         tracing::info!(target: "audio", sample_rate, channels, "конфигурация аудиовыхода");
 
         // ~0.5 сек стерео PCM (производитель всегда пишет stereo).
-        let capacity = ((sample_rate as f64 * BUFFER_SECONDS) as usize * 2).max(2048);
-        let (producer, mut consumer) = rtrb::RingBuffer::<f32>::new(capacity);
+        let capacity = ((sample_rate as f64 * BUFFER_SECONDS) as usize).max(1024);
+        let (producer, consumer) = rtrb::RingBuffer::<OutputFrame>::new(capacity);
 
         let clock = Arc::new(AudioClock::new());
         let volume = Arc::new(VolumeState::default());
         volume.set_volume(1.0);
-        let clear_flag = Arc::new(AtomicBool::new(false));
         let underruns = Arc::new(AtomicU64::new(0));
         let armed = Arc::new(AtomicBool::new(false));
 
-        let (viz_enabled, mut viz_prod, viz_consumer) =
+        let (viz_enabled, viz_prod, viz_consumer) =
             crate::audio::visualizer::create_visualizer_channel();
         let cb_viz_enabled = Arc::clone(&viz_enabled);
 
         let cb_clock = Arc::clone(&clock);
         let cb_volume = Arc::clone(&volume);
-        let cb_clear = Arc::clone(&clear_flag);
         let cb_underruns = Arc::clone(&underruns);
         let cb_armed = Arc::clone(&armed);
-        let cb_rate = sample_rate;
-        let cb_channels = channels as usize;
-
-        // Локальный (в колбэке) сглаженный гейн + признак «кольцо уже
-        // наполнялось»: тишина до первого PCM недогрузом не является
-        // (трек ещё загружается), тишина ПОСЛЕ начала звучания — является.
-        let mut gain = 0.0_f32;
-        let mut saw_data = false;
+        let mut callback = Callback {
+            audio: consumer,
+            viz: viz_prod,
+            gain: 0.0,
+            saw_data: false,
+            remainder_us: 0.0,
+            channels: usize::from(channels).max(1),
+            sample_rate,
+        };
         let data_callback = move |data: &mut [f32], _info: &cpal::OutputCallbackInfo| {
-            let ch = cb_channels.max(1);
-            let frames = data.len() / ch;
-
-            // Seek/стоп: мгновенно осушаем кольцо — без аллокаций и блокировок.
-            if cb_clear.load(Ordering::Relaxed) {
-                cb_clear.store(false, Ordering::Relaxed);
-                let avail = consumer.slots();
-                if avail > 0
-                    && let Ok(chunk) = consumer.read_chunk(avail)
-                {
-                    chunk.commit_all();
-                }
-            }
-
-            let paused = cb_clock.is_paused();
-            let target = if paused || cb_volume.muted() {
-                0.0
-            } else {
-                cb_volume.volume()
-            };
-
-            // Число записанных стерео-сэмплов (пары L/R); 0 — тишина/пауза.
-            let mut stereo_written = 0usize;
-            if !paused {
-                // rtrb::read_chunk требует РОВНО n сэмплов (TooFewItems иначе),
-                // поэтому читаем ровно столько, сколько есть в кольце — иначе
-                // хвост меньше периода никогда не будет вычитан и EOS не
-                // наступит.
-                let want = consumer.slots().min(frames * 2);
-                if want > 0
-                    && let Ok(chunk) = consumer.read_chunk(want)
-                {
-                    let (a, b) = chunk.as_slices();
-                    let total = a.len() + b.len();
-                    let get = |i: usize| -> f32 { if i < a.len() { a[i] } else { b[i - a.len()] } };
-                    let mut src = 0usize; // индекс стерео-сэмпла
-                    for frame in 0..frames {
-                        if src + 1 >= total {
-                            break; // буфер иссяк — остаток кадра тишина
-                        }
-                        let l = get(src);
-                        let r = get(src + 1);
-                        src += 2;
-                        // Плавный гейн — без щелчков на паузе/громкости.
-                        gain += (target - gain) * GAIN_STEP;
-                        let base = frame * ch;
-                        let out_l = l * gain;
-                        let out_r = r * gain;
-                        if cb_viz_enabled.load(Ordering::Relaxed) {
-                            let _ = viz_prod.push((out_l + out_r) * 0.5);
-                        }
-                        for (c, out) in data[base..base + ch].iter_mut().enumerate() {
-                            *out = match c {
-                                0 => out_l,
-                                1 => out_r,
-                                // Стерео-источник на многоканальном устройстве:
-                                // остальные каналы молчат.
-                                _ => 0.0,
-                            };
-                        }
-                    }
-                    stereo_written = src;
-                    // Коммитим всё прочитанное: нечётный хвост (одиночный сэмпл
-                    // от частичной записи пакета) выбрасывается — иначе он
-                    // навсегда застрянет в кольце и EOS никогда не наступит.
-                    chunk.commit_all();
-                } // кольцо пусто — тишина ниже
-            }
-
-            // Остаток буфера (пауза или кольцо опустело) — тишина.
-            let silent_from = (stereo_written / 2) * ch;
-            if silent_from < data.len() {
-                data[silent_from..].fill(0.0);
-            }
-
-            // Часы: двигаем только по фактически поданным кадрам; на паузе
-            // позиция не меняется.
-            let frames_written = u64::try_from(stereo_written / 2).unwrap_or(0);
-            cb_clock.add_samples_played(frames_written, cb_rate);
-
-            // Телеметрия недогрузов (атомик — RT-безопасно): трек уже звучал,
-            // а кольцо опустело — производитель не успел. Тишина до первого
-            // PCM (загрузка трека) недогрузом не считается.
-            if stereo_written > 0 {
-                saw_data = true;
-            } else if saw_data && !paused && cb_armed.load(Ordering::Relaxed) {
+            if callback.fill(
+                data,
+                &cb_clock,
+                &cb_volume,
+                cb_viz_enabled.load(Ordering::Relaxed),
+            ) && cb_armed.load(Ordering::Relaxed)
+            {
                 cb_underruns.fetch_add(1, Ordering::Relaxed);
             }
-
-            // Латентность часов: остаток кольца сюда подавать НЕЛЬЗЯ. Сырая
-            // позиция часов считает сэмплы, ВЫЧИТАННЫЕ из кольца (уходящие в
-            // устройство); вычитание его заполнения учитывало бы одни и те же
-            // сэмплы дважды: при недогрузе позиция ускакала бы вперёд, при
-            // повторном наполнении кольца ОТКАТЫВАЛАСЬ НАЗАД на его объём
-            // (видимые «отмотки» видео и замирания). Устройственная
-            // буферизация (~один период колбэка) постоянна и мала — 0.
-            cb_clock.set_latency_us(0);
         };
 
         let error_callback = move |err: cpal::Error| {
@@ -247,7 +245,6 @@ impl AudioOutput {
                 stream,
                 clock,
                 volume,
-                clear_flag,
                 underruns,
                 armed,
                 viz_enabled,
@@ -333,20 +330,6 @@ impl AudioOutput {
         self.viz_consumer.take()
     }
 
-    /// Флаг осушения кольца: ставится UI/потоком декодирования (seek, смена
-    /// трека), сбрасывается RT-колбэком после осушения.
-    pub fn clear_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.clear_flag)
-    }
-
-    /// Запросить осушение кольца (seek/замена трека): RT-колбэк вычитает всё
-    /// содержимое при ближайшем вызове (мгновенная очистка без щелчков).
-    /// Используется потоком декодирования через `clear_flag()`.
-    #[allow(dead_code)]
-    pub fn request_clear(&self) {
-        self.clear_flag.store(true, Ordering::Relaxed);
-    }
-
     /// Имя устройства вывода по умолчанию (для лога при старте).
     pub fn default_device_name() -> Option<String> {
         let host = cpal::default_host();
@@ -359,6 +342,86 @@ impl AudioOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn setup() -> (rtrb::Producer<OutputFrame>, Callback) {
+        let (tx, audio) = rtrb::RingBuffer::new(4);
+        let (viz, _) = rtrb::RingBuffer::new(4);
+        (
+            tx,
+            Callback {
+                audio,
+                viz,
+                gain: 1.0,
+                saw_data: false,
+                remainder_us: 0.0,
+                channels: 2,
+                sample_rate: 48_000,
+            },
+        )
+    }
+
+    #[test]
+    fn callback_drains_only_after_writer_stops_even_when_paused() {
+        let (mut tx, mut cb) = setup();
+        let clock = AudioClock::new();
+        let volume = VolumeState::default();
+        volume.set_volume(1.0);
+        let mut data = [1.0; 2];
+        tx.push(OutputFrame {
+            samples: [1.0, -1.0],
+            speed: 1.0,
+        })
+        .unwrap();
+        let old = clock.invalidate(500_000);
+        clock.request_drain(old);
+        let new = clock.invalidate(10_000);
+        cb.fill(&mut data, &clock, &volume, false);
+        assert_eq!(data, [0.0; 2]);
+        assert!(!clock.drained(new));
+        assert!(!clock.advance_output(old, 42));
+        clock.set_paused(true);
+        clock.request_drain(new);
+        cb.fill(&mut data, &clock, &volume, false);
+        assert!(clock.drained(new));
+        assert_eq!(tx.slots(), 4);
+        assert_eq!(clock.position_us(), 10_000);
+        tx.push(OutputFrame {
+            samples: [-0.5, 0.5],
+            speed: 1.0,
+        })
+        .unwrap();
+        cb.fill(&mut data, &clock, &volume, false);
+        assert_eq!(tx.slots(), 3);
+        clock.set_paused(false);
+        cb.fill(&mut data, &clock, &volume, false);
+        assert!(data[0] < 0.0 && data[1] > 0.0);
+    }
+
+    #[test]
+    fn callback_accounts_queued_rates_and_keeps_fractional_time() {
+        let (mut tx, mut cb) = setup();
+        cb.sample_rate = 44_100;
+        let clock = AudioClock::new();
+        clock.set_speed(4.0);
+        let volume = VolumeState::default();
+        volume.set_volume(1.0);
+        let mut data = [1.0; 6];
+        for _ in 0..441 {
+            for speed in [1.0, 0.5] {
+                tx.push(OutputFrame {
+                    samples: [0.5, -0.5],
+                    speed,
+                })
+                .unwrap();
+            }
+            assert!(!cb.fill(&mut data, &clock, &volume, false));
+            assert_eq!(data, [0.5, -0.5, 0.5, -0.5, 0.0, 0.0]);
+        }
+        assert_eq!(clock.position_us(), 15_000);
+        assert!(cb.fill(&mut data, &clock, &volume, false));
+        assert_eq!(data, [0.0; 6]);
+        assert_eq!(clock.position_us(), 15_000);
+    }
 
     #[test]
     fn volume_state_roundtrip() {

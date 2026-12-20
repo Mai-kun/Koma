@@ -1287,7 +1287,8 @@ impl VideoPass {
         let Some(src) = self.source.as_ref() else {
             return;
         };
-        if src.has_audio_stream || src.clock.is_paused() {
+        if (src.has_audio_stream && !src.clock.audio_ended()) || src.clock.is_paused() {
+            self.wall_last = None;
             return;
         }
         let now = Instant::now();
