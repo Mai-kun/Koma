@@ -1355,17 +1355,17 @@ mod tests {
 
     #[test]
     fn test_extract_cover_art() {
-        let path = std::path::Path::new("/tmp/koma_test_cover.flac");
-        if path.exists() {
-            let mut dec = SymphoniaDecoder::open(path, 48_000).unwrap();
-            let cover = dec.extract_cover_art();
-            assert!(cover.is_some(), "обложка альбома должна быть извлечена");
-            let data = cover.unwrap();
-            assert!(!data.is_empty(), "байты обложки не должны быть пустыми");
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cover.flac");
+        let path = path.as_path();
+        let mut dec = SymphoniaDecoder::open(path, 48_000).unwrap();
+        let cover = dec.extract_cover_art();
+        assert!(cover.is_some(), "обложка альбома должна быть извлечена");
+        let data = cover.unwrap();
+        assert!(!data.is_empty(), "байты обложки не должны быть пустыми");
 
-            // Проверяем также прямой фоллбэк lofty
-            let lofty_cover = extract_cover_with_lofty(path);
-            assert!(lofty_cover.is_some(), "lofty должен извлечь обложку");
-        }
+        // Проверяем также прямой фоллбэк lofty
+        let lofty_cover = extract_cover_with_lofty(path);
+        assert!(lofty_cover.is_some(), "lofty должен извлечь обложку");
     }
 }
