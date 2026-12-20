@@ -92,7 +92,6 @@ impl Renderer {
             tracing::info!(target: "render", frames = dump_frames, "KOMA_DUMP: выгрузка кадра включена");
         }
         let dump_ui_path = std::env::var("KOMA_DUMP_UI")
-            .or_else(|_| std::env::var("KOMA_SHOT"))
             .ok()
             .map(std::path::PathBuf::from);
         let dump_ui_frames = std::env::var("KOMA_DUMP_UI_FRAME")
@@ -100,7 +99,7 @@ impl Renderer {
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(4);
         if dump_ui_path.is_some() {
-            tracing::info!(target: "render", frames = dump_ui_frames, "KOMA_DUMP_UI/KOMA_SHOT: выгрузка кадра UI включена");
+            tracing::info!(target: "render", frames = dump_ui_frames, "KOMA_DUMP_UI: выгрузка кадра UI включена");
         }
         Self {
             image_pass: image_pass::ImagePass::new(),
@@ -301,6 +300,7 @@ impl Renderer {
         if self.video_pass.has_video() {
             match self.video_pass.render(ctx, gl) {
                 Ok(true) => {
+                    self.maybe_dump(gl, &self.dump_path, &self.dump_frames);
                     if !self.first_underlay_logged {
                         self.first_underlay_logged = true;
                         tracing::info!(target: "render", "первый underlay-кадр отрисован через pl_render_image");
@@ -317,6 +317,7 @@ impl Renderer {
 
         match self.image_pass.render(ctx, gl) {
             Ok(true) => {
+                self.maybe_dump(gl, &self.dump_path, &self.dump_frames);
                 if !self.first_underlay_logged {
                     self.first_underlay_logged = true;
                     tracing::info!(target: "render", "первый underlay-кадр отрисован через pl_render_image");
@@ -328,9 +329,6 @@ impl Renderer {
                 tracing::error!(target: "render", error = %err, "ошибка рендера underlay");
             }
         }
-
-        // Диагностическая выгрузка — после рендера (заимствований self нет).
-        self.maybe_dump(gl);
     }
 
     /// Прямоугольники стеклянных панелей (тулбар + панель цвета + лента
@@ -512,110 +510,59 @@ impl Renderer {
         }
     }
 
-    /// Диагностическая выгрузка underlay-кадра (KOMA_DUMP): glReadPixels
-    /// backbuffer'а ДО отрисовки FemtoVG-UI (только слой libplacebo) → PNG →
-    /// завершение процесса. Диагностика трансформаций, на прод не влияет.
-    fn maybe_dump(&self, gl: &glow::Context) {
-        if self.dump_frames.get() > 0 {
-            self.dump_frames.set(self.dump_frames.get() - 1);
-            return;
+    fn maybe_dump_ui(&self) {
+        if let Some(gl) = &self.gl {
+            self.maybe_dump(gl, &self.dump_ui_path, &self.dump_ui_frames);
         }
-        let Some(path) = self.dump_path.take() else {
-            return;
-        };
-
-        // SAFETY: контекст current в BeforeRendering; чтение backbuffer'а
-        // текущего FBO.
-        let (w, h, pixels) = unsafe {
-            let mut vp = [0i32; 4];
-            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut vp);
-            let (w, h) = (vp[2] as usize, vp[3] as usize);
-            let mut pixels = vec![0u8; w * h * 4];
-            gl.read_pixels(
-                0,
-                0,
-                vp[2],
-                vp[3],
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelPackData::Slice(Some(pixels.as_mut_slice())),
-            );
-            (w as u32, h as u32, pixels)
-        };
-        // GL читает снизу вверх — переворачиваем строки (верх-низ).
-        let stride = w as usize * 4;
-        let mut flipped = vec![0u8; pixels.len()];
-        for (i, row) in pixels.chunks_exact(stride).enumerate() {
-            let dst_row = (h as usize - 1 - i) * stride;
-            flipped[dst_row..dst_row + stride].copy_from_slice(row);
-        }
-        let img = zune_image::image::Image::from_u8(
-            &flipped,
-            w as usize,
-            h as usize,
-            zune_core::colorspace::ColorSpace::RGBA,
-        );
-        match img.save_to(&path, zune_image::codecs::ImageFormat::PNG) {
-            Ok(()) => {
-                tracing::info!(target: "render", path = %path.display(), w, h, "KOMA_DUMP: кадр выгружен");
-            }
-            Err(err) => {
-                tracing::error!(target: "render", error = %err, "KOMA_DUMP: не удалось записать PNG");
-            }
-        }
-        let _ = slint::quit_event_loop();
     }
 
-    /// Диагностическая выгрузка финального кадра с UI (KOMA_DUMP_UI): glReadPixels
-    /// backbuffer'а ПОСЛЕ отрисовки FemtoVG-UI (слой libplacebo + все виджеты Slint) → PNG →
-    /// завершение процесса.
-    fn maybe_dump_ui(&self) {
-        if self.dump_ui_frames.get() > 0 {
-            self.dump_ui_frames.set(self.dump_ui_frames.get() - 1);
+    /// Diagnostic-only readback. Encoding and file I/O belong to the worker.
+    fn maybe_dump(
+        &self,
+        gl: &glow::Context,
+        destination: &std::cell::Cell<Option<std::path::PathBuf>>,
+        skip: &std::cell::Cell<u32>,
+    ) {
+        if skip.get() > 0 {
+            skip.set(skip.get() - 1);
             return;
         }
-        let Some(path) = self.dump_ui_path.take() else {
+        let Some(path) = destination.take() else {
             return;
         };
-        let Some(gl) = &self.gl else { return };
-
-        let (w, h, pixels) = unsafe {
-            let mut vp = [0i32; 4];
-            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut vp);
-            let (w, h) = (vp[2] as usize, vp[3] as usize);
-            let mut pixels = vec![0u8; w * h * 4];
-            gl.read_pixels(
-                0,
-                0,
-                vp[2],
-                vp[3],
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelPackData::Slice(Some(pixels.as_mut_slice())),
-            );
-            (w as u32, h as u32, pixels)
-        };
-        let stride = w as usize * 4;
-        let mut flipped = vec![0u8; pixels.len()];
-        for (i, row) in pixels.chunks_exact(stride).enumerate() {
-            let dst_row = (h as usize - 1 - i) * stride;
-            flipped[dst_row..dst_row + stride].copy_from_slice(row);
-        }
-        let img = zune_image::image::Image::from_u8(
-            &flipped,
-            w as usize,
-            h as usize,
-            zune_core::colorspace::ColorSpace::RGBA,
-        );
-        match img.save_to(&path, zune_image::codecs::ImageFormat::PNG) {
-            Ok(()) => {
-                tracing::info!(target: "render", path = %path.display(), w, h, "KOMA_DUMP_UI: кадр с UI выгружен");
+        let capture = gl_state::GlStateGuard::new(gl).read_rgba();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            use zune_image::traits::EncoderTrait;
+            let save = || -> anyhow::Result<()> {
+                let (w, h, pixels) = capture?;
+                let mut flipped = Vec::with_capacity(pixels.len());
+                for row in pixels.rchunks_exact(w as usize * 4) {
+                    flipped.extend_from_slice(row);
+                }
+                let img = zune_image::image::Image::from_u8(
+                    &flipped,
+                    w as usize,
+                    h as usize,
+                    zune_core::colorspace::ColorSpace::RGBA,
+                );
+                let mut png = Vec::new();
+                zune_image::codecs::png::PngEncoder::new()
+                    .encode(&img, &mut png)
+                    .map_err(|e| anyhow::anyhow!("PNG: {e}"))?;
+                std::fs::File::create_new(&path)?.write_all(&png)?;
+                Ok(())
+            };
+            match save() {
+                Ok(()) => {
+                    tracing::info!(target: "render", path = %path.display(), "PNG capture saved")
+                }
+                Err(err) => {
+                    tracing::error!(target: "render", path = %path.display(), error = %err, "PNG capture failed")
+                }
             }
-            Err(err) => {
-                tracing::error!(target: "render", error = %err, "KOMA_DUMP_UI: не удалось записать PNG");
-            }
-        }
-        let _ = slint::quit_event_loop();
+            let _ = slint::quit_event_loop();
+        });
     }
 
     fn teardown(&mut self) {

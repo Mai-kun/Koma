@@ -20,6 +20,7 @@
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::num::NonZeroU32;
 use std::collections::VecDeque;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -840,6 +841,20 @@ pub struct SnapshotCapture {
     pub color: ColorAdjustment,
 }
 
+/// OpenGL выдаёт RGBA снизу вверх, PPM хранит RGB сверху вниз.
+fn write_ppm(out: &mut impl Write, w: u32, h: u32, rgba: &[u8]) -> io::Result<()> {
+    write!(out, "P6\n{w} {h}\n255\n")?;
+    let mut rgb = Vec::with_capacity(w as usize * 3);
+    for row in rgba.rchunks_exact(w as usize * 4) {
+        rgb.clear();
+        for pixel in row.as_chunks::<4>().0 {
+            rgb.extend_from_slice(&pixel[..3]);
+        }
+        out.write_all(&rgb)?;
+    }
+    out.flush()
+}
+
 /// Видео-пасс. Живёт в `Renderer` (UI-поток), кадры приходят из очереди
 /// видеосессии.
 pub struct VideoPass {
@@ -871,7 +886,7 @@ pub struct VideoPass {
     first_displayed: bool,
     /// Субтитровый слой (libass + атлас-оверлеи).
     subs: Option<Subtitles>,
-    /// Диагностика: номер кадра для дампа (KOMA_SHOT=<N> -> /tmp/koma-shot-N.ppm).
+    /// Диагностика: KOMA_SHOT=<N>, путь KOMA_SHOT_PATH или временная папка.
     shot_at: Option<u64>,
     /// Счётчик отрисованных кадров.
     rendered: u64,
@@ -1001,54 +1016,19 @@ impl VideoPass {
     }
 
     /// Дамп отрисованного кадра в PPM (диагностика; GL-контекст current).
-    fn maybe_capture(&self, gl: &glow::Context, vp_w: i32, vp_h: i32) {
-        if self.shot_at != Some(self.rendered) || vp_w <= 0 || vp_h <= 0 {
+    fn maybe_capture(&self, guard: &GlStateGuard<'_>) {
+        if self.shot_at != Some(self.rendered) {
             return;
         }
-        // SAFETY: GL-контекст current (BeforeRendering); чтение текущего
-        // фреймбуфера сразу после pl_render_image.
-        let mut px = vec![0u8; (vp_w * vp_h * 4) as usize];
-        unsafe {
-            gl.read_pixels(
-                0,
-                0,
-                vp_w,
-                vp_h,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelPackData::Slice(Some(&mut px)),
-            );
-        }
-        // GL origin снизу-слева -> PPM сверху-вниз; RGBA -> RGB.
-        let mut rgb = Vec::with_capacity((vp_w * vp_h * 3) as usize);
-        for row in (0..vp_h).rev() {
-            let base = (row * vp_w * 4) as usize;
-            for col in 0..(vp_w * 4) as usize {
-                if col % 4 == 3 {
-                    continue;
-                }
-                rgb.push(px[base + col]);
-            }
-        }
-        let path = format!("/tmp/koma-shot-{}.ppm", self.rendered);
-        let header = format!("P6\n{vp_w} {vp_h}\n255\n");
-        let mut out = header.into_bytes();
-        out.extend_from_slice(&rgb);
-        match std::fs::write(&path, out) {
-            Ok(()) => tracing::info!(target: "video", path = %path, "KOMA_SHOT: кадр сохранён"),
+        let (w, h, rgba) = match guard.read_rgba() {
+            Ok(frame) => frame,
             Err(err) => {
-                tracing::warn!(target: "video", error = %err, "KOMA_SHOT: запись не удалась")
+                tracing::warn!(target: "video", error = %err, "KOMA_SHOT: чтение кадра не удалось");
+                return;
             }
-        }
-        // Диагностика оверлеев: содержимое атласа + прямоугольники.
-        if let Some(subs) = &self.subs
-            && let Some(ovl) = &subs.overlays
-        {
-            let apath = "/tmp/koma-atlas.pgm";
-            let ahead = format!("P5\n{} {}\n255\n", ovl.atlas_w, ovl.atlas_h);
-            let mut aout = ahead.into_bytes();
-            aout.extend_from_slice(&subs.atlas_buf);
-            let _ = std::fs::write(apath, aout);
+        };
+        let atlas = self.subs.as_ref().and_then(|subs| {
+            let ovl = subs.overlays.as_ref()?;
             tracing::info!(
                 target: "video",
                 overlays = ovl.overlays.len(),
@@ -1056,6 +1036,33 @@ impl VideoPass {
                 first_part = ?ovl.parts.first().map(|p| (p.dst.x0, p.dst.y0, p.dst.x1, p.dst.y1, p.src.x0, p.src.y0)),
                 "KOMA_SHOT: оверлеи"
             );
+            Some((ovl.atlas_w, ovl.atlas_h, subs.atlas_buf.clone()))
+        });
+        let rendered = self.rendered;
+        // Одноразовая диагностика. В рабочий поток уходят только копии байтов.
+        let worker = std::thread::Builder::new().name("koma-shot".into()).spawn(move || {
+            let mut path = std::env::var_os("KOMA_SHOT_PATH").map(PathBuf::from)
+                .unwrap_or_else(|| std::env::temp_dir().join(format!("koma-shot-{rendered}.ppm")));
+            let shot = std::fs::File::create_new(&path)
+                .and_then(|mut file| write_ppm(&mut file, w, h, &rgba));
+            if let Err(err) = shot {
+                tracing::warn!(target: "video", path = %path.display(), error = %err, "KOMA_SHOT: запись не удалась");
+                return;
+            }
+            tracing::info!(target: "video", path = %path.display(), "KOMA_SHOT: кадр сохранён");
+            if let Some((aw, ah, data)) = atlas {
+                path.add_extension("atlas.pgm");
+                let result = std::fs::File::create_new(&path).and_then(|mut file| {
+                    write!(file, "P5\n{aw} {ah}\n255\n")?;
+                    file.write_all(&data)
+                });
+                if let Err(err) = result {
+                    tracing::warn!(target: "video", path = %path.display(), error = %err, "KOMA_SHOT: запись атласа не удалась");
+                }
+            }
+        });
+        if let Err(err) = worker {
+            tracing::warn!(target: "video", error = %err, "KOMA_SHOT: поток записи не запущен");
         }
     }
 
@@ -1734,7 +1741,7 @@ impl VideoPass {
         }
         tracing::trace!(target: "koma_frame", pts_us, clock_us = clock.position_us(), dropped = self.dropped, "video underlay");
         self.rendered += 1;
-        self.maybe_capture(gl, vp_w, vp_h);
+        self.maybe_capture(&guard);
 
         // ---- Телеметрия конвейера (каждый N-й кадр, уровень debug) ----
         // Интервалы BeforeRendering, отставание головы очереди от часов и
@@ -2740,6 +2747,15 @@ impl Drop for VideoPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shot_ppm_is_top_down_rgb() {
+        let rgba = [1, 2, 3, 0, 4, 5, 6, 255, 7, 8, 9, 64, 10, 11, 12, 128];
+        let mut ppm = Vec::new();
+        write_ppm(&mut ppm, 2, 2, &rgba).expect("PPM");
+        let payload = ppm.strip_prefix(b"P6\n2 2\n255\n").expect("PPM header");
+        assert_eq!(payload, [7, 8, 9, 10, 11, 12, 1, 2, 3, 4, 5, 6]);
+    }
 
     #[test]
     fn snapshot_crop_uses_current_frame_dimensions() {
