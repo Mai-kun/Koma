@@ -26,11 +26,17 @@ The target is full-range RGB with BT.709 primaries and sRGB transfer. Display IC
 
 F12 takes a reference to the current decoded frame. A worker converts via swscale to full-resolution RGBA, then crops, orients, applies CPU color math and encodes PNG. Converting before an odd crop preserves the full-frame chroma phase at the cost of a full RGBA buffer. The pool must leave referenced storage untouched. The snapshot shares SDR matrix and range selection but omits display ICC, GPU tone mapping, user shaders, sharpening and subtitle overlays. BT.2020 CL is approximated by NCL in swscale. RGB conversions can ignore range flags. A PNG is not evidence of display parity.
 
-## Timing and future decisions
+## Image revisions and file publication
 
-Audio consumption is the playback reference. Silent video uses a wall clock. The design calls for bounded queues, generation changes on seek and event-driven redraw on delivery or deadlines. See [open discrepancies](ROADMAP.md) before relying on frame accuracy.
+An edit snapshot shares its pixels through an Arc. Baking creates a distinct buffer even at unchanged dimensions. Undo and redo each count shared buffers once against a 256 MiB budget and keep the latest step even when oversized. This budget excludes the active image, saved checkpoint, caches and concurrent jobs. Proxy upgrades must match the source version and dimensions.
 
-Proposed decisions for later review include a single generation for selection and worker results, immutable image revisions through export, and a shared safe output publication protocol. These proposals have no implementation status in this wave.
+Before leaving a dirty image, Cancel keeps the document, Save As starts a copy and Discard resumes the pending action. Only a successful direct save advances the saved checkpoint. Direct save requires a supported suffix matching the decoded signature. Save As requires the exact selected format and an unused destination. Rename stays within the directory and cannot convert formats.
+
+`files::StagedFile` writes and syncs a unique sibling before publication. Image and audio exports refuse existing destinations. Batch and F12 retry name collisions with a suffix. Direct image saves and audio tag writes replace an existing source after rechecking its identity, length and modification time. The commit lock serializes cooperating workers within this process. External changes between verification and rename remain possible. A file sync alone cannot guarantee directory durability across power loss. See [test cases](TESTING.md).
+
+## Timing and cancellation
+
+The playback clock advances from consumed audio at the speed attached to each stereo pair. Silent video and the tail after audio ends use wall time. A seek invalidates old output immediately. The producer stops writing the old generation before requesting a drain. CPAL acknowledges after discarding queued audio. The producer waits for that generation's acknowledgement before republishing. Video seek serials separately invalidate local lookahead, pending cues and EOF. Check [open issues](ROADMAP.md) before relying on frame or sample accuracy.
 
 ## Native sources checked
 

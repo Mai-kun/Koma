@@ -2,13 +2,13 @@
 
 ## Startup and routing
 
-`src/main.rs` creates the Slint window, connects callbacks and schedules work. An optional CLI image can start decoding on a worker while the window initializes. `router.rs` checks extensions and may sniff 16 bytes of an unknown file. An extension match does not imply a decoder is compiled in. A playlist scan can start before the event loop. First redraw gates thumbnail and neighbor work.
+`src/main.rs` overlaps Slint setup with CLI image decode or software video open. Windows hardware video starts after Slint component construction. CLI session readiness or fallback precedes native window creation in the event loop. Concurrent D3D11 and component setup stalled before the window appeared, even after decoder fallback. Other targets can overlap CLI hardware open with component construction. `router.rs` checks extensions and may sniff 16 bytes of an unknown file. An extension match does not imply a decoder is compiled in. Playlist scans carry a generation so stale results can be dropped. First redraw gates thumbnail and neighbor work.
 
 | Owner | Inputs and outputs | Lifetime and pressure |
 | --- | --- | --- |
 | UI / render thread | Winit events, Slint properties, worker completions, current GL context | One event loop. Timers request work as needed. RenderingSetup installs resources, BeforeRendering draws under the UI, AfterRendering records startup, RenderingTeardown releases resources. |
-| Image workers | Route → zune-image → preview or full pixels → mailbox → ImagePass | A generation identifies requests. Gallery caches previews and neighbors. The render pass uploads tiles and may release CPU pixels. Image edits can be baked into new buffers. Export uses CPU transforms. |
-| Audio worker | Symphonia, then lazy FFmpeg fallback → float PCM → DSP → rtrb | Producer handles resampling, rate and effects. CPAL consumes samples, supplies silence on starvation and publishes clock state through atomics. UI never owns the audio callback's ring consumer. |
+| Image workers | Route → zune-image → preview or full pixels → mailbox → ImagePass | Gallery caches previews and neighbors. ImagePass retains the native CPU buffer across tile uploads and RGBA8 fallback. Export uses a [revision snapshot](DESIGN.md#image-revisions-and-file-publication). |
+| Audio worker | Symphonia, then lazy FFmpeg fallback → float PCM → DSP → rtrb | CPAL consumes stereo pairs tagged with their production speed, supplies silence on starvation and publishes clock state through atomics. Only the callback can acknowledge a requested ring drain, including while paused. |
 | Video session | Lazy FFmpeg → demux → bounded packet queues → video decode and optional audio decode | Software frames or transferred hardware frames enter a bounded channel. A VideoFrame owns its AVFrame and may hold a transfer pool slot. Seek serials distinguish generations. |
 | VideoPass | Timed frames, playback clock, edits and subtitle events → cached textures → libplacebo | Local lookahead is driven by audio position or wall time without audio. The current frame supports pause and snapshot references. A subtitle engine produces an atlas or plain text. A worker converts a referenced frame for PNG. |
 
@@ -20,4 +20,6 @@
 
 ## Where implementation falls short
 
-Unknown extension sniffing and image re-decode can still perform synchronous I/O on UI/render. Diagnostic capture reads the current framebuffer synchronously, then encodes and writes on a worker. Video open waits for session setup. A proxy completion can leave a periodic wakeup running. Seek requests publish the latest destination before changing the generation. The demuxer discards stale staging and old audio, and decoder EOF messages carry their generation. Sample-accurate post-seek audio and subtitle overlap still require validation. The [audit](ROADMAP.md) lists specific races and tests for each boundary.
+Unknown extension sniffing can still perform synchronous I/O. Diagnostic capture reads the current framebuffer synchronously, then encodes and writes on a worker. The UI can wait for video session setup. The early 48 kHz session can require reopening for a different audio output rate. A hardware open has a 1.5 s budget. A late native call retains its worker and further opens can fall back to software. Session drop signals cancellation. FFmpeg I/O interruption is cooperative and retiring workers count against the worker limit. Verify actual frame transfers during rapid switches.
+
+Seek generations cover packets, frames, embedded subtitle events and EOF. Demux uses a shared timeline origin and discards stale staging. Verify audible alignment, cues crossing a seek, proxy wakeups and teardown separately. See the [audit](ROADMAP.md) and [current evidence](WAVE-01.2.md).
