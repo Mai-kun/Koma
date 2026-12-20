@@ -6026,6 +6026,7 @@ fn main() -> anyhow::Result<()> {
     // переиспользуется диагностическим хуком KOMA_FS=rename).
     #[allow(clippy::type_complexity)]
     let apply_rename: Rc<dyn Fn(&str, &str)> = {
+        let editor = Rc::clone(&editor);
         let current_media = Rc::clone(&current_media);
         let fs_tx = fs_tx.clone();
         let fs_busy = Rc::clone(&fs_busy);
@@ -6057,41 +6058,23 @@ fn main() -> anyhow::Result<()> {
             if name == stem && target_ext == old_ext {
                 return; // без изменений
             }
-            let new_path = path.with_file_name(format!("{name}.{target_ext}"));
-            if new_path.exists() && new_path != path {
-                ui.set_status_text(format!("Файл уже существует: {}", new_path.display()).into());
+            let filename = format!("{name}.{target_ext}");
+            if !files::valid_file_name(&filename) {
+                ui.set_status_text("Недопустимое имя файла".into());
                 return;
             }
+            if editor.borrow().is_busy() {
+                return;
+            }
+            let Some(version) = editor.borrow().file_version() else {
+                return;
+            };
+            let new_path = path.with_file_name(filename);
             fs_busy.set(true);
             let tx = fs_tx.clone();
             start_aux();
-            let export_fmt = render::image_edit::ExportFormat::from_extension(&target_ext);
             std::thread::spawn(move || {
-                let result = if let Some(fmt) = export_fmt
-                    && target_ext != old_ext
-                {
-                    (|| -> anyhow::Result<()> {
-                        let decoded = render::image_pass::decode_image_file(&path)?;
-                        let pixels = decoded.pixels;
-                        let data = render::image_edit::export_pixels(
-                            &pixels,
-                            decoded.width,
-                            decoded.height,
-                            render::image_edit::Orientation::default(),
-                            None,
-                            render::image_edit::ColorAdjustment::default(),
-                            fmt,
-                            92,
-                            0.0,
-                            false,
-                        )?;
-                        std::fs::write(&new_path, &data)?;
-                        let _ = std::fs::remove_file(&path);
-                        Ok(())
-                    })()
-                } else {
-                    std::fs::rename(&path, &new_path).map_err(anyhow::Error::from)
-                };
+                let result = files::rename_image(&path, &new_path, version);
                 let _ = tx.send(FsEvent::Renamed {
                     old: path,
                     new: new_path,

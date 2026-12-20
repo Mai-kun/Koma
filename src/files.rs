@@ -218,6 +218,35 @@ pub(crate) fn valid_file_name(name: &str) -> bool {
     !name.is_empty() && !name.contains(['/', '\\', ':', '\0']) && !name.ends_with(['.', ' '])
 }
 
+pub(crate) fn rename_image(path: &Path, target: &Path, version: FileVersion) -> anyhow::Result<()> {
+    use crate::render::image_edit::ExportFormat;
+    anyhow::ensure!(
+        path.parent() == target.parent()
+            && target
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(valid_file_name),
+        "недопустимое имя файла"
+    );
+    let ext = |p: &Path| {
+        p.extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
+    let (old, new) = (ext(path), ext(target));
+    anyhow::ensure!(
+        old == new
+            || (ExportFormat::from_extension(&old).is_some()
+                && ExportFormat::from_extension(&old) == ExportFormat::from_extension(&new)),
+        "Для изменения формата используйте «Сохранить как…»"
+    );
+    let _lock = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+    version.verify(path)?;
+    move_new(path, target)?;
+    Ok(())
+}
+
 /// Переместить файл в системную корзину. Возвращает новое расположение.
 pub fn trash_file(path: &Path) -> anyhow::Result<PathBuf> {
     // Порядок: домашняя XDG-корзина (та же ФС — переименование) → корзина
@@ -534,6 +563,27 @@ mod tests {
         assert!(stale.replace(&path, old).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"new");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rename_refuses_collisions_conversions_and_changed_source() {
+        let dir = test_dir();
+        let path = dir.join("picture.png");
+        let target = dir.join("other.png");
+        fs::write(&path, b"original").unwrap();
+        fs::write(&target, b"other").unwrap();
+        let old = FileVersion::read(&path).unwrap();
+        assert!(rename_image(&path, &target, old).is_err());
+        assert!(rename_image(&path, &target.with_extension("jpg"), old).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"other");
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        let new = dir.join("free.png");
+        fs::write(&path, b"edited").unwrap();
+        assert!(rename_image(&path, &new, old).is_err());
+        rename_image(&path, &new, FileVersion::read(&path).unwrap()).unwrap();
+        assert_eq!(fs::read(new).unwrap(), b"edited");
+        assert!(!path.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
