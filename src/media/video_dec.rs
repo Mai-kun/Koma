@@ -839,7 +839,7 @@ fn video_thread(
     hw_flag: Arc<AtomicBool>,
     time_base: av::AVRational,
     base_us: i64,
-    #[cfg(test)] inject_transfer_failure: bool,
+    #[cfg(test)] inject_device_loss_at_us: Option<u64>,
 ) {
     let mut frame = ffi::AvFrame::new();
     let mut pool = hwaccel::HwFramePool::new();
@@ -953,14 +953,26 @@ fn video_thread(
                         if previous_format.is_none() {
                             crate::prof::mark_once("video: first decoded frame");
                         }
-                        // A software AVFrame lacks hw_frames_ctx, exercising
-                        // the real transfer failure and recovery path on CI.
+                        // SAFETY: the decoder returned an owned frame. On a
+                        // hardware frame read the timestamp before transfer.
+                        let pts_us = unsafe {
+                            frame_pts_us(owned_frame.as_ptr(), time_base, base_us)
+                        };
+                        // Keep a recovery GOP while simulating a device. From
+                        // the loss point on, real transfer of the software
+                        // AVFrame fails because it lacks hw_frames_ctx.
                         #[cfg(test)]
-                        let force_failure = inject_transfer_failure && hw;
-                        #[cfg(not(test))]
-                        let force_failure = false;
-                        hw = force_failure || hwaccel::is_hw_format(input_format);
-                        let msg = if hw {
+                        let simulated = inject_device_loss_at_us.filter(|_| hw);
+                        hw = hwaccel::is_hw_format(input_format);
+                        let transfer = hw;
+                        #[cfg(test)]
+                        let transfer = if let Some(start) = simulated {
+                            hw = true;
+                            pts_us >= start
+                        } else {
+                            transfer
+                        };
+                        let msg = if transfer {
                             // Аппаратный кадр: перенос в системную память
                             // (NV12/P010) через пул переиспользуемых буферов.
                             let mut transferred = None;
@@ -986,12 +998,6 @@ fn video_thread(
                                     if previous_format.is_none() {
                                         crate::prof::mark_once("video: first hardware transfer");
                                     }
-                                    // PTS читаем из hw-кадра (свойства
-                                    // скопируются в sw-кадр props'ами).
-                                    // SAFETY: оба кадра валидны.
-                                    let pts_us = unsafe {
-                                        frame_pts_us(owned_frame.as_ptr(), time_base, base_us)
-                                    };
                                     drop(owned_frame);
                                     FrameMsg::Frame(VideoFrame {
                                         frame: sw_frame,
@@ -1014,9 +1020,6 @@ fn video_thread(
                             }
                         } else {
                             transfer_errors = 0;
-                            // SAFETY: чтение полей валидного кадра.
-                            let pts_us =
-                                unsafe { frame_pts_us(owned_frame.as_ptr(), time_base, base_us) };
                             FrameMsg::Frame(VideoFrame {
                                 frame: owned_frame,
                                 pts_us,
@@ -1222,8 +1225,14 @@ fn video_thread(
                         tracing::warn!(target: "video", code, "ffmpeg: сброс видеодекодера (EOF)");
                     }
                     drain_frames!(break);
-                    if hw && last_pts_us.is_none() && !recovery.packets.is_empty() {
-                        fallback_to_sw!("нет кадров к концу потока");
+                    // A device can fail fewer than TRANSFER_ERROR_LIMIT frames
+                    // before EOF. Replay the cached GOP even after earlier
+                    // successful frames. replay_until skips the emitted prefix.
+                    if hw
+                        && (last_pts_us.is_none() || transfer_errors > 0)
+                        && !recovery.packets.is_empty()
+                    {
+                        fallback_to_sw!("нет выходных кадров в конце потока");
                     }
                     if !replay.is_empty() {
                         replay.push_back(PacketMsg::Eof(generation));
@@ -1636,7 +1645,7 @@ fn demux_thread(
                 parts.time_base,
                 parts.base_us,
                 #[cfg(test)]
-                false,
+                None,
             )
         }
     }) {
@@ -2642,13 +2651,26 @@ mod tests {
 
     #[test]
     fn ten_transfer_failures_replay_one_gop_in_software_without_a_gpu() {
+        check_transfer_recovery(0);
+    }
+
+    #[test]
+    fn device_loss_at_eof_replays_only_the_missing_tail() {
+        // Eight frames already published, four failures before EOF.
+        check_transfer_recovery(8 * 40_000);
+    }
+
+    fn check_transfer_recovery(loss_at_us: u64) {
         ffmpeg_lazy::FfmpegRuntime::get().expect("FFmpeg");
         let mut bytes = b"YUV4MPEG2 W16 H16 F25:1 Ip A1:1 C420jpeg\n".to_vec();
         for i in 0..12 {
             bytes.extend_from_slice(b"FRAME\n");
             bytes.extend_from_slice(&[i; 384]);
         }
-        let path = std::env::temp_dir().join(format!("koma-transfer-{}.y4m", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "koma-transfer-{}-{loss_at_us}.y4m",
+            std::process::id()
+        ));
         std::fs::File::create_new(&path)
             .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes))
             .expect("fixture");
@@ -2698,7 +2720,7 @@ mod tests {
             active.clone(),
             tb,
             0,
-            true,
+            Some(loss_at_us),
         );
         assert!(!active.load(Ordering::Acquire));
         for i in 0..12 {
@@ -2710,6 +2732,7 @@ mod tests {
             assert_eq!(unsafe { *(*frame.frame.as_ptr()).data[0] }, i as u8);
         }
         assert!(matches!(frames.try_recv(), Ok(FrameMsg::Eof(0))));
+        assert!(frames.is_empty());
     }
 
     #[test]
