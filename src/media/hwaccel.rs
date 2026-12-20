@@ -17,7 +17,7 @@
 //! Слот пула возвращается в пул в момент, когда потребитель (рендер) сбрасывает
 //! свою ссылку: [`PoolSlot`] — поле [`crate::media::video_dec::VideoFrame`],
 //! `Drop` которого уведомляет пул по каналу. Рециркуляция без копий и без
-//! гонок: к моменту возврата слота ссылка потребителя уже отпущена.
+//! гонок: если снимок ещё держит буфер, слот получает новое хранилище.
 //!
 //! Если аппаратный декодер даёт сбой на конкретном кодеке/профиле во время
 //! воспроизведения (ошибка переноса, устойчивые ошибки декодирования),
@@ -393,7 +393,12 @@ impl HwFramePool {
             if entry.busy {
                 continue;
             }
-            if let Some(frame) = &entry.frame {
+            if let Some(frame) = &mut entry.frame {
+                // A snapshot can retain a buffer reference after PoolSlot drops.
+                // Replace shared storage below instead of writing through it.
+                if unsafe { av::av_frame_is_writable(frame.as_mut_ptr()) } == 0 {
+                    continue;
+                }
                 // SAFETY: чтение полей выделенного кадра пула.
                 let f = unsafe { &*frame.as_ptr() };
                 if f.width == width && f.height == height && f.format == fmt {
@@ -447,70 +452,118 @@ impl HwFramePool {
         Ok(idx)
     }
 
-    /// Перенести аппаратный кадр в системную память (NV12/P010) через слот
-    /// пула. Возвращает кадр-владелец (разделяет буфер слота) и талон слота.
-    pub fn transfer(
+    /// hwcontext.h требует буфер на всю поверхность, даже если доступна
+    /// лишь её видимая часть. В слоте сохраняем полные размеры для повторного
+    /// использования, в ссылке для передачи — размеры исходного AVFrame.
+    fn reserve(
         &mut self,
-        src: *const av::AVFrame,
+        width: c_int,
+        height: c_int,
+        sw_fmt: av::AVPixelFormat,
+        visible: (c_int, c_int),
     ) -> Result<(ffi::AvFrame, PoolSlot), AvError> {
-        self.collect();
-
-        // Формат/размер цели: sw_format контекста кадров декодера.
-        // SAFETY: src — валидный аппаратный кадр.
-        let (width, height, sw_fmt) = unsafe {
-            let f = &*src;
-            let hwfc = f.hw_frames_ctx;
-            let fmt = if !hwfc.is_null() {
-                // SAFETY: hw_frames_ctx валиден (создан декодером).
-                let fctx = &*((*hwfc).data as *const av::AVHWFramesContext);
-                fctx.sw_format as c_int
-            } else {
-                f.format
-            };
-            (f.width, f.height, fmt)
-        };
-        if width <= 0 || height <= 0 {
-            return Err(AvError::new(-1, "нулевые размеры hw-кадра"));
+        if !(1..=width).contains(&visible.0)
+            || !(1..=height).contains(&visible.1)
+            || sw_fmt == av::AVPixelFormat::AV_PIX_FMT_NONE
+        {
+            return Err(AvError::new(-1, "неверные параметры hw-кадра"));
         }
-
-        let idx = self.allocate(width, height, sw_fmt)?;
-        let slot_frame = self.entries[idx].frame.as_mut().expect("слот пула выделен");
+        self.collect();
+        let idx = self.allocate(width, height, sw_fmt as c_int)?;
+        // Return the slot on every error, including failed references and metadata.
+        let slot = PoolSlot {
+            idx,
+            owner: PoolReturn(self.return_tx.clone()),
+        };
+        let slot_frame = self.entries[idx]
+            .frame
+            .as_mut()
+            .ok_or_else(|| AvError::new(-1, "пустой слот hw-пула"))?;
 
         // Новый владелец разделяет буфер слота; перенос идёт прямо в буфер.
         // SAFETY: slot_frame валиден (выделен пулом), ref — корректная операция.
         let mut dst = unsafe { ffi::AvFrame::ref_from(slot_frame.as_mut_ptr()) }?;
+        // SAFETY: собственный заголовок, видимые размеры проверены выше.
+        unsafe {
+            (*dst.as_mut_ptr()).width = visible.0;
+            (*dst.as_mut_ptr()).height = visible.1;
+        }
+        Ok((dst, slot))
+    }
+
+    /// Перенести аппаратный кадр в системную память (NV12/P010).
+    pub fn transfer(&mut self, frame: &ffi::AvFrame) -> Result<(ffi::AvFrame, PoolSlot), AvError> {
+        let src = frame.as_ptr();
+        // SAFETY: frame удерживает AVFrame и его ссылку на AVHWFramesContext.
+        let f = unsafe { &*src };
+        let context = unsafe { f.hw_frames_ctx.as_ref() }
+            .and_then(|buf| unsafe { buf.data.cast::<av::AVHWFramesContext>().as_ref() })
+            .ok_or_else(|| AvError::new(-1, "у кадра отсутствует hw_frames_ctx"))?;
+        let (mut dst, slot) = self.reserve(
+            context.width,
+            context.height,
+            context.sw_format,
+            (f.width, f.height),
+        )?;
         // SAFETY: dst и src валидны; перенос выполняется libavutil.
         let code = unsafe { av::av_hwframe_transfer_data(dst.as_mut_ptr(), src, 0) };
         if code < 0 {
-            // Слот занят без кадра-потребителя: вернуть сразу.
-            self.entries[idx].busy = false;
             return Err(AvError::new(code, "av_hwframe_transfer_data"));
         }
         // Копирование свойств (pts/pkt_dts/duration/SAR/цвет + side data:
         // поворот, HDR-метаданные — документация frame.h: «Side data is also
-        // copied»). Ошибка не фатальна, но свойства терять нельзя — лог.
+        // copied»). Не публикуем кадр без метаданных цвета.
         // SAFETY: dst/src валидны (копирование метаданных).
         let props = unsafe { av::av_frame_copy_props(dst.as_mut_ptr(), src) };
         if props < 0 {
-            tracing::warn!(
-                target: "video",
-                code = props,
-                "hwaccel: av_frame_copy_props не удался (pts/HDR side data потеряны)"
-            );
+            return Err(AvError::new(props, "av_frame_copy_props"));
         }
-        Ok((
-            dst,
-            PoolSlot {
-                idx,
-                owner: PoolReturn(self.return_tx.clone()),
-            },
-        ))
+        Ok((dst, slot))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_uses_surface_storage_and_visible_dimensions() {
+        crate::media::ffmpeg_lazy::FfmpegRuntime::get().expect("FFmpeg");
+        let mut pool = HwFramePool::new();
+        let fmt = av::AVPixelFormat::AV_PIX_FMT_P010LE;
+        assert!(pool.transfer(&ffi::AvFrame::new()).is_err());
+        assert!(pool.reserve(320, 256, fmt, (321, 194)).is_err());
+        let (frame, slot) = pool.reserve(320, 256, fmt, (258, 194)).expect("padded");
+        // SAFETY: frame удерживает оба плана, включая строки выравнивания.
+        let f = unsafe { &*frame.as_ptr() };
+        assert_eq!((f.width, f.height), (258, 194));
+        assert!(f.linesize[0] >= 640 && f.linesize[1] >= 640);
+        let data = f.data[0];
+        drop((frame, slot));
+        let (full, _) = pool.reserve(320, 256, fmt, (320, 256)).expect("reuse");
+        let f = unsafe { &*full.as_ptr() };
+        assert_eq!((f.width, f.height), (320, 256));
+        assert_eq!(f.data[0], data);
+        assert_eq!(pool.entries.len(), 1);
+    }
+
+    #[test]
+    fn snapshot_keeps_its_buffer_when_slot_is_reused() {
+        crate::media::ffmpeg_lazy::FfmpegRuntime::get().expect("FFmpeg");
+        let mut pool = HwFramePool::new();
+        let fmt = av::AVPixelFormat::AV_PIX_FMT_P010LE;
+        let (mut frame, slot) = pool.reserve(64, 64, fmt, (64, 64)).expect("allocate");
+        // SAFETY: each write targets the first allocated byte before publication.
+        unsafe { *(*frame.as_ptr()).data[0] = 17 };
+        let snapshot = unsafe { ffi::AvFrame::ref_from(frame.as_mut_ptr()) }.expect("snapshot");
+        drop((frame, slot));
+        let (reused, _slot) = pool.reserve(64, 64, fmt, (64, 64)).expect("reuse");
+        assert_eq!(pool.entries.len(), 1);
+        unsafe {
+            *(*reused.as_ptr()).data[0] = 23;
+            assert_eq!(*(*snapshot.as_ptr()).data[0], 17);
+        }
+    }
 
     /// Платформенный выбор бэкенда: Linux — VAAPI, Windows — D3D11VA.
     #[test]
@@ -532,6 +585,7 @@ mod tests {
     /// Программные форматы не считаются аппаратными, VA/D3D11 — считаются.
     #[test]
     fn hw_format_detection() {
+        crate::media::ffmpeg_lazy::FfmpegRuntime::get().expect("FFmpeg");
         assert!(!is_hw_format(
             av::AVPixelFormat::AV_PIX_FMT_YUV420P as c_int
         ));
@@ -548,6 +602,7 @@ mod tests {
     /// валидным), свободные слоты чужой геометрии перевыделяются на месте.
     #[test]
     fn pool_indices_stable_across_geometry_change() {
+        crate::media::ffmpeg_lazy::FfmpegRuntime::get().expect("FFmpeg");
         let mut pool = HwFramePool::new();
         let nv12 = av::AVPixelFormat::AV_PIX_FMT_NV12 as c_int;
         let a = pool.allocate(64, 64, nv12).expect("allocate a");
@@ -575,6 +630,7 @@ mod tests {
     /// одновременно живых кадров (откат на софт из-за пула невозможен).
     #[test]
     fn pool_grows_without_errors_under_pressure() {
+        crate::media::ffmpeg_lazy::FfmpegRuntime::get().expect("FFmpeg");
         let mut pool = HwFramePool::new();
         let nv12 = av::AVPixelFormat::AV_PIX_FMT_NV12 as c_int;
         // 12 «живых» кадров (больше кадровой очереди сессии) — все успешны.

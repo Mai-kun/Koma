@@ -194,9 +194,7 @@ pub struct VideoFrame {
     pub pts_us: u64,
     pub serial: u64,
     /// Талон слота пула аппаратного переноса: умирает вместе с кадром и
-    /// возвращает буфер NV12/P010 пулу (None — программный кадр). Содержимое
-    /// не читается — важен сам `Drop`.
-    #[allow(dead_code)]
+    /// возвращает буфер NV12/P010 пулу (None — программный кадр).
     pub pool_slot: Option<hwaccel::PoolSlot>,
 }
 
@@ -783,7 +781,7 @@ fn video_thread(
                             // (NV12/P010) через пул переиспользуемых буферов.
                             let mut transferred = None;
                             for attempt in 0..=TRANSFER_RETRIES {
-                                match pool.transfer(owned_frame.as_ptr()) {
+                                match pool.transfer(&owned_frame) {
                                     Ok(pair) => {
                                         transferred = Some(pair);
                                         break;
