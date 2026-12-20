@@ -981,9 +981,11 @@ impl VideoPass {
         } else {
             self.edits.clone()
         };
-        let (w, h, meta_deg) = self.source.as_ref().map_or((0u32, 0u32, 0.0f64), |s| {
-            (s.info.width, s.info.height, s.info.rotation_deg)
-        });
+        // Разрешение могло измениться после открытия потока.
+        // SAFETY: av_frame_ref успешно зафиксировал текущий кадр.
+        let captured = unsafe { &*frame.as_ptr() };
+        let (w, h) = (captured.width.max(0) as u32, captured.height.max(0) as u32);
+        let meta_deg = self.source.as_ref().map_or(0.0, |s| s.info.rotation_deg);
         let quarters = combined_quarters(meta_deg, edits.quarter_turns);
         let crop = edits
             .crop
@@ -2715,6 +2717,39 @@ impl Drop for VideoPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_crop_uses_current_frame_dimensions() {
+        crate::media::ffmpeg_lazy::FfmpegRuntime::get().expect("FFmpeg");
+        let mut frame = ffi::AvFrame::new();
+        // SAFETY: выделяем буферы кадра для av_frame_ref. GPU в тесте нет.
+        unsafe {
+            let f = &mut *frame.as_mut_ptr();
+            f.width = 32;
+            f.height = 16;
+            f.format = av::AVPixelFormat::AV_PIX_FMT_NV12 as i32;
+            assert_eq!(av::av_frame_get_buffer(f, 32), 0);
+        }
+        let mut pass = VideoPass::new();
+        pass.current = Some(Current {
+            frame: VideoFrame {
+                frame,
+                pts_us: 0,
+                serial: 0,
+                pool_slot: None,
+            },
+            planes: unsafe { zeroed() },
+            num_planes: 0,
+            bits: unsafe { zeroed() },
+        });
+        pass.edits.crop = Some(crate::video_tools::CropRect::new(0.25, 0.25, 0.75, 0.75));
+        let crop = pass
+            .snapshot_capture()
+            .expect("capture")
+            .crop
+            .expect("crop");
+        assert_eq!((crop.x0, crop.y0, crop.x1, crop.y1), (8.0, 4.0, 24.0, 12.0));
+    }
 
     #[test]
     fn rotation_maps_degrees_to_quarter_turns() {
