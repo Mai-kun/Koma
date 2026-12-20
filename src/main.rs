@@ -1538,7 +1538,7 @@ fn main() -> anyhow::Result<()> {
     // (сам канал создан выше - до окна, ради раннего декода CLI-изображения).
     // Таймер живёт только пока есть незавершённые декодирования: poll()
     // останавливает его, когда результаты забраны и задач больше нет.
-    let decode_pending = Rc::new(Cell::new(0usize));
+    let decode_pending = Rc::new(Cell::new(None::<u64>));
     let poll_timer = Rc::new(slint::Timer::default());
 
     // ---- Плеер (объявлен до poll-цикла - там снимок для панели «ⓘ») ----
@@ -1565,18 +1565,26 @@ fn main() -> anyhow::Result<()> {
     // До его прихода действует предыдущий плейлист (Next/Prev могут на
     // мгновение переключить по устаревшему списку - для холодного старта это
     // десятки мс выигрыша на папках с тысячами файлов).
-    let (playlist_tx, playlist_rx) = crossbeam_channel::bounded::<router::Playlist>(2);
+    let (playlist_tx, playlist_rx) = crossbeam_channel::bounded(2);
+    let playlist_generation = Rc::new(Cell::new(0_u64));
+    let playlist_pending = Rc::new(Cell::new(false));
+    let poll_scan_id = Rc::clone(&playlist_generation);
     let spawn_playlist_scan = {
         let tx = playlist_tx.clone();
+        let generation = Rc::clone(&playlist_generation);
+        let pending = Rc::clone(&playlist_pending);
         Rc::new(move |path: PathBuf| {
             let tx = tx.clone();
+            let id = generation.get().wrapping_add(1);
+            generation.set(id);
+            pending.set(true);
             std::thread::spawn(move || {
                 let pl = router::Playlist::new_around(&path);
                 tracing::info!(target: "app", items = pl.len(), path = %path.display(), "фон. поток: плейлист собран");
                 // Отправляем всегда; при переполнении канала (быстрое
                 // переключение треков) последний скан важнее - но ёмкость 2
                 // и опрос в каждом кадре переполнение практически исключают.
-                let _ = tx.send(pl);
+                let _ = tx.send((id, pl));
             });
         })
     };
@@ -1642,41 +1650,49 @@ fn main() -> anyhow::Result<()> {
     let poll_thumb_jobs = thumb_jobs_tx.clone();
     let poll_first_frame = Rc::clone(&first_frame);
     let poll_start_aux = Rc::clone(&start_aux);
-    let poll_last_shown_gen = Arc::clone(&last_shown_gen);
+    let poll_generation = Arc::clone(&image_generation);
     let poll_prefetch = Arc::clone(&prefetch_cache);
     let poll_current_media = Rc::clone(&current_media);
 
     // Таймер и воркер бесшовного апгрейда экранного прокси (≤2560px) до полного разрешения.
     // Если пользователь задержался на фото ≥150 мс (или приблизил зумом / включил инструмент),
     // в фоне декодируется оригинал и подменяет текстуры без сброса зума/пана/кропа.
-    let (upgrade_tx, upgrade_rx) =
-        crossbeam_channel::unbounded::<render::image_pass::DecodedImage>();
+    let (upgrade_tx, upgrade_rx) = crossbeam_channel::bounded(2);
+    let (upgrade_jobs, requests) = crossbeam_channel::bounded::<(u64, PathBuf)>(1);
+    let cancel_upgrade = requests.clone();
+    std::thread::spawn(move || {
+        while let Ok((id, path)) = requests.recv() {
+            if upgrade_tx
+                .send((id, render::image_pass::decode_image_file(&path)))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
     let upgrade_timer = Rc::new(slint::Timer::default());
     let start_poll_slot: LateFnSlot = Rc::new(RefCell::new(None));
     let schedule_upgrade: Rc<dyn Fn(u64)> = {
         let upgrade_timer = Rc::clone(&upgrade_timer);
         let renderer = Rc::clone(&renderer);
         let start_poll_slot = Rc::clone(&start_poll_slot);
-        let upgrade_tx = upgrade_tx.clone();
+        let generation = Arc::clone(&image_generation);
         Rc::new(move |delay_ms: u64| {
-            let path = match renderer.borrow().image_pass().active_path() {
-                Some(p) => PathBuf::from(p),
-                None => return,
+            let path = match renderer.borrow().image_pass().active_image() {
+                Some(img) if img.is_proxy && img.format != "PREVIEW" => PathBuf::from(&img.path),
+                _ => return,
             };
-            let tx = upgrade_tx.clone();
+            let id = generation.load(Ordering::Acquire);
+            let tx = upgrade_jobs.clone();
+            let cancel = cancel_upgrade.clone();
             let start_poll_slot = Rc::clone(&start_poll_slot);
             let do_upgrade = move || {
-                if let Some(sp) = start_poll_slot.borrow().as_ref() {
+                let _ = cancel.try_recv();
+                if tx.try_send((id, path.clone())).is_ok()
+                    && let Some(sp) = start_poll_slot.borrow().as_ref()
+                {
                     sp();
                 }
-                let p = path.clone();
-                let tx = tx.clone();
-                std::thread::spawn(move || {
-                    if let Ok(full) = render::image_pass::decode_image_file(&p) {
-                        let _ = tx.send(full);
-                        let _ = slint::invoke_from_event_loop(|| ());
-                    }
-                });
             };
             if delay_ms == 0 {
                 upgrade_timer.stop();
@@ -1774,16 +1790,22 @@ fn main() -> anyhow::Result<()> {
     };
 
     let poll = {
+        let playlist_pending = Rc::clone(&playlist_pending);
         let pending = Rc::clone(&decode_pending);
         let timer = Rc::clone(&poll_timer);
         let apply = Rc::clone(&apply_image);
+        let editor = Rc::clone(&editor);
         let upgrade_rx = upgrade_rx.clone();
         move || {
             let Some(ui) = poll_ui.upgrade() else { return };
 
             // Готовые плейлисты из фонового скана (см. spawn_playlist_scan):
             // пересборка ленты + заявки на миниатюры видимого окна.
-            while let Ok(mut pl) = poll_playlist_rx.try_recv() {
+            while let Ok((id, mut pl)) = poll_playlist_rx.try_recv() {
+                if id != poll_scan_id.get() {
+                    continue;
+                }
+                playlist_pending.set(false);
                 let old = poll_playlist.borrow();
                 pl.set_repeat_mode(old.repeat_mode());
                 pl.set_shuffle(old.is_shuffle());
@@ -1810,11 +1832,10 @@ fn main() -> anyhow::Result<()> {
             }
 
             while let Ok((gen_id, result)) = decode_rx.try_recv() {
-                pending.set(pending.get().saturating_sub(1));
-                if gen_id > 0 && gen_id <= poll_last_shown_gen.load(Ordering::SeqCst) {
-                    tracing::info!(target: "app", gen = gen_id, last = poll_last_shown_gen.load(Ordering::SeqCst), "результат декода отброшен (уже показан более новый кадр)");
+                if gen_id != poll_generation.load(Ordering::Acquire) {
                     continue;
                 }
+                pending.set(None);
                 match result {
                     Ok(img) => {
                         apply(gen_id, img);
@@ -1825,7 +1846,12 @@ fn main() -> anyhow::Result<()> {
                 }
             }
 
-            while let Ok(full_img) = upgrade_rx.try_recv() {
+            while let Ok((id, result)) = upgrade_rx.try_recv() {
+                if id != poll_generation.load(Ordering::Acquire) {
+                    continue;
+                }
+                pending.set(None);
+                let Ok(full_img) = result else { continue };
                 let pass = poll_renderer.borrow();
                 let is_current = pass.image_pass().active_path() == Some(&full_img.path);
                 let is_proxy = pass.image_pass().is_proxy();
@@ -1836,6 +1862,11 @@ fn main() -> anyhow::Result<()> {
                         .borrow_mut()
                         .image_pass_mut()
                         .upgrade_to_full(full_img);
+                    if ui.get_eyedropper_active() {
+                        editor
+                            .borrow_mut()
+                            .eyedropper_move(ui.get_last_mouse_x(), ui.get_last_mouse_y());
+                    }
                     ui.window().request_redraw();
                 }
             }
@@ -1853,7 +1884,11 @@ fn main() -> anyhow::Result<()> {
             }
 
             // Статика: задач нет и результаты забраны - таймер не нужен.
-            if pending.get() == 0 && decode_rx.try_recv().is_err() && upgrade_rx.is_empty() {
+            if pending.get() != Some(poll_generation.load(Ordering::Acquire))
+                && decode_rx.is_empty()
+                && upgrade_rx.is_empty()
+                && !playlist_pending.get()
+            {
                 timer.stop();
             }
         }
@@ -1862,12 +1897,13 @@ fn main() -> anyhow::Result<()> {
 
     // Включение таймера опроса результатов (общий для изображений и обложек).
     let start_poll = {
+        let generation = Arc::clone(&image_generation);
         let pending = Rc::clone(&decode_pending);
         let timer = Rc::clone(&poll_timer);
         let poll = Rc::clone(&poll);
         move || {
-            pending.set(pending.get() + 1);
-            timer.start(slint::TimerMode::Repeated, Duration::from_millis(60), {
+            pending.set(Some(generation.load(Ordering::Acquire)));
+            timer.start(slint::TimerMode::Repeated, Duration::from_millis(16), {
                 let poll = Rc::clone(&poll);
                 move || poll()
             });
@@ -2760,7 +2796,11 @@ fn main() -> anyhow::Result<()> {
             let Some(ui) = ui.upgrade() else { return };
 
             // Готовые плейлисты из фонового скана (см. spawn_playlist_scan).
-            while let Ok(mut pl) = playlist_rx.try_recv() {
+            while let Ok((id, mut pl)) = playlist_rx.try_recv() {
+                if id != playlist_generation.get() {
+                    continue;
+                }
+                playlist_pending.set(false);
                 let old = playlist.borrow();
                 pl.set_repeat_mode(old.repeat_mode());
                 pl.set_shuffle(old.is_shuffle());
