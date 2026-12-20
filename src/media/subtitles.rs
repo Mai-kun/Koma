@@ -444,9 +444,8 @@ unsafe fn copy_bitmap(im: &ffi::ass_image) -> SubBitmap {
         let (w, h, stride) = (im.w as usize, im.h as usize, im.stride as usize);
         let mut data = vec![0u8; stride * h];
         for row in 0..h {
-            let len = if row + 1 == h { w } else { stride };
             let src = im.bitmap.add(row * stride);
-            core::ptr::copy_nonoverlapping(src, data.as_mut_ptr().add(row * stride), len);
+            core::ptr::copy_nonoverlapping(src, data.as_mut_ptr().add(row * stride), w);
         }
         SubBitmap {
             w: w as u32,
