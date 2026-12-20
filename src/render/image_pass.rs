@@ -883,8 +883,7 @@ impl ImagePass {
         // Миниатюра фона нового файла: старая уничтожается вместе с текстурой.
         self.set_bg_thumb(img.bg_thumb.take());
         self.hist_thumb = img.hist_thumb.take();
-        // Старые pl_tex уничтожаются сразу при смене фото, не дожидаясь рендера
-        self.destroy_tex();
+        // Release the previous textures in render() with a current context.
         self.pending = Some(img);
         self.reset_edit_state();
     }
@@ -894,10 +893,6 @@ impl ImagePass {
     /// Заменить миниатюру фона (сброс текстуры - перезагрузится в кадре).
     fn set_bg_thumb(&mut self, thumb: Option<Arc<BgThumb>>) {
         self.bg_thumb = thumb;
-        if let (Some(gpu), Some(tex)) = (self.gpu, self.bg_thumb_tex.take()) {
-            // SAFETY: единственная обёртка текстуры миниатюры.
-            unsafe { placebo::pl_tex_destroy(gpu, &mut { tex }) };
-        }
     }
 
     /// Режим фона вокруг изображения.
@@ -999,7 +994,7 @@ impl ImagePass {
         self.is_cover_mode = false;
         self.bg_mode = BgMode::default();
         self.reset_edit_state();
-        self.destroy_tex();
+        self.uploaded_key = None;
         self.set_bg_thumb(None);
         self.hist_thumb = None;
     }
@@ -1387,6 +1382,18 @@ impl ImagePass {
     pub fn destroy_gfx(&mut self, gl: &glow::Context) {
         // SAFETY: контекст current; ресурсы принадлежат GlassGfx.
         unsafe { self.gfx.destroy(gl) };
+    }
+
+    pub fn release_pending(&mut self, gl: &glow::Context) {
+        if self.active.is_none() && (!self.tiles.is_empty() || self.bg_thumb_tex.is_some()) {
+            let _guard = GlStateGuard::new(gl);
+            self.destroy_tex();
+        }
+    }
+
+    pub fn teardown(&mut self) {
+        self.destroy_tex();
+        self.gpu = None;
     }
 
     /// Освободить все текстуры изображения (teardown / пересоздание).

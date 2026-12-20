@@ -287,6 +287,9 @@ impl Renderer {
             return;
         };
 
+        self.image_pass.release_pending(gl);
+        self.video_pass.release_pending(gl);
+
         // Видео активно — рендерим его (кадры из очереди, A/V-синхронизация);
         // иначе — пасс изображений/обложек.
         if self.video_pass.has_video() {
@@ -620,7 +623,7 @@ impl Renderer {
             // SAFETY: контекст current.
             unsafe { self.video_pass.destroy_gfx(gl) };
         }
-        self.image_pass.destroy_tex();
+        self.image_pass.teardown();
         self.video_pass.destroy_tex();
         self.mode = ActiveMediaMode::Empty;
         self.ctx = None;

@@ -891,6 +891,8 @@ pub struct VideoPass {
     /// (пересоздание только при смене формата/размера). Создание/удаление
     /// GL-текстур на каждый кадр — источник дёрганий (mem-manager драйвера).
     tex_cache: Vec<placebo::pl_tex>,
+    /// Смена файла из UI откладывает освобождение до current-контекста.
+    pending_tex: Vec<placebo::pl_tex>,
     /// Геометрия кэша: (формат, ширина, высота).
     tex_key: Option<(c_int, u32, u32)>,
     /// PTS последнего показанного кадра (защита от показа более старого
@@ -956,6 +958,7 @@ impl VideoPass {
             current: None,
             gpu: None,
             tex_cache: Vec::new(),
+            pending_tex: Vec::new(),
             tex_key: None,
             last_shown_pts: None,
             last_clock_us: None,
@@ -1143,6 +1146,7 @@ impl VideoPass {
                 engine.set_container_track(sub_extradata);
             }
         }
+        self.clear_subtitles();
         self.subs = Some(Subtitles {
             engine,
             events,
@@ -1212,14 +1216,15 @@ impl VideoPass {
     pub fn clear(&mut self) {
         self.source = None;
         self.queue.clear();
-        self.destroy_tex();
         self.current = None;
+        self.pending_tex.append(&mut self.tex_cache);
+        self.tex_key = None;
         self.wall_last = None;
         self.dropped = 0;
         self.last_shown_pts = None;
         self.last_clock_us = None;
         self.first_displayed = false;
-        self.subs = None;
+        self.clear_subtitles();
         self.gate = None;
         self.user_pause = false;
         self.last_render = None;
@@ -1230,6 +1235,29 @@ impl VideoPass {
         self.edits = VideoEdits::default();
         self.compare = false;
         self.pending_step = None;
+    }
+
+    fn clear_subtitles(&mut self) {
+        if let Some(overlays) = self.subs.take().and_then(|subs| subs.overlays) {
+            self.pending_tex.push(overlays.atlas);
+        }
+    }
+
+    /// Вызывается до выбора активного пасса, даже при переходе видео → фото.
+    pub fn release_pending(&mut self, gl: &glow::Context) {
+        if !self.pending_tex.is_empty()
+            && let Some(gpu) = self.gpu
+        {
+            let _guard = GlStateGuard::new(gl);
+            self.destroy_pending(gpu);
+        }
+    }
+
+    fn destroy_pending(&mut self, gpu: placebo::pl_gpu) {
+        for mut tex in self.pending_tex.drain(..) {
+            // SAFETY: текстуры сняты с показа и принадлежат текущему gpu.
+            unsafe { placebo::pl_tex_destroy(gpu, &mut tex) };
+        }
     }
 
     /// Освободить GL-ресурсы цветокоррекции (teardown: контекст умирает).
@@ -1244,15 +1272,11 @@ impl VideoPass {
     /// Освободить текстуры кэша планов и атлас субтитров
     /// (teardown / пересоздание).
     pub fn destroy_tex(&mut self) {
-        if let Some(gpu) = self.gpu {
+        if let Some(gpu) = self.gpu.take() {
+            settings::global().invalidate_gpu_resources();
+            self.destroy_pending(gpu);
             self.destroy_frame_texs(gpu);
-            if let Some(subs) = &mut self.subs
-                && let Some(overlays) = subs.overlays.take()
-            {
-                let mut atlas = overlays.atlas;
-                // SAFETY: единственная обёртка атласа.
-                unsafe { placebo::pl_tex_destroy(gpu, &mut atlas) };
-            }
+            self.drop_sub_overlays(gpu);
             // Пользовательские шейдеры привязаны к gpu — пересоздать при
             // новом контексте.
             for hook in self.user_hooks.drain(..) {
@@ -1270,6 +1294,7 @@ impl VideoPass {
     /// Уничтожить кэш текстур планов (GL-команды упорядочены в контексте:
     /// предыдущие отрисовки, читавшие эти текстуры, уже выполнены).
     fn destroy_frame_texs(&mut self, gpu: placebo::pl_gpu) {
+        self.current = None;
         for tex in self.tex_cache.drain(..) {
             let mut tex = tex;
             // SAFETY: единственная обёртка pl_tex для этой текстуры.
@@ -2649,10 +2674,9 @@ impl VideoPass {
     /// Разобрать пользовательские шейдеры (только при доступном gpu; тексты
     /// уже прочитаны рабочим потоком). Вызывается из `render`.
     fn update_user_shaders(&mut self, gpu: placebo::pl_gpu) {
-        let sources = settings::global().take_dirty_shaders();
-        if sources.is_empty() {
+        let Some(sources) = settings::global().take_dirty_shaders() else {
             return;
-        }
+        };
         // Новая порция источников: переразобрать весь список (старые хуки
         // освобождаем — они созданы в этом gpu).
         for hook in self.user_hooks.drain(..) {

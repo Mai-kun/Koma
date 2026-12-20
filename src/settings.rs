@@ -93,19 +93,23 @@ pub struct Settings {
     icc_dirty: AtomicBool,
 }
 
-static SETTINGS: Settings = Settings {
-    quality: AtomicU8::new(1),
-    deband: AtomicBool::new(true),
-    dither: AtomicBool::new(true),
-    hwaccel: AtomicBool::new(true),
-    sub_mode: AtomicU8::new(0),
-    shaders: Mutex::new(Vec::new()),
-    shaders_dirty: AtomicBool::new(false),
-    icc: Mutex::new(None),
-    icc_dirty: AtomicBool::new(false),
-};
+static SETTINGS: Settings = Settings::new();
 
 impl Settings {
+    const fn new() -> Self {
+        Self {
+            quality: AtomicU8::new(1),
+            deband: AtomicBool::new(true),
+            dither: AtomicBool::new(true),
+            hwaccel: AtomicBool::new(true),
+            sub_mode: AtomicU8::new(0),
+            shaders: Mutex::new(Vec::new()),
+            shaders_dirty: AtomicBool::new(false),
+            icc: Mutex::new(None),
+            icc_dirty: AtomicBool::new(false),
+        }
+    }
+
     pub fn quality(&self) -> Quality {
         Quality::from_u8(self.quality.load(Ordering::Relaxed))
     }
@@ -183,25 +187,26 @@ impl Settings {
 
     /// Рендер-путь: забрать и разобрать «грязные» шейдеры (только байты,
     /// готовые к `pl_mpv_user_shader_parse`).
-    pub fn take_dirty_shaders(&self) -> Vec<ShaderSource> {
+    pub fn take_dirty_shaders(&self) -> Option<Vec<ShaderSource>> {
         let dirty = self.shaders_dirty.swap(false, Ordering::Relaxed);
         if !dirty {
-            return Vec::new();
+            return None;
         }
-        self.shaders
-            .lock()
-            .ok()
-            .map(|s| {
-                s.iter()
-                    .filter_map(|(_, d)| {
-                        d.as_ref().map(|src| ShaderSource {
-                            name: src.name.clone(),
-                            data: src.data.clone(),
-                        })
+        self.shaders.lock().ok().map(|s| {
+            s.iter()
+                .filter_map(|(_, d)| {
+                    d.as_ref().map(|src| ShaderSource {
+                        name: src.name.clone(),
+                        data: src.data.clone(),
                     })
-                    .collect()
-            })
-            .unwrap_or_default()
+                })
+                .collect()
+        })
+    }
+
+    pub fn invalidate_gpu_resources(&self) {
+        self.mark_shaders_dirty();
+        self.icc_dirty.store(true, Ordering::Relaxed);
     }
 
     pub fn icc_path(&self) -> Option<PathBuf> {
@@ -245,4 +250,26 @@ impl Settings {
 /// Публичный доступ к глобальным настройкам.
 pub fn global() -> &'static Settings {
     &SETTINGS
+}
+
+#[test]
+fn gpu_updates_distinguish_clear_from_unchanged() {
+    let settings = Settings::new();
+    assert!(settings.take_dirty_shaders().is_none());
+    settings.push_shader(
+        "test".into(),
+        Some(ShaderSource {
+            name: "test".into(),
+            data: vec![1],
+        }),
+    );
+    settings.set_icc(Some("test.icc".into()), Some(vec![2]));
+    assert_eq!(settings.take_dirty_shaders().unwrap().len(), 1);
+    assert!(settings.take_dirty_icc().unwrap().is_some());
+    settings.invalidate_gpu_resources();
+    assert_eq!(settings.take_dirty_shaders().unwrap()[0].data, [1]);
+    assert_eq!(settings.take_dirty_icc().unwrap().unwrap().1, [2]);
+    settings.clear_shaders();
+    assert!(settings.take_dirty_shaders().unwrap().is_empty());
+    assert!(settings.take_dirty_shaders().is_none());
 }
