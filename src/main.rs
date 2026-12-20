@@ -1137,8 +1137,11 @@ fn request_thumbs(
         if !in_flight.borrow_mut().insert(m.path.clone()) {
             continue; // декод уже идёт
         }
-        if jobs_tx.send(m.path.clone()).is_ok() {
+        if jobs_tx.try_send(m.path.clone()).is_ok() {
             requested += 1;
+        } else {
+            in_flight.borrow_mut().remove(&m.path);
+            break;
         }
     }
     pending.set(pending.get() + requested);
@@ -1197,6 +1200,7 @@ fn spawn_prefetch(
                     cache.put(img, stamp);
                 }
                 Err(err) => {
+                    cache.finish_failed(&p);
                     tracing::warn!(target: "app", path = %p.display(), error = %err, "предзагрузка не удалась");
                 }
             }
@@ -1587,7 +1591,7 @@ fn main() -> anyhow::Result<()> {
     let thumbs: ThumbCache = Rc::new(RefCell::new(HashMap::new()));
     let thumb_pending = Rc::new(Cell::new(0usize));
     let thumb_in_flight: Rc<RefCell<HashSet<PathBuf>>> = Rc::new(RefCell::new(HashSet::new()));
-    let (thumb_jobs_tx, thumb_jobs_rx) = crossbeam_channel::unbounded::<PathBuf>();
+    let (thumb_jobs_tx, thumb_jobs_rx) = crossbeam_channel::bounded::<PathBuf>(96);
     let (thumb_tx, thumb_rx) = crossbeam_channel::bounded::<(PathBuf, Option<gallery::Thumb>)>(64);
     // Панель «Треки» (аудио): кэш метаданных + каналы фонового чтения
     // (единственный воркер: lofty/zune-image, результаты - каналом;
@@ -3021,6 +3025,17 @@ fn main() -> anyhow::Result<()> {
                             &t.rgba, t.width, t.height,
                         ),
                     );
+                    if thumbs.borrow().len() >= 192 {
+                        let pl = playlist.borrow();
+                        let near: HashSet<_> = pl
+                            .items()
+                            .iter()
+                            .skip(pl.position().saturating_sub(40))
+                            .take(81)
+                            .map(|m| &m.path)
+                            .collect();
+                        thumbs.borrow_mut().retain(|p, _| near.contains(p));
+                    }
                     thumbs.borrow_mut().insert(
                         path,
                         CachedThumb {

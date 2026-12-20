@@ -109,13 +109,9 @@ impl PrefetchCache {
 
     /// Положить результат воркера (только актуальной генерации).
     pub fn put(&self, img: DecodedImage, stamp: u64) {
-        let cur_gen = self.generation.load(Ordering::Relaxed);
-        tracing::debug!(target: "app", path = %img.path, stamp, cur_gen, "кэш предзагрузки: put");
         let path = PathBuf::from(&img.path);
         let mut inner = self.inner.lock().expect("prefetch lock");
-        let is_target = inner.last_target.as_deref() == Some(&path);
-        // Устаревшее поколение - результат никому не нужен (если только это не текущая цель).
-        if cur_gen != stamp && !is_target {
+        if self.generation.load(Ordering::Acquire) != stamp {
             inner.in_flight.remove(&path);
             return;
         }
@@ -168,7 +164,15 @@ impl PrefetchCache {
     /// Задача ещё не завершена (не спавним дубликат).
     pub fn mark_in_flight(&self, path: &Path) -> bool {
         let mut inner = self.inner.lock().expect("prefetch lock");
-        inner.in_flight.insert(path.to_path_buf())
+        inner.in_flight.len() < 4 && inner.in_flight.insert(path.to_path_buf())
+    }
+
+    pub fn finish_failed(&self, path: &Path) {
+        self.inner
+            .lock()
+            .expect("prefetch lock")
+            .in_flight
+            .remove(path);
     }
 
     /// Кэш устарел (переименование/удаление/сохранение поверх) - сброс.
@@ -178,7 +182,7 @@ impl PrefetchCache {
             inner.total_bytes = inner.total_bytes.saturating_sub(image_bytes(&removed));
         }
         inner.order.retain(|p| p != path);
-        inner.in_flight.remove(path);
+        self.bump_generation();
     }
 
     /// Полный сброс (смена папки/источника).
@@ -347,6 +351,24 @@ mod tests {
     }
 
     /// mark_in_flight: true один раз, после put - можно снова.
+    #[test]
+    fn invalidate_rejects_late_target_and_bounds_decoders() {
+        let cache = PrefetchCache::new(5);
+        let x = Path::new("x");
+        cache.prepare_for_target(x);
+        let stamp = cache.generation().load(Ordering::Acquire);
+        for p in ["x", "a", "b", "c"] {
+            assert!(cache.mark_in_flight(Path::new(p)));
+        }
+        assert!(!cache.mark_in_flight(Path::new("d")));
+        cache.invalidate(x);
+        cache.put(img("x"), stamp);
+        assert!(cache.get(x).is_none());
+        assert!(cache.mark_in_flight(x));
+        cache.finish_failed(x);
+        assert!(cache.mark_in_flight(x));
+    }
+
     #[test]
     fn in_flight_dedup() {
         let cache = PrefetchCache::new(5);
