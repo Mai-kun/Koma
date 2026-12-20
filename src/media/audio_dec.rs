@@ -19,7 +19,7 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::{MetadataOptions, StandardVisualKey, Visual};
-use symphonia::core::units::Time;
+use symphonia::core::units::{Time, TimeBase, Timestamp};
 
 /// Статус декодирования одного пакета.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -360,6 +360,8 @@ pub struct SymphoniaDecoder {
     reader: Box<dyn FormatReader>,
     decoder: Box<dyn SymphAudioDecoder>,
     track_id: u32,
+    time_base: Option<TimeBase>,
+    seek_target: Option<Timestamp>,
     /// Кодек-параметры дорожки (для пересоздания декодера на ResetRequired).
     codec_params: symphonia::core::codecs::audio::AudioCodecParameters,
     sample_rate: u32,
@@ -514,6 +516,8 @@ impl SymphoniaDecoder {
             reader,
             decoder,
             track_id,
+            time_base: track.time_base,
+            seek_target: None,
             codec_params,
             sample_rate,
             channels: 0,
@@ -539,13 +543,14 @@ impl SymphoniaDecoder {
     /// Перемотка без восстановления: seek ридера + сброс декодера/ресемплера.
     fn seek_internal(&mut self, pos_us: u64) -> Result<(), AudioError> {
         let time = Time::from_nanos_u64(pos_us.saturating_mul(1_000));
-        self.reader.seek(
+        let reached = self.reader.seek(
             SeekMode::Accurate,
             SeekTo::Time {
                 time,
-                track_id: None,
+                track_id: Some(self.track_id),
             },
         )?;
+        self.seek_target = Some(reached.required_ts);
         self.decoder.reset();
         self.resampler.reset();
         self.inter_buf.clear();
@@ -672,7 +677,25 @@ impl AudioDecoder for SymphoniaDecoder {
             self.inter_buf.clear();
             buf.copy_to_vec_interleaved::<f32>(&mut self.inter_buf);
             downmix_to_stereo(&self.inter_buf, channels.max(1), &mut self.stereo_buf);
-            self.resampler.push(&self.stereo_buf, out_pcm);
+            // Accurate seeks land on a packet boundary at or before the target.
+            // Decode for codec history, but exclude preroll from the resampler.
+            let mut skip = 0;
+            if let Some(target) = self.seek_target {
+                if let Some(tb) = self.time_base
+                    && target > packet.pts
+                {
+                    let ticks = target.get().abs_diff(packet.pts.get());
+                    let frames =
+                        (u128::from(ticks) * u128::from(tb.numer.get()) * u128::from(rate))
+                            .div_ceil(u128::from(tb.denom.get()));
+                    if frames >= (self.stereo_buf.len() / 2) as u128 {
+                        continue;
+                    }
+                    skip = frames as usize * 2;
+                }
+                self.seek_target = None;
+            }
+            self.resampler.push(&self.stereo_buf[skip..], out_pcm);
             self.eof = false;
             if out_pcm.is_empty() {
                 continue; // пустой/полностью тримированный пакет
@@ -1182,11 +1205,7 @@ mod tests {
         while let DecodeStatus::Progress = dec.decode_next_packet(&mut pcm).unwrap() {
             frames_after += (pcm.len() / 2) as u64;
         }
-        // После seek на 1.5 c остаётся ~1.5 c (допуск на выравнивание пакета).
-        assert!(
-            (68_000..=75_000).contains(&frames_after),
-            "кадров после seek: {frames_after}"
-        );
+        assert_eq!(frames_after, 72_000, "packet preroll was replayed");
 
         // Обложки нет — None.
         assert_eq!(dec.extract_cover_art(), None);
