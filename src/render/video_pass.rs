@@ -3,7 +3,7 @@
 //!
 //! Системный libplacebo собран БЕЗ libav-поддержки (нет `pl_map_avframe`),
 //! поэтому `AVFrame` -> `pl_frame` маппится вручную: планы загружаются через
-//! `pl_upload_plane` (раскладка пиксельного формата — [`plane_specs`]),
+//! `pl_upload_plane` (раскладка пиксельного формата — [`layout_for`]),
 //! колорметрия и HDR-метаданные (MasteringDisplay/ContentLight side data)
 //! переносятся из полей `AVFrame` в `pl_color_repr`/`pl_color_space`.
 //! Рендер — `pl_render_image` с дефолтными параметрами (`pl_render_default_params`
@@ -483,6 +483,9 @@ pub struct VideoSource {
 /// Загруженный кадр (текстуры планов живут в кэше [`VideoPass::tex_cache`]).
 struct Current {
     frame: VideoFrame,
+    planes: [placebo::pl_plane; 4],
+    num_planes: c_int,
+    bits: placebo::pl_bit_encoding,
 }
 
 /// Контейнер оверлеев субтитров текущего кадра: атлас-текстура R8 + части.
@@ -513,149 +516,65 @@ struct Subtitles {
     plain_text: Option<String>,
 }
 
-/// Спецификация плана пиксельного формата (для `pl_plane_data`).
-/// Раскладка переиспользуется снимком кадра (`media::snapshot`) для смещений
-/// хромы при кропе.
+/// Only byte-aligned, uniform-depth formats from pixfmt_from_int are accepted.
+#[derive(Clone, Default)]
 pub(crate) struct PlaneSpec {
-    /// Сдвиг размера плана (0 = полный, 1 = полсубдискретизации).
-    pub(crate) w_shift: u32,
-    pub(crate) h_shift: u32,
-    /// Число компонентов плана.
-    pub(crate) components: usize,
-    /// Соответствие компонентов каналов RGBA (R=0, G=1, B=2).
-    pub(crate) map: [c_int; 4],
-    /// Байт на пиксель (на компонент при interleaved).
-    pub(crate) pixel_stride: usize,
-    /// Бит на компонент (8 или 16).
-    pub(crate) bits: usize,
-}
-
-/// Возвращает раскладку планов пиксельного формата (None — не поддержан).
-pub(crate) fn layout_for(pixfmt: av::AVPixelFormat) -> Option<Layout> {
-    use av::AVPixelFormat as P;
-    let layout = |planes: Vec<PlaneSpec>| Some(Layout { planes });
-    match pixfmt {
-        P::AV_PIX_FMT_YUV420P | P::AV_PIX_FMT_YUVJ420P => {
-            layout(vec![full(1, 8, 0), half(1, 8, 1), half(1, 8, 2)])
-        }
-        P::AV_PIX_FMT_YUV422P | P::AV_PIX_FMT_YUVJ422P => layout(vec![
-            full(1, 8, 0),
-            PlaneSpec {
-                w_shift: 1,
-                h_shift: 0,
-                ..half(1, 8, 1)
-            },
-            PlaneSpec {
-                w_shift: 1,
-                h_shift: 0,
-                ..half(1, 8, 2)
-            },
-        ]),
-        P::AV_PIX_FMT_YUV444P | P::AV_PIX_FMT_YUVJ444P => {
-            layout(vec![full(1, 8, 0), full(1, 8, 1), full(1, 8, 2)])
-        }
-        P::AV_PIX_FMT_NV12 => layout(vec![
-            full(1, 8, 0),
-            // interleaved CbCr: один план с двумя компонентами.
-            PlaneSpec {
-                w_shift: 1,
-                h_shift: 1,
-                components: 2,
-                map: [1, 2, 0, 0],
-                pixel_stride: 2,
-                bits: 8,
-            },
-        ]),
-        P::AV_PIX_FMT_NV21 => layout(vec![
-            full(1, 8, 0),
-            PlaneSpec {
-                w_shift: 1,
-                h_shift: 1,
-                components: 2,
-                map: [2, 1, 0, 0],
-                pixel_stride: 2,
-                bits: 8,
-            },
-        ]),
-        P::AV_PIX_FMT_YUV420P10LE | P::AV_PIX_FMT_YUV420P16LE => {
-            layout(vec![full(2, 16, 0), half(2, 16, 1), half(2, 16, 2)])
-        }
-        P::AV_PIX_FMT_YUV422P10LE | P::AV_PIX_FMT_YUV422P16LE => layout(vec![
-            full(2, 16, 0),
-            PlaneSpec {
-                w_shift: 1,
-                h_shift: 0,
-                ..half(2, 16, 1)
-            },
-            PlaneSpec {
-                w_shift: 1,
-                h_shift: 0,
-                ..half(2, 16, 2)
-            },
-        ]),
-        P::AV_PIX_FMT_YUV444P10LE | P::AV_PIX_FMT_YUV444P16LE => {
-            layout(vec![full(2, 16, 0), full(2, 16, 1), full(2, 16, 2)])
-        }
-        P::AV_PIX_FMT_P010LE | P::AV_PIX_FMT_P016LE => layout(vec![
-            full(2, 16, 0),
-            PlaneSpec {
-                w_shift: 1,
-                h_shift: 1,
-                components: 2,
-                map: [1, 2, 0, 0],
-                pixel_stride: 2,
-                bits: 16,
-            },
-        ]),
-        P::AV_PIX_FMT_GBRP | P::AV_PIX_FMT_GBRP10LE | P::AV_PIX_FMT_GBRP16LE => layout(vec![
-            full(1, 8, 1),
-            full(1, 8, 2),
-            full(1, 8, 0), // порядок планов G, B, R
-        ]),
-        P::AV_PIX_FMT_RGB24 => layout(vec![full(3, 8, 0).with_components(3)]),
-        P::AV_PIX_FMT_BGR24 => layout(vec![PlaneSpec {
-            map: [2, 1, 0, 0],
-            ..full(3, 8, 0).with_components(3)
-        }]),
-        P::AV_PIX_FMT_GRAY8 => layout(vec![full(1, 8, 0)]),
-        P::AV_PIX_FMT_GRAY16LE => layout(vec![full(2, 16, 0)]),
-        _ => None,
-    }
-}
-
-/// Полный план одиночного компонента (Y).
-fn full(pixel_stride: usize, bits: usize, channel: c_int) -> PlaneSpec {
-    PlaneSpec {
-        w_shift: 0,
-        h_shift: 0,
-        components: 1,
-        map: [channel, 0, 0, 0],
-        pixel_stride,
-        bits,
-    }
-}
-
-/// Полусубдискретизированный план одиночного компонента (хрома).
-fn half(pixel_stride: usize, bits: usize, channel: c_int) -> PlaneSpec {
-    PlaneSpec {
-        w_shift: 1,
-        h_shift: 1,
-        components: 1,
-        map: [channel, 0, 0, 0],
-        pixel_stride,
-        bits,
-    }
+    pub(crate) w_shift: u8,
+    pub(crate) h_shift: u8,
+    pixel_stride: usize,
+    components: usize,
+    map: [c_int; 4],
+    sizes: [c_int; 4],
 }
 
 impl PlaneSpec {
-    fn with_components(mut self, n: usize) -> Self {
-        self.components = n;
-        self
+    fn dimensions(&self, width: u32, height: u32) -> (u32, u32) {
+        (
+            width.div_ceil(1 << self.w_shift),
+            height.div_ceil(1 << self.h_shift),
+        )
     }
 }
 
 pub(crate) struct Layout {
     pub(crate) planes: Vec<PlaneSpec>,
+    bits: placebo::pl_bit_encoding,
+}
+
+pub(crate) fn layout_for(pixfmt: av::AVPixelFormat) -> Option<Layout> {
+    pixfmt_from_int(pixfmt as i32)?;
+    crate::media::ffmpeg_lazy::FfmpegRuntime::get().ok()?;
+    // SAFETY: libavutil returns an immutable static descriptor or null.
+    let desc = unsafe { av::av_pix_fmt_desc_get(pixfmt).as_ref()? };
+    let first = &desc.comp[0];
+    let bytes = (first.depth + first.shift + 7) / 8;
+    let bits = placebo::pl_bit_encoding {
+        sample_depth: bytes * 8,
+        color_depth: first.depth,
+        bit_shift: first.shift,
+    };
+    let mut planes = Vec::with_capacity(3);
+    for (channel, c) in desc.comp[..desc.nb_components as usize].iter().enumerate() {
+        let p = usize::try_from(c.plane).ok()?;
+        if p >= 4 || c.depth != first.depth || c.shift != first.shift || c.offset % bytes != 0 {
+            return None;
+        }
+        // GBRP lists R first, even though its plane number is 2.
+        if p >= planes.len() {
+            planes.resize(p + 1, PlaneSpec::default());
+        }
+        let plane = &mut planes[p];
+        if channel == 1 || channel == 2 {
+            plane.w_shift = desc.log2_chroma_w;
+            plane.h_shift = desc.log2_chroma_h;
+        }
+        let slot = usize::try_from(c.offset / bytes).ok()?;
+        *plane.map.get_mut(slot)? = channel as c_int;
+        plane.sizes[slot] = bits.sample_depth;
+        plane.components += 1;
+        plane.pixel_stride = usize::try_from(c.step).ok()?;
+    }
+    Some(Layout { planes, bits })
 }
 
 /// Безопасная конверсия `AVFrame.format` (c_int) в пиксельный формат:
@@ -697,27 +616,73 @@ unsafe fn zeroed<T>() -> T {
     unsafe { core::mem::zeroed() }
 }
 
-/// AVFrame -> pl_color_system (конверсия AVCOL_SPC).
-fn color_system(spc: av::AVColorSpace, is_yuv: bool) -> placebo::pl_color_system {
+/// Matrix selection shared with the CPU snapshot path. Match libplacebo's
+/// resolution heuristic when a YUV frame is untagged or incorrectly tagged RGB.
+pub(crate) fn source_matrix(f: &av::AVFrame, fmt: av::AVPixelFormat) -> av::AVColorSpace {
+    use av::{AVColorSpace as S, AVPixelFormat as P};
+    match fmt {
+        P::AV_PIX_FMT_RGB24
+        | P::AV_PIX_FMT_BGR24
+        | P::AV_PIX_FMT_GBRP
+        | P::AV_PIX_FMT_GBRP10LE
+        | P::AV_PIX_FMT_GBRP16LE => S::AVCOL_SPC_RGB,
+        _ => match f.colorspace {
+            S::AVCOL_SPC_BT709
+            | S::AVCOL_SPC_BT470BG
+            | S::AVCOL_SPC_SMPTE170M
+            | S::AVCOL_SPC_SMPTE240M
+            | S::AVCOL_SPC_BT2020_NCL
+            | S::AVCOL_SPC_BT2020_CL => f.colorspace,
+            _ if f.width >= 1280 || f.height > 576 => S::AVCOL_SPC_BT709,
+            _ => S::AVCOL_SPC_BT470BG,
+        },
+    }
+}
+
+pub(crate) fn full_range(f: &av::AVFrame, fmt: av::AVPixelFormat) -> bool {
+    use av::{AVColorRange as R, AVPixelFormat as P};
+    match f.color_range {
+        R::AVCOL_RANGE_JPEG => true,
+        R::AVCOL_RANGE_MPEG => false,
+        _ => {
+            matches!(
+                fmt,
+                P::AV_PIX_FMT_YUVJ420P
+                    | P::AV_PIX_FMT_YUVJ422P
+                    | P::AV_PIX_FMT_YUVJ444P
+                    | P::AV_PIX_FMT_GRAY8
+                    | P::AV_PIX_FMT_GRAY16LE
+            ) || source_matrix(f, fmt) == av::AVColorSpace::AVCOL_SPC_RGB
+        }
+    }
+}
+
+fn color_system(spc: av::AVColorSpace) -> placebo::pl_color_system {
     use av::AVColorSpace as S;
     match spc {
         S::AVCOL_SPC_BT709 => placebo::pl_color_system_PL_COLOR_SYSTEM_BT_709,
-        S::AVCOL_SPC_BT470BG | S::AVCOL_SPC_SMPTE170M | S::AVCOL_SPC_SMPTE240M => {
-            placebo::pl_color_system_PL_COLOR_SYSTEM_BT_601
-        }
+        S::AVCOL_SPC_SMPTE240M => placebo::pl_color_system_PL_COLOR_SYSTEM_SMPTE_240M,
         S::AVCOL_SPC_BT2020_NCL => placebo::pl_color_system_PL_COLOR_SYSTEM_BT_2020_NC,
         S::AVCOL_SPC_BT2020_CL => placebo::pl_color_system_PL_COLOR_SYSTEM_BT_2020_C,
         S::AVCOL_SPC_RGB => placebo::pl_color_system_PL_COLOR_SYSTEM_RGB,
-        // Неизвестно: для YUV выбираем по разрешению (HD -> 709, SD -> 601),
-        // RGB-планы — RGB.
-        _ => {
-            if is_yuv {
-                placebo::pl_color_system_PL_COLOR_SYSTEM_UNKNOWN
-            } else {
-                placebo::pl_color_system_PL_COLOR_SYSTEM_RGB
-            }
-        }
+        _ => placebo::pl_color_system_PL_COLOR_SYSTEM_BT_601,
     }
+}
+
+fn chroma_offset(loc: av::AVChromaLocation) -> (f32, f32) {
+    use av::AVChromaLocation as L;
+    let loc = match loc {
+        L::AVCHROMA_LOC_CENTER => placebo::pl_chroma_location_PL_CHROMA_CENTER,
+        L::AVCHROMA_LOC_TOPLEFT => placebo::pl_chroma_location_PL_CHROMA_TOP_LEFT,
+        L::AVCHROMA_LOC_TOP => placebo::pl_chroma_location_PL_CHROMA_TOP_CENTER,
+        L::AVCHROMA_LOC_BOTTOMLEFT => placebo::pl_chroma_location_PL_CHROMA_BOTTOM_LEFT,
+        L::AVCHROMA_LOC_BOTTOM => placebo::pl_chroma_location_PL_CHROMA_BOTTOM_CENTER,
+        _ => placebo::pl_chroma_location_PL_CHROMA_LEFT,
+    };
+    let (mut x, mut y) = (0.0, 0.0);
+    // SAFETY: both outputs are live for this synchronous libplacebo call.
+    unsafe { placebo::pl_chroma_location_offset(loc, &mut x, &mut y) };
+    (x, y)
 }
 
 /// AVFrame -> pl_color_primaries (конверсия AVCOL_PRI).
@@ -730,9 +695,8 @@ fn color_primaries(pri: av::AVColorPrimaries) -> placebo::pl_color_primaries {
             placebo::pl_color_primaries_PL_COLOR_PRIM_BT_601_525
         }
         P::AVCOL_PRI_BT2020 => placebo::pl_color_primaries_PL_COLOR_PRIM_BT_2020,
-        P::AVCOL_PRI_SMPTE432 | P::AVCOL_PRI_SMPTE431 => {
-            placebo::pl_color_primaries_PL_COLOR_PRIM_DCI_P3
-        }
+        P::AVCOL_PRI_SMPTE431 => placebo::pl_color_primaries_PL_COLOR_PRIM_DCI_P3,
+        P::AVCOL_PRI_SMPTE432 => placebo::pl_color_primaries_PL_COLOR_PRIM_DISPLAY_P3,
         _ => placebo::pl_color_primaries_PL_COLOR_PRIM_UNKNOWN,
     }
 }
@@ -786,11 +750,9 @@ unsafe fn map_hdr_metadata(frame: *const av::AVFrame, hdr: &mut placebo::pl_hdr_
         {
             if m.has_luminance != 0 && m.max_luminance.den > 0 {
                 hdr.max_luma = m.max_luminance.num as f32 / m.max_luminance.den as f32;
-                // min_luminance в FFmpeg — 1/10000 кд/м², в libplacebo —
-                // доля от 10000 кд/м² ([0..1]).
+                // Both libraries express mastering luminance in cd/m².
                 if m.min_luminance.den > 0 {
-                    hdr.min_luma =
-                        m.min_luminance.num as f32 / m.min_luminance.den as f32 / 10_000.0;
+                    hdr.min_luma = m.min_luminance.num as f32 / m.min_luminance.den as f32;
                 }
             }
             if m.has_primaries != 0 {
@@ -1699,10 +1661,7 @@ impl VideoPass {
         // Параметры рендера (пресет качества + тумблеры + хуки; указатель
         // hooks копируется — user_hooks не меняются на время отрисовки).
         let params = self.build_params();
-        // Копия tex-хэндлов кэша: build_image_frame возвращает самодостаточный
-        // pl_frame (без заёма self), дальше возможны &mut self вызовы.
-        let texs: Vec<placebo::pl_tex> = self.tex_cache.clone();
-        let image = unsafe { Self::build_image_frame(cur, &texs, q, frame_crop.as_ref())? };
+        let image = unsafe { Self::build_image_frame(cur, q, frame_crop.as_ref())? };
 
         let result = if color_active {
             // Цветокоррекция активна: кадр без субтитров -> RT, uniform-пассы,
@@ -1833,6 +1792,8 @@ impl VideoPass {
             (f.width.max(0) as u32, f.height.max(0) as u32)
         };
 
+        // Once uploads start, a failed plane must not expose a mix of frames.
+        self.current = None;
         // Смена геометрии: пересоздать кэш текстур.
         let key = (pixfmt_i, width, height);
         let cache_ready = self.tex_key == Some(key) && self.tex_cache.len() == spec.planes.len();
@@ -1843,44 +1804,73 @@ impl VideoPass {
                 .resize_with(spec.planes.len(), core::ptr::null);
         }
 
+        let mut planes: [placebo::pl_plane; 4] = unsafe { zeroed() };
+        // SAFETY: the incoming frame owns the metadata and plane buffers.
+        let f = unsafe { &*frame.frame.as_ptr() };
+        let (sx, sy) = chroma_offset(f.chroma_location);
         for (i, spec) in spec.planes.iter().enumerate() {
-            // SAFETY: планы кадра валидны (data[i], linesize[i]).
-            let (data, row_stride) = unsafe {
-                let f = &*frame.frame.as_ptr();
-                (f.data[i], f.linesize[i])
+            let (pw, ph) = spec.dimensions(width, height);
+            let stride = f.linesize[i];
+            let row_stride = stride.unsigned_abs() as usize;
+            anyhow::ensure!(
+                pw > 0
+                    && ph > 0
+                    && !f.data[i].is_null()
+                    && row_stride >= pw as usize * spec.pixel_stride,
+                "неверные размеры или шаг плана {i}"
+            );
+            // With negative linesize, AVFrame points at the last physical row.
+            let data = if stride < 0 {
+                // SAFETY: move within this frame's plane to the lowest address.
+                unsafe { f.data[i].offset((ph - 1) as isize * stride as isize) }
+            } else {
+                f.data[i]
             };
-            anyhow::ensure!(!data.is_null() && row_stride > 0, "пустой план {i} кадра");
-            let pw = width >> spec.w_shift;
-            let ph = height >> spec.h_shift;
-            anyhow::ensure!(pw > 0 && ph > 0, "нулевые размеры плана {i}");
 
             let data = placebo::pl_plane_data {
                 type_: placebo::pl_fmt_type_PL_FMT_UNORM,
                 width: pw as c_int,
                 height: ph as c_int,
-                component_size: [spec.bits as c_int, 0, 0, 0],
+                component_size: spec.sizes,
                 component_pad: [0, 0, 0, 0],
                 component_map: spec.map,
                 pixel_stride: spec.pixel_stride,
-                row_stride: row_stride as usize,
+                row_stride,
                 pixels: data as *const c_void,
                 ..unsafe { zeroed() }
             };
-            let mut plane = unsafe { zeroed::<placebo::pl_plane>() };
+            let plane = &mut planes[i];
             // SAFETY: data ссылается на валидную память плана кадра; кадр
             // живёт до конца загрузки (очередь держит AVFrame); tex — наш
             // кэш (NULL при пересоздании — тогда libplacebo создаст новый).
-            let ok =
-                unsafe { placebo::pl_upload_plane(gpu, &mut plane, &mut self.tex_cache[i], &data) };
+            let ok = unsafe { placebo::pl_upload_plane(gpu, plane, &mut self.tex_cache[i], &data) };
             if !ok || self.tex_cache[i].is_null() {
                 // Кэш недействителен (несовместимые параметры): сбросить,
                 // следующий кадр пересоздаст текстуры.
                 self.destroy_frame_texs(gpu);
                 anyhow::bail!("pl_upload_plane плана {i} не удался (см. лог libplacebo)");
             }
+            // pl_upload_plane determines the component mapping. Preserve it and
+            // verify that the sampled UNORM precision matches the bit encoding.
+            let fmt = unsafe { &*(*self.tex_cache[i]).params.format };
+            anyhow::ensure!(
+                fmt.type_ == placebo::pl_fmt_type_PL_FMT_UNORM
+                    && fmt.component_depth[..spec.components]
+                        .iter()
+                        .all(|&b| b == spec.sizes[0]),
+                "неверная глубина текстуры плана {i}"
+            );
+            plane.flipped = stride < 0;
+            plane.shift_x = if spec.w_shift > 0 { sx } else { 0.0 };
+            plane.shift_y = if spec.h_shift > 0 { sy } else { 0.0 };
         }
 
-        self.current = Some(Current { frame });
+        self.current = Some(Current {
+            frame,
+            planes,
+            num_planes: spec.planes.len() as c_int,
+            bits: spec.bits,
+        });
         Ok(())
     }
 
@@ -2189,7 +2179,6 @@ impl VideoPass {
     /// Кадр валиден (жив в `self.current`), `tex_cache` заполнен `display`.
     unsafe fn build_image_frame(
         cur: &Current,
-        tex_cache: &[placebo::pl_tex],
         quarters: u8,
         frame_crop: Option<&FrameRect>,
     ) -> anyhow::Result<placebo::pl_frame> {
@@ -2198,40 +2187,7 @@ impl VideoPass {
         let pixfmt_i = f.format;
         let pixfmt = pixfmt_from_int(pixfmt_i)
             .ok_or_else(|| anyhow::anyhow!("неверный пиксельный формат {pixfmt_i}"))?;
-        let spec =
-            layout_for(pixfmt).ok_or_else(|| anyhow::anyhow!("формат {pixfmt_i} не поддержан"))?;
-
         let (width, height) = (f.width.max(0) as u32, f.height.max(0) as u32);
-        let is_yuv = !matches!(
-            pixfmt,
-            av::AVPixelFormat::AV_PIX_FMT_GBRP
-                | av::AVPixelFormat::AV_PIX_FMT_GBRP10LE
-                | av::AVPixelFormat::AV_PIX_FMT_GBRP16LE
-                | av::AVPixelFormat::AV_PIX_FMT_RGB24
-                | av::AVPixelFormat::AV_PIX_FMT_BGR24
-                | av::AVPixelFormat::AV_PIX_FMT_GRAY8
-                | av::AVPixelFormat::AV_PIX_FMT_GRAY16LE
-        );
-
-        // ---- pl_frame источника: планы (текстуры из кэша VideoPass) ----
-        anyhow::ensure!(
-            tex_cache.len() >= spec.planes.len()
-                && tex_cache[..spec.planes.len()].iter().all(|t| !t.is_null()),
-            "текстуры планов не загружены (display не выполнен)"
-        );
-        let mut planes: [placebo::pl_plane; 4] = unsafe { zeroed() };
-        for (i, spec) in spec.planes.iter().enumerate() {
-            planes[i] = placebo::pl_plane {
-                texture: tex_cache[i],
-                flipped: false,
-                components: spec.components as c_int,
-                component_mapping: spec.map,
-                address_mode: placebo::pl_tex_address_mode_PL_TEX_ADDRESS_CLAMP,
-                // Хрома-планы: сдвиг сэмплирования в 0.5 пикселя.
-                shift_x: if spec.w_shift > 0 { 0.5 } else { 0.0 },
-                shift_y: if spec.h_shift > 0 { 0.5 } else { 0.0 },
-            };
-        }
 
         // ---- Колорметрия + HDR ----
         let mut hdr: placebo::pl_hdr_metadata = unsafe { zeroed() };
@@ -2257,11 +2213,12 @@ impl VideoPass {
         );
 
         Ok(placebo::pl_frame {
-            num_planes: spec.planes.len() as c_int,
-            planes,
+            num_planes: cur.num_planes,
+            planes: cur.planes,
             repr: placebo::pl_color_repr {
-                sys: color_system(f.colorspace, is_yuv),
-                levels: if f.color_range == av::AVColorRange::AVCOL_RANGE_JPEG {
+                bits: cur.bits,
+                sys: color_system(source_matrix(f, pixfmt)),
+                levels: if full_range(f, pixfmt) {
                     placebo::pl_color_levels_PL_COLOR_LEVELS_FULL
                 } else {
                     placebo::pl_color_levels_PL_COLOR_LEVELS_LIMITED
@@ -2798,6 +2755,70 @@ mod tests {
             i64::from(rotation_for(3)),
             i64::from(placebo::PL_ROTATION_270)
         );
+    }
+
+    #[test]
+    fn ten_bit_samples_normalize_equally() {
+        use av::AVPixelFormat as P;
+        for (fmt, shift) in [(P::AV_PIX_FMT_YUV420P10LE, 0), (P::AV_PIX_FMT_P010LE, 6)] {
+            let layout = layout_for(fmt).expect("10-bit layout");
+            assert_eq!(layout.bits.sample_depth, 16);
+            assert_eq!(layout.bits.color_depth, 10);
+            assert_eq!(layout.bits.bit_shift, shift);
+            assert_eq!(layout.planes[1].dimensions(5, 3), (3, 2));
+            let mut repr = placebo::pl_color_repr {
+                sys: placebo::pl_color_system_PL_COLOR_SYSTEM_BT_709,
+                levels: placebo::pl_color_levels_PL_COLOR_LEVELS_LIMITED,
+                bits: layout.bits,
+                ..unsafe { zeroed() }
+            };
+            // SAFETY: libplacebo only mutates the local POD representation.
+            let scale = unsafe { placebo::pl_color_repr_normalize(&mut repr) };
+            for code in [64, 512, 940] {
+                assert_eq!((code << shift) as f32 * scale, (code * 64) as f32);
+            }
+        }
+    }
+
+    #[test]
+    fn interleaved_and_rgb_plane_layouts() {
+        use av::AVPixelFormat as P;
+        for (fmt, stride, sizes, map) in [
+            (P::AV_PIX_FMT_NV12, 2, [8, 8, 0, 0], [1, 2, 0, 0]),
+            (P::AV_PIX_FMT_NV21, 2, [8, 8, 0, 0], [2, 1, 0, 0]),
+            (P::AV_PIX_FMT_P010LE, 4, [16, 16, 0, 0], [1, 2, 0, 0]),
+            (P::AV_PIX_FMT_P016LE, 4, [16, 16, 0, 0], [1, 2, 0, 0]),
+            (P::AV_PIX_FMT_RGB24, 3, [8, 8, 8, 0], [0, 1, 2, 0]),
+            (P::AV_PIX_FMT_BGR24, 3, [8, 8, 8, 0], [2, 1, 0, 0]),
+        ] {
+            let layout = layout_for(fmt).expect("pixel layout");
+            let p = layout.planes.last().expect("packed plane");
+            assert_eq!((p.pixel_stride, p.sizes, p.map), (stride, sizes, map));
+        }
+        let gbr = layout_for(P::AV_PIX_FMT_GBRP10LE).expect("planar RGB");
+        for (p, channel) in gbr.planes.iter().zip([1, 2, 0]) {
+            assert_eq!((p.pixel_stride, p.sizes[0], p.map[0]), (2, 16, channel));
+        }
+    }
+
+    #[test]
+    fn untagged_frames_and_chroma_siting() {
+        use av::{AVChromaLocation as L, AVColorSpace as S, AVPixelFormat as P};
+        crate::media::ffmpeg_lazy::FfmpegRuntime::get().expect("FFmpeg");
+        let mut frame = ffi::AvFrame::new();
+        // SAFETY: unique, live AVFrame with FFmpeg's unspecified defaults.
+        let f = unsafe { &mut *frame.as_mut_ptr() };
+        f.width = 720;
+        f.height = 576;
+        assert_eq!(source_matrix(f, P::AV_PIX_FMT_NV12), S::AVCOL_SPC_BT470BG);
+        f.width = 1280;
+        assert_eq!(source_matrix(f, P::AV_PIX_FMT_NV12), S::AVCOL_SPC_BT709);
+        assert!(!full_range(f, P::AV_PIX_FMT_NV12));
+        assert!(full_range(f, P::AV_PIX_FMT_YUVJ420P));
+        assert!(full_range(f, P::AV_PIX_FMT_RGB24));
+        assert_eq!(chroma_offset(L::AVCHROMA_LOC_LEFT), (-0.5, 0.0));
+        assert_eq!(chroma_offset(L::AVCHROMA_LOC_CENTER), (0.0, 0.0));
+        assert_eq!(chroma_offset(L::AVCHROMA_LOC_TOPLEFT), (-0.5, -0.5));
     }
 
     #[test]
