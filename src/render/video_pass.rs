@@ -74,10 +74,6 @@ const ATLAS_MAX: i32 = 4096;
 const GATE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Период телеметрии рендера (каждый N-й отрисованный кадр).
 const RENDER_LOG_EVERY: u64 = 120;
-/// Дедлайн ожидания кадров покадрового шага: декодер добирает кадры после
-/// seek не мгновенно (ключевой кадр может быть далеко); по таймауту показ
-/// новейшего доступного кадра — шаг не может зависнуть.
-const STEP_TIMEOUT: Duration = Duration::from_millis(300);
 /// Интервал опроса кадров шага (redraw_delay при активном шаге).
 const STEP_POLL: u64 = 8_000;
 
@@ -824,11 +820,10 @@ fn rotation_for(quarters: u8) -> c_int {
 }
 
 /// Заявка покадрового шага: показать новейший декодированный кадр с
-/// `pts_us <= target` (после seek конвейера), с дедлайном ожидания.
+/// `pts_us <= target` (после seek конвейера).
 #[derive(Debug, Clone, Copy)]
 struct StepRequest {
     target_pts: u64,
-    started: Instant,
 }
 
 /// Снимок кадра для экспорта (передаётся в `media::snapshot`).
@@ -978,10 +973,7 @@ impl VideoPass {
     /// Заявка покадрового шага: после seek конвейера показать новейший
     /// декодированный кадр с `pts <= target`. Работает на паузе.
     pub fn begin_step(&mut self, target_pts: u64) {
-        self.pending_step = Some(StepRequest {
-            target_pts,
-            started: Instant::now(),
-        });
+        self.pending_step = Some(StepRequest { target_pts });
     }
 
     /// Захват показанного кадра для снимка: `av_frame_ref` (дёшево, без
@@ -1090,6 +1082,7 @@ impl VideoPass {
     /// расталкиваем нарочитую паузу.
     pub fn on_pause_changed(&mut self, paused: bool) {
         self.user_pause = paused;
+        self.wall_last = None;
     }
 
     /// Подключить субтитровый слой: вшитые шрифты, заголовок ASS-дорожки
@@ -1322,14 +1315,12 @@ impl VideoPass {
         let src = self.source.as_ref()?;
         // Покадровый шаг: опрашиваем конвейер, пока кадры нового поколения
         // не добраны (шаг выполняется на паузе — до проверки user_pause).
-        if let Some(step) = self.pending_step {
-            return Some(
-                if !src.frame_rx.is_empty() || step.started.elapsed() >= STEP_TIMEOUT {
-                    Duration::ZERO
-                } else {
-                    Duration::from_micros(STEP_POLL)
-                },
-            );
+        if self.pending_step.is_some() {
+            return Some(if !src.frame_rx.is_empty() || self.is_ended() {
+                Duration::ZERO
+            } else {
+                Duration::from_micros(STEP_POLL)
+            });
         }
         if self.user_pause {
             return None;
@@ -1362,7 +1353,11 @@ impl VideoPass {
             // (wall_delay = (pts - clock) / speed): на 2x-4x перерисовки
             // приходят чаще (без тормозов), на 0.25x-0.5x — реже (без спама
             // лишними кадрами). Пределы — против спина и сна мимо конца.
-            let in_us = wall_delay_us(head.pts_us, clock_us + EARLY_SLACK_US, clock.speed());
+            let in_us = wall_delay_us(
+                head.pts_us,
+                clock_us.saturating_add(EARLY_SLACK_US),
+                clock.speed(),
+            );
             Some(Duration::from_micros(in_us.clamp(4_000, 50_000)))
         }
     }
@@ -1542,7 +1537,7 @@ impl VideoPass {
                 }
             }
             let have_target = self.queue.iter().any(|f| f.pts_us >= step.target_pts);
-            if have_target || step.started.elapsed() >= STEP_TIMEOUT {
+            if have_target || (self.is_ended() && frame_rx.is_empty()) {
                 // Новейший кадр с pts <= target (порядок показа): предыдущие —
                 // дроп (быстрый показ, без размножения шага).
                 let mut idx = None;
@@ -1570,7 +1565,7 @@ impl VideoPass {
                                     target: "video",
                                     pts_us = pts,
                                     target_us = step.target_pts,
-                                    timed_out = !have_target,
+                                    at_end = !have_target,
                                     "видео: покадровый шаг"
                                 );
                             }
