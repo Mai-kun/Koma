@@ -328,12 +328,16 @@ fn now_hms() -> String {
 
 /// Готовое имя файла снимка: `<видео>_<ЧЧ-ММ-СС>.png`.
 pub fn snapshot_file_name(video_path: Option<&Path>) -> String {
+    snapshot_name_at(video_path, &now_hms())
+}
+
+fn snapshot_name_at(video_path: Option<&Path>, time: &str) -> String {
     let base = video_path
         .and_then(|p| p.file_stem())
         .and_then(|s| s.to_str())
         .unwrap_or("frame")
         .to_string();
-    format!("{base}_{}.png", now_hms())
+    format!("{base}_{time}.png")
 }
 
 /// Папка сохранения снимка: рядом с видео (если папка существует и
@@ -366,19 +370,40 @@ pub fn snapshot_dirs(video_path: Option<&Path>) -> Vec<PathBuf> {
 /// Записать PNG в первую доступную папку (запись = проверка записываемости).
 /// Возвращает путь к файлу.
 pub fn write_png(png: &[u8], file_name: &str, dirs: &[PathBuf]) -> std::io::Result<PathBuf> {
+    use std::io::ErrorKind;
+    let stem = file_name.strip_suffix(".png").unwrap_or(file_name);
+    let mut last_error = std::io::Error::other("нет доступной папки для снимка");
     for dir in dirs {
-        let path = dir.join(file_name);
-        match std::fs::File::create(&path) {
-            Ok(mut f) => {
-                f.write_all(png)?;
-                return Ok(path);
+        let mut path = dir.join(file_name);
+        for suffix in 1.. {
+            match std::fs::File::create_new(&path) {
+                Ok(mut file) => {
+                    if let Err(err) = file.write_all(png) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&path);
+                        return Err(err);
+                    }
+                    return Ok(path);
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    path = dir.join(format!("{stem}-{suffix}.png"));
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::NotFound
+                            | ErrorKind::PermissionDenied
+                            | ErrorKind::ReadOnlyFilesystem
+                    ) =>
+                {
+                    last_error = err;
+                    break;
+                }
+                Err(err) => return Err(err),
             }
-            // Отсутствие папки — нормальный фолбэк (следующий кандидат).
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
         }
     }
-    Err(std::io::Error::other("нет доступной папки для снимка"))
+    Err(last_error)
 }
 
 #[cfg(test)]
@@ -549,7 +574,7 @@ mod tests {
     /// Имя снимка: `<stem>_<ЧЧ-ММ-СС>.png` (суффикс времени — 8+2 символа).
     #[test]
     fn snapshot_name_format() {
-        let name = snapshot_file_name(Some(Path::new("/media/clip.mkv")));
+        let name = snapshot_name_at(Some(Path::new("/media/clip.mkv")), "11-22-33");
         assert!(
             name.starts_with("clip_") && name.ends_with(".png"),
             "{name}"
@@ -557,7 +582,8 @@ mod tests {
         let suffix = name.trim_start_matches("clip_").trim_end_matches(".png");
         assert_eq!(suffix.len(), 8, "ЧЧ-ММ-СС: {suffix}");
         assert_eq!(suffix.matches('-').count(), 2);
-        assert_eq!(snapshot_file_name(None), format!("frame_{}.png", suffix));
+        assert_eq!(suffix, "11-22-33");
+        assert_eq!(snapshot_name_at(None, suffix), "frame_11-22-33.png");
     }
 
     /// Папки сохранения: рядом с видео первыми, «Изображения» и temp —
@@ -575,6 +601,11 @@ mod tests {
         cand.push(std::env::temp_dir());
         let path = write_png(b"png", &name, &cand).expect("запись снимка");
         assert_eq!(path.parent(), Some(std::env::temp_dir().as_path()));
+        let second = write_png(b"second", &name, &cand).expect("повторный снимок");
+        assert_ne!(path, second);
+        assert_eq!(std::fs::read(&path).unwrap(), b"png");
+        assert_eq!(std::fs::read(&second).unwrap(), b"second");
+        std::fs::remove_file(&second).ok();
         std::fs::remove_file(&path).ok();
     }
 }
