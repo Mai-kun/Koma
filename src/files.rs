@@ -10,8 +10,213 @@
 //! через `dbus-send` (выделение файла), фоллбэк — `xdg-open` родительской
 //! папки; Windows — `explorer /select`.
 
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Serialize only the final source check and mutation across Koma workers.
+static COMMIT: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileVersion {
+    len: u64,
+    modified: SystemTime,
+    identity: (u64, u64),
+}
+
+impl FileVersion {
+    pub(crate) fn read(path: &Path) -> anyhow::Result<Self> {
+        let meta = fs::symlink_metadata(path)?;
+        anyhow::ensure!(meta.is_file(), "не обычный файл: {}", path.display());
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified()?,
+            #[cfg(windows)]
+            identity: windows_file_id(&File::open(path)?)?,
+            #[cfg(unix)]
+            identity: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino())
+            },
+        })
+    }
+
+    pub(crate) fn verify(self, path: &Path) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self == Self::read(path)?,
+            "Файл изменился на диске. Откройте его заново: {}",
+            path.display()
+        );
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn windows_file_id(file: &File) -> io::Result<(u64, u64)> {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    // Windows SDK fileapi.h, BY_HANDLE_FILE_INFORMATION. Each FILETIME
+    // is two DWORDs, including its 4-byte alignment.
+    #[repr(C)]
+    #[derive(Default)]
+    struct HandleInfo {
+        attributes: u32,
+        times: [[u32; 2]; 3],
+        volume: u32,
+        size: [u32; 2],
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(file: RawHandle, info: *mut HandleInfo) -> i32;
+    }
+    let mut info = HandleInfo::default();
+    // SAFETY: the File owns the handle and info is writable for this call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        u64::from(info.volume),
+        u64::from(info.index_high) << 32 | u64::from(info.index_low),
+    ))
+}
+
+/// A synchronized sibling file. A failed writer, cancellation or failed
+/// publication only removes our own temporary, never the requested output.
+pub(crate) struct StagedFile(Option<PathBuf>);
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take()
+            && let Err(err) = fs::remove_file(&path)
+        {
+            tracing::warn!(path = %path.display(), %err, "не удалось удалить временный файл");
+        }
+    }
+}
+
+impl StagedFile {
+    pub(crate) fn write(
+        target: &Path,
+        writer: impl FnOnce(&mut File, &Path) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Self> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut stage = Self(None);
+        let (path, mut file) = loop {
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = target.with_file_name(format!(".koma-{}-{id}.tmp", std::process::id()));
+            match opts.open(&path) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                result => break (path, result?),
+            }
+        };
+        stage.0 = Some(path.clone());
+        writer(&mut file, &path)?;
+        file.sync_all()?;
+        Ok(stage)
+    }
+
+    pub(crate) fn bytes(target: &Path, data: &[u8]) -> anyhow::Result<Self> {
+        Self::write(target, |file, _| Ok(file.write_all(data)?))
+    }
+
+    pub(crate) fn publish_new(&mut self, target: &Path) -> io::Result<()> {
+        let path = self.0.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
+        move_new(path, target)?;
+        self.0 = None;
+        Ok(())
+    }
+
+    pub(crate) fn replace(
+        mut self,
+        target: &Path,
+        version: FileVersion,
+    ) -> anyhow::Result<FileVersion> {
+        let path = self
+            .0
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("файл уже сохранён"))?;
+        let permissions = fs::symlink_metadata(target)?.permissions();
+        anyhow::ensure!(!permissions.readonly(), "файл только для чтения");
+        fs::set_permissions(path, permissions)?;
+        let replacement = FileVersion::read(path)?;
+        let _lock = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+        version.verify(target)?;
+        fs::rename(path, target)?;
+        self.0 = None;
+        Ok(replacement)
+    }
+}
+
+/// Unlike std::fs::rename these operations reject existing directory entries,
+/// including dangling symlinks. Never fall back to check-then-rename.
+#[cfg(windows)]
+fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    }
+    let wide = |path: &Path| -> io::Result<Vec<u16>> {
+        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
+        if units.contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        units.push(0);
+        Ok(units)
+    };
+    let (from, to) = (wide(from)?, wide(to)?);
+    // SAFETY: NUL-terminated UTF-16 paths live through the call. Flags 0
+    // disallow both target replacement and cross-volume copy/delete.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both paths are live C strings. One atomic exclusive rename.
+    let result = unsafe {
+        #[cfg(target_os = "linux")]
+        {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        }
+        #[cfg(target_os = "macos")]
+        {
+            libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL)
+        }
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn valid_file_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['/', '\\', ':', '\0']) && !name.ends_with(['.', ' '])
+}
 
 /// Переместить файл в системную корзину. Возвращает новое расположение.
 pub fn trash_file(path: &Path) -> anyhow::Result<PathBuf> {
@@ -289,8 +494,48 @@ fn platform_open_url(url: &str) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn test_dir() -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("koma-test-{}-{id}", std::process::id()));
+        match fs::create_dir(&path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            result => {
+                result.unwrap();
+                return path;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_write_and_stale_replacement_leave_original_untouched() {
+        let dir = test_dir();
+        let path = dir.join("picture.png");
+        fs::write(&path, b"original").unwrap();
+        let old = FileVersion::read(&path).unwrap();
+        let failed = StagedFile::write(&path, |file, _| {
+            file.write_all(b"partial")?;
+            anyhow::bail!("simulated disk full")
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        let stale = StagedFile::bytes(&path, b"stale").unwrap();
+        let new = StagedFile::bytes(&path, b"new")
+            .unwrap()
+            .replace(&path, old)
+            .unwrap();
+        new.verify(&path).unwrap();
+        assert!(stale.replace(&path, old).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     /// XDG-корзина: файл переехал в files/, рядом .trashinfo с Path и
     /// DeletionDate; исходного файла больше нет.
