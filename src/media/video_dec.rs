@@ -2252,6 +2252,68 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(PacketMsg::Eof(1))));
     }
 
+    /// scripts/color_fixture.py: ровно 48 кадров с известными тегами.
+    /// Без KOMA_DECODER_SW требуем успешный перенос каждого кадра.
+    #[test]
+    #[ignore = "KOMA_REPRO_FILE from scripts/color_fixture.py; KOMA_DECODER_SW=1 or real hardware"]
+    fn koma_main10_session() {
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        let path = std::env::var("KOMA_REPRO_FILE").expect("KOMA_REPRO_FILE");
+        let hwaccel = std::env::var_os("KOMA_DECODER_SW").is_none();
+        let opts = VideoOpenOptions {
+            hwaccel,
+            ..Default::default()
+        };
+        let session = VideoSession::open(Path::new(&path), 48_000, opts).expect("video session");
+        let expected = if hwaccel {
+            av::AVPixelFormat::AV_PIX_FMT_P010LE
+        } else {
+            av::AVPixelFormat::AV_PIX_FMT_YUV420P10LE
+        };
+        let mut count = 0;
+        let mut last_pts = None;
+        let mut snapshot: Option<ffi::AvFrame> = None;
+        while let FrameMsg::Frame(mut frame) = session
+            .frame_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("frame or EOF")
+        {
+            assert_eq!(
+                frame.pool_slot.is_some(),
+                hwaccel,
+                "transfer on frame {count}"
+            );
+            assert_eq!(session.hw_flag.load(Ordering::Relaxed), hwaccel);
+            assert!(last_pts.is_none_or(|pts| frame.pts_us > pts));
+            last_pts = Some(frame.pts_us);
+            // SAFETY: frame удерживает декодированный кадр и его плоскости.
+            let f = unsafe { &*frame.frame.as_ptr() };
+            assert_eq!((f.width, f.height), (256, 192));
+            assert_eq!(f.format, expected as c_int);
+            assert_eq!(f.colorspace, av::AVColorSpace::AVCOL_SPC_BT709);
+            assert_eq!(f.color_range, av::AVColorRange::AVCOL_RANGE_MPEG);
+            assert_eq!(f.color_primaries, av::AVColorPrimaries::AVCOL_PRI_BT709);
+            assert_eq!(
+                f.color_trc,
+                av::AVColorTransferCharacteristic::AVCOL_TRC_IEC61966_2_1
+            );
+            assert_eq!(f.chroma_location, av::AVChromaLocation::AVCHROMA_LOC_LEFT);
+            if let Some(first) = &snapshot {
+                if hwaccel {
+                    // SAFETY: удерживаем ссылку на первый кадр после возврата слота.
+                    assert_ne!(unsafe { (*first.as_ptr()).data[0] }, f.data[0]);
+                }
+            } else {
+                snapshot = Some(
+                    unsafe { ffi::AvFrame::ref_from(frame.frame.as_mut_ptr()) }.expect("snapshot"),
+                );
+            }
+            count += 1;
+        }
+        assert_eq!(count, 48);
+        eprintln!("frames={count} hw={hwaccel} format={expected:?} BT.709 limited sRGB left");
+    }
+
     /// Минимальный тест декодера: открыть hw (или sw) декодер, подать все
     /// пакеты без pacing'а, проверить монотонность выхода. Изолирует пайп-
     /// лайн от декодера (`KOMA_DECODER_SW=1` — программный декодер).
