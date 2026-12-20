@@ -1643,14 +1643,7 @@ impl VideoPass {
             return Ok(false);
         };
 
-        if !self.first_displayed {
-            self.first_displayed = true;
-            tracing::info!(
-                target: "video",
-                pts_us = cur.frame.pts_us,
-                "видео: первый кадр показан"
-            );
-        }
+        let pts_us = cur.frame.pts_us;
 
         // ---- Геометрия правок (снимок значений: «До/После» — без правок) ----
         let edits = if self.compare {
@@ -1735,6 +1728,11 @@ impl VideoPass {
         };
 
         result?;
+        if !self.first_displayed {
+            self.first_displayed = true;
+            tracing::info!(target: "video", pts_us, elapsed_ms = crate::prof::elapsed_ms(), "видео: первый кадр показан");
+        }
+        tracing::trace!(target: "koma_frame", pts_us, clock_us = clock.position_us(), dropped = self.dropped, "video underlay");
         self.rendered += 1;
         self.maybe_capture(gl, vp_w, vp_h);
 

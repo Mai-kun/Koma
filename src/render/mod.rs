@@ -60,6 +60,7 @@ pub struct Renderer {
     first_underlay_logged: bool,
     /// Первый `AfterRendering` обработан (breakdown старта напечатан).
     first_frame_done: bool,
+    first_media_done: bool,
     /// Слабая ссылка на окно: чтение геометрии стеклянных панелей и
     /// обновление индикатора масштаба (UI-поток, BeforeRendering).
     ui: Option<slint::Weak<crate::MainWindow>>,
@@ -109,6 +110,7 @@ impl Renderer {
             gl: None,
             first_underlay_logged: false,
             first_frame_done: false,
+            first_media_done: false,
             ui: None,
             last_zoom_percent: -1,
             dump_path: std::cell::Cell::new(dump_path),
@@ -213,6 +215,10 @@ impl Renderer {
                     self.first_frame_done = true;
                     crate::prof::mark("render: первый AfterRendering (кадр завершён)");
                     crate::prof::print_summary_once();
+                }
+                if self.first_underlay_logged && self.ctx.is_some() && !self.first_media_done {
+                    self.first_media_done = true;
+                    crate::prof::mark("render: first media AfterRendering");
                 }
                 self.maybe_dump_ui();
             }
