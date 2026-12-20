@@ -515,6 +515,19 @@ mod tests {
     /// до первого `FfmpegRuntime::get()` статическая ячейка пуста.
     #[test]
     fn lazy_init_only_on_get() {
+        // Other tests use real AVFrames. Only a fresh process can assert the
+        // initial state of this process-wide OnceLock regardless of test order.
+        const CHILD: &str = "KOMA_TEST_FFMPEG_INIT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let (_, module) = module_path!().split_once("::").expect("test module");
+            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", &format!("{module}::lazy_init_only_on_get")])
+                .env(CHILD, "1")
+                .status()
+                .expect("isolated FFmpeg test");
+            assert!(status.success());
+            return;
+        }
         assert!(FFMPEG.get().is_none(), "FFmpeg инициализирован до get()");
         let rt = FfmpegRuntime::get().expect("инициализация FFmpeg");
         // avformat_network_init на локальной системе успешен.
