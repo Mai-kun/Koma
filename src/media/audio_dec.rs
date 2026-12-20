@@ -760,6 +760,9 @@ pub struct FfmpegAudioDecoder {
     stream_index: usize,
     /// Time base аудиопотока (для пересчёта seek).
     time_base: av::AVRational,
+    start_ts: i64,
+    seek_target: Option<i64>,
+    skip_frames: usize,
     codec: super::ffmpeg_lazy::ffi::AvCodecCtx,
     swr: super::ffmpeg_lazy::ffi::Swr,
     pkt: super::ffmpeg_lazy::ffi::AvPacket,
@@ -785,12 +788,19 @@ impl FfmpegAudioDecoder {
         let fmt = super::ffmpeg_lazy::ffi::AvFormat::open(path)?;
         let stream_index = fmt.best_stream(av::AVMediaType::AVMEDIA_TYPE_AUDIO)?;
         let stream = unsafe { fmt.stream(stream_index) };
-        let codec = super::ffmpeg_lazy::ffi::AvCodecCtx::open_decoder(stream)?;
+        let mut codec = super::ffmpeg_lazy::ffi::AvCodecCtx::open_decoder(stream)?;
 
         let (time_base, codecpar_duration) = unsafe {
             let tb = (*stream).time_base;
             let dur = (*stream).duration;
             (tb, dur)
+        };
+        // SAFETY: exclusive decoder ownership, before sending the first packet.
+        unsafe { (*codec.as_mut_ptr()).pkt_timebase = time_base };
+        // SAFETY: stream is owned by fmt.
+        let start_ts = match unsafe { (*stream).start_time } {
+            super::ffmpeg_lazy::AV_NOPTS_VALUE => 0,
+            ts => ts,
         };
         let sample_rate = unsafe { (*codec.as_ptr()).sample_rate };
         let channels = unsafe { (*codec.as_ptr()).ch_layout.nb_channels };
@@ -905,6 +915,9 @@ impl FfmpegAudioDecoder {
             fmt,
             stream_index,
             time_base,
+            start_ts,
+            seek_target: None,
+            skip_frames: 0,
             codec,
             swr,
             pkt: super::ffmpeg_lazy::ffi::AvPacket::new(),
@@ -922,12 +935,34 @@ impl FfmpegAudioDecoder {
 
     /// Конверсия декодированного `AVFrame` в stereo f32 на целевой частоте
     /// (swr; выход дописывается в `out`).
-    fn convert_frame(&mut self, out: &mut Vec<f32>) {
+    fn convert_frame(&mut self, out: &mut Vec<f32>) -> Result<(), AudioError> {
         // SAFETY: frame валиден (заполнен avcodec_receive_frame).
         let frame = unsafe { &*self.frame.as_ptr() };
         let n = frame.nb_samples;
         if n <= 0 {
-            return;
+            return Ok(());
+        }
+        let pts = if frame.best_effort_timestamp != super::ffmpeg_lazy::AV_NOPTS_VALUE {
+            frame.best_effort_timestamp
+        } else {
+            frame.pts
+        };
+        if let Some(target) = self.seek_target.take()
+            && pts != super::ffmpeg_lazy::AV_NOPTS_VALUE
+        {
+            // SAFETY: time-base conversion only. Count output-rate samples
+            // across frames, including samples delayed in swresample.
+            self.skip_frames = unsafe {
+                av::av_rescale_q(
+                    target.saturating_sub(pts).max(0),
+                    self.time_base,
+                    av::AVRational {
+                        num: 1,
+                        den: self.target_rate as i32,
+                    },
+                )
+            }
+            .max(0) as usize;
         }
         // Ёмкость с запасом на ресемплинг (target/src может быть > 1).
         let cap = (f64::from(n) * f64::from(self.target_rate) / f64::from(self.sample_rate.max(1)))
@@ -948,9 +983,17 @@ impl FfmpegAudioDecoder {
                 n,
             )
         };
-        if converted > 0 {
-            out.extend_from_slice(&self.scratch[..converted as usize * 2]);
+        self.append_converted(converted, out)
+    }
+
+    fn append_converted(&mut self, converted: i32, out: &mut Vec<f32>) -> Result<(), AudioError> {
+        if converted < 0 {
+            return Err(super::ffmpeg_lazy::AvError::new(converted, "swr_convert").into());
         }
+        let skip = self.skip_frames.min(converted as usize);
+        self.skip_frames -= skip;
+        out.extend_from_slice(&self.scratch[skip * 2..converted as usize * 2]);
+        Ok(())
     }
 }
 
@@ -979,7 +1022,7 @@ impl AudioDecoder for FfmpegAudioDecoder {
                 self.frame.as_mut_ptr(),
             ) {
                 super::ffmpeg_lazy::ffi::Receive::Frame => {
-                    self.convert_frame(out_pcm);
+                    self.convert_frame(out_pcm)?;
                     if !out_pcm.is_empty() {
                         return Ok(DecodeStatus::Progress);
                     }
@@ -1001,27 +1044,6 @@ impl AudioDecoder for FfmpegAudioDecoder {
                                 "avcodec_send_packet(flush)",
                             )
                             .into());
-                        }
-                        // Вытолкнуть остаток ресемплера swr (внутренняя задержка).
-                        self.scratch.clear();
-                        self.scratch.resize(4096 * 2, 0.0);
-                        let mut out_ptrs = [self.scratch.as_mut_ptr().cast::<u8>()];
-                        // SAFETY: null-вход = дренаж внутреннего буфера swr.
-                        let drained = unsafe {
-                            av::swr_convert(
-                                self.swr.as_mut_ptr(),
-                                out_ptrs.as_mut_ptr(),
-                                4096,
-                                core::ptr::null_mut(),
-                                0,
-                            )
-                        };
-                        if drained > 0 {
-                            let stereo = &self.scratch[..drained as usize * 2];
-                            out_pcm.extend_from_slice(stereo);
-                        }
-                        if !out_pcm.is_empty() {
-                            return Ok(DecodeStatus::Progress);
                         }
                         continue;
                     }
@@ -1057,7 +1079,28 @@ impl AudioDecoder for FfmpegAudioDecoder {
                         );
                     }
                 }
-                super::ffmpeg_lazy::ffi::Receive::Eof => return Ok(DecodeStatus::Eof),
+                super::ffmpeg_lazy::ffi::Receive::Eof => {
+                    // Drain swr only after all delayed codec frames have passed through it.
+                    // Вытолкнуть остаток ресемплера swr (внутренняя задержка).
+                    self.scratch.clear();
+                    self.scratch.resize(4096 * 2, 0.0);
+                    let mut out_ptrs = [self.scratch.as_mut_ptr().cast::<u8>()];
+                    // SAFETY: null-вход = дренаж внутреннего буфера swr.
+                    let drained = unsafe {
+                        av::swr_convert(
+                            self.swr.as_mut_ptr(),
+                            out_ptrs.as_mut_ptr(),
+                            4096,
+                            core::ptr::null_mut(),
+                            0,
+                        )
+                    };
+                    self.append_converted(drained, out_pcm)?;
+                    if !out_pcm.is_empty() {
+                        return Ok(DecodeStatus::Progress);
+                    }
+                    return Ok(DecodeStatus::Eof);
+                }
                 super::ffmpeg_lazy::ffi::Receive::Err(code) => {
                     // Ошибка декодирования кадра — пропускаем и продолжаем.
                     tracing::warn!(target: "audio", code, "ffmpeg: кадр пропущен (ошибка receive_frame)");
@@ -1070,14 +1113,15 @@ impl AudioDecoder for FfmpegAudioDecoder {
         // SAFETY: чистая арифметическая функция libavutil.
         let ts = unsafe {
             av::av_rescale_q(
-                pos_us as i64,
+                i64::try_from(pos_us).unwrap_or(i64::MAX),
                 av::AVRational {
                     num: 1,
                     den: 1_000_000,
                 },
                 self.time_base,
             )
-        };
+        }
+        .saturating_add(self.start_ts);
         // SAFETY: контекст валиден; seek по индексу потока в его time_base.
         let code = unsafe {
             av::av_seek_frame(
@@ -1094,7 +1138,14 @@ impl AudioDecoder for FfmpegAudioDecoder {
                 av::av_seek_frame(
                     self.fmt.as_mut_ptr(),
                     -1,
-                    pos_us as i64,
+                    av::av_rescale_q(
+                        ts,
+                        self.time_base,
+                        av::AVRational {
+                            num: 1,
+                            den: 1_000_000,
+                        },
+                    ),
                     av::AVSEEK_FLAG_BACKWARD,
                 )
             };
@@ -1102,8 +1153,18 @@ impl AudioDecoder for FfmpegAudioDecoder {
                 return Err(super::ffmpeg_lazy::AvError::new(code2, "av_seek_frame").into());
             }
         }
-        // SAFETY: контекст валиден.
-        unsafe { av::avcodec_flush_buffers(self.codec.as_mut_ptr()) };
+        // SAFETY: exclusive decoder ownership. Reset resampler delay and
+        // history as well, so no previous audio survives the seek.
+        let code = unsafe {
+            av::avcodec_flush_buffers(self.codec.as_mut_ptr());
+            av::swr_close(self.swr.as_mut_ptr());
+            av::swr_init(self.swr.as_mut_ptr())
+        };
+        if code < 0 {
+            return Err(super::ffmpeg_lazy::AvError::new(code, "swr_init").into());
+        }
+        self.seek_target = Some(ts);
+        self.skip_frames = 0;
         self.src_eof = false;
         self.eof_flushed = false;
         Ok(())
