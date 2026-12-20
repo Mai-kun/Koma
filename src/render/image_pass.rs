@@ -2138,108 +2138,28 @@ impl ImagePass {
         pixels: &Pixels,
         rect: &Rect,
     ) -> anyhow::Result<placebo::pl_tex> {
-        let bpp = pixels.bytes_per_pixel();
-        // Если rect охватывает всю ширину кадра, срез памяти непрерывен -
-        // избегаем 80+ МБ аллокаций и построчного копирования на UI-потоке!
-        let (_packed, data_ptr, row_stride) = match pixels {
-            Pixels::U8(v) => {
-                if v.is_empty() {
-                    return Err(anyhow::anyhow!("CPU буфер пикселей пуст при upload_tile"));
-                }
-                if rect.x == 0 && rect.w == image_width {
-                    let start = rect.y as usize * image_width as usize * 4;
-                    let end = start + rect.h as usize * rect.w as usize * 4;
-                    if end > v.len() {
-                        return Err(anyhow::anyhow!("выход тайла за пределы буфера пикселей"));
-                    }
-                    (
-                        None,
-                        v[start..end].as_ptr().cast::<c_void>(),
-                        rect.w as usize * 4,
-                    )
-                } else {
-                    let mut out = Vec::with_capacity(rect.w as usize * rect.h as usize * 4);
-                    for row in 0..rect.h {
-                        let start =
-                            ((rect.y + row) as usize * image_width as usize + rect.x as usize) * 4;
-                        let end = start + rect.w as usize * 4;
-                        if end <= v.len() {
-                            out.extend_from_slice(&v[start..end]);
-                        }
-                    }
-                    let ptr = out.as_ptr().cast::<c_void>();
-                    (Some(out), ptr, rect.w as usize * 4)
-                }
-            }
-            Pixels::U16(v) => {
-                if v.is_empty() {
-                    return Err(anyhow::anyhow!("CPU буфер U16 пуст при upload_tile"));
-                }
-                if rect.x == 0 && rect.w == image_width {
-                    let start = rect.y as usize * image_width as usize * 4;
-                    let end = start + rect.h as usize * rect.w as usize * 4;
-                    if end > v.len() {
-                        return Err(anyhow::anyhow!("выход тайла за пределы U16 буфера"));
-                    }
-                    (
-                        None,
-                        v[start..end].as_ptr().cast::<c_void>(),
-                        rect.w as usize * 8,
-                    )
-                } else {
-                    let mut out = Vec::with_capacity(rect.w as usize * rect.h as usize * 4);
-                    for row in 0..rect.h {
-                        let start =
-                            ((rect.y + row) as usize * image_width as usize + rect.x as usize) * 4;
-                        let end = start + rect.w as usize * 4;
-                        if end <= v.len() {
-                            out.extend_from_slice(&v[start..end]);
-                        }
-                    }
-                    let ptr = out.as_ptr().cast::<c_void>();
-                    let byte_slice =
-                        unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), out.len() * 2) };
-                    (Some(byte_slice.to_vec()), ptr, rect.w as usize * 8)
-                }
-            }
+        let unorm = placebo::pl_fmt_type_PL_FMT_UNORM;
+        match pixels {
+            Pixels::U8(v) => Self::upload_samples(gpu, image_width, v, rect, unorm),
+            Pixels::U16(v) => Self::upload_samples(gpu, image_width, v, rect, unorm),
             Pixels::F32(v) => {
-                if v.is_empty() {
-                    return Err(anyhow::anyhow!("CPU буфер F32 пуст при upload_tile"));
-                }
-                if rect.x == 0 && rect.w == image_width {
-                    let start = rect.y as usize * image_width as usize * 4;
-                    let end = start + rect.h as usize * rect.w as usize * 4;
-                    if end > v.len() {
-                        return Err(anyhow::anyhow!("выход тайла за пределы F32 буфера"));
-                    }
-                    (
-                        None,
-                        v[start..end].as_ptr().cast::<c_void>(),
-                        rect.w as usize * 16,
-                    )
-                } else {
-                    let mut out = Vec::with_capacity(rect.w as usize * rect.h as usize * 4);
-                    for row in 0..rect.h {
-                        let start =
-                            ((rect.y + row) as usize * image_width as usize + rect.x as usize) * 4;
-                        let end = start + rect.w as usize * 4;
-                        if end <= v.len() {
-                            out.extend_from_slice(&v[start..end]);
-                        }
-                    }
-                    let ptr = out.as_ptr().cast::<c_void>();
-                    let byte_slice =
-                        unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), out.len() * 4) };
-                    (Some(byte_slice.to_vec()), ptr, rect.w as usize * 16)
-                }
+                Self::upload_samples(gpu, image_width, v, rect, placebo::pl_fmt_type_PL_FMT_FLOAT)
             }
-        };
+        }
+    }
 
-        let (type_, component_size): (placebo::pl_fmt_type, [c_int; 4]) = match pixels {
-            Pixels::U8(_) => (placebo::pl_fmt_type_PL_FMT_UNORM, [8, 8, 8, 8]),
-            Pixels::U16(_) => (placebo::pl_fmt_type_PL_FMT_UNORM, [16, 16, 16, 16]),
-            Pixels::F32(_) => (placebo::pl_fmt_type_PL_FMT_FLOAT, [32, 32, 32, 32]),
-        };
+    fn upload_samples<T: Copy>(
+        gpu: placebo::pl_gpu,
+        image_width: u32,
+        samples: &[T],
+        rect: &Rect,
+        type_: placebo::pl_fmt_type,
+    ) -> anyhow::Result<placebo::pl_tex> {
+        let packed = tile_samples(samples, image_width, rect)?;
+        let bpp = 4 * size_of::<T>();
+        let component_size = [(8 * size_of::<T>()) as c_int; 4];
+        let row_stride = rect.w as usize * bpp;
+        let data_ptr = packed.as_ptr().cast::<c_void>();
 
         let data = placebo::pl_plane_data {
             type_,
@@ -2263,25 +2183,55 @@ impl ImagePass {
         // pl_upload_plane: находит pl_fmt (rgba8/rgba16/rgba32f), создаёт
         // pl_tex (sampleable + host_writable) и выполняет загрузку.
         let ok = unsafe { placebo::pl_upload_plane(gpu, &mut plane, &mut tex, &data) };
-        anyhow::ensure!(
-            ok && !tex.is_null() && !plane.texture.is_null(),
-            "pl_upload_plane {rect:?} не удался (см. лог libplacebo)"
-        );
-
-        // pl_render_image масштабирует тайлы фильтром - формат обязан уметь
-        // линейную фильтрацию; иначе (например rgba32f без float-linear)
-        // рендер упадёт. Проверяем caps и сигнализируем фолбэк.
-        // SAFETY: чтение параметров валидного pl_tex/pl_fmt.
+        // SAFETY: pl_upload_plane may allocate tex even on failure. Release
+        // unsupported formats before the caller retries with RGBA8.
+        if !ok || tex.is_null() || plane.texture.is_null() {
+            if !tex.is_null() {
+                unsafe { placebo::pl_tex_destroy(gpu, &mut tex) };
+            }
+            anyhow::bail!("pl_upload_plane {rect:?} не удался (см. лог libplacebo)");
+        }
         let fmt = unsafe { (*tex).params.format };
-        anyhow::ensure!(!fmt.is_null(), "pl_upload_plane: tex без формата");
-        let caps = unsafe { (*fmt).caps };
-        anyhow::ensure!(
-            caps & placebo::pl_fmt_caps_PL_FMT_CAP_LINEAR != 0,
-            "формат тайла {rect:?} не поддерживает линейную фильтрацию"
-        );
+        if fmt.is_null() || unsafe { (*fmt).caps } & placebo::pl_fmt_caps_PL_FMT_CAP_LINEAR == 0 {
+            unsafe { placebo::pl_tex_destroy(gpu, &mut tex) };
+            anyhow::bail!("формат тайла {rect:?} не поддерживает линейную фильтрацию");
+        }
 
         Ok(tex)
     }
+}
+
+/// Borrow full-width RGBA rows and retain typed storage for split tiles.
+fn tile_samples<'a, T: Copy>(
+    data: &'a [T],
+    width: u32,
+    rect: &Rect,
+) -> anyhow::Result<std::borrow::Cow<'a, [T]>> {
+    use std::borrow::Cow;
+    anyhow::ensure!(
+        !rect.is_empty() && rect.x.checked_add(rect.w).is_some_and(|x| x <= width),
+        "invalid tile width"
+    );
+    let pitch = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("row overflow"))?;
+    let end = rect
+        .y
+        .checked_add(rect.h)
+        .and_then(|y| (y as usize).checked_mul(pitch))
+        .filter(|&n| n <= data.len())
+        .ok_or_else(|| anyhow::anyhow!("truncated tile rows"))?;
+    let rows = &data[rect.y as usize * pitch..end];
+    if rect.w == width {
+        return Ok(Cow::Borrowed(rows));
+    }
+    let start = rect.x as usize * 4;
+    let len = rect.w as usize * 4;
+    let mut tile = Vec::with_capacity(len * rect.h as usize);
+    for row in rows.chunks_exact(pitch) {
+        tile.extend_from_slice(&row[start..start + len]);
+    }
+    Ok(Cow::Owned(tile))
 }
 
 impl Drop for ImagePass {
@@ -2293,6 +2243,20 @@ impl Drop for ImagePass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_tile_retains_complete_typed_rows() {
+        let values = (0..24).collect::<Vec<u16>>();
+        let rect = Rect::new(1, 0, 2, 2);
+        let expected = [&values[4..12], &values[16..24]].concat();
+        assert_eq!(&*tile_samples(&values, 3, &rect).unwrap(), &expected);
+        let floats = values.iter().copied().map(f32::from).collect::<Vec<_>>();
+        let packed = tile_samples(&floats, 3, &rect).unwrap();
+        assert_eq!(&packed[8..], &floats[16..24]);
+        assert!(tile_samples(&values[..23], 3, &rect).is_err());
+        assert!(tile_samples(&[0_u8; 21], 3, &rect).is_err());
+        assert!(tile_samples(&floats, 3, &Rect::new(0, u32::MAX, 1, 1)).is_err());
+    }
 
     #[test]
     fn tile_rects_small_image_single_tile() {
