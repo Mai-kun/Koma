@@ -91,8 +91,8 @@ pub struct VideoInfo {
     pub rotation_deg: f64,
     /// Sample Aspect Ratio (0 = квадратный пиксель).
     pub sar: f32,
-    /// Активно ли аппаратное декодирование (на момент открытия; актуальное
-    /// состояние — [`VideoSession::hw_flag`], откат HW->SW сбрасывает его).
+    /// Настроено ли устройство при открытии. Фактический режим после
+    /// получения кадра — [`VideoSession::hw_flag`].
     pub hw_active: bool,
     /// Имя контейнера (AVInputFormat.name, «mov,mp4,m4a,…»).
     pub container: String,
@@ -568,7 +568,7 @@ impl VideoSession {
             height = init.info.height,
             fps = format!("{:.3}", init.info.fps),
             has_audio = init.info.has_audio,
-            hw = init.info.hw_active,
+            hw_configured = init.info.hw_active,
             rotation = format!("{:.1}", init.info.rotation_deg),
             fonts = init.fonts.len(),
             subs = init.streams.subs.len(),
@@ -710,6 +710,7 @@ fn video_thread(
     const TRANSFER_RETRIES: u32 = 2;
 
     let mut transfer_errors: u32 = 0;
+    let mut previous_format = None;
     // Накопительные счётчики поколения (пакеты/ошибки) для оценки доли
     // ошибок hw-декодера; сбрасываются на seek и при откате на софт.
     let mut gen_pkts: u32 = 0;
@@ -769,14 +770,15 @@ fn video_thread(
                 match ffi::receive_frame(codec.as_mut_ptr(), frame.as_mut_ptr()) {
                     ffi::Receive::Frame => {
                         decode_errors = 0;
-                        transfer_errors = 0;
                         pkts_since_frame = 0;
                         // SAFETY: перемещение заполненного кадра.
                         let owned_frame = unsafe { ffi::AvFrame::take_from(frame.as_mut_ptr()) };
-                        let msg = if hw && {
-                            // SAFETY: чтение формата валидного кадра.
-                            unsafe { hwaccel::is_hw_format((*owned_frame.as_ptr()).format) }
-                        } {
+                        // SAFETY: декодер вернул заполненный AVFrame.
+                        let input_format = unsafe { (*owned_frame.as_ptr()).format };
+                        // get_format can choose software even with a configured device.
+                        // A subsequent format change can switch back to hardware.
+                        hw = hwaccel::is_hw_format(input_format);
+                        let msg = if hw {
                             // Аппаратный кадр: перенос в системную память
                             // (NV12/P010) через пул переиспользуемых буферов.
                             let mut transferred = None;
@@ -798,6 +800,7 @@ fn video_thread(
                             }
                             match transferred {
                                 Some((sw_frame, slot)) => {
+                                    transfer_errors = 0;
                                     // PTS читаем из hw-кадра (свойства
                                     // скопируются в sw-кадр props'ами).
                                     // SAFETY: оба кадра валидны.
@@ -825,6 +828,7 @@ fn video_thread(
                                 }
                             }
                         } else {
+                            transfer_errors = 0;
                             // SAFETY: чтение полей валидного кадра.
                             let pts_us =
                                 unsafe { frame_pts_us(owned_frame.as_ptr(), time_base, base_us) };
@@ -840,6 +844,21 @@ fn video_thread(
                         // pkt_timebase = time_base потока — регрессия здесь
                         // значит аномалию штампов.
                         if let FrameMsg::Frame(vf) = &msg {
+                            if previous_format != Some(input_format) {
+                                previous_format = Some(input_format);
+                                let transferred = vf.pool_slot.is_some();
+                                hw_flag.store(transferred, Ordering::Relaxed);
+                                // SAFETY: vf удерживает кадр до отправки потребителю.
+                                let output = unsafe { &*vf.frame.as_ptr() };
+                                tracing::info!(
+                                    target: "video",
+                                    backend = if transferred { hwaccel::backend_name() } else { "software" },
+                                    input_format,
+                                    output_format = %pix_fmt_name(output.format),
+                                    side_data = output.nb_side_data,
+                                    "видео: формат декодированного кадра"
+                                );
+                            }
                             if let Some(prev) = last_pts_us
                                 && vf.pts_us < prev
                             {
@@ -900,6 +919,7 @@ fn video_thread(
                     // ниже прежней.
                     my_serial = s;
                     decode_errors = 0;
+                    transfer_errors = 0;
                     gen_pkts = 0;
                     gen_errors = 0;
                     pkts_since_frame = 0;
@@ -1114,36 +1134,15 @@ fn demux_thread(
         };
 
         // Видео-декодер: аппаратный с бесшовным откатом или программный.
-        let (mut video_codec, video_params, hw_active) = if opts.hwaccel {
-            // SAFETY: копия параметров валидного потока.
-            let mut params =
-                unsafe { ffi::AvCodecParams::copy_from_stream((*video_stream).codecpar) }
-                    .map_err(|e| e.to_string())?;
-            match hwaccel::open_decoder(params.as_mut_ptr()) {
-                Ok((codec, setup)) => {
-                    if setup.is_some() {
-                        tracing::info!(
-                            target: "video",
-                            backend = hwaccel::backend_name(),
-                            "hwaccel: аппаратный декодер активен"
-                        );
-                    }
-                    (codec, params, setup.is_some())
-                }
-                Err(e) => {
-                    tracing::info!(target: "video", error = %e, "hwaccel: откат на программный декодер");
-                    // SAFETY: параметры валидного потока.
-                    let codec =
-                        ffi::AvCodecCtx::open_decoder(video_stream).map_err(|e| e.to_string())?;
-                    (codec, params, false)
-                }
-            }
-        } else {
-            // SAFETY: параметры валидного потока.
-            let params = unsafe { ffi::AvCodecParams::copy_from_stream((*video_stream).codecpar) }
+        // SAFETY: копия параметров валидного потока для возможного отката.
+        let mut video_params =
+            unsafe { ffi::AvCodecParams::copy_from_stream((*video_stream).codecpar) }
                 .map_err(|e| e.to_string())?;
+        let (mut video_codec, hw_active) = if opts.hwaccel {
+            hwaccel::open_decoder(video_params.as_mut_ptr()).map_err(|e| e.to_string())?
+        } else {
             let codec = ffi::AvCodecCtx::open_decoder(video_stream).map_err(|e| e.to_string())?;
-            (codec, params, false)
+            (codec, false)
         };
         // PTS кадров считаем в time_base потока (pkt_timebase).
         // SAFETY: эксклюзивный доступ к контексту.
@@ -1377,9 +1376,6 @@ fn demux_thread(
     };
 
     // Видео-поток декодирования (с аппаратным переносом/откатом).
-    // Факт активного режима: ставится по факту открытия hw-декодера,
-    // откат HW->SW в потоке декодирования сбрасывает (панель «ⓘ»).
-    hw_flag.store(parts.hw_active, Ordering::Relaxed);
     let video_join = match std::thread::Builder::new()
         .name("video-decode".into())
         .spawn({
@@ -2281,67 +2277,80 @@ mod tests {
         let stream = unsafe { fmt.stream(vidx) };
         let tb = unsafe { (*stream).time_base };
         let sw = std::env::var("KOMA_DECODER_SW").is_ok();
-        let (mut codec, hw_active) = if sw {
+        let (mut codec, hw_configured) = if sw {
             let c = ffi::AvCodecCtx::open_decoder(stream).expect("sw decoder");
             (c, false)
         } else {
             // SAFETY: параметры валидного потока.
             let mut params = unsafe { ffi::AvCodecParams::copy_from_stream((*stream).codecpar) }
                 .expect("params");
-            let (c, setup) = hwaccel::open_decoder(params.as_mut_ptr()).expect("hw decoder");
-            (c, setup.is_some())
+            hwaccel::open_decoder(params.as_mut_ptr()).expect("hw decoder")
         };
         unsafe { (*codec.as_mut_ptr()).pkt_timebase = tb };
         let mut frame = ffi::AvFrame::new();
         let mut pkt = ffi::AvPacket::new();
-        let mut out: Vec<i64> = Vec::new();
-        let mut regressions = 0;
+        let mut frames = 0;
+        let mut hardware_frames = 0;
+        let mut last_pts = None;
         loop {
             // SAFETY: чтение в пустой пакет.
             let code = unsafe { av::av_read_frame(fmt.as_mut_ptr(), pkt.as_mut_ptr()) };
-            if code < 0 {
-                // EOF: дренаж.
-                unsafe { av::avcodec_send_packet(codec.as_mut_ptr(), core::ptr::null()) };
-                while let ffi::Receive::Frame =
-                    ffi::receive_frame(codec.as_mut_ptr(), frame.as_mut_ptr())
-                {
-                    // SAFETY: чтение полей кадра.
-                    let be = unsafe { (*frame.as_ptr()).best_effort_timestamp };
-                    out.push(be);
-                }
-                break;
-            }
-            // SAFETY: чтение индекса пакета.
-            let idx = unsafe { (*pkt.as_mut_ptr()).stream_index } as usize;
-            if idx != vidx {
+            let draining = code == AVERROR_EOF;
+            assert!(draining || code >= 0, "av_read_frame: {code}");
+            if !draining && unsafe { (*pkt.as_ptr()).stream_index } as usize != vidx {
                 // SAFETY: пакет не выбранному потоку.
                 unsafe { av::av_packet_unref(pkt.as_mut_ptr()) };
                 continue;
             }
-            // SAFETY: контекст и пакет валидны.
-            unsafe { av::avcodec_send_packet(codec.as_mut_ptr(), pkt.as_mut_ptr()) };
-            while let ffi::Receive::Frame =
-                ffi::receive_frame(codec.as_mut_ptr(), frame.as_mut_ptr())
-            {
-                // SAFETY: чтение полей кадра.
-                let be = unsafe { (*frame.as_ptr()).best_effort_timestamp };
-                if let Some(&prev) = out.last()
-                    && be != av::AV_NOPTS_VALUE
-                    && be < prev
-                {
-                    regressions += 1;
+            // SAFETY: пакет валиден, null инициирует дренаж.
+            let input = if draining {
+                core::ptr::null()
+            } else {
+                pkt.as_ptr()
+            };
+            let sent = unsafe { av::avcodec_send_packet(codec.as_mut_ptr(), input) };
+            assert_eq!(sent, 0, "avcodec_send_packet: {sent}");
+            loop {
+                match ffi::receive_frame(codec.as_mut_ptr(), frame.as_mut_ptr()) {
+                    ffi::Receive::Frame => {
+                        // SAFETY: кадр заполнен декодером.
+                        let f = unsafe { &*frame.as_ptr() };
+                        let pts = f.best_effort_timestamp;
+                        if pts != AV_NOPTS_VALUE {
+                            assert!(
+                                last_pts.is_none_or(|prev| pts >= prev),
+                                "{last_pts:?} -> {pts}"
+                            );
+                            last_pts = Some(pts);
+                        }
+                        frames += 1;
+                        if hwaccel::is_hw_format(f.format) {
+                            hardware_frames += 1;
+                        }
+                    }
+                    ffi::Receive::NeedInput if !draining => break,
+                    ffi::Receive::Eof if draining => break,
+                    ffi::Receive::Err(code) => panic!("avcodec_receive_frame: {code}"),
+                    _ => panic!("unexpected decoder state, draining={draining}"),
                 }
-                out.push(be);
+            }
+            if draining {
+                break;
             }
             // SAFETY: пакет выбранному потоку больше не нужен.
             unsafe { av::av_packet_unref(pkt.as_mut_ptr()) };
         }
-        tracing::info!(target: "video", frames = out.len(), regressions, hw_active, "koma_decoder_monotonic: завершён");
-        assert!(regressions == 0, "regressions: {regressions}");
+        eprintln!(
+            "frames={frames} hw_configured={hw_configured} hardware_frames={hardware_frames}"
+        );
+        assert!(
+            frames > 0 && last_pts.is_some(),
+            "no timestamped video frames"
+        );
     }
 
-    /// Диагностический прогон конвейера без GUI (`cargo test -- --ignored
-    /// koma_repro -- --nocapture --test-threads=1`): имитирует VideoPass —
+    /// Диагностический прогон конвейера без GUI (`cargo test --locked
+    /// koma_repro_pipeline -- --ignored --nocapture`): имитирует VideoPass —
     /// буфер показа на 12 кадров, дренаж аудио-декодера. Ошибки libav
     /// ([hevc] ...) идут в stderr напрямую (av_log), телеметрия — в tracing.
     #[test]

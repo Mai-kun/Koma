@@ -76,43 +76,6 @@ pub fn backend_name() -> &'static str {
     }
 }
 
-/// RAII `AVBufferRef` (`av_buffer_unref`): ссылка на hw-устройство или
-/// hw-контекст кадров.
-pub struct AvBufferRef {
-    ptr: *mut av::AVBufferRef,
-}
-
-unsafe impl Send for AvBufferRef {}
-
-impl AvBufferRef {
-    /// Принять владение уже инкрементированной ссылкой.
-    ///
-    /// # Safety
-    /// `ptr` — валидный `*mut AVBufferRef`, владение передаётся.
-    pub unsafe fn from_raw(ptr: *mut av::AVBufferRef) -> Self {
-        Self { ptr }
-    }
-}
-
-impl Drop for AvBufferRef {
-    fn drop(&mut self) {
-        // SAFETY: единственный владелец этой ссылки.
-        unsafe { av::av_buffer_unref(&mut self.ptr) };
-    }
-}
-
-/// Результат успешной настройки аппаратного декодера: пиксельный формат,
-/// который декодер выберет через `get_format`, и ссылка на устройство
-/// (`hw_device_ctx` контекста держит свою инкрементированную копию).
-pub struct HwSetup {
-    #[allow(dead_code)] // диагностика; формат кадров проверяется is_hw_format
-    pub pix_fmt: av::AVPixelFormat,
-    /// Держится до конца жизни HwSetup для порядка уничтожения
-    /// (контекст декодера умирает раньше устройства).
-    #[allow(dead_code)]
-    device: AvBufferRef,
-}
-
 /// Подобрать конфигурацию декодера для предпочтительного типа устройства
 /// (`avcodec_get_hw_config`, метод `AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX`).
 fn find_hw_config(codec: *const av::AVCodec) -> Option<*const av::AVCodecHWConfig> {
@@ -145,37 +108,42 @@ unsafe extern "C" fn hw_get_format(
 ) -> av::AVPixelFormat {
     // SAFETY: контекст декодера валиден (вызван libavcodec из open2/receive).
     let codec = unsafe { (*ctx).codec };
-    let Some(config) = find_hw_config(codec) else {
-        return fallback_format(formats);
-    };
-    // SAFETY: config валиден.
-    let hw_fmt = unsafe { (*config).pix_fmt };
-    let mut i = 0usize;
-    loop {
-        // SAFETY: чтение элемента массива форматов (завершается AV_PIX_FMT_NONE).
-        let fmt = unsafe { *formats.add(i) };
-        if fmt == av::AVPixelFormat::AV_PIX_FMT_NONE {
-            break;
-        }
-        if fmt == hw_fmt {
-            return hw_fmt;
-        }
-        i += 1;
-    }
-    fallback_format(formats)
+    let preferred = find_hw_config(codec).map(|config| unsafe { (*config).pix_fmt });
+    // SAFETY: libavcodec завершает список форматов AV_PIX_FMT_NONE.
+    unsafe { select_format(formats, preferred) }
 }
 
-/// Первый предложенный программный формат (фолбэк `get_format`).
-fn fallback_format(formats: *const av::AVPixelFormat) -> av::AVPixelFormat {
-    // SAFETY: первый элемент массива форматов всегда валиден.
-    unsafe { *formats }
+/// При повторном вызове get_format после отказа устройства список может
+/// начинаться с формата другого аппаратного бэкенда.
+unsafe fn select_format(
+    mut formats: *const av::AVPixelFormat,
+    preferred: Option<av::AVPixelFormat>,
+) -> av::AVPixelFormat {
+    let mut software = av::AVPixelFormat::AV_PIX_FMT_NONE;
+    loop {
+        // SAFETY: передан список форматов до AV_PIX_FMT_NONE включительно.
+        let fmt = unsafe { *formats };
+        if fmt == av::AVPixelFormat::AV_PIX_FMT_NONE {
+            return software;
+        }
+        if Some(fmt) == preferred {
+            return fmt;
+        }
+        if software == av::AVPixelFormat::AV_PIX_FMT_NONE
+            && let Some(desc) = unsafe { av::av_pix_fmt_desc_get(fmt).as_ref() }
+            && desc.flags & av::AV_PIX_FMT_FLAG_HWACCEL as u64 == 0
+        {
+            software = fmt;
+        }
+        formats = unsafe { formats.add(1) };
+    }
 }
 
 /// Настроить аппаратное декодирование на контексте ДО `avcodec_open2`:
 /// `get_format` + `hw_device_ctx`. Возвращает `false`, если конфигурация
 /// недоступна (нет hw-конфига у кодека или устройство не создаётся) —
 /// вызывающий бесшовно открывает программный декодер.
-pub fn attach(ctx: *mut av::AVCodecContext) -> bool {
+fn attach(ctx: *mut av::AVCodecContext) -> bool {
     if detect_backend() == HwaccelBackend::None {
         return false;
     }
@@ -208,65 +176,24 @@ pub fn attach(ctx: *mut av::AVCodecContext) -> bool {
         return false;
     }
 
-    // Контекст держит свою ссылку (av_buffer_ref); наша — в HwSetup.
-    // SAFETY: device_ref валиден.
-    let ctx_ref = unsafe { av::av_buffer_ref(device_ref) };
-    if ctx_ref.is_null() {
-        let mut owned = device_ref;
-        // SAFETY: единственный владелец.
-        unsafe { av::av_buffer_unref(&mut owned) };
-        return false;
-    }
-
-    // SAFETY: контекст и ссылки валидны; get_format — глобальная C-функция.
+    // SAFETY: свежий контекст до avcodec_open2. По контракту avcodec.h
+    // libavcodec принимает владение исходной ссылкой. AvCodecCtx освобождает
+    // контекст также при ошибке avcodec_open2.
     unsafe {
         (*ctx).get_format = Some(hw_get_format);
-        (*ctx).hw_device_ctx = ctx_ref;
+        (*ctx).hw_device_ctx = device_ref;
     }
     tracing::info!(target: "video", backend = backend_name(), "hwaccel: устройство настроено");
     true
 }
 
-/// Настроенный декодер (hw): связка «контекст + устройство». Порядок
-/// уничтожения: контекст (Drop у `AvCodecCtx` у владельца) -> устройство.
+/// Флаг показывает, настроено ли устройство. Фактический формат
+/// определяется позже, при получении кадра.
 pub fn open_decoder(
     codecpar: *const av::AVCodecParameters,
-) -> Result<(ffi::AvCodecCtx, Option<HwSetup>), AvError> {
-    // Пытаемся hw: setup ставит get_format/hw_device_ctx до open2.
-    let attempt = |hw: bool| {
-        ffi::AvCodecCtx::open_decoder_par(
-            codecpar,
-            if hw {
-                Some(&|ctx: *mut av::AVCodecContext| attach(ctx))
-            } else {
-                None
-            },
-        )
-    };
-    match attempt(true) {
-        Ok(ctx) => {
-            // Пиксельный формат из конфигурации (get_format выберет его же).
-            // SAFETY: codec валиден внутри открытого контекста.
-            let pix_fmt = unsafe {
-                find_hw_config((*ctx.as_ptr()).codec)
-                    .map_or(av::AVPixelFormat::AV_PIX_FMT_NONE, |c| (*c).pix_fmt)
-            };
-            // Устройство из контекста: забираем ссылку для связки.
-            // SAFETY: поле hw_device_ctx валидно (установлено attach'ем).
-            let dev_ptr = unsafe { (*ctx.as_ptr()).hw_device_ctx };
-            let device = if dev_ptr.is_null() {
-                None
-            } else {
-                // SAFETY: инкремент ссылки контекста (порядок Drop: контекст
-                // умирает раньше устройства-обёртки).
-                let extra = unsafe { av::av_buffer_ref(dev_ptr) };
-                Some(HwSetup {
-                    pix_fmt,
-                    device: unsafe { AvBufferRef::from_raw(extra) },
-                })
-            };
-            Ok((ctx, device))
-        }
+) -> Result<(ffi::AvCodecCtx, bool), AvError> {
+    match ffi::AvCodecCtx::open_decoder_par(codecpar, Some(&attach)) {
+        Ok(ctx) => Ok((ctx, true)),
         Err(hw_err) => {
             tracing::info!(
                 target: "video",
@@ -274,8 +201,8 @@ pub fn open_decoder(
                 backend = backend_name(),
                 "hwaccel: открытие hw-декодера не удалось, откат на программный"
             );
-            let ctx = attempt(false)?;
-            Ok((ctx, None))
+            let ctx = ffi::AvCodecCtx::open_decoder_par(codecpar, None)?;
+            Ok((ctx, false))
         }
     }
 }
@@ -525,6 +452,31 @@ impl HwFramePool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_fallback_skips_other_hardware_formats() {
+        use av::AVPixelFormat::*;
+        crate::media::ffmpeg_lazy::FfmpegRuntime::get().expect("FFmpeg");
+        let mixed = [
+            AV_PIX_FMT_CUDA,
+            AV_PIX_FMT_YUV420P,
+            AV_PIX_FMT_D3D11,
+            AV_PIX_FMT_NONE,
+        ];
+        let hw_only = [AV_PIX_FMT_CUDA, AV_PIX_FMT_NONE];
+        // SAFETY: оба массива завершены AV_PIX_FMT_NONE.
+        unsafe {
+            assert_eq!(
+                select_format(mixed.as_ptr(), Some(AV_PIX_FMT_D3D11)),
+                AV_PIX_FMT_D3D11
+            );
+            assert_eq!(
+                select_format(mixed.as_ptr(), Some(AV_PIX_FMT_VAAPI)),
+                AV_PIX_FMT_YUV420P
+            );
+            assert_eq!(select_format(hw_only.as_ptr(), None), AV_PIX_FMT_NONE);
+        }
+    }
 
     #[test]
     fn transfer_uses_surface_storage_and_visible_dimensions() {
