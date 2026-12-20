@@ -2700,12 +2700,17 @@ impl VideoPass {
         let Some(update) = settings::global().take_dirty_icc() else {
             return;
         };
-        if let Some(old) = self.icc.take() {
-            let mut old: placebo::pl_icc_object = old;
-            // SAFETY: единственная ссылка на объект ICC.
-            unsafe { placebo::pl_icc_close(&mut old) };
-        }
-        let Some((path, bytes)) = update else { return };
+        let close = |old: Option<placebo::pl_icc_object>| {
+            if let Some(old) = old {
+                let mut old: placebo::pl_icc_object = old;
+                // SAFETY: единственная ссылка на объект ICC.
+                unsafe { placebo::pl_icc_close(&mut old) };
+            }
+        };
+        let Some((path, bytes)) = update else {
+            close(self.icc.take());
+            return;
+        };
         // SAFETY: log валиден; bytes живёт на время вызова (объект держит
         // свою копию профиля), hash — произвольная сигнатура кеша.
         let obj = unsafe {
@@ -2731,7 +2736,7 @@ impl VideoPass {
             tracing::warn!(target: "video", path = %path.display(), "ICC-профиль не открыт");
         } else {
             tracing::info!(target: "video", path = %path.display(), "ICC-профиль применён");
-            self.icc = Some(obj);
+            close(self.icc.replace(obj));
         }
     }
 }

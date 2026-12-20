@@ -5566,27 +5566,37 @@ fn main() -> anyhow::Result<()> {
             tracing::info!(target: "app", "шейдеры сброшены");
         });
     }
+    let icc_generation = Arc::new(AtomicU64::new(0));
     {
+        let generation = Arc::clone(&icc_generation);
         let weak = ui.as_weak();
         ui.on_settings_load_icc(move || {
             let Some(ui) = weak.upgrade() else { return };
-            let Some(path) = dialog::pick_file(
-                "ICC-профиль монитора",
-                &[("ICC-профиль", &["icc", "icm"])],
-            ) else {
+            let Some(path) =
+                dialog::pick_file("ICC-профиль монитора", &[("ICC-профиль", &["icc", "icm"])])
+            else {
                 tracing::info!(target: "app", "выбор ICC-профиля отменён");
                 return;
             };
-            ui.set_icc_path(path.display().to_string().into());
-            // Чтение профиля в рабочем потоке.
-            std::thread::spawn(move || match std::fs::read(&path) {
-                Ok(bytes) => {
-                    settings::global().set_icc(Some(path), Some(bytes));
-                    tracing::info!(target: "app", "ICC-профиль прочитан (применится на ближайшем кадре)");
-                }
-                Err(err) => {
-                    tracing::warn!(target: "app", error = %err, "ICC-профиль не читается");
-                }
+            let generation = Arc::clone(&generation);
+            let request = generation.fetch_add(1, Ordering::Relaxed) + 1;
+            let weak = ui.as_weak();
+            std::thread::spawn(move || {
+                let profile = std::fs::read(&path);
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = weak.upgrade() else { return };
+                    if request != generation.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match profile {
+                        Ok(bytes) if !bytes.is_empty() => {
+                            ui.set_icc_path(path.display().to_string().into());
+                            settings::global().set_icc(Some(path), Some(bytes));
+                            ui.window().request_redraw();
+                        }
+                        _ => ui.set_status_text("Ошибка чтения ICC-профиля".into()),
+                    }
+                });
             });
         });
     }
@@ -5594,7 +5604,9 @@ fn main() -> anyhow::Result<()> {
         let weak = ui.as_weak();
         ui.on_settings_remove_icc(move || {
             let Some(ui) = weak.upgrade() else { return };
+            icc_generation.fetch_add(1, Ordering::Relaxed);
             settings::global().set_icc(None, None);
+            ui.window().request_redraw();
             ui.set_icc_path(String::new().into());
         });
     }
