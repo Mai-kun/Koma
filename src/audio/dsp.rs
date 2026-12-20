@@ -163,7 +163,11 @@ impl DspSharedParams {
     }
 
     pub fn set_speed(&self, speed: f32) {
-        let clamped = speed.clamp(0.25, 4.0);
+        let clamped = if speed.is_finite() {
+            speed.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
         self.speed_bits.store(clamped.to_bits(), Ordering::Relaxed);
         self.version.fetch_add(1, Ordering::Release);
     }
@@ -454,11 +458,11 @@ impl WsolaTimeStretch {
 
     /// Обработка порции стерео PCM: читает входные сэмплы, выдаёт растянутые/сжатые в `out`.
     pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
-        if (self.speed - 1.0).abs() < 0.005 {
+        if self.speed == 1.0 {
             // На скорости 1.0 — прозрачный сквозной проход без накладных расходов
             if !self.input_buf.is_empty() {
                 out.extend_from_slice(&self.input_buf);
-                self.input_buf.clear();
+                self.reset();
             }
             out.extend_from_slice(input);
             return;
@@ -473,9 +477,14 @@ impl WsolaTimeStretch {
 
         // Пока во входном буфере достаточно кадров для анализа с дельтой
         // 2 сэмпла на кадр для стерео
-        let required_frames = win + max_delta;
-        while self.input_buf.len() >= required_frames * 2 {
+        // Wait for the complete search interval *and* analysis hop. At 4x
+        // the hop consumes 2048 frames, more than the 1152-frame window.
+        loop {
             let target_frame = self.analysis_pos.round() as usize;
+            let discard_frames = (self.analysis_pos + hop_a).floor() as usize;
+            if self.input_buf.len() / 2 < discard_frames.max(target_frame + win + max_delta) {
+                break;
+            }
 
             // Поиск наилучшей фазы (наибольшей похожести формы волны)
             let mut best_delta = 0isize;
@@ -484,7 +493,7 @@ impl WsolaTimeStretch {
             let search_min = -(max_delta as isize);
             let search_max = max_delta as isize;
 
-            let prev_start = 0; // начало шаблона из overlap
+            let prev_start = hop_s * 2; // вторая половина предыдущего окна
             for delta in (search_min..=search_max).step_by(2) {
                 let cand_frame = (target_frame as isize + delta).max(0) as usize;
                 if cand_frame + win > self.input_buf.len() / 2 {
@@ -509,12 +518,6 @@ impl WsolaTimeStretch {
             let opt_frame = (target_frame as isize + best_delta).max(0) as usize;
             let opt_base = opt_frame * 2;
 
-            // Выводим hop_s кадров из начала overlap_buf
-            for i in 0..hop_s {
-                out.push(self.overlap_buf[i * 2]);
-                out.push(self.overlap_buf[i * 2 + 1]);
-            }
-
             // Сдвигаем overlap_buf влево на hop_s кадров
             let shift_len = (win - hop_s) * 2;
             self.overlap_buf.copy_within(hop_s * 2..win * 2, 0);
@@ -529,15 +532,23 @@ impl WsolaTimeStretch {
                 self.overlap_buf[i * 2 + 1] += in_r * w;
             }
 
-            // Продвигаем позицию анализа и удаляем использованные входные кадры
-            self.analysis_pos += hop_a;
-            let discard_frames = self.analysis_pos.floor() as usize;
-            if discard_frames > 0 {
-                let discard_samples = (discard_frames * 2).min(self.input_buf.len());
-                self.input_buf.drain(0..discard_samples);
-                self.analysis_pos -= discard_frames as f64;
-            }
+            out.extend_from_slice(&self.overlap_buf[..hop_s * 2]);
+            self.input_buf.drain(..discard_frames * 2);
+            self.analysis_pos += hop_a - discard_frames as f64;
         }
+    }
+
+    fn finish(&mut self, out: &mut Vec<f32>) {
+        let remaining = (self.input_buf.len() / 2) as f64 - self.analysis_pos;
+        let frames = (remaining / f64::from(self.speed)).round() as usize;
+        if frames > 0 {
+            let end = out.len() + frames * 2;
+            self.input_buf
+                .resize(self.input_buf.len() + 4 * self.window_size, 0.0);
+            self.process(&[], out);
+            out.truncate(end);
+        }
+        self.reset();
     }
 }
 
@@ -546,6 +557,7 @@ impl WsolaTimeStretch {
 pub struct ResampleTimeStretch {
     speed: f32,
     pos: f64,
+    prev: Option<[f32; 2]>,
 }
 
 impl ResampleTimeStretch {
@@ -553,11 +565,13 @@ impl ResampleTimeStretch {
         Self {
             speed: 1.0,
             pos: 0.0,
+            prev: None,
         }
     }
 
     pub fn reset(&mut self) {
         self.pos = 0.0;
+        self.prev = None;
     }
 
     pub fn set_speed(&mut self, speed: f32) {
@@ -565,32 +579,29 @@ impl ResampleTimeStretch {
     }
 
     pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
-        if (self.speed - 1.0).abs() < 0.005 {
+        if self.speed == 1.0 && self.prev.is_none() {
             out.extend_from_slice(input);
             return;
         }
-
-        let frames = input.len() / 2;
-        if frames < 2 {
-            return;
+        for &frame in input.as_chunks::<2>().0 {
+            let Some(prev) = self.prev.replace(frame) else {
+                continue;
+            };
+            while self.pos < 1.0 {
+                for ch in 0..2 {
+                    out.push(prev[ch] + (frame[ch] - prev[ch]) * self.pos as f32);
+                }
+                self.pos += f64::from(self.speed);
+            }
+            self.pos -= 1.0;
         }
+    }
 
-        let step = self.speed as f64;
-        while self.pos < (frames - 1) as f64 {
-            let idx = self.pos.floor() as usize;
-            let frac = (self.pos - idx as f64) as f32;
-
-            let l0 = input[idx * 2];
-            let r0 = input[idx * 2 + 1];
-            let l1 = input[(idx + 1) * 2];
-            let r1 = input[(idx + 1) * 2 + 1];
-
-            out.push(l0 + (l1 - l0) * frac);
-            out.push(r0 + (r1 - r0) * frac);
-
-            self.pos += step;
+    fn finish(&mut self, out: &mut Vec<f32>) {
+        if let Some(last) = self.prev {
+            self.process(&last, out);
         }
-        self.pos -= (frames - 1) as f64;
+        self.reset();
     }
 }
 
@@ -603,7 +614,8 @@ pub struct DspProcessor {
     resampler: ResampleTimeStretch,
     speed_buf: Vec<f32>,
     sample_rate: u32,
-    playback_frame: u64,
+    playback_frame: f64,
+    preserve_pitch: bool,
     last_version: u64,
 }
 
@@ -615,7 +627,8 @@ impl DspProcessor {
             resampler: ResampleTimeStretch::new(),
             speed_buf: Vec::new(),
             sample_rate,
-            playback_frame: 0,
+            playback_frame: 0.0,
+            preserve_pitch: true,
             last_version: 0,
         }
     }
@@ -625,17 +638,18 @@ impl DspProcessor {
         self.wsola.reset();
         self.resampler.reset();
         self.speed_buf.clear();
-        self.playback_frame = 0;
+        self.playback_frame = 0.0;
     }
 
     pub fn reset_playback_pos(&mut self, pos_us: u64) {
-        self.playback_frame = (pos_us as f64 * self.sample_rate as f64 / 1_000_000.0) as u64;
+        self.playback_frame = pos_us as f64 * self.sample_rate as f64 / 1_000_000.0;
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: u32, shared: &DspSharedParams) {
         self.sample_rate = sample_rate;
-        self.sync_params(shared, true);
         self.wsola = WsolaTimeStretch::new(sample_rate);
+        self.resampler.reset();
+        self.sync_params(shared, true);
         self.eq
             .set_sample_rate(sample_rate, shared.preamp(), &self.read_bands(shared));
     }
@@ -669,12 +683,40 @@ impl DspProcessor {
         self.sync_params(shared, false);
 
         self.speed_buf.clear();
-        if shared.preserve_pitch() {
+        let preserve_pitch = shared.preserve_pitch();
+        if self.preserve_pitch != preserve_pitch {
+            self.finish_stretch();
+            self.preserve_pitch = preserve_pitch;
+        }
+        if self.preserve_pitch {
             self.wsola.process(input, &mut self.speed_buf);
         } else {
             self.resampler.process(input, &mut self.speed_buf);
         }
 
+        self.apply_effects(out, shared);
+    }
+
+    pub fn speed(&self) -> f32 {
+        self.wsola.speed
+    }
+
+    fn finish_stretch(&mut self) {
+        if self.preserve_pitch {
+            self.wsola.finish(&mut self.speed_buf);
+        } else {
+            self.resampler.finish(&mut self.speed_buf);
+        }
+    }
+
+    pub fn finish(&mut self, out: &mut Vec<f32>, shared: &DspSharedParams) {
+        self.speed_buf.clear();
+        self.finish_stretch();
+        self.apply_effects(out, shared);
+    }
+
+    fn apply_effects(&mut self, out: &mut Vec<f32>, shared: &DspSharedParams) {
+        let speed = f64::from(self.speed());
         self.eq.process_interleaved(&mut self.speed_buf);
 
         if shared.is_edit_preview_active() {
@@ -685,7 +727,8 @@ impl DspProcessor {
             let frames = self.speed_buf.len() / ch;
             for f in 0..frames {
                 let mut factor = gain_linear;
-                let t_rel = ((self.playback_frame + f as u64) as f32 / self.sample_rate as f32)
+                let t_rel = ((self.playback_frame + f as f64 * speed) as f32
+                    / self.sample_rate as f32)
                     - trim_start;
                 if t_rel >= 0.0 {
                     if fade_in > 0.0 && t_rel < fade_in {
@@ -702,7 +745,7 @@ impl DspProcessor {
         }
 
         let frames_out = self.speed_buf.len() / 2;
-        self.playback_frame += frames_out as u64;
+        self.playback_frame += frames_out as f64 * speed;
 
         out.extend_from_slice(&self.speed_buf);
     }
@@ -711,6 +754,38 @@ impl DspProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speed_survives_reload_and_packet_boundaries() {
+        let shared = DspSharedParams::new();
+        let input: Vec<f32> = (0..32_768).map(|i| (i as f32 * 0.07).sin()).collect();
+        let mut dsp = DspProcessor::new(48_000);
+        for preserve in [true, false] {
+            shared.set_preserve_pitch(preserve);
+            for speed in [0.25, 1.5, 2.0, 4.0] {
+                shared.set_speed(speed);
+                let mut process = |chunk| {
+                    dsp.reset();
+                    dsp.set_sample_rate(48_000, &shared);
+                    let mut out = Vec::new();
+                    for packet in input.chunks(chunk) {
+                        dsp.process_packet(packet, &mut out, &shared);
+                    }
+                    dsp.finish(&mut out, &shared);
+                    out
+                };
+                let whole = process(input.len());
+                let chunked = process(514);
+                assert!(whole == chunked, "chunking at {speed} preserve={preserve}");
+                let expected = (input.len() as f32 / speed) as usize;
+                assert!(
+                    whole.len().abs_diff(expected) <= 2,
+                    "speed {speed} expected {expected} got {}",
+                    whole.len()
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_soft_clip_linear_region() {
