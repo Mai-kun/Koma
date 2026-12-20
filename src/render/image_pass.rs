@@ -1556,8 +1556,7 @@ impl ImagePass {
         // ВСЁМ фреймбуфере перед каждым тайлом - оставался бы виден только
         // последний. Фон (letterbox) уже залит нашим draw_background выше.
         let params = placebo::pl_render_params {
-            background: placebo::pl_clear_mode_PL_CLEAR_COLOR,
-            border: placebo::pl_clear_mode_PL_CLEAR_COLOR,
+            // Zero initialization selects PL_CLEAR_COLOR on API 7.
             background_color: [CLEAR_COLOR[0], CLEAR_COLOR[1], CLEAR_COLOR[2]],
             background_transparency: 0.0, // непрозрачный letterbox
             skip_target_clearing: true,
@@ -1656,7 +1655,7 @@ impl ImagePass {
                     x1: (src_x1 - tile.rect.x) as f32 * crop_scale_x,
                     y1: (src_y1 - tile.rect.y) as f32 * crop_scale_y,
                 },
-                rotation: placebo::PL_ROTATION_0 as i32,
+                rotation: 0,
                 ..unsafe { zeroed() }
             };
 
@@ -1690,7 +1689,7 @@ impl ImagePass {
                 // и ретро-корректирует src-рект; ручная обрезка здесь давала
                 // растяжение всего тайла в видимую часть.
                 crop: placebo::pl_rect2df { x0, y0, x1, y1 },
-                rotation: placebo::PL_ROTATION_0 as i32,
+                rotation: 0,
                 ..unsafe { zeroed() }
             };
 
@@ -1855,8 +1854,7 @@ impl ImagePass {
                     temperature: 0.0,
                 };
                 let params = placebo::pl_render_params {
-                    background: placebo::pl_clear_mode_PL_CLEAR_COLOR,
-                    border: placebo::pl_clear_mode_PL_CLEAR_COLOR,
+                    // Zero initialization selects PL_CLEAR_COLOR on API 7.
                     background_color: [CLEAR_COLOR[0], CLEAR_COLOR[1], CLEAR_COLOR[2]],
                     background_transparency: 0.0,
                     skip_target_clearing: true,
@@ -1892,7 +1890,7 @@ impl ImagePass {
                         x1: sx1,
                         y1: sy1,
                     },
-                    rotation: placebo::PL_ROTATION_0 as i32,
+                    rotation: 0,
                     ..unsafe { zeroed() }
                 };
                 // Таргет: промежуточная сцена либо текущий FBO (пустое
@@ -1960,7 +1958,7 @@ impl ImagePass {
                         x1: rt.w as f32,
                         y1: rt.h as f32,
                     },
-                    rotation: placebo::PL_ROTATION_0 as i32,
+                    rotation: 0,
                     ..unsafe { zeroed() }
                 };
                 // Ошибка фона не роняет кадр: остаётся тёмная заливка.

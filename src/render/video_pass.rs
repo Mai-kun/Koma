@@ -845,13 +845,9 @@ unsafe fn map_hdr_metadata(frame: *const av::AVFrame, hdr: &mut placebo::pl_hdr_
 
 /// Поворот AVStream (градусы против часовой) -> PL_ROTATION_N.
 fn rotation_of(deg: f64) -> c_int {
-    let q = ((deg / 90.0).round() as i32).rem_euclid(4);
-    match q {
-        1 => placebo::PL_ROTATION_90 as i32,
-        2 => placebo::PL_ROTATION_180 as i32,
-        3 => placebo::PL_ROTATION_270 as i32,
-        _ => placebo::PL_ROTATION_0 as i32,
-    }
+    // common.h defines pl_rotation as signed quarter turns. The anonymous
+    // PL_ROTATION_* constants have target-dependent enum signedness.
+    ((deg / 90.0).round() as c_int).rem_euclid(4)
 }
 
 /// Итоговая логическая ориентация (четверти CW: метаданные + пользователь)
@@ -2312,7 +2308,7 @@ impl VideoPass {
                 x1: dx + dw,
                 y1: dy + dh,
             },
-            rotation: placebo::PL_ROTATION_0 as i32,
+            rotation: 0,
             // Субтитровый слой libass (может быть пуст — Off/PlainText).
             overlays: overlays_ptr,
             num_overlays: overlays_num,
@@ -2742,16 +2738,43 @@ mod tests {
 
     #[test]
     fn rotation_maps_degrees_to_quarter_turns() {
-        assert_eq!(rotation_of(0.0), placebo::PL_ROTATION_0 as i32);
-        assert_eq!(rotation_of(-90.0), placebo::PL_ROTATION_270 as i32);
-        assert_eq!(rotation_of(90.0), placebo::PL_ROTATION_90 as i32);
-        assert_eq!(rotation_of(180.0), placebo::PL_ROTATION_180 as i32);
-        assert_eq!(rotation_of(270.0), placebo::PL_ROTATION_270 as i32);
-        assert_eq!(rotation_of(360.0), placebo::PL_ROTATION_0 as i32);
+        assert_eq!(
+            i64::from(rotation_of(0.0)),
+            i64::from(placebo::PL_ROTATION_0)
+        );
+        assert_eq!(
+            i64::from(rotation_of(-90.0)),
+            i64::from(placebo::PL_ROTATION_270)
+        );
+        assert_eq!(
+            i64::from(rotation_of(90.0)),
+            i64::from(placebo::PL_ROTATION_90)
+        );
+        assert_eq!(
+            i64::from(rotation_of(180.0)),
+            i64::from(placebo::PL_ROTATION_180)
+        );
+        assert_eq!(
+            i64::from(rotation_of(270.0)),
+            i64::from(placebo::PL_ROTATION_270)
+        );
+        assert_eq!(
+            i64::from(rotation_of(360.0)),
+            i64::from(placebo::PL_ROTATION_0)
+        );
         // Итоговая ориентация из четвертей — та же конвенция.
-        assert_eq!(rotation_for(0), placebo::PL_ROTATION_0 as i32);
-        assert_eq!(rotation_for(1), placebo::PL_ROTATION_90 as i32);
-        assert_eq!(rotation_for(3), placebo::PL_ROTATION_270 as i32);
+        assert_eq!(
+            i64::from(rotation_for(0)),
+            i64::from(placebo::PL_ROTATION_0)
+        );
+        assert_eq!(
+            i64::from(rotation_for(1)),
+            i64::from(placebo::PL_ROTATION_90)
+        );
+        assert_eq!(
+            i64::from(rotation_for(3)),
+            i64::from(placebo::PL_ROTATION_270)
+        );
     }
 
     #[test]
