@@ -1260,9 +1260,9 @@ fn send_frame(
     quit: &AtomicBool,
     serial: &AtomicU64,
 ) -> bool {
-    let generation = match &msg {
-        FrameMsg::Frame(frame) => frame.serial,
-        FrameMsg::Eof(generation) => *generation,
+    let (generation, pts) = match &msg {
+        FrameMsg::Frame(frame) => (frame.serial, Some(frame.pts_us)),
+        FrameMsg::Eof(generation) => (*generation, None),
     };
     let t0 = Instant::now();
     loop {
@@ -1272,6 +1272,12 @@ fn send_frame(
         match frame_tx.try_send(msg) {
             Ok(()) => {
                 let wait = t0.elapsed();
+                if let Some(pts_us) = pts {
+                    // This timestamp follows any hardware download and queue
+                    // backpressure. wait_us spans the latter only.
+                    tracing::trace!(target: "koma_decode", serial = generation, pts_us,
+                        wait_us = wait.as_micros() as u64, queued = frame_tx.len(), "frame sent");
+                }
                 if wait > Duration::from_millis(20) {
                     tracing::debug!(
                         target: "video",
@@ -1323,6 +1329,7 @@ fn demux_thread(
         reading: AtomicU64::new(0),
     });
     let opened = (|| -> Result<(ffi::AvFormat, ffi::AvCodecCtx, SessionParts), String> {
+        crate::prof::mark_once("video: stream open started");
         let mut fmt = ffi::AvFormat::open_with_interrupt(path, Some(Arc::clone(&interrupt)))
             .map_err(|e| e.to_string())?;
         crate::prof::mark_once("video: stream probe complete");
@@ -1398,7 +1405,9 @@ fn demux_thread(
             crate::prof::mark_once("video: device open or software fallback complete");
             result
         } else {
+            crate::prof::mark_once("video: software codec open started");
             let codec = ffi::AvCodecCtx::open_decoder(video_stream).map_err(|e| e.to_string())?;
+            crate::prof::mark_once("video: software codec open complete");
             (codec, false)
         };
         // PTS кадров считаем в time_base потока (pkt_timebase).
@@ -2916,7 +2925,7 @@ mod tests {
     /// пакеты без pacing'а, проверить монотонность выхода. Изолирует пайп-
     /// лайн от декодера (`KOMA_DECODER_SW=1` — программный декодер).
     #[test]
-    #[ignore]
+    #[ignore = "KOMA_REPRO_FILE: timestamped video, optional KOMA_REPRO_FRAMES for exact length"]
     fn koma_decoder_monotonic() {
         use crate::media::ffmpeg_lazy::FfmpegRuntime;
         FfmpegRuntime::get().expect("ffmpeg");
@@ -2942,9 +2951,12 @@ mod tests {
         unsafe { (*codec.as_mut_ptr()).pkt_timebase = tb };
         let mut frame = ffi::AvFrame::new();
         let mut pkt = ffi::AvPacket::new();
-        let mut frames = 0;
+        let mut frames = 0_u64;
         let mut hardware_frames = 0;
         let mut last_pts = None;
+        // Time demux + decode through EOF. Exclude probe, codec construction,
+        // hardware download, playback pacing, audio decoding and presentation.
+        let start = Instant::now();
         loop {
             // SAFETY: чтение в пустой пакет.
             let code = unsafe { av::av_read_frame(fmt.as_mut_ptr(), pkt.as_mut_ptr()) };
@@ -2993,9 +3005,16 @@ mod tests {
             // SAFETY: пакет выбранному потоку больше не нужен.
             unsafe { av::av_packet_unref(pkt.as_mut_ptr()) };
         }
+        let seconds = start.elapsed().as_secs_f64();
+        // SAFETY: this test owns the open decoder and has finished draining it.
+        let threads = unsafe { (*codec.as_ptr()).thread_count };
         eprintln!(
-            "frames={frames} hw_configured={hw_configured} hardware_frames={hardware_frames}"
+            "frames={frames} hw_configured={hw_configured} hardware_frames={hardware_frames} threads={threads} seconds={seconds:.6} fps={:.2}",
+            frames as f64 / seconds
         );
+        if let Ok(expected) = std::env::var("KOMA_REPRO_FRAMES") {
+            assert_eq!(frames, expected.parse::<u64>().expect("KOMA_REPRO_FRAMES"));
+        }
         assert!(
             frames > 0 && last_pts.is_some(),
             "no timestamped video frames"

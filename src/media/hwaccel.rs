@@ -159,6 +159,7 @@ fn attach(ctx: *mut av::AVCodecContext) -> bool {
     };
     // SAFETY: config валиден.
     let mut device_ref: *mut av::AVBufferRef = core::ptr::null_mut();
+    crate::prof::mark_once("video: native device creation started");
     // SAFETY: device_ref — корректный out-параметр; без драйвера/пути (по
     // умолчанию), без опций.
     let code = unsafe {
@@ -170,6 +171,7 @@ fn attach(ctx: *mut av::AVCodecContext) -> bool {
             0,
         )
     };
+    crate::prof::mark_once("video: native device creation returned");
     if code < 0 || device_ref.is_null() {
         tracing::info!(
             target: "video",
