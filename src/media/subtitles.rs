@@ -233,6 +233,11 @@ impl SubtitleEngine {
 
     /// Источник: вшитый поток (extradata + последующие события).
     pub fn set_container_track(&mut self, extradata: Option<Vec<u8>>) {
+        // Text streams (e.g. embedded SubRip) may have no ASS header.
+        // libass needs the Events format before it accepts Dialogue records.
+        let extradata = extradata
+            .filter(|bytes| !bytes.is_empty())
+            .or_else(|| Some(build_ass_from_events(&[]).into_bytes()));
         self.source = Some(SubSource::Container {
             extradata,
             lines: Vec::new(),
@@ -765,6 +770,16 @@ mod tests {
 #[cfg(test)]
 mod render_tests {
     use super::*;
+
+    #[test]
+    fn embedded_text_without_ass_extradata() {
+        let mut engine = SubtitleEngine::new().expect("init");
+        engine.set_container_track(None);
+        engine.set_frame_size(640, 360);
+        engine.feed_event(srt_to_ass_dialogue(0, 2_000_000, "Test"));
+        assert!(!engine.render(1_000_000).unwrap().is_empty());
+        assert!(engine.render(3_000_000).unwrap().is_empty());
+    }
 
     /// Изолированный прогон libass: заголовок + Dialogue -> render -> битмапы.
     #[test]

@@ -1892,6 +1892,9 @@ impl VideoPass {
         // Синхронизация режима с глобальными настройками.
         subs.engine.set_mode(settings::global().sub_mode());
         let mode = subs.engine.mode();
+        while let Ok(ev) = subs.events.try_recv() {
+            subs.engine.feed_event(ev.line);
+        }
 
         match mode {
             SubMode::Off => {
@@ -1905,9 +1908,6 @@ impl VideoPass {
             }
             SubMode::FullAss | SubMode::SimplifiedAss => {
                 subs.plain_text = None;
-                while let Ok(ev) = subs.events.try_recv() {
-                    subs.engine.feed_event(ev.line);
-                }
                 let rendered = subs.engine.render(clock_us);
                 match rendered {
                     Some(bitmaps) => self.build_sub_overlays(gpu, &bitmaps, vp_w, vp_h)?,
