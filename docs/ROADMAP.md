@@ -1,0 +1,58 @@
+# Wave 01 audit and roadmap
+
+Evidence refers to baseline `13b6302eb39e1620eedcbfcc29f15df7588b1c85` before local edits. Line numbers are for that revision. See [testing](TESTING.md) for what actually ran. The original top-level planning file and archive are untouched. P0 blocks release, P1 affects correctness or usability and P2 covers lower-priority robustness. Reproduction steps below are proposed checks unless linked to a measurement.
+
+## Wave 01.1 — Windows recovery and verification
+
+The [verification record](WAVE-01.1.md) supersedes the earlier evidence for the tested Windows configuration only. Keep the Wave 01 tables below as the original audit, with line numbers relative to the original HEAD. Wave 02 has not started.
+
+| Area | Wave 01.1 disposition |
+| --- | --- |
+| 01 | Local x64 MSVC DLL setup, import libraries, DLL load check, rfd exports, versioned libplacebo entry point and main stack reserve implemented. [Build instructions](../BUILDING.md) and [locked checks](TESTING.md). MinGW static linkage and native Linux still require independent builds. |
+| 02–06 | [Neutral SDR and Main 10](COLOR_PIPELINE.md) checked separately through the reference probe, decoder sessions, actual underlay and F12. The GPU and snapshot paths have different output contracts. Preserve open ICC, HDR, non-active GL units, chroma edges and fault injection work. |
+| 07–10 | Latest seek replaces the bounded command backlog. Generation tags extend through EOF. The render pass discards old lookahead and schedules delivery while paused. Test decoder errors, long GOPs, A/V preroll, nonzero starts, track switches, subtitle overlap and seeks at EOF before closing these areas. |
+| 11–14 | Typed storage survives split uploads. F12 reserves names exclusively, including same-second collisions. Desktop paths accept Windows drives. Edited pixel retention, final export paths, wrong-file actions and OS integration remain open. |
+| 15–16 | [Performance](PERFORMANCE.md) and application evidence apply to the stated host and fixtures. Retain the original results below as history. |
+
+**Gate stays pending.** Resolve remaining P0 risks and establish comparable performance and supported platform results before authorizing the next wave. A working development build alone does not clear the release blockers.
+
+## Changes requiring application validation
+
+| Area | Finding at baseline | Change and acceptance test |
+| --- | --- | --- |
+| 02 · P0 | `src/render/video_pass.rs:535–563,1740–1761,2115–2125` P010 UV step 2, one declared component for packed planes, 8-bit GBRP10/16, floor dimensions and reconstructed mapping | Use FFmpeg descriptors and preserve the returned plane. Verify packed RGB/BGR, NV12/NV21, P010/P016, planar 10-bit and reversed/padded 5×3 rows. |
+| 03 · P0 | `video_pass.rs:644–695,2097–2167` missing effective depth, fixed +0.5 offsets and untagged YUV treated as unknown | The native GLES probe reproduced green on neutral planar 10-bit and reduced maximum error from 255 to 1 with the reference mapping. Specify storage, depth, shift, siting and fallbacks. Compare [patches](TESTING.md) and chroma edges. |
+| 04 · P1 | `video_pass.rs:733–739,1300–1353` divides mastering minimum by 10,000 again and updates hooks before guard | Use rational cd/m² directly and guard earlier. Feed minimum 1/200, expect 0.005. Compare neutral vs compare mode with ICC off and on. |
+| 05 · P0 | `src/media/hwaccel.rs:390–402,476–500`, `src/media/video_dec.rs:761–813` a snapshot can outlive a slot, properties can be lost and the failure counter resets before transfer | Replace shared buffers, return slots on errors, require property copy and reset consecutive failures after success or seek. Independent WSL VA-API and software decodes matched all 48 frames. Hold a Koma snapshot while reusing a slot. Inject ten failed frame transfers and verify software recovery. |
+| 06 · P1 | `src/media/snapshot.rs:77–117` offsets measured in pixels used as bytes, no explicit color coefficients | Convert to RGBA using shared SDR metadata before cropping. Compare odd crops to their full-frame regions and verify limited/full 601/709 results. |
+
+## Open release blockers
+
+| Area | Evidence and trigger | Next change and verification |
+| --- | --- | --- |
+| 01 · Build | `build.rs:28–49,76–105`, `Cargo.toml:10–11`, `scripts/build_windows_deps.ps1:36–38,83–92`. Windows needs native prefixes. The locked FFmpeg crate defaults include avdevice and avfilter. Script targets FFmpeg 7.1.1 with devices and filters disabled. | Validate headers, link libraries, static transitive dependencies and signed ABI types together. Run the locked suite and start a release binary on each platform. Script flags alone do not prove ABI compatibility. |
+| 07 · Backpressure | `src/media/video_dec.rs:506,594,604–614,987,1467,1573,1717–1739`. Pause with 256 queued audio packets and issue 17 seeks. Stop with eight frames queued at EOF. Command and EOF sends can block indefinitely. | Coalesce pending seeks, interrupt sends on generation change, make EOF quit-aware. Assert bounded seek and shutdown with paused consumers. |
+| 07–08 · Seek and time | `video_dec.rs:1468–1495`, `src/render/video_pass.rs:1142–1145,1381–1397,1497–1522`, `src/player.rs:284–298`. Seek backwards with lookahead or EOF pending, including nonzero-start long GOP clips. | Invalidate local queues on request, tag EOF and subtitle data, include start offsets and trim audio preroll. Check first displayed PTS and audible marker after each seek. |
+| 11 · Tile safety | `src/render/image_pass.rs:2124–2165,2187–2197`. Split U16/F32 tiles retain a byte copy while passing a pointer into a dropped typed vector. Incomplete rows can be skipped. | Hold the original allocation through upload. Reject truncated rows. Force a 2-pixel texture limit with 3×2 RGBA16 and float fixtures. |
+| 12 · Edited pixels | `src/image_editor.rs:1743–1756,1994–2023`, `image_pass.rs:263–275,2065–2067`. A baked edit can lose its pixels and reload the original with edited dimensions. | Retain revision-specific data, check dimensions and test asymmetric rotate, flip, resize, undo and export after GPU upload. |
+| 12 · Overwrite | `image_editor.rs:1586–1594,1727–1756,2207–2216`, `src/batch.rs:101–120,221–245`, `snapshot.rs:266–272,307–314`. Unsupported extensions default to PNG, output extensions can change after confirmation and same-second shots can collide. | Confirm final paths, reserve unique outputs and publish completed files atomically. Use copies for QOI save, duplicate stems, two F12 presses and simulated disk errors. |
+| 13 · Wrong file | `src/main.rs:1705,1903–2003,2275,5673–5683`, `ui/main.slint:2380–2381`. During a cache miss the title can say B while Delete still targets A. Editor state can survive navigation. | Match selection, displayed revision and worker generation before mutations. Test delayed A → B then Delete, Undo or Save on disposable files. |
+
+## Further validation and fixes
+
+| Area | Priority, evidence and next experiment |
+| --- | --- |
+| 04, 14 · Settings | P1. `src/settings.rs:172–203,226–240`, `video_pass.rs:1197–1207,2577–2615`. Empty shader update is indistinguishable from unchanged. Source change can destroy ICC and hooks without reloading. Distinguish clear, retain context resources and test load → clear → second clip. Add versioned atomic settings persistence and corrupt-file recovery later. |
+| 04 · GL | P1. `src/render/gl_state.rs:71–88,129–155`. The patch restores the read FBO, depth and stencil flags, and both states of blend and scissor. Verify every touched texture unit and flag across render and failure paths. Test an asymmetric HUD clip and compare before/after GL state. |
+| 05 · Negotiation | P1. `hwaccel.rs:168–171,189–227`, `video_dec.rs:1119–1128`. Review initial device reference ownership, fallback format selection and actual decoded surface against reported mode. Test unsupported hardware with repeated opens. |
+| 08 · Playback | P1. `src/main.rs:1342–1352,4041–4059`, `video_pass.rs:1053–1055,1224–1273,1435–1452`, `player.rs:673–685`. Step across alternating 40/120 ms intervals with hidden HUD, pause silent video for five seconds and put B near EOF. Wake on frame delivery, step to adjacent PTS, reset wall baseline and loop on audible position. |
+| 09 · Audio | P1. `src/audio/output.rs:132–193`, `player.rs:497–505,660–705`, `src/audio/dsp.rs:422,468–470,525–530,627–653`. Test interrupted stereo writes and clear requests, reload at 2× and compare chunked vs contiguous 4×. Publish pairs, acknowledge after drain and preserve WSOLA speed and hop debt. |
+| 10 · Subtitles | P1. `video_pass.rs:1789–1805,1902–1914,1981–2066,2524–2532`, `src/media/subtitles.rs:244–260,391–400,464–469`. Drain embedded events before mode dispatch. Copy bitmap width only. Test PlainText after Off, padded rows, rotation, alpha and ICC with corrections enabled. |
+| 11–13 · Images and UI | P1. `main.rs:1631–1639,1768–1843,2332,2435`, `image_editor.rs:781–791`, `image_pass.rs:1116–1132,2002–2005`. Balance completion counters and invalidate on media switch. Move reloads off UI. Measure idle wakeups after proxy upgrade and reject a late photo after opening video. |
+| 12 · Corrections | P1. `src/render/gfx.rs:304–311,479–523`, `src/render/image_edit.rs:418–425,1139–1156`. Match mask bounds and sharpen order. Compare a 0.75 gray input at +1 EV with highlights −0.5 and a straightened edge. |
+| 14 · Platforms | P1. `src/files.rs:17–35,114–124`, `src/clipboard.rs:25–34,143–164`. Prepare restoration data before moving. Test unwritable trash metadata, relative paths and native Windows integration. P2. `patches/winit/src/platform_impl/linux/wayland/dnd.rs:237–304,511–534`. Bound reads, wait for complete URIs and reject remote authorities. Test split escapes and oversized offers. |
+| 15–16 · Evidence | Keep [fixtures and measurements](TESTING.md) repeatable, review documentation against changed code and track performance distributions on fixed hardware. |
+
+## Sequence after Wave 01
+
+Finish P0 verification first. Complete existing toolbars, inspector, A/B, tracks, geometry, gallery, editor, DSP and playlist behavior before splitting bindings by domain. Video export needs a separate immutable job design, capability checks, remux vs transcode semantics, cancellation, safe publication and output decode tests. Release work includes native Windows and Linux X11/Wayland runs, packaging, licenses, CI and regression budgets. macOS remains unverified. No release sign-off while P0 issues, unexplained regressions or data loss risks remain.
