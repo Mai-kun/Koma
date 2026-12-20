@@ -73,7 +73,11 @@ const SUB_EVENT_QUEUE: usize = 256;
 /// Таймаут ожидания init-результата demux-потока (UI-поток ждёт синхронно).
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Таймаут опроса очереди аудиопакетов в [`ChannelAudioDecoder`].
-const AUDIO_POLL: Duration = Duration::from_millis(50);
+const AUDIO_POLL: Duration = Duration::from_millis(20);
+const AV_US: av::AVRational = av::AVRational {
+    num: 1,
+    den: 1_000_000,
+};
 
 /// Метаданные видеопотока (для UI и рендера).
 #[derive(Debug, Clone)]
@@ -213,6 +217,8 @@ pub enum PacketMsg {
 /// Инициализированные части аудиоконвейера (передаются в UI-поток после
 /// открытия; декодер работает в существующем потоке `player`).
 pub struct AudioStreamInit {
+    base_us: i64,
+    blocked_video: Arc<AtomicU64>,
     pub pkt_rx: Receiver<PacketMsg>,
     pub codec: ffi::AvCodecCtx,
     pub swr: ffi::Swr,
@@ -244,6 +250,15 @@ struct SessionInit {
 /// по каналу; декодирование выполняется в существующем потоке `player`
 /// (тот же `AudioOutput`/`AudioClock`), реализуя трейт [`AudioDecoder`].
 pub struct ChannelAudioDecoder {
+    base_us: i64,
+    blocked_video: Arc<AtomicU64>,
+    origin_us: i64,
+    produced: u64,
+    align_at: Option<i64>,
+    skip: u64,
+    silence: u64,
+    held: Vec<f32>,
+    pending: Option<PacketMsg>,
     pkt_rx: Receiver<PacketMsg>,
     codec: ffi::AvCodecCtx,
     swr: ffi::Swr,
@@ -270,6 +285,15 @@ impl ChannelAudioDecoder {
     pub fn new(init: AudioStreamInit, target_rate: u32, serial: Arc<AtomicU64>) -> Self {
         let my_serial = serial.load(Ordering::Relaxed);
         Self {
+            base_us: init.base_us,
+            blocked_video: init.blocked_video,
+            origin_us: init.base_us,
+            produced: 0,
+            align_at: Some(init.base_us),
+            skip: 0,
+            silence: 0,
+            held: Vec::new(),
+            pending: None,
             pkt_rx: init.pkt_rx,
             codec: init.codec,
             swr: init.swr,
@@ -296,65 +320,104 @@ impl ChannelAudioDecoder {
         }
     }
 
-    /// Конверсия кадра в stereo f32 на целевой частоте (как в
-    /// `FfmpegAudioDecoder`).
-    fn convert_frame(&mut self, out: &mut Vec<f32>) {
-        // SAFETY: frame валиден (заполнен avcodec_receive_frame).
+    // Anchor once per seek or gap. Count output frames from this timestamp instead
+    // of accumulating rounding errors on millisecond container time bases.
+    fn convert_frame(&mut self, out: &mut Vec<f32>) -> Result<(), AudioError> {
+        // SAFETY: the decoder has just filled this frame and owns its planes.
         let frame = unsafe { &*self.frame.as_ptr() };
         let n = frame.nb_samples;
         if n <= 0 {
-            return;
+            return Ok(());
+        }
+        if let Some(target) = self.align_at.take() {
+            let pts = if frame.best_effort_timestamp != AV_NOPTS_VALUE {
+                frame.best_effort_timestamp
+            } else {
+                frame.pts
+            };
+            if pts != AV_NOPTS_VALUE {
+                // SAFETY: packet timestamps use the selected audio stream time base.
+                let start =
+                    unsafe { av::av_rescale_q(pts, (*self.codec.as_ptr()).pkt_timebase, AV_US) };
+                (self.skip, self.silence) = audio_alignment(start, target, self.target_rate);
+                tracing::debug!(target:"video", start, target, skip = self.skip, silence = self.silence, "audio timeline");
+            }
         }
         let cap = (f64::from(n) * f64::from(self.target_rate) / f64::from(self.sample_rate.max(1)))
             .ceil() as usize
             + 64;
-        self.scratch.clear();
+        self.resample(frame.extended_data as *mut *const u8, n, cap, out)
+    }
+
+    fn resample(
+        &mut self,
+        input: *mut *const u8,
+        n: i32,
+        cap: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), AudioError> {
         self.scratch.resize(cap * 2, 0.0);
-        let out_ptr = self.scratch.as_mut_ptr() as *mut u8;
-        let mut out_ptrs = [out_ptr];
-        // SAFETY: планы входного кадра валидны (nb_samples сэмплов).
+        let mut output = [self.scratch.as_mut_ptr().cast::<u8>()];
+        // SAFETY: input is the held frame or null for drain. The output
+        // pointer is obtained after resizing and remains valid for the call.
         let converted = unsafe {
             av::swr_convert(
                 self.swr.as_mut_ptr(),
-                out_ptrs.as_mut_ptr(),
+                output.as_mut_ptr(),
                 cap as i32,
-                frame.extended_data as *mut *const u8,
+                input,
                 n,
             )
         };
-        if converted > 0 {
-            out.extend_from_slice(&self.scratch[..converted as usize * 2]);
+        if converted < 0 {
+            return Err(ffmpeg_lazy::AvError::new(converted, "swr_convert").into());
         }
+        let skipped = self.skip.min(converted as u64);
+        self.skip -= skipped;
+        let samples = &self.scratch[skipped as usize * 2..converted as usize * 2];
+        self.produced = self.produced.saturating_add((samples.len() / 2) as u64);
+        if self.silence != 0 {
+            self.held.extend_from_slice(samples);
+        } else {
+            out.extend_from_slice(samples);
+        }
+        Ok(())
     }
 
-    /// Сброс декодера (null-пакет) и дренаж остатков swr.
-    fn flush_and_drain(&mut self, out: &mut Vec<f32>) {
-        // SAFETY: null-пакет = сигнал сброса декодера.
-        let code = unsafe { av::avcodec_send_packet(self.codec.as_mut_ptr(), core::ptr::null()) };
-        if code < 0 && code != AVERROR_EOF {
-            tracing::warn!(target: "video", code, "ffmpeg: сброс аудиодекодера не удался");
+    fn fill_silence(&mut self, out: &mut Vec<f32>) {
+        let frames = self.silence.min(2048);
+        self.silence -= frames;
+        self.produced = self.produced.saturating_add(frames);
+        out.resize(frames as usize * 2, 0.0);
+    }
+
+    fn bridge_video_backpressure(&mut self, out: &mut Vec<f32>) {
+        // The demuxer cannot read more audio until video advances. Keep
+        // the audio-master clock moving in small blocks. This is not EOF:
+        // a sparse track can resume, so align its next PTS to the new cursor.
+        if self.blocked_video.load(Ordering::Acquire) != self.my_serial
+            || self.serial.load(Ordering::Acquire) != self.my_serial
+        {
+            return;
         }
-        // Указатель строго ПОСЛЕ resize: реаллокация scratch инвалидирует
-        // захваченный раньше указатель, и swr_convert писал бы в освобождённую
-        // память (порча кучи на EOF каждого видео со звуком).
-        self.scratch.clear();
-        self.scratch.resize(4096 * 2, 0.0);
-        let out_ptr = self.scratch.as_mut_ptr() as *mut u8;
-        let mut out_ptrs = [out_ptr];
-        // SAFETY: null-вход = дренаж внутреннего буфера swr.
-        let drained = unsafe {
-            av::swr_convert(
-                self.swr.as_mut_ptr(),
-                out_ptrs.as_mut_ptr(),
-                4096,
-                core::ptr::null_mut(),
-                0,
-            )
-        };
-        if drained > 0 {
-            out.extend_from_slice(&self.scratch[..drained as usize * 2]);
-        }
-        self.eof_flushed = true;
+        self.silence = 2048;
+        self.fill_silence(out);
+        let elapsed = u128::from(self.produced) * 1_000_000 / u128::from(self.target_rate.max(1));
+        self.align_at = Some(
+            self.origin_us
+                .saturating_add(i64::try_from(elapsed).unwrap_or(i64::MAX)),
+        );
+    }
+}
+
+fn audio_alignment(start: i64, target: i64, rate: u32) -> (u64, u64) {
+    // At most a single frame of PCM and a count are retained for late tracks.
+    let frames = (u128::from(start.abs_diff(target)) * u128::from(rate) + 500_000) / 1_000_000;
+    let frames = u64::try_from(frames).unwrap_or(u64::MAX);
+    if start < target {
+        (frames, 0)
+    } else {
+        (0, frames)
     }
 }
 
@@ -377,83 +440,121 @@ impl AudioDecoder for ChannelAudioDecoder {
 
     fn decode_next_packet(&mut self, out_pcm: &mut Vec<f32>) -> Result<DecodeStatus, AudioError> {
         out_pcm.clear();
-        loop {
-            // Сначала выгребаем готовые кадры из декодера.
+        // Yield regularly during long GOP preroll so the audio worker can
+        // observe another seek, switch or stop even with a full packet queue.
+        for _ in 0..32 {
+            if self.my_serial != self.serial.load(Ordering::Acquire) {
+                return Ok(DecodeStatus::Progress);
+            }
+            if self.silence > 0 {
+                self.fill_silence(out_pcm);
+                return Ok(DecodeStatus::Progress);
+            }
+            if !self.held.is_empty() {
+                std::mem::swap(out_pcm, &mut self.held);
+                return Ok(DecodeStatus::Progress);
+            }
             match ffi::receive_frame(self.codec.as_mut_ptr(), self.frame.as_mut_ptr()) {
                 ffi::Receive::Frame => {
-                    self.convert_frame(out_pcm);
+                    self.convert_frame(out_pcm)?;
                     if !out_pcm.is_empty() {
                         return Ok(DecodeStatus::Progress);
                     }
                 }
                 ffi::Receive::NeedInput => {
                     if self.src_eof {
-                        if self.eof_flushed {
-                            return Ok(DecodeStatus::Eof);
-                        }
-                        self.flush_and_drain(out_pcm);
+                        return Err(AudioError::Ffmpeg(
+                            "decoder requested input after EOF".into(),
+                        ));
+                    }
+                    // A blocked demuxer cannot satisfy a wait. Poll the
+                    // existing queue first, even at high playback speeds.
+                    let timeout = if self.blocked_video.load(Ordering::Acquire) == self.my_serial {
+                        Duration::ZERO
+                    } else {
+                        AUDIO_POLL
+                    };
+                    let message = match self.pending.take() {
+                        Some(message) => message,
+                        None => match self.pkt_rx.recv_timeout(timeout) {
+                            Ok(message) => message,
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                                self.bridge_video_backpressure(out_pcm);
+                                return Ok(DecodeStatus::Progress);
+                            }
+                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                                return Ok(DecodeStatus::Eof);
+                            }
+                        },
+                    };
+                    let generation = match &message {
+                        PacketMsg::Data(packet) => packet.serial,
+                        PacketMsg::Eof(generation) => *generation,
+                    };
+                    if generation != self.serial.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if generation != self.my_serial {
+                        // A seek raced recv_timeout. The player has not reset
+                        // its downstream buffers yet. Keep the first packet.
+                        self.pending = Some(message);
+                        return Ok(DecodeStatus::Progress);
+                    }
+                    let mut message = message;
+                    let packet = match &mut message {
+                        PacketMsg::Data(owned) => owned.pkt.as_ptr(),
+                        PacketMsg::Eof(_) => core::ptr::null(),
+                    };
+                    // SAFETY: owned packet lives through send, null requests drain.
+                    let code = unsafe { av::avcodec_send_packet(self.codec.as_mut_ptr(), packet) };
+                    if code == AVERROR_EAGAIN {
+                        self.pending = Some(message);
+                    } else if code < 0 && code != AVERROR_EOF {
+                        return Err(
+                            ffmpeg_lazy::AvError::new(code, "audio avcodec_send_packet").into()
+                        );
+                    } else if packet.is_null() {
+                        self.src_eof = true;
+                    }
+                }
+                ffi::Receive::Eof => {
+                    // Drain swr only after all delayed decoder frames.
+                    if !self.eof_flushed {
+                        self.resample(core::ptr::null_mut(), 0, 4096, out_pcm)?;
                         if !out_pcm.is_empty() {
                             return Ok(DecodeStatus::Progress);
                         }
-                        continue;
+                        self.eof_flushed = true;
                     }
-                    match self.pkt_rx.recv_timeout(AUDIO_POLL) {
-                        Ok(PacketMsg::Data(mut owned)) => {
-                            // Устаревший пакет (backlog до seek): сверка с
-                            // ТЕКУЩИМ serial отбрасывает его сразу — иначе
-                            // после перемотки в кольцо попадает до ~5 с
-                            // старого звука (слышно повторное содержимое).
-                            if owned.serial < self.serial.load(Ordering::Relaxed) {
-                                continue;
-                            }
-                            // Поколение: новый serial -> сброс декодера.
-                            let s = owned.serial;
-                            if s > self.my_serial {
-                                self.my_serial = s;
-                                // SAFETY: эксклюзивный доступ к контексту.
-                                unsafe { av::avcodec_flush_buffers(self.codec.as_mut_ptr()) };
-                            }
-                            // SAFETY: контекст и пакет валидны.
-                            let code = unsafe {
-                                av::avcodec_send_packet(self.codec.as_mut_ptr(), owned.as_mut_ptr())
-                            };
-                            if code < 0 && code != AVERROR_EAGAIN {
-                                tracing::warn!(
-                                    target: "video",
-                                    code,
-                                    "ffmpeg: аудиопакет пропущен (send_packet)"
-                                );
-                            }
-                        }
-                        Ok(PacketMsg::Eof(generation)) => {
-                            if generation != self.serial.load(Ordering::Acquire) {
-                                continue;
-                            }
-                            self.src_eof = true;
-                        }
-                        // Нет пакетов — пустой Progress: поток декодирования
-                        // заснёт на 2 мс и повторит (см. player::decode_worker).
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                            return Ok(DecodeStatus::Progress);
-                        }
-                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                            return Ok(DecodeStatus::Eof);
-                        }
-                    }
+                    return Ok(DecodeStatus::Eof);
                 }
-                ffi::Receive::Eof => return Ok(DecodeStatus::Eof),
                 ffi::Receive::Err(code) => {
-                    tracing::warn!(target: "video", code, "ffmpeg: аудиокадр пропущен (receive_frame)");
+                    return Err(
+                        ffmpeg_lazy::AvError::new(code, "audio avcodec_receive_frame").into(),
+                    );
                 }
             }
         }
+        Ok(DecodeStatus::Progress)
     }
 
-    fn seek(&mut self, _pos_us: u64) -> Result<(), AudioError> {
-        // Саму перемотку выполняет demux-поток (единая позиция файла); здесь
-        // только сбрасываем состояние — новые пакеты придут с новым serial.
-        // SAFETY: эксклюзивный доступ к контексту.
+    fn seek(&mut self, pos_us: u64) -> Result<(), AudioError> {
+        self.my_serial = self.serial.load(Ordering::Acquire);
+        self.origin_us = self
+            .base_us
+            .saturating_add(i64::try_from(pos_us).unwrap_or(i64::MAX));
+        self.produced = 0;
+        self.align_at = Some(self.origin_us);
+        self.skip = 0;
+        self.silence = 0;
+        self.held.clear();
+        // SAFETY: exclusive decoder and resampler ownership. Reinitializing
+        // swr discards filter delay from the previous generation.
         unsafe { av::avcodec_flush_buffers(self.codec.as_mut_ptr()) };
+        let code = unsafe { av::swr_init(self.swr.as_mut_ptr()) };
+        if code < 0 {
+            return Err(ffmpeg_lazy::AvError::new(code, "swr_init after seek").into());
+        }
         self.src_eof = false;
         self.eof_flushed = false;
         Ok(())
@@ -666,9 +767,9 @@ impl Drop for VideoSession {
 unsafe fn frame_pts_us(frame: *const av::AVFrame, time_base: av::AVRational, base_us: i64) -> u64 {
     unsafe {
         let f = &*frame;
-        let p = if f.best_effort_timestamp != AV_NOPTS_VALUE && f.best_effort_timestamp >= 0 {
+        let p = if f.best_effort_timestamp != AV_NOPTS_VALUE {
             f.best_effort_timestamp
-        } else if f.pts > 0 {
+        } else if f.pts != AV_NOPTS_VALUE {
             f.pts
         } else {
             0
@@ -1206,6 +1307,7 @@ fn demux_thread(
     opts: VideoOpenOptions,
 ) {
     // ---- Открытие: строго в этом потоке (UI-поток не читает диск) ----
+    let blocked_video = Arc::new(AtomicU64::new(u64::MAX));
     let interrupt = Arc::new(ffi::IoInterrupt {
         quit: Arc::clone(&quit),
         requested: Arc::clone(&serial),
@@ -1266,6 +1368,12 @@ fn demux_thread(
             (tb, st, fr, sar, rotation)
         };
 
+        // The same signed timeline origin applies to all selected streams.
+        let base_us = if start_time != AV_NOPTS_VALUE {
+            unsafe { av::av_rescale_q(start_time, time_base, AV_US) }
+        } else {
+            0
+        };
         if quit.load(Ordering::Acquire) {
             return Err("открытие отменено".into());
         }
@@ -1320,7 +1428,9 @@ fn demux_thread(
                 // SAFETY: индекс валиден.
                 let (codec, sample_rate, channels, sample_fmt, layout) = unsafe {
                     let stream = fmt.stream(ai);
-                    let codec = ffi::AvCodecCtx::open_decoder(stream).map_err(|e| e.to_string())?;
+                    let mut codec =
+                        ffi::AvCodecCtx::open_decoder(stream).map_err(|e| e.to_string())?;
+                    (*codec.as_mut_ptr()).pkt_timebase = (*stream).time_base;
                     let c = &*codec.as_ptr();
                     (
                         codec,
@@ -1358,6 +1468,8 @@ fn demux_thread(
                     (codec_name, tags)
                 };
                 AudioStreamInit {
+                    base_us,
+                    blocked_video: Arc::clone(&blocked_video),
                     pkt_rx: audio_pkt_rx.clone(),
                     codec,
                     swr,
@@ -1468,22 +1580,6 @@ fn demux_thread(
                 (rate > 0).then(|| u64::try_from(rate).unwrap_or(0))
             },
             color: color_description(par_primaries, par_trc, par_space),
-        };
-        // Нормализация PTS: вычитаем время старта видеопотока.
-        let base_us = if start_time > 0 {
-            // SAFETY: чистая арифметика libavutil.
-            unsafe {
-                av::av_rescale_q(
-                    start_time,
-                    time_base,
-                    av::AVRational {
-                        num: 1,
-                        den: 1_000_000,
-                    },
-                )
-            }
-        } else {
-            0
         };
 
         Ok((
@@ -1745,7 +1841,14 @@ fn demux_thread(
                 );
             }
             let owned = OwnedPacket::from_pkt(generation, &mut pkt);
-            route_video(&video_pkt_tx, owned, &mut video_staging, &quit, &serial);
+            route_video(
+                &video_pkt_tx,
+                owned,
+                &mut video_staging,
+                &quit,
+                &serial,
+                &blocked_video,
+            );
         } else if Some(idx) == parts.audio_index {
             let owned = OwnedPacket::from_pkt(generation, &mut pkt);
             route_owned(&audio_pkt_tx, owned, &quit, &serial);
@@ -1845,6 +1948,7 @@ fn route_video(
     staging: &mut VecDeque<OwnedPacket>,
     quit: &AtomicBool,
     serial: &AtomicU64,
+    blocked_video: &AtomicU64,
 ) {
     loop {
         if staging.is_empty() {
@@ -1867,7 +1971,9 @@ fn route_video(
             if quit.load(Ordering::Relaxed) || owned.serial != serial.load(Ordering::Acquire) {
                 return; // пакет теряется — конвейер останавливается
             }
+            blocked_video.store(owned.serial, Ordering::Release);
             std::thread::park_timeout(Duration::from_millis(2));
+            blocked_video.store(u64::MAX, Ordering::Release);
             continue;
         }
         staging.push_back(owned);
@@ -2443,6 +2549,82 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "KOMA_REPRO_FILE: 15 or 30 s 24 fps video with only 1 s of audio"]
+    fn koma_short_audio_tail() {
+        let path = std::env::var("KOMA_REPRO_FILE").expect("KOMA_REPRO_FILE");
+        let mut session = VideoSession::open(
+            Path::new(&path),
+            48_000,
+            VideoOpenOptions {
+                hwaccel: std::env::var_os("KOMA_DECODER_SW").is_none(),
+                ..Default::default()
+            },
+        )
+        .expect("open fixture");
+        let duration = session.info.duration_us.expect("duration");
+        assert!(duration >= 14_900_000);
+        let mut audio = session.audio_decoder.take().expect("short audio");
+        let mut pcm = Vec::new();
+        let mut samples = 0u64;
+        let mut audio_done = false;
+        let mut last_pts = 0;
+        let mut frames = 0;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        // Consume one frame ahead of the actual audio cursor. Only after
+        // the audio decoder drains can the wall clock advance independently.
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "stalled at {last_pts} us, audio frames {samples}"
+            );
+            assert_eq!(session.take_error(), None);
+            if !audio_done {
+                audio_done = matches!(
+                    audio.decode_next_packet(&mut pcm).unwrap(),
+                    DecodeStatus::Eof
+                );
+                samples += pcm.len() as u64 / 2;
+                if last_pts > samples * 1_000_000 / 48_000 && !audio_done {
+                    continue;
+                }
+            }
+            match session
+                .frame_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("frame or EOF")
+            {
+                FrameMsg::Frame(frame) => {
+                    assert!(frame.pts_us >= last_pts);
+                    last_pts = frame.pts_us;
+                    frames += 1;
+                }
+                FrameMsg::Eof(0) => break,
+                FrameMsg::Eof(_) => panic!("unexpected seek"),
+            }
+        }
+        eprintln!("frames={frames} last_pts={last_pts} samples={samples}");
+        assert!(audio_done);
+        assert!(duration.abs_diff(last_pts) < 100_000);
+        assert!(samples >= 44_000);
+        if frames > VIDEO_PKT_QUEUE + VIDEO_STAGING_QUEUE + 100 {
+            assert!(samples > 96_000, "backpressure bridge was not exercised");
+        } else {
+            assert!(
+                samples < 54_000,
+                "early audio EOF should not require padding"
+            );
+        }
+    }
+
+    #[test]
+    fn preroll_and_delayed_tracks_use_output_samples() {
+        assert_eq!(audio_alignment(4_000_000, 7_000_000, 48_000), (144_000, 0));
+        assert_eq!(audio_alignment(-20_000, 0, 44_100), (882, 0));
+        assert_eq!(audio_alignment(250_000, 0, 48_000), (0, 12_000));
+        assert_eq!(audio_alignment(1500, 1500, 44_100), (0, 0));
+    }
+
+    #[test]
     fn subtitles_carry_demux_generation_through_pending_and_eof() {
         let (tx, rx) = bounded(2);
         flush_pending(0, PendingKind::Text(vec!["old".into()]), 2_000_000, &tx, 7);
@@ -2544,6 +2726,92 @@ mod tests {
             FrameMsg::Eof(0),
             &AtomicBool::new(true),
             &AtomicU64::new(0)
+        ));
+    }
+
+    #[test]
+    #[ignore = "KOMA_REPRO_FILE: 12 s 24 fps H.264, 48 kHz AAC and SubRip; optional nonzero start"]
+    fn koma_seek_generations() {
+        let path = std::env::var("KOMA_REPRO_FILE").expect("KOMA_REPRO_FILE");
+        let mut session = VideoSession::open(
+            Path::new(&path),
+            48_000,
+            VideoOpenOptions {
+                hwaccel: std::env::var_os("KOMA_DECODER_SW").is_none(),
+                ..Default::default()
+            },
+        )
+        .expect("open fixture");
+        let mut audio = session.audio_decoder.take().expect("AAC audio");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !session.frame_rx.is_full() || !audio.pkt_rx.is_full() {
+            assert!(
+                Instant::now() < deadline,
+                "failed to prefill both paused queues"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for i in 0..17 {
+            session.seek(i * 125_000);
+        }
+        let mut pcm = Vec::new();
+        for target in [7_000_000, 2_500_000, 11_500_000] {
+            session.seek(target);
+            audio.seek(target).unwrap();
+            let generation = session.serial.load(Ordering::Acquire);
+            let mut video_done = false;
+            let mut audio_done = false;
+            let mut last_pts = None;
+            let mut audio_frames = 0u64;
+            let mut count = 0usize;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !(video_done && audio_done) {
+                assert!(
+                    Instant::now() < deadline,
+                    "generation {generation} failed to drain"
+                );
+                while let Ok(msg) = session.frame_rx.try_recv() {
+                    match msg {
+                        FrameMsg::Frame(frame) if frame.serial == generation => {
+                            assert!(!video_done);
+                            assert!(last_pts.is_none_or(|pts| pts <= frame.pts_us));
+                            last_pts = Some(frame.pts_us);
+                            count += 1;
+                        }
+                        FrameMsg::Eof(s) if s == generation => video_done = true,
+                        _ => {}
+                    }
+                }
+                if !audio_done {
+                    audio_done = matches!(
+                        audio.decode_next_packet(&mut pcm).unwrap(),
+                        DecodeStatus::Eof
+                    );
+                    audio_frames += pcm.len() as u64 / 2;
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            let last = last_pts.expect("no video");
+            let expected = 12_000_000 - target;
+            let actual = audio_frames * 1_000_000 / 48_000;
+            eprintln!(
+                "serial={generation} target={target} frames={count} last={last} audio_us={actual}"
+            );
+            assert!(session.is_ended());
+            assert!(last.abs_diff(12_000_000) < 100_000);
+            assert!(
+                actual.abs_diff(expected) < 80_000,
+                "wrong post-seek PCM length"
+            );
+        }
+        let quit = session.quit.clone();
+        let frames = session.frame_rx.clone();
+        drop(session);
+        assert!(quit.load(Ordering::Acquire));
+        assert!(matches!(
+            frames.recv_timeout(Duration::from_secs(2)),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
         ));
     }
 
