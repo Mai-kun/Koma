@@ -8,6 +8,13 @@ import re
 import statistics
 
 
+def validate_backend(text, mode):
+    observed = set(re.findall(r'backend="([^"]+)".*output_format=(\w+)', text))
+    expected = ("software", "yuv420p") if mode == "sw" else ("d3d11va", "nv12")
+    if " ERROR " in text or "hw open timeout" in text or observed != {expected}:
+        raise ValueError(f"Playback failed or unexpected backend. Expected {expected}, saw {observed}")
+
+
 def distribution(values):
     if not values:
         return None
@@ -26,7 +33,11 @@ def analyze(text, start, end):
         if "late replacement" in line:
             late += 1
         if "video underlay" in line:
-            fields["time"] = datetime.fromisoformat(line.split()[0].replace("Z", "+00:00"))
+            if "elapsed_us" in fields:
+                fields["time"] = fields["elapsed_us"]
+            else:
+                utc = datetime.fromisoformat(line.split()[0].replace("Z", "+00:00"))
+                fields["time"] = round(utc.timestamp() * 1_000_000)
             fields["late"] = late
             rows.append(fields)
     if not rows or rows[-1]["clock_us"] < end:
@@ -50,9 +61,10 @@ def analyze(text, start, end):
         draws=len(steady), changed_pts=len(selected), repeats=len(steady)-len(selected),
         drops=drops, late_replacements=late if "serial" in prev else None, unclassified=drops-late,
         drop_pct=round(100 * drops / (drops + len(selected)), 4),
-        observed_wall_s=(steady[-1]["time"] - prev["time"]).total_seconds(),
+        monotonic="elapsed_us" in prev,
+        observed_wall_s=(steady[-1]["time"] - prev["time"]) / 1_000_000,
         abs_clock_ms=distribution([abs(r["clock_us"] - r["pts_us"]) / 1000 for r in selected]),
-        interval_ms=distribution([(b["time"] - a["time"]).total_seconds() * 1000
+        interval_ms=distribution([(b["time"] - a["time"]) / 1000
                                   for a, b in zip(selected, selected[1:])]),
         render_us=distribution([r["render_us"] for r in steady if "render_us" in r]),
         upload_us=distribution([r["upload_us"] for r in steady if "upload_us" in r]),
@@ -67,6 +79,8 @@ if __name__ == "__main__":
     parser.add_argument("--seconds", type=int, default=60)
     args = parser.parse_args()
     for path in args.logs:
-        result = analyze(path.read_text(encoding="utf-8", errors="replace"),
-                         2_000_000, (2 + args.seconds) * 1_000_000)
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if path.name.startswith(("sw-", "hw-")):
+            validate_backend(text, path.name[:2])
+        result = analyze(text, 2_000_000, (2 + args.seconds) * 1_000_000)
         print(json.dumps({"log": path.name, **result}))

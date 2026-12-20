@@ -1,6 +1,6 @@
 import unittest
 
-from analyze_playback import analyze
+from analyze_playback import analyze, validate_backend
 
 
 def draw(pts, clock, drops, serial=0):
@@ -9,6 +9,14 @@ def draw(pts, clock, drops, serial=0):
 
 
 class PlaybackTest(unittest.TestCase):
+    def test_hardware_rejects_mixed_and_fallback_paths(self):
+        sw = 'backend="software" output_format=yuv420p'
+        hw = 'backend="d3d11va" output_format=nv12'
+        validate_backend(hw, "hw")
+        for log in ("", sw, hw + "\n" + sw, "hw open timeout " + hw, " ERROR " + hw):
+            with self.assertRaises(ValueError):
+                validate_backend(log, "hw")
+
     def test_duplicates_and_late_drops_are_counted_separately(self):
         log = (draw(10, 10, 4) + draw(10, 20, 4)
                + "TRACE koma_frame: late replacement pts_us=20\n"

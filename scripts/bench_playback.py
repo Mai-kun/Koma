@@ -7,6 +7,7 @@ import subprocess
 import time
 
 from bench_startup import Desktop, cpu_load
+from analyze_playback import validate_backend
 
 
 def play(desktop, path, mode, args):
@@ -41,6 +42,7 @@ def play(desktop, path, mode, args):
             print(log, row, flush=True)
             if p.returncode:
                 raise RuntimeError(f"Exit {p.returncode} for {log}")
+            validate_backend(log.read_text(encoding="utf-8", errors="replace"), mode)
         finally:
             if p.poll() is None:
                 p.kill()
