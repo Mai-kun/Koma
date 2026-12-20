@@ -17,10 +17,20 @@ use ffmpeg_sys_next as av;
 
 use crate::media::ffmpeg_lazy::ffi;
 use crate::render::image_edit::ColorAdjustment;
+use crate::render::video_pass::{full_range, pixfmt_from_int, source_matrix};
 use crate::video_tools::FrameRect;
 
-/// Флаги конверсии sws: тот же размер — важна только конверсия формата.
-const SWS_FLAGS: i32 = av::SwsFlags::SWS_BILINEAR as i32;
+// libswscale/swscale.h: макрос в FFmpeg 7, вариант SwsFlags в FFmpeg 8.
+const SWS_BILINEAR: i32 = 1 << 1;
+
+struct Scaler(*mut av::SwsContext);
+
+impl Drop for Scaler {
+    fn drop(&mut self) {
+        // SAFETY: единственный владелец, sws_freeContext принимает и NULL.
+        unsafe { av::sws_freeContext(self.0) };
+    }
+}
 
 /// Задание снимка: захваченный кадр + текущие правки (снимок копии).
 pub struct SnapshotJob {
@@ -40,90 +50,139 @@ pub struct SnapshotJob {
     pub file_name: String,
 }
 
+/// # Safety
+/// Планы кадра валидны и остаются неизменными во время конверсии.
+unsafe fn snapshot_rgba(
+    frame: &ffi::AvFrame,
+    crop: Option<FrameRect>,
+) -> anyhow::Result<(Vec<u8>, u32, u32)> {
+    use av::AVColorSpace as S;
+
+    // SAFETY: кадр жив на протяжении sws_scale, буфер RGBA выделен под все строки.
+    unsafe {
+        let f = &*frame.as_ptr();
+        let pixfmt_i = f.format;
+        let Some(pixfmt) = pixfmt_from_int(pixfmt_i) else {
+            anyhow::bail!("неподдержанный пиксельный формат ({pixfmt_i})");
+        };
+        anyhow::ensure!(f.width > 0 && f.height > 0, "кадр нулевого размера");
+        let planes = av::av_pix_fmt_count_planes(pixfmt);
+        anyhow::ensure!((1..=4).contains(&planes), "неверное число планов: {planes}");
+        for i in 0..planes as usize {
+            let min_pitch = av::av_image_get_linesize(pixfmt, f.width, i as i32);
+            anyhow::ensure!(
+                !f.data[i].is_null()
+                    && min_pitch > 0
+                    && f.linesize[i]
+                        .checked_abs()
+                        .is_some_and(|pitch| pitch >= min_pitch),
+                "неверный шаг или пустой план {i}"
+            );
+        }
+
+        let (w, h) = (f.width as usize, f.height as usize);
+        let (x0, y0, x1, y1) = crop.map_or((0, 0, w, h), |c| {
+            (
+                (c.x0 as usize).min(w),
+                (c.y0 as usize).min(h),
+                (c.x1 as usize).min(w),
+                (c.y1 as usize).min(h),
+            )
+        });
+        anyhow::ensure!(x1 > x0 && y1 > y0, "пустой кроп снимка");
+
+        let sws = Scaler(av::sws_getContext(
+            f.width,
+            f.height,
+            pixfmt,
+            f.width,
+            f.height,
+            av::AVPixelFormat::AV_PIX_FMT_RGBA,
+            SWS_BILINEAR,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null(),
+        ));
+        anyhow::ensure!(!sws.0.is_null(), "sws_getContext вернул NULL");
+
+        // swscale учитывает матрицу и диапазон. ICC и HDR-тонмаппинг остаются
+        // в GPU-пути. Для BT.2020 CL доступно лишь приближение через NCL.
+        let matrix = source_matrix(f, pixfmt);
+        if matrix != S::AVCOL_SPC_RGB {
+            let cs = match matrix {
+                S::AVCOL_SPC_BT709 => av::SWS_CS_ITU709,
+                S::AVCOL_SPC_SMPTE240M => av::SWS_CS_SMPTE240M,
+                S::AVCOL_SPC_BT2020_NCL | S::AVCOL_SPC_BT2020_CL => av::SWS_CS_BT2020,
+                _ => av::SWS_CS_ITU601,
+            };
+            let coeffs = av::sws_getCoefficients(cs);
+            anyhow::ensure!(!coeffs.is_null(), "sws_getCoefficients вернул NULL");
+            let src_range = i32::from(full_range(f, pixfmt));
+            // Выход RGBA полного диапазона, контраст и насыщенность 1.0 в 16.16.
+            let code = av::sws_setColorspaceDetails(
+                sws.0,
+                coeffs,
+                src_range,
+                coeffs,
+                1,
+                0,
+                1 << 16,
+                1 << 16,
+            );
+            anyhow::ensure!(code >= 0, "sws_setColorspaceDetails: {code}");
+        }
+
+        let stride = w
+            .checked_mul(4)
+            .and_then(|n| n.checked_next_multiple_of(32))
+            .ok_or_else(|| anyhow::anyhow!("слишком широкая строка RGBA"))?;
+        let dst_stride = [i32::try_from(stride)?, 0, 0, 0];
+        let len = stride
+            .checked_mul(h)
+            .ok_or_else(|| anyhow::anyhow!("слишком большой кадр RGBA"))?;
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(len)?;
+        rgba.resize(len, 0u8);
+        let mut dst_data = [core::ptr::null_mut(); 4];
+        dst_data[0] = rgba.as_mut_ptr();
+        let src_data = f.data.map(|p| p.cast_const());
+        let out_h = av::sws_scale(
+            sws.0,
+            src_data.as_ptr(),
+            f.linesize.as_ptr(),
+            0,
+            f.height,
+            dst_data.as_ptr(),
+            dst_stride.as_ptr(),
+        );
+        anyhow::ensure!(
+            out_h == f.height,
+            "sws_scale отработал {out_h} из {h} строк"
+        );
+
+        // Кроп после конверсии сохраняет фазу хромы при нечётном начале
+        // и одинаково работает для упакованных, планарных и 16-битных данных.
+        let row_bytes = (x1 - x0) * 4;
+        if row_bytes != stride || y0 != 0 {
+            for y in 0..y1 - y0 {
+                let src = (y0 + y) * stride + x0 * 4;
+                rgba.copy_within(src..src + row_bytes, y * row_bytes);
+            }
+        }
+        rgba.truncate(row_bytes * (y1 - y0));
+        Ok((rgba, (x1 - x0) as u32, (y1 - y0) as u32))
+    }
+}
+
 /// Конверсия кадра в RGBA8 с правками. Возвращает готовый PNG.
 ///
 /// # Safety
 /// `job.frame` — валидный декодированный кадр (av_frame_ref в UI-потоке);
 /// вызов выполняется в потоке, куда кадр перемещён (единственный владелец).
 pub unsafe fn render_snapshot_png(job: &SnapshotJob) -> anyhow::Result<Vec<u8>> {
+    // SAFETY: кадр зафиксирован на время конверсии по контракту функции.
     unsafe {
-        let f = &*job.frame.as_ptr();
-        let pixfmt_i = f.format;
-        let Some(pixfmt) = crate::render::video_pass::pixfmt_from_int(pixfmt_i) else {
-            anyhow::bail!("неподдержанный пиксельный формат ({pixfmt_i})");
-        };
-        let Some(layout) = crate::render::video_pass::layout_for(pixfmt) else {
-            anyhow::bail!("пиксельный формат {pixfmt_i} не поддержан снимком");
-        };
-
-        let (src_w, src_h) = (f.width.max(0) as u32, f.height.max(0) as u32);
-        anyhow::ensure!(src_w > 0 && src_h > 0, "кадр нулевого размера");
-
-        // Кроп: пиксели исходника, кламп в кадр (чётные для хромы не
-        // требуются — sws масштабирует планы по сдвигу компоненты).
-        let crop = job.crop.map(|c| FrameRect {
-            x0: c.x0.clamp(0.0, src_w as f32),
-            y0: c.y0.clamp(0.0, src_h as f32),
-            x1: c.x1.clamp(0.0, src_w as f32),
-            y1: c.y1.clamp(0.0, src_h as f32),
-        });
-        let (cx0, cy0, cx1, cy1) = match &crop {
-            Some(c) => (c.x0 as u32, c.y0 as u32, c.x1 as u32, c.y1 as u32),
-            None => (0, 0, src_w, src_h),
-        };
-        anyhow::ensure!(cx1 > cx0 && cy1 > cy0, "пустой кроп снимка");
-        let (dst_w, dst_h) = (cx1 - cx0, cy1 - cy0);
-
-        // Смещения планов: хрома — половина координат (по сдвигу плана).
-        let mut src_data: [*const u8; 4] = [core::ptr::null(); 4];
-        let mut src_stride: [i32; 4] = [0; 4];
-        for (i, spec) in layout.planes.iter().enumerate() {
-            anyhow::ensure!(!f.data[i].is_null() && f.linesize[i] > 0, "пустой план {i}");
-            let px = cx0 >> spec.w_shift;
-            let py = cy0 >> spec.h_shift;
-            // SAFETY: смещение внутри плана (py < h плана, linesize валиден).
-            src_data[i] = f.data[i].add(py as usize * f.linesize[i] as usize + px as usize);
-            src_stride[i] = f.linesize[i];
-        }
-
-        // Выход RGBA8: строка dst_w*4, без паддинга.
-        let mut rgba: Vec<u8> = vec![0; dst_w as usize * dst_h as usize * 4];
-        let dst_data: [*mut u8; 4] = [
-            rgba.as_mut_ptr(),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        ];
-        let dst_stride: [i32; 4] = [(dst_w * 4) as i32, 0, 0, 0];
-
-        // sws: конверсия кропа в RGBA8 родного разрешения.
-        let sws = av::sws_getContext(
-            dst_w as i32,
-            dst_h as i32,
-            pixfmt,
-            dst_w as i32,
-            dst_h as i32,
-            av::AVPixelFormat::AV_PIX_FMT_RGBA,
-            SWS_FLAGS,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null(),
-        );
-        anyhow::ensure!(!sws.is_null(), "sws_getContext вернул NULL");
-        let out_h = av::sws_scale(
-            sws,
-            src_data.as_ptr(),
-            src_stride.as_ptr(),
-            0,
-            dst_h as i32,
-            dst_data.as_ptr(),
-            dst_stride.as_ptr(),
-        );
-        av::sws_freeContext(sws);
-        anyhow::ensure!(
-            out_h == dst_h as i32,
-            "sws_scale отработал {out_h} из {dst_h} строк"
-        );
+        let (rgba, dst_w, dst_h) = snapshot_rgba(&job.frame, job.crop)?;
 
         // Ориентация: поворот CW на четверти + отражения отображения.
         let mut rgba = apply_orientation(rgba, dst_w, dst_h, job.quarters, job.flip_h, job.flip_v);
@@ -326,6 +385,133 @@ pub fn write_png(png: &[u8], file_name: &str, dirs: &[PathBuf]) -> std::io::Resu
 mod tests {
     use super::*;
 
+    fn test_frame(format: av::AVPixelFormat) -> ffi::AvFrame {
+        crate::media::ffmpeg_lazy::FfmpegRuntime::get().expect("FFmpeg");
+        let mut frame = ffi::AvFrame::new();
+        // SAFETY: пустой кадр, формат и размеры заданы перед выделением памяти.
+        unsafe {
+            let f = &mut *frame.as_mut_ptr();
+            f.width = 16;
+            f.height = 8;
+            f.format = format as i32;
+            assert_eq!(av::av_frame_get_buffer(f, 32), 0);
+        }
+        frame
+    }
+
+    #[test]
+    fn snapshot_uses_frame_matrix_and_range() {
+        use av::{AVColorRange as R, AVColorSpace as S};
+        let mut frame = test_frame(av::AVPixelFormat::AV_PIX_FMT_YUV444P);
+        // Опорный YCbCr (100, 90, 190). RGB вычислен по коэффициентам
+        // Kr/Kb для BT.601 и BT.709, допуск на округление swscale — 2 кода.
+        // SAFETY: все три плана YUV444P имеют размер 16×8.
+        unsafe {
+            let f = &mut *frame.as_mut_ptr();
+            for (i, value) in [100, 90, 190].into_iter().enumerate() {
+                for y in 0..8 {
+                    f.data[i]
+                        .add(y * f.linesize[i] as usize)
+                        .write_bytes(value, 16);
+                }
+            }
+        }
+        for (matrix, range, expected) in [
+            (S::AVCOL_SPC_SMPTE170M, R::AVCOL_RANGE_MPEG, [197, 62, 21]),
+            (S::AVCOL_SPC_BT709, R::AVCOL_RANGE_MPEG, [209, 73, 18]),
+            (S::AVCOL_SPC_BT709, R::AVCOL_RANGE_JPEG, [198, 78, 29]),
+        ] {
+            // SAFETY: кадр заполнен, метаданные меняются только между конверсиями.
+            let (rgba, _, _) = unsafe {
+                (*frame.as_mut_ptr()).colorspace = matrix;
+                (*frame.as_mut_ptr()).color_range = range;
+                snapshot_rgba(&frame, None).expect("RGBA")
+            };
+            for pixel in rgba.as_chunks::<4>().0 {
+                for (actual, reference) in pixel[..3].iter().zip(expected) {
+                    assert!(
+                        actual.abs_diff(reference) <= 2,
+                        "{matrix:?} {range:?} {pixel:?}"
+                    );
+                }
+                assert_eq!(pixel[3], 255);
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_rejects_short_chroma_pitch() {
+        let mut frame = test_frame(av::AVPixelFormat::AV_PIX_FMT_P010LE);
+        // SAFETY: буферы кадра остаются выделенными. Шаг UV короче
+        // обязательных 8 пар по 4 байта, проверка должна отклонить его до sws.
+        unsafe {
+            (*frame.as_mut_ptr()).linesize[1] = 16;
+            assert!(snapshot_rgba(&frame, None).is_err());
+        }
+    }
+
+    #[test]
+    fn snapshot_rgb_crop_with_negative_stride() {
+        let mut frame = test_frame(av::AVPixelFormat::AV_PIX_FMT_RGB24);
+        let crop = FrameRect {
+            x0: 3.0,
+            y0: 1.0,
+            x1: 5.0,
+            y1: 3.0,
+        };
+        // SAFETY: каждая строка содержит 16 трёхбайтовых пикселей. Начало
+        // последней строки и отрицательный шаг задают обратный порядок строк.
+        let (rgba, w, h) = unsafe {
+            let f = &mut *frame.as_mut_ptr();
+            let stride = f.linesize[0] as usize;
+            for y in 0..8 {
+                for x in 0..16 {
+                    let p = f.data[0].add(y * stride + 3 * x);
+                    p.cast::<[u8; 3]>().write([x as u8, y as u8, 77]);
+                }
+            }
+            f.data[0] = f.data[0].add(7 * stride);
+            f.linesize[0] = -f.linesize[0];
+            snapshot_rgba(&frame, Some(crop)).expect("кроп RGB24")
+        };
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(
+            rgba,
+            [3, 6, 77, 255, 4, 6, 77, 255, 3, 5, 77, 255, 4, 5, 77, 255]
+        );
+    }
+
+    #[test]
+    fn snapshot_p010_odd_crop_matches_full_frame() {
+        let mut frame = test_frame(av::AVPixelFormat::AV_PIX_FMT_P010LE);
+        let crop = FrameRect {
+            x0: 3.0,
+            y0: 1.0,
+            x1: 12.0,
+            y1: 6.0,
+        };
+        // SAFETY: 16 слов на строку Y и 8 пар CbCr на строку UV.
+        unsafe {
+            let f = &mut *frame.as_mut_ptr();
+            for (plane, rows) in [(0, 8), (1, 4)] {
+                for y in 0..rows {
+                    for x in 0..16 {
+                        let code = (320 + 16 * x + 24 * y) as u16;
+                        let p = f.data[plane].add(y * f.linesize[plane] as usize + 2 * x);
+                        p.cast::<[u8; 2]>().write((code << 6).to_le_bytes());
+                    }
+                }
+            }
+            let (full, _, _) = snapshot_rgba(&frame, None).expect("кадр P010");
+            let (part, w, h) = snapshot_rgba(&frame, Some(crop)).expect("кроп P010");
+            assert_eq!((w, h), (9, 5));
+            for (y, row) in part.as_chunks::<36>().0.iter().enumerate() {
+                let start = ((y + 1) * 16 + 3) * 4;
+                assert_eq!(row, &full[start..start + 9 * 4]);
+            }
+        }
+    }
+
     /// Ориентация RGBA 2×1 (пиксель A слева, B справа):
     /// q=1 (CW) → столбик 1×2, левый конец полоски уходит наверх (A сверху).
     #[test]
@@ -344,12 +530,11 @@ mod tests {
     /// однострочного буфера (но через нижнюю строку — для 1×2).
     #[test]
     fn orientation_mirrors() {
-        let mut buf = vec![1u8, 0, 0, 255, 0, 1, 0, 255];
+        let buf = vec![1u8, 0, 0, 255, 0, 1, 0, 255];
         let out = apply_orientation(buf.clone(), 2, 1, 0, true, false);
         assert_eq!(&out[0..4], &[0, 1, 0, 255], "flip_h меняет порядок по x");
-        let out = apply_orientation(buf.clone(), 1, 2, 0, false, true);
+        let out = apply_orientation(buf, 1, 2, 0, false, true);
         assert_eq!(&out[0..4], &[0, 1, 0, 255], "flip_v меняет порядок по y");
-        let _ = buf;
     }
 
     /// 180° = q=2: пиксели меняются местами (как flip_h+flip_v).

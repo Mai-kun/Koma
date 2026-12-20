@@ -518,9 +518,9 @@ struct Subtitles {
 
 /// Only byte-aligned, uniform-depth formats from pixfmt_from_int are accepted.
 #[derive(Clone, Default)]
-pub(crate) struct PlaneSpec {
-    pub(crate) w_shift: u8,
-    pub(crate) h_shift: u8,
+struct PlaneSpec {
+    w_shift: u8,
+    h_shift: u8,
     pixel_stride: usize,
     components: usize,
     map: [c_int; 4],
@@ -536,12 +536,12 @@ impl PlaneSpec {
     }
 }
 
-pub(crate) struct Layout {
-    pub(crate) planes: Vec<PlaneSpec>,
+struct Layout {
+    planes: Vec<PlaneSpec>,
     bits: placebo::pl_bit_encoding,
 }
 
-pub(crate) fn layout_for(pixfmt: av::AVPixelFormat) -> Option<Layout> {
+fn layout_for(pixfmt: av::AVPixelFormat) -> Option<Layout> {
     pixfmt_from_int(pixfmt as i32)?;
     crate::media::ffmpeg_lazy::FfmpegRuntime::get().ok()?;
     // SAFETY: libavutil returns an immutable static descriptor or null.
