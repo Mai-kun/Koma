@@ -317,14 +317,14 @@ impl ChannelAudioDecoder {
         self.scratch.clear();
         self.scratch.resize(cap * 2, 0.0);
         let out_ptr = self.scratch.as_mut_ptr() as *mut u8;
-        let out_ptrs: [*mut u8; 1] = [out_ptr];
+        let mut out_ptrs = [out_ptr];
         // SAFETY: планы входного кадра валидны (nb_samples сэмплов).
         let converted = unsafe {
             av::swr_convert(
                 self.swr.as_mut_ptr(),
-                out_ptrs.as_ptr(),
+                out_ptrs.as_mut_ptr(),
                 cap as i32,
-                frame.extended_data as *const *const u8,
+                frame.extended_data as *mut *const u8,
                 n,
             )
         };
@@ -346,14 +346,14 @@ impl ChannelAudioDecoder {
         self.scratch.clear();
         self.scratch.resize(4096 * 2, 0.0);
         let out_ptr = self.scratch.as_mut_ptr() as *mut u8;
-        let out_ptrs: [*mut u8; 1] = [out_ptr];
+        let mut out_ptrs = [out_ptr];
         // SAFETY: null-вход = дренаж внутреннего буфера swr.
         let drained = unsafe {
             av::swr_convert(
                 self.swr.as_mut_ptr(),
-                out_ptrs.as_ptr(),
+                out_ptrs.as_mut_ptr(),
                 4096,
-                core::ptr::null(),
+                core::ptr::null_mut(),
                 0,
             )
         };
