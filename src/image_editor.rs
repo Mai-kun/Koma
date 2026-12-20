@@ -271,6 +271,9 @@ impl ImageEditor {
     }
 
     fn push_undo(&mut self) {
+        if self.compare_saved.is_some() {
+            return;
+        }
         // Отдельная переменная: временный RefMut не должен жить до вызова
         // push_snapshot (borrow_mut внутри него).
         let snap = self.pass().edit_snapshot();
@@ -436,6 +439,9 @@ impl ImageEditor {
     /// Быстрые нажатия коалесцируются: пока воркер занят, копится целевая
     /// ориентация, выпекается только итог.
     pub fn transform(&mut self, op: fn(Orientation) -> Orientation) {
+        if self.compare_saved.is_some() {
+            return;
+        }
         // «Текущая» ориентация: накопленная, либо летящая в воркере, либо
         // уже выпеченная в буфере (в этом порядке свежести).
         let cur = self
@@ -661,6 +667,9 @@ impl ImageEditor {
 
     /// Применить значение параметра (общий хвост слайдера/ввода/сброса).
     fn apply_color_value(&mut self, field: usize, value: f32) {
+        if self.compare_saved.is_some() {
+            return;
+        }
         if field == 12 {
             let auto = self.ui().is_none_or(|u| u.get_straighten_auto());
             self.pass().set_straighten(value, auto);
@@ -676,6 +685,9 @@ impl ImageEditor {
 
     /// Чекбокс «Автообрезка углов» (поворот): один шаг в undo-стеке.
     pub fn set_straighten_auto(&mut self, on: bool) {
+        if self.compare_saved.is_some() {
+            return;
+        }
         self.push_undo();
         let deg = self.pass().straighten();
         self.pass().set_straighten(deg, on);
@@ -685,6 +697,9 @@ impl ImageEditor {
 
     /// Кнопка «Сбросить цвет» (только цветокоррекция целиком).
     pub fn reset_color(&mut self) {
+        if self.compare_saved.is_some() {
+            return;
+        }
         self.push_undo();
         self.pass().set_color(ColorAdjustment::default());
         self.preset_index = 0;
@@ -707,6 +722,9 @@ impl ImageEditor {
     /// 4 Тёплая плёнка, 5 Холодный тон, 6 Мягкий (Matte). Один пресет -
     /// один шаг в undo-стеке.
     pub fn apply_preset(&mut self, index: i32) {
+        if self.compare_saved.is_some() {
+            return;
+        }
         let mut c = ColorAdjustment::default();
         match index.clamp(0, 6) {
             0 => {}
@@ -779,6 +797,9 @@ impl ImageEditor {
     /// «Вставить коррекцию» (Ctrl+Shift+V): применить к текущему фото
     /// (один шаг в undo-стеке).
     pub fn paste_correction(&mut self) {
+        if self.compare_saved.is_some() {
+            return;
+        }
         let Some(clip) = self.clipboard_edit else {
             if let Some(ui) = self.ui() {
                 ui.set_status_text("Буфер коррекций пуст".into());
@@ -2631,6 +2652,26 @@ mod tests {
         let timer = Rc::clone(&ed.poll_timer);
         ed.poll_results(&timer);
         assert!(!ed.is_busy());
+    }
+
+    #[test]
+    fn comparison_cannot_publish_a_bake_over_restored_edits() {
+        let renderer = Rc::new(RefCell::new(Renderer::new()));
+        let editor = ImageEditor::new(renderer, slint::Weak::default());
+        let mut ed = editor.borrow_mut();
+        ed.pass().set_decoded(test_edit().img);
+        ed.push_undo();
+        let crop = Rect::new(0, 0, 2, 2);
+        ed.pass().set_crop(Some(crop));
+        assert!(ed.set_compare(true));
+        ed.transform(Orientation::rotated_cw);
+        ed.begin_color_edit();
+        ed.apply_color_value(0, 0.2);
+        assert!(!ed.set_compare(false));
+        assert!(!ed.is_busy());
+        assert_eq!(ed.undo.len(), 1);
+        assert_eq!(ed.pass().crop(), Some(crop));
+        assert!(ed.is_dirty());
     }
 
     #[test]
