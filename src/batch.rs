@@ -121,14 +121,18 @@ pub fn run(
                 if progress.cancelled() {
                     break;
                 }
-                let ok = process_one(&options, &path);
-                progress.done.fetch_add(1, Ordering::Relaxed);
-                if ok {
-                    progress.ok_count.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    progress.failed_count.fetch_add(1, Ordering::Relaxed);
+                match process_one(&options, &path, &progress) {
+                    Ok(None) => break,
+                    Ok(Some(target)) => {
+                        tracing::info!(target: "app", from = %path.display(), to = %target.display(), "пакет: файл экспортирован");
+                        progress.ok_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(err) => {
+                        tracing::warn!(target: "app", path = %path.display(), error = %err, "пакет: файл пропущен");
+                        progress.failed_count.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
-                let _ = ok;
+                progress.done.fetch_add(1, Ordering::Relaxed);
                 if tx.send(BatchEvent::FileDone).is_err() {
                     break;
                 }
@@ -169,15 +173,12 @@ pub fn run(
 }
 
 /// Обработать один файл: декод → ресайз → экспорт с коррекцией → запись.
-fn process_one(options: &BatchOptions, path: &Path) -> bool {
-    let result = process_one_inner(options, path);
-    if let Err(err) = &result {
-        tracing::warn!(target: "app", path = %path.display(), error = %err, "пакет: файл пропущен");
-    }
-    result.is_ok()
-}
-
-fn process_one_inner(options: &BatchOptions, path: &Path) -> anyhow::Result<()> {
+/// Отмена до публикации не учитывается как успех или ошибка.
+fn process_one(
+    options: &BatchOptions,
+    path: &Path,
+    progress: &BatchProgress,
+) -> anyhow::Result<Option<PathBuf>> {
     let img = crate::render::image_pass::decode_image_file(path)?;
     let (mut w, mut h) = (img.width, img.height);
 
@@ -232,15 +233,21 @@ fn process_one_inner(options: &BatchOptions, path: &Path) -> anyhow::Result<()> 
         straighten_auto,
     )?;
 
-    let target = publish_unique(options, path, &bytes)?;
-    tracing::info!(target: "app", from = %path.display(), to = %target.display(), "пакет: файл экспортирован");
-    Ok(())
+    if progress.cancelled() {
+        return Ok(None);
+    }
+    publish_unique(options, path, &bytes, progress)
 }
 
 /// Целевой путь: out_dir/<stem><suffix>.<ext>, коллизии — « (2)», « (3)».
 /// Исходники не перезаписываются: имя, совпадающее с исходником, тоже
 /// считается коллизией.
-fn publish_unique(options: &BatchOptions, src: &Path, bytes: &[u8]) -> anyhow::Result<PathBuf> {
+fn publish_unique(
+    options: &BatchOptions,
+    src: &Path,
+    bytes: &[u8],
+    progress: &BatchProgress,
+) -> anyhow::Result<Option<PathBuf>> {
     let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
     let ext = options.format.extension();
     let base = format!("{stem}{}", options.suffix);
@@ -252,13 +259,17 @@ fn publish_unique(options: &BatchOptions, src: &Path, bytes: &[u8]) -> anyhow::R
     let mut target = options.out_dir.join(format!("{base}.{ext}"));
     let mut stage = crate::files::StagedFile::bytes(&target, bytes)?;
     for n in 2u64.. {
+        // Cancellation can arrive during write/sync or a run of name collisions.
+        if progress.cancelled() {
+            return Ok(None);
+        }
         match stage.publish_new(&target) {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 target = options.out_dir.join(format!("{base} ({n}).{ext}"));
             }
             result => {
                 result?;
-                return Ok(target);
+                return Ok(Some(target));
             }
         }
     }
@@ -314,13 +325,37 @@ mod tests {
         let src = dir.join("photo.jpg");
         std::fs::write(&src, b"x").unwrap();
 
-        let t1 = publish_unique(&options, &src, b"data").unwrap();
+        let progress = BatchProgress::new(3);
+        let publish = || {
+            publish_unique(&options, &src, b"data", &progress)
+                .unwrap()
+                .unwrap()
+        };
+        let t1 = publish();
         assert_eq!(t1.file_name().unwrap(), "photo_edited.png");
-        let t2 = publish_unique(&options, &src, b"data").unwrap();
+        let t2 = publish();
         assert_eq!(t2.file_name().unwrap(), "photo_edited (2).png");
-        let t3 = publish_unique(&options, &src, b"data").unwrap();
+        let t3 = publish();
         assert_eq!(t3.file_name().unwrap(), "photo_edited (3).png");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cancelled_batch_drops_staged_output_before_publication() {
+        let dir = crate::files::test_dir();
+        let src = tiny_png(&dir, "фото.png");
+        let before = std::fs::read(&src).unwrap();
+        let options = opts(vec![], dir.clone());
+        let progress = BatchProgress::new(1);
+        progress.cancel.store(true, Ordering::Relaxed);
+        assert!(
+            publish_unique(&options, &src, b"encoded", &progress)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(std::fs::read(&src).unwrap(), before);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -330,12 +365,20 @@ mod tests {
         options.suffix.clear();
         let src = dir.join("a.png");
         std::fs::write(&src, b"original").unwrap();
+        let progress = &BatchProgress::new(8);
         std::thread::scope(|scope| {
             let jobs: Vec<_> = (0u8..8)
                 .map(|id| {
                     let opts = &options;
                     let path = &src;
-                    scope.spawn(move || (id, publish_unique(opts, path, &[id]).unwrap()))
+                    scope.spawn(move || {
+                        (
+                            id,
+                            publish_unique(opts, path, &[id], progress)
+                                .unwrap()
+                                .unwrap(),
+                        )
+                    })
                 })
                 .collect();
             for job in jobs {
@@ -346,7 +389,7 @@ mod tests {
         assert_eq!(std::fs::read(&src).unwrap(), b"original");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 9);
         options.suffix = "/../outside".into();
-        assert!(publish_unique(&options, &src, b"bad").is_err());
+        assert!(publish_unique(&options, &src, b"bad", progress).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
