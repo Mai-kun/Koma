@@ -2477,7 +2477,11 @@ fn main() -> anyhow::Result<()> {
                     &tick_timer,
                 )
             };
-            timer.start(slint::TimerMode::Repeated, Duration::from_millis(8), tick);
+            timer.start(
+                slint::TimerMode::Repeated,
+                render::video_pass::VIDEO_TICK,
+                tick,
+            );
         })
     };
 

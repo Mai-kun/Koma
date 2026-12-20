@@ -50,6 +50,53 @@ const GL_RGBA8: c_int = 0x8058;
 const EARLY_SLACK_US: u64 = 1_000;
 /// Опоздание, при котором кадр отбрасывается при наличии следующего.
 const LATE_DROP_US: u64 = 20_000;
+
+pub const VIDEO_TICK: Duration = Duration::from_millis(8);
+
+/// Interpolate within audio already submitted. CPAL advances the master in
+/// whole buffers, which otherwise beats against the frame and timer periods.
+/// A stopped master is a hard ceiling, including on an underrun.
+struct AudioDeadline {
+    generation: u64,
+    speed: f32,
+    at: Instant,
+    position: u64,
+    submitted: u64,
+}
+
+impl AudioDeadline {
+    fn sample(last: &mut Option<Self>, clock: &AudioClock, now: Instant) -> u64 {
+        let generation = clock.generation();
+        let speed = clock.speed();
+        let submitted = clock.position_us();
+        let mut position = submitted;
+        if let Some(prev) = last
+            && prev.generation == generation
+            && prev.speed == speed
+            && prev.position <= submitted
+        {
+            let media_us = |dt: Duration| (dt.as_secs_f64() * 1e6 * f64::from(speed)) as u64;
+            // Reserve at least the last observed master step. At 2x, a
+            // single 10 ms output block consumes the entire lateness budget.
+            let step = submitted.saturating_sub(prev.submitted);
+            let lag = LATE_DROP_US.saturating_sub(media_us(VIDEO_TICK).max(step));
+            let elapsed = media_us(now.saturating_duration_since(prev.at));
+            position = prev
+                .position
+                .saturating_add(elapsed)
+                .clamp(submitted.saturating_sub(lag), submitted);
+        }
+        *last = Some(Self {
+            generation,
+            speed,
+            at: now,
+            position,
+            submitted,
+        });
+        position
+    }
+}
+
 /// Keep the oldest due frame inside the sync budget. A single audio
 /// callback can make two frames due at once. Never discard the only due
 /// frame, even after a stall or across a long VFR interval.
@@ -896,6 +943,7 @@ pub struct VideoPass {
     last_clock_us: Option<u64>,
     /// Локальные `Instant`-часы для видео без аудиопотока.
     wall_last: Option<Instant>,
+    audio_deadline: Option<AudioDeadline>,
     /// Суммарно отброшено кадров (поздних/устаревших) — для лога.
     dropped: u64,
     /// Логирован ли уже первый показ (диагностика запуска).
@@ -956,6 +1004,7 @@ impl VideoPass {
             last_shown_pts: None,
             last_clock_us: None,
             wall_last: None,
+            audio_deadline: None,
             dropped: 0,
             first_displayed: false,
             subs: None,
@@ -1100,6 +1149,7 @@ impl VideoPass {
     pub fn on_pause_changed(&mut self, paused: bool) {
         self.user_pause = paused;
         self.wall_last = None;
+        self.audio_deadline = None;
     }
 
     /// Keep the clock stopped through first-frame upload, shader compilation
@@ -1206,6 +1256,7 @@ impl VideoPass {
     /// Уведомление о seek: сброс локальных `Instant`-часов и монотонности
     /// показа (позиция после seek может быть ниже прежней).
     pub fn on_seek(&mut self) {
+        self.audio_deadline = None;
         self.queue.clear();
         self.current = None;
         self.pending_step = None;
@@ -1231,6 +1282,7 @@ impl VideoPass {
         self.dropped = 0;
         self.last_shown_pts = None;
         self.last_clock_us = None;
+        self.audio_deadline = None;
         self.first_displayed = false;
         self.clear_subtitles();
         self.gate = None;
@@ -1372,10 +1424,16 @@ impl VideoPass {
             return if delivered {
                 Some(Duration::ZERO)
             } else {
-                (!ended).then_some(Duration::from_millis(8))
+                (!ended).then_some(VIDEO_TICK)
             };
         }
-        let clock_us = clock.position_us();
+        // Only pace the request. Selection and late drops in render() still
+        // use the unfiltered master, including after a delayed event loop.
+        let clock_us = if self.source.as_ref()?.has_audio_stream && !clock.audio_ended() {
+            AudioDeadline::sample(&mut self.audio_deadline, &clock, Instant::now())
+        } else {
+            clock.position_us()
+        };
         let head = self.queue.front()?;
         if head.pts_us <= clock_us.saturating_add(EARLY_SLACK_US) {
             Some(Duration::ZERO)
@@ -2794,6 +2852,32 @@ impl Drop for VideoPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_deadline_smooths_buffer_steps_and_stops_at_underrun() {
+        let clock = AudioClock::new();
+        let mut last = None;
+        let start = Instant::now();
+        let mut sample =
+            |ms| AudioDeadline::sample(&mut last, &clock, start + Duration::from_millis(ms));
+        assert_eq!(sample(0), 0);
+        for ms in (8_u64..=80).step_by(8) {
+            clock.set_position_us(ms.div_ceil(10) * 10_000);
+            assert_eq!(sample(ms), ms * 1_000);
+        }
+        assert_eq!(sample(120), 80_000);
+        clock.invalidate(500_000);
+        assert_eq!(sample(128), 500_000);
+        clock.set_speed(2.0);
+        clock.set_position_us(520_000);
+        assert_eq!(sample(136), 520_000);
+        clock.set_position_us(540_000);
+        assert_eq!(sample(144), 540_000);
+        clock.set_position_us(580_000);
+        assert_eq!(sample(152), 580_000);
+        clock.invalidate(0);
+        assert_eq!(sample(160), 0);
+    }
 
     #[test]
     fn quantized_audio_clock_keeps_both_due_frames() {
