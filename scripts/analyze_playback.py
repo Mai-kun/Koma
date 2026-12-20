@@ -1,0 +1,72 @@
+"""Summarize uninterrupted Koma underlay traces. Completion is not presentation."""
+import argparse
+from datetime import datetime
+import json
+import math
+from pathlib import Path
+import re
+import statistics
+
+
+def distribution(values):
+    if not values:
+        return None
+    data = sorted(values)
+    return dict(n=len(data), median=statistics.median(data),
+                p95=data[math.ceil(.95 * len(data)) - 1], maximum=data[-1])
+
+
+def analyze(text, start, end):
+    rows = []
+    late = 0
+    for line in text.splitlines():
+        if "koma_frame:" not in line:
+            continue
+        fields = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)}
+        if "late replacement" in line:
+            late += 1
+        if "video underlay" in line:
+            fields["time"] = datetime.fromisoformat(line.split()[0].replace("Z", "+00:00"))
+            fields["late"] = late
+            rows.append(fields)
+    if not rows or rows[-1]["clock_us"] < end:
+        raise ValueError("Incomplete playback interval")
+    if any(b["clock_us"] < a["clock_us"] or b["dropped"] < a["dropped"]
+           or a.get("serial") != b.get("serial") for a, b in zip(rows, rows[1:])):
+        raise ValueError("Discontinuous trace. Analyze generations separately")
+    prior = [r for r in rows if r["clock_us"] < start]
+    steady = [r for r in rows if start <= r["clock_us"] < end]
+    if not prior or not steady:
+        raise ValueError("Missing startup or steady samples")
+    prev = prior[-1]
+    drops = steady[-1]["dropped"] - prev["dropped"]
+    late = steady[-1]["late"] - prev["late"]
+    selected = [r for a, r in zip([prev] + steady, steady) if r["pts_us"] != a["pts_us"]]
+    if not selected:
+        raise ValueError("No media progress")
+    backend = re.findall(r'backend="([^"]+)".*output_format=(\w+)', text)
+    return dict(
+        backend=backend, errors=text.count(" ERROR "), startup_drops=prev["dropped"],
+        draws=len(steady), changed_pts=len(selected), repeats=len(steady)-len(selected),
+        drops=drops, late_replacements=late if "serial" in prev else None, unclassified=drops-late,
+        drop_pct=round(100 * drops / (drops + len(selected)), 4),
+        observed_wall_s=(steady[-1]["time"] - prev["time"]).total_seconds(),
+        abs_clock_ms=distribution([abs(r["clock_us"] - r["pts_us"]) / 1000 for r in selected]),
+        interval_ms=distribution([(b["time"] - a["time"]).total_seconds() * 1000
+                                  for a, b in zip(selected, selected[1:])]),
+        render_us=distribution([r["render_us"] for r in steady if "render_us" in r]),
+        upload_us=distribution([r["upload_us"] for r in steady if "upload_us" in r]),
+        empty_after_draw=(sum(r["queue"] == r["pending"] == 0 for r in steady)
+                          if "queue" in prev else None),
+    )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("logs", nargs="+", type=Path)
+    parser.add_argument("--seconds", type=int, default=60)
+    args = parser.parse_args()
+    for path in args.logs:
+        result = analyze(path.read_text(encoding="utf-8", errors="replace"),
+                         2_000_000, (2 + args.seconds) * 1_000_000)
+        print(json.dumps({"log": path.name, **result}))

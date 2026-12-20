@@ -1,0 +1,61 @@
+"""Trace prebuilt Koma on Windows. Do not mix seeks into steady playback."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import time
+
+from bench_startup import Desktop, cpu_load
+
+
+def play(desktop, path, mode, args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("KOMA_")}
+    env.update(RUST_LOG="info,koma_frame=trace", NO_COLOR="1",
+               KOMA_WIN="800x600", KOMA_NO_CLIPBOARD="1")
+    if mode == "sw":
+        env["KOMA_DECODER_SW"] = "1"
+    log = args.output / f"{mode}-{path.stem}.log"
+    with log.open("xb") as file:
+        p = subprocess.Popen([args.exe, path], env=env, stdout=file, stderr=subprocess.STDOUT,
+                             creationflags=subprocess.CREATE_NO_WINDOW)
+        try:
+            deadline = time.monotonic() + 90
+            while not (hwnd := desktop.window(p.pid)):
+                if p.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError(f"No window for {log}")
+                time.sleep(.04)
+            if desktop.size(hwnd) != (800, 600):
+                raise RuntimeError(f"Unexpected window size for {log}")
+            start = time.perf_counter()
+            before, ticks = desktop.host_times(), desktop.cpu_ticks(p)
+            duration = 64 if path.stem.startswith(("1280x", "1920x")) else 9
+            time.sleep(duration)
+            after, cpu = desktop.host_times(), desktop.cpu_ticks(p) - ticks
+            row = dict(seconds=time.perf_counter() - start, host_pct=cpu_load(before, after),
+                       background_pct=cpu_load(before, after, cpu), cpu_ms=cpu / 10000)
+            if desktop.owner(hwnd) != p.pid or not desktop.user.PostMessageW(hwnd, 16, 0, 0):
+                raise RuntimeError(f"Cannot close {log}")
+            row["exit"] = p.wait(timeout=45)
+            log.with_suffix(".json").write_text(json.dumps(row), encoding="utf-8")
+            print(log, row, flush=True)
+            if p.returncode:
+                raise RuntimeError(f"Exit {p.returncode} for {log}")
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("clips", nargs="+", type=Path)
+    parser.add_argument("--exe", type=Path, default=Path("target/release/media-player.exe"))
+    parser.add_argument("--mode", choices=["sw", "hw", "both"], default="both")
+    args = parser.parse_args()
+    args.output.mkdir(parents=True, exist_ok=False)
+    desktop = Desktop()
+    for clip in args.clips:
+        for mode in (["sw", "hw"] if args.mode == "both" else [args.mode]):
+            play(desktop, clip.resolve(strict=True), mode, args)
