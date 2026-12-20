@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 const PLACEBO_HEADERS: &[&str] = &[
     "libplacebo/opengl.h",
     "libplacebo/renderer.h",
-    "libplacebo/utils/libav.h",
+    "libplacebo/utils/upload.h",
     "libplacebo/shaders/custom.h",
     // pl_deband_params (пресеты качества / переключатель дебандинга).
     "libplacebo/shaders/sampling.h",
@@ -22,11 +22,28 @@ const PLACEBO_HEADERS: &[&str] = &[
 
 const ASS_HEADERS: &[&str] = &["ass/ass.h"];
 
+// log.h appends PL_API_VER to the exported C symbol. Preserve that link name
+// while giving the wrapper one Rust name across supported header versions.
+#[derive(Debug)]
+struct PlaceboNames;
+impl bindgen::callbacks::ParseCallbacks for PlaceboNames {
+    fn generated_name_override(&self, item: bindgen::callbacks::ItemInfo<'_>) -> Option<String> {
+        item.name
+            .strip_prefix("pl_log_create_")?
+            .parse::<u32>()
+            .ok()?;
+        Some("pl_log_create".to_owned())
+    }
+}
+
 fn main() -> Result<()> {
     slint_build::compile("ui/main.slint").context("не удалось скомпилировать ui/main.slint")?;
 
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-check-cfg=cfg(placebo_dll)");
     for var in [
+        "LIBCLANG_PATH",
+        "BINDGEN_EXTRA_CLANG_ARGS",
         "FFMPEG_DIR",
         "LIBPLACEBO_DIR",
         "LIBASS_DIR",
@@ -83,13 +100,24 @@ fn setup_windows() -> Result<Vec<String>> {
         ("LIBASS_DIR", "LIBASS_STATIC", "libass", "ass"),
     ] {
         let dir = env_dir(dir_var)
-            .with_context(|| format!("{dir_var} не задана: укажите путь к сборке {lib}"))?;
+            .with_context(|| format!("{dir_var} не задана: укажите путь к сборке {lib} (BUILDING.md, scripts/enter_msvc.ps1)"))?;
         include_dirs.push(include_dir_of(&dir));
         println!(
             "cargo:rustc-link-search=native={}",
             dir.join("lib").display()
         );
         let static_link = std::env::var(static_var).is_ok_and(|v| v == "1");
+        if std::env::var("TARGET")?.ends_with("-msvc") {
+            if !static_link && link_lib == "placebo" {
+                println!("cargo:rustc-cfg=placebo_dll");
+            }
+            let import = dir.join("lib").join(format!("{link_lib}.lib"));
+            anyhow::ensure!(
+                import.is_file(),
+                "{} missing, see BUILDING.md for MSVC import libraries",
+                import.display()
+            );
+        }
         let kind = if static_link { "static" } else { "dylib" };
         println!("cargo:rustc-link-lib={kind}={link_lib}");
     }
@@ -111,9 +139,7 @@ fn tracing_build_note(msg: &str) {
 
 /// Единый bindgen: две библиотеки, два файла биндингов в `OUT_DIR`.
 ///
-/// Allowlist ограничивает генерацию публичным API (`pl_*` / `ass_*`), поэтому
-/// типы FFmpeg, затянутые через `<libplacebo/utils/libav.h>`, в биндинги не
-/// попадают — для них существует `ffmpeg-sys-next`.
+/// Use the upload API directly. ffmpeg-sys-next owns the AV types.
 fn generate_bindings(include_dirs: &[String]) -> Result<()> {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR")?);
     let clang_args: Vec<String> = include_dirs.iter().map(|d| format!("-I{d}")).collect();
@@ -157,6 +183,7 @@ fn generate_bindings(include_dirs: &[String]) -> Result<()> {
     let placebo = base
         .clone()
         .headers(placebo_headers.iter().map(String::as_str))
+        .parse_callbacks(Box::new(PlaceboNames))
         .allowlist_function("pl_.*")
         .allowlist_type("pl_.*")
         .allowlist_var("PL_.*")

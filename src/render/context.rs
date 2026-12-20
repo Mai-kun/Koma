@@ -94,7 +94,7 @@ impl PlaceboContext {
             },
         };
         // SAFETY: `placebo_log_cb` — глобальный C-коллбэк без состояния.
-        let log = unsafe { placebo::pl_log_create_387(placebo::PL_API_VER as c_int, &log_params) };
+        let log = unsafe { placebo::pl_log_create(placebo::PL_API_VER as c_int, &log_params) };
         anyhow::ensure!(!log.is_null(), "pl_log_create вернул NULL");
         crate::prof::mark_once("render: pl_log_create");
 

@@ -84,6 +84,8 @@ const STEP_POLL: u64 = 8_000;
 // (allowlist `PL_.*` — верхний регистр), объявляем вручную; символы проверены
 // в libplacebo.so (nm: pl_render_default_params/pl_render_fast_params/
 // pl_render_high_quality_params).
+// MSVC must access DLL data via the import address table.
+#[cfg_attr(placebo_dll, link(name = "placebo", kind = "dylib"))]
 unsafe extern "C" {
     static pl_render_default_params: placebo::pl_render_params;
     static pl_render_fast_params: placebo::pl_render_params;
