@@ -28,9 +28,14 @@ pub(crate) struct FileVersion {
 }
 
 impl FileVersion {
-    pub(crate) fn read(path: &Path) -> anyhow::Result<Self> {
+    pub(crate) fn read(path: &Path) -> io::Result<Self> {
         let meta = fs::symlink_metadata(path)?;
-        anyhow::ensure!(meta.is_file(), "не обычный файл: {}", path.display());
+        if !meta.is_file() {
+            return Err(io::Error::other(format!(
+                "не обычный файл: {}",
+                path.display()
+            )));
+        }
         Ok(Self {
             len: meta.len(),
             modified: meta.modified()?,
@@ -87,19 +92,47 @@ fn windows_file_id(file: &File) -> io::Result<(u64, u64)> {
 
 /// A synchronized sibling file. A failed writer, cancellation or failed
 /// publication only removes our own temporary, never the requested output.
-pub(crate) struct StagedFile(Option<PathBuf>);
+pub(crate) struct StagedFile {
+    path: Option<PathBuf>,
+    identity: (u64, u64),
+    version: Option<FileVersion>,
+}
 
 impl Drop for StagedFile {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take()
-            && let Err(err) = fs::remove_file(&path)
-        {
+        let Some(path) = self.path.take() else { return };
+        // A failed writer can leave partial data. Check ownership even then.
+        if let Err(err) = self.check(&path).and_then(|_| fs::remove_file(&path)) {
             tracing::warn!(path = %path.display(), %err, "не удалось удалить временный файл");
         }
     }
 }
 
 impl StagedFile {
+    fn reserve(path: PathBuf, file: &File) -> io::Result<Self> {
+        #[cfg(windows)]
+        let identity = windows_file_id(file)?;
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = file.metadata()?;
+            (meta.dev(), meta.ino())
+        };
+        Ok(Self {
+            path: Some(path),
+            identity,
+            version: None,
+        })
+    }
+
+    fn check(&self, path: &Path) -> io::Result<FileVersion> {
+        let actual = FileVersion::read(path)?;
+        if actual.identity != self.identity || self.version.is_some_and(|v| v != actual) {
+            return Err(io::Error::other("временный файл изменён"));
+        }
+        Ok(actual)
+    }
+
     pub(crate) fn write(
         target: &Path,
         writer: impl FnOnce(&mut File, &Path) -> anyhow::Result<()>,
@@ -112,7 +145,6 @@ impl StagedFile {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut stage = Self(None);
         let (path, mut file) = loop {
             let id = SEQ.fetch_add(1, Ordering::Relaxed);
             let path = target.with_file_name(format!(".koma-{}-{id}.tmp", std::process::id()));
@@ -121,9 +153,12 @@ impl StagedFile {
                 result => break (path, result?),
             }
         };
-        stage.0 = Some(path.clone());
-        writer(&mut file, &path)?;
-        file.sync_all()?;
+        let mut stage = Self::reserve(path.clone(), &file)?;
+        let written = writer(&mut file, &path).and_then(|_| file.sync_all().map_err(Into::into));
+        // Windows may defer the final modification time until close.
+        drop(file);
+        written?;
+        stage.version = Some(stage.check(&path)?);
         Ok(stage)
     }
 
@@ -132,9 +167,10 @@ impl StagedFile {
     }
 
     pub(crate) fn publish_new(&mut self, target: &Path) -> io::Result<()> {
-        let path = self.0.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
+        let path = self.path.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
+        self.check(path)?;
         move_new(path, target)?;
-        self.0 = None;
+        self.path = None;
         Ok(())
     }
 
@@ -144,17 +180,17 @@ impl StagedFile {
         version: FileVersion,
     ) -> anyhow::Result<FileVersion> {
         let path = self
-            .0
+            .path
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("файл уже сохранён"))?;
+        let _lock = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
         let permissions = fs::symlink_metadata(target)?.permissions();
         anyhow::ensure!(!permissions.readonly(), "файл только для чтения");
+        let replacement = self.check(path)?;
         fs::set_permissions(path, permissions)?;
-        let replacement = FileVersion::read(path)?;
-        let _lock = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
         version.verify(target)?;
         fs::rename(path, target)?;
-        self.0 = None;
+        self.path = None;
         Ok(replacement)
     }
 }
@@ -348,19 +384,20 @@ fn trash_into(trash_dir: &Path, path: &Path, version: FileVersion) -> anyhow::Re
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             result => result?,
         };
-        let mut reservation = StagedFile(Some(restore));
+        let mut reservation = StagedFile::reserve(restore.clone(), &metadata)?;
         let written = metadata
             .write_all(trashinfo.as_bytes())
             .and_then(|_| metadata.sync_all());
         drop(metadata);
         written?;
         let _lock = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+        reservation.check(&restore)?;
         version.verify(path)?;
         match move_new(path, &target) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
             Ok(()) => {
-                reservation.0 = None;
+                reservation.path = None;
                 return Ok(target);
             }
         }
@@ -565,6 +602,68 @@ mod tests {
         new.verify(&path).unwrap();
         assert!(stale.replace(&path, old).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exchanged_temporary_is_never_published_or_removed() {
+        let dir = test_dir();
+        let original = dir.join("фото.png");
+        let copy = dir.join("копия.png");
+        fs::write(&original, b"source").unwrap();
+        let version = FileVersion::read(&original).unwrap();
+        let mut stage = StagedFile::bytes(&original, b"edited").unwrap();
+        let temporary = stage.path.clone().unwrap();
+        fs::rename(&temporary, dir.join("moved")).unwrap();
+        fs::write(&temporary, b"other!").unwrap();
+        File::options()
+            .write(true)
+            .open(&temporary)
+            .unwrap()
+            .set_modified(stage.version.unwrap().modified)
+            .unwrap();
+        assert!(stage.publish_new(&copy).is_err());
+        assert!(!copy.exists());
+        assert!(stage.replace(&original, version).is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"source");
+        assert_eq!(fs::read(&temporary).unwrap(), b"other!");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_publication_preserves_later_writes() {
+        let dir = test_dir();
+        let copy = dir.join("копия.png");
+        let mut stage = StagedFile::bytes(&copy, b"output").unwrap();
+        let temporary = stage.path.clone().unwrap();
+        fs::write(&temporary, b"changed").unwrap();
+        assert!(stage.publish_new(&copy).is_err());
+        drop(stage);
+        assert!(!copy.exists());
+        assert_eq!(fs::read(temporary).unwrap(), b"changed");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sharing_violation_during_commit_keeps_source_and_removes_stage() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = test_dir();
+        let source = dir.join("locked.png");
+        fs::write(&source, b"source").unwrap();
+        let version = FileVersion::read(&source).unwrap();
+        let stage = StagedFile::bytes(&source, b"edited").unwrap();
+        // FILE_SHARE_READ denies delete/rename but permits version checks.
+        let lock = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&source)
+            .unwrap();
+        version.verify(&source).unwrap();
+        assert!(stage.replace(&source, version).is_err());
+        drop(lock);
+        assert_eq!(fs::read(source).unwrap(), b"source");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
