@@ -14,7 +14,7 @@
 //!   (attachments `AV_CODEC_ID_TTF/OTF`) и загружаются внешние субтитры
 //!   (`.ass`/`.ssa`/`.srt` рядом с видеофайлом);
 //! - **видео-поток** декодирует пакеты (`libavcodec`) и кладёт готовые
-//!   `AVFrame` (PTS в микросекундах) в очередь capacity 4 (`frame_tx`), с
+//!   `AVFrame` (PTS в микросекундах) в очередь capacity 8 (`frame_tx`), с
 //!   `serial` — номер поколения после seek (кадры устаревших поколений
 //!   отбрасываются потребителем). Аппаратные кадры (VAAPI/D3D11VA) переносятся
 //!   `av_hwframe_transfer_data` в системную NV12/P010 через пул переиспользуе-
@@ -226,7 +226,6 @@ pub struct AudioStreamInit {
 
 /// Результат открытия сессии (передаётся demux-потоком в UI-поток).
 struct SessionInit {
-    video_join: JoinHandle<()>,
     info: VideoInfo,
     audio: Option<AudioStreamInit>,
     /// Дорожки контейнера (для панели настроек).
@@ -469,6 +468,7 @@ impl AudioDecoder for ChannelAudioDecoder {
 /// Видеосессия: хэндл UI-потока над демультиплексором и декодерами.
 pub struct VideoSession {
     seek_us: Arc<AtomicU64>,
+    error_rx: Receiver<String>,
     /// Очередь готовых кадров (потребитель — VideoPass в UI-потоке).
     pub frame_rx: Receiver<FrameMsg>,
     /// Счётчик поколений (потребитель отбрасывает кадры старых поколений).
@@ -494,7 +494,26 @@ pub struct VideoSession {
     /// Факт активного аппаратного декодирования (откат HW->SW сбрасывает).
     /// Панель «ⓘ» показывает актуальное состояние по этому флагу.
     pub hw_flag: Arc<AtomicBool>,
-    threads: Vec<JoinHandle<()>>,
+}
+
+// Keep ownership even when a native read, decode or teardown ignores
+// cancellation. Reap completed threads before opening more. Bound the total
+// across rapid switches, with headroom for retiring sessions.
+fn spawn_worker(name: &str, run: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    static WORKERS: std::sync::Mutex<Vec<JoinHandle<()>>> = std::sync::Mutex::new(Vec::new());
+    let mut workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+    for i in (0..workers.len()).rev() {
+        if workers[i].is_finished() {
+            let _ = workers.swap_remove(i).join();
+        }
+    }
+    if workers.len() >= 8 {
+        return Err(std::io::Error::other(
+            "предыдущие видеопотоки ещё завершаются",
+        ));
+    }
+    workers.push(std::thread::Builder::new().name(name.into()).spawn(run)?);
+    Ok(())
 }
 
 impl VideoSession {
@@ -506,6 +525,7 @@ impl VideoSession {
 
         let seek_us = Arc::new(AtomicU64::new(0));
         let (ready_tx, ready_rx) = bounded::<Result<SessionInit, String>>(1);
+        let (error_tx, error_rx) = bounded(1);
         let (frame_tx, frame_rx) = bounded::<FrameMsg>(FRAME_QUEUE);
         let (video_pkt_tx, video_pkt_rx) = bounded::<PacketMsg>(VIDEO_PKT_QUEUE);
         let (audio_pkt_tx, audio_pkt_rx) = bounded::<PacketMsg>(AUDIO_PKT_QUEUE);
@@ -516,35 +536,34 @@ impl VideoSession {
         let hw_flag = Arc::new(AtomicBool::new(false));
 
         let demux_path = path.to_path_buf();
-        let demux_join = {
+        {
             let seek_us = Arc::clone(&seek_us);
             let serial = Arc::clone(&serial);
             let eof = Arc::clone(&eof);
             let quit = Arc::clone(&quit);
             let hw_flag = Arc::clone(&hw_flag);
-            std::thread::Builder::new()
-                .name("video-demux".into())
-                .spawn(move || {
-                    demux_thread(
-                        &demux_path,
-                        output_rate,
-                        seek_us,
-                        ready_tx,
-                        frame_tx,
-                        video_pkt_tx,
-                        video_pkt_rx,
-                        audio_pkt_tx,
-                        audio_pkt_rx,
-                        sub_tx,
-                        sub_rx,
-                        serial,
-                        eof,
-                        quit,
-                        hw_flag,
-                        opts,
-                    )
-                })?
-        };
+            spawn_worker("video-demux", move || {
+                demux_thread(
+                    &demux_path,
+                    output_rate,
+                    seek_us,
+                    ready_tx,
+                    error_tx,
+                    frame_tx,
+                    video_pkt_tx,
+                    video_pkt_rx,
+                    audio_pkt_tx,
+                    audio_pkt_rx,
+                    sub_tx,
+                    sub_rx,
+                    serial,
+                    eof,
+                    quit,
+                    hw_flag,
+                    opts,
+                )
+            })?;
+        }
 
         // Ожидание открытия файла (UI-поток блокируется — локальные файлы
         // открываются быстро; сетевые протоколы сознательно не в приоритете).
@@ -556,8 +575,6 @@ impl VideoSession {
             })?
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-        let mut threads = vec![demux_join, init.video_join];
-        threads.retain(|h| !h.is_finished());
         let audio_decoder = init
             .audio
             .map(|a| ChannelAudioDecoder::new(a, output_rate, Arc::clone(&serial)));
@@ -578,6 +595,7 @@ impl VideoSession {
 
         Ok(Self {
             seek_us,
+            error_rx,
             frame_rx,
             serial,
             eof,
@@ -590,13 +608,23 @@ impl VideoSession {
             sub_rx: init.sub_rx,
             audio_decoder,
             hw_flag,
-            threads,
         })
     }
 
     /// Перемотка: инкремент поколения + seek демультиплексора.
     pub fn seek(&self, pos_us: u64) {
         // Single UI producer. Publish the destination before invalidating queued work.
+        // Drain before publishing, so we never consume a new-generation frame.
+        for _ in 0..FRAME_QUEUE {
+            if self.frame_rx.try_recv().is_err() {
+                break;
+            }
+        }
+        for _ in 0..SUB_EVENT_QUEUE {
+            if self.sub_rx.try_recv().is_err() {
+                break;
+            }
+        }
         self.seek_us.store(pos_us, Ordering::Relaxed);
         self.serial.fetch_add(1, Ordering::Release);
     }
@@ -605,24 +633,25 @@ impl VideoSession {
     pub fn is_ended(&self) -> bool {
         self.eof.load(Ordering::Acquire) == self.serial.load(Ordering::Acquire)
     }
+
+    /// First fatal playback failure, delivered once and independent of EOF.
+    pub fn take_error(&self) -> Option<String> {
+        self.error_rx.try_recv().ok()
+    }
+}
+
+fn fail_session(quit: &AtomicBool, tx: &Sender<String>, error: String) {
+    if !quit.swap(true, Ordering::AcqRel) {
+        tracing::error!(target: "video", %error, "воспроизведение остановлено");
+        let _ = tx.try_send(error);
+    }
 }
 
 impl Drop for VideoSession {
     fn drop(&mut self) {
-        self.quit.store(true, Ordering::Relaxed);
-        // Гарантия инварианта «старые потоки завершены ДО старта новой
-        // сессии»: VideoSession::open вызывается только после drop прежней
-        // сессии (player.play_video -> stop_video). Телеметрия: долгий join
-        // = потоки были заблокированы на полных очередях.
-        let t0 = Instant::now();
-        for h in self.threads.drain(..) {
-            let _ = h.join();
-        }
-        tracing::debug!(
-            target: "video",
-            elapsed_ms = t0.elapsed().as_millis() as u64,
-            "видео-конвейер остановлен (потоки завершены)"
-        );
+        // Each session owns disjoint queues and contexts. Native cleanup is
+        // performed by the owner threads, never by blocking the UI on a join.
+        self.quit.store(true, Ordering::Release);
     }
 }
 
@@ -652,7 +681,35 @@ unsafe fn frame_pts_us(frame: *const av::AVFrame, time_base: av::AVRational, bas
                 den: 1_000_000,
             },
         );
-        (us - base_us).max(0) as u64
+        us.saturating_sub(base_us).max(0) as u64
+    }
+}
+
+// A failed transfer can precede the very first frame of a single-GOP
+// file. Hold the most recent keyframe and following compressed packets,
+// without copying payloads. Oversized GOPs revert to waiting for a keyframe.
+#[derive(Default)]
+struct RecoveryGop {
+    packets: VecDeque<PacketMsg>,
+    bytes: usize,
+}
+
+impl RecoveryGop {
+    fn remember(&mut self, packet: OwnedPacket) {
+        // SAFETY: packet owns this immutable packet header.
+        let p = unsafe { &*packet.pkt.as_ptr() };
+        if p.flags & av::AV_PKT_FLAG_KEY != 0 {
+            self.packets.clear();
+            self.bytes = 0;
+        } else if self.packets.is_empty() {
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(p.size.max(0) as usize);
+        if self.packets.len() >= VIDEO_PKT_QUEUE || self.bytes > 16 * 1024 * 1024 {
+            self.packets.clear();
+            return;
+        }
+        self.packets.push_back(PacketMsg::Data(packet));
     }
 }
 
@@ -674,16 +731,21 @@ fn video_thread(
     mut hw: bool,
     pkt_rx: Receiver<PacketMsg>,
     frame_tx: Sender<FrameMsg>,
+    error_tx: Sender<String>,
     serial: Arc<AtomicU64>,
     eof: Arc<AtomicU64>,
     quit: Arc<AtomicBool>,
     hw_flag: Arc<AtomicBool>,
     time_base: av::AVRational,
     base_us: i64,
+    #[cfg(test)] inject_transfer_failure: bool,
 ) {
     let mut frame = ffi::AvFrame::new();
     let mut pool = hwaccel::HwFramePool::new();
-    let mut my_serial = serial.load(Ordering::Relaxed);
+    let mut my_serial = 0;
+    let mut recovery = RecoveryGop::default();
+    let mut replay = VecDeque::new();
+    let mut replay_until = None;
     let mut eof_sent = None;
     let mut decode_errors: u32 = 0;
     /// Порог подряд идущих ошибок декодирования до отката на софт.
@@ -743,7 +805,9 @@ fn video_thread(
             first_after_fallback = true;
             // Новый декодер не имеет DPB: пакеты с середины GOP декодировать
             // нельзя — пропуск до ближайшего ключевого кадра.
-            await_keyframe = true;
+            replay = std::mem::take(&mut recovery.packets);
+            replay_until = last_pts_us;
+            await_keyframe = replay.is_empty();
             skipped_pkts = 0;
             // SAFETY: codec_params — валидная копия параметров потока.
             match ffi::AvCodecCtx::open_decoder_par(codec_params.as_mut_ptr(), None) {
@@ -754,7 +818,7 @@ fn video_thread(
                     tracing::info!(target: "video", reason = $reason, "hwaccel: откат на программный декодер");
                 }
                 Err(err) => {
-                    tracing::error!(target: "video", error = %err, "откат на программный декодер не удался");
+                    fail_session(&quit, &error_tx, format!("Не удалось открыть программный видеодекодер: {err}"));
                     return;
                 }
             }
@@ -769,6 +833,12 @@ fn video_thread(
     macro_rules! drain_frames {
         ($on_transfer_err:stmt) => {
             loop {
+                if quit.load(Ordering::Acquire) {
+                    return;
+                }
+                if my_serial != serial.load(Ordering::Acquire) {
+                    break;
+                }
                 match ffi::receive_frame(codec.as_mut_ptr(), frame.as_mut_ptr()) {
                     ffi::Receive::Frame => {
                         decode_errors = 0;
@@ -779,7 +849,16 @@ fn video_thread(
                         let input_format = unsafe { (*owned_frame.as_ptr()).format };
                         // get_format can choose software even with a configured device.
                         // A subsequent format change can switch back to hardware.
-                        hw = hwaccel::is_hw_format(input_format);
+                        if previous_format.is_none() {
+                            crate::prof::mark_once("video: first decoded frame");
+                        }
+                        // A software AVFrame lacks hw_frames_ctx, exercising
+                        // the real transfer failure and recovery path on CI.
+                        #[cfg(test)]
+                        let force_failure = inject_transfer_failure && hw;
+                        #[cfg(not(test))]
+                        let force_failure = false;
+                        hw = force_failure || hwaccel::is_hw_format(input_format);
                         let msg = if hw {
                             // Аппаратный кадр: перенос в системную память
                             // (NV12/P010) через пул переиспользуемых буферов.
@@ -803,6 +882,9 @@ fn video_thread(
                             match transferred {
                                 Some((sw_frame, slot)) => {
                                     transfer_errors = 0;
+                                    if previous_format.is_none() {
+                                        crate::prof::mark_once("video: first hardware transfer");
+                                    }
                                     // PTS читаем из hw-кадра (свойства
                                     // скопируются в sw-кадр props'ами).
                                     // SAFETY: оба кадра валидны.
@@ -846,6 +928,10 @@ fn video_thread(
                         // pkt_timebase = time_base потока — регрессия здесь
                         // значит аномалию штампов.
                         if let FrameMsg::Frame(vf) = &msg {
+                            if replay_until.is_some_and(|pts| vf.pts_us <= pts) {
+                                continue;
+                            }
+                            replay_until = None;
                             if previous_format != Some(input_format) {
                                 previous_format = Some(input_format);
                                 let transferred = vf.pool_slot.is_some();
@@ -881,11 +967,12 @@ fn video_thread(
                                 // с hw, дальше только хуже — откат на софт.
                                 if hw && delta >= HW_PTS_REGRESSION_LIMIT {
                                     fallback_to_sw!("регрессия PTS выхода hw-декодера");
+                                    break;
                                 }
                             }
                             last_pts_us = Some(vf.pts_us);
                         }
-                        if !send_frame(&frame_tx, msg, &quit) {
+                        if !send_frame(&frame_tx, msg, &quit, &serial) {
                             return; // потребитель ушёл или сессия остановлена
                         }
                     }
@@ -901,8 +988,8 @@ fn video_thread(
         };
     }
 
-    loop {
-        match pkt_rx.recv() {
+    while !quit.load(Ordering::Acquire) {
+        match replay.pop_front().map_or_else(|| pkt_rx.recv(), Ok) {
             Ok(PacketMsg::Data(mut owned)) => {
                 eof_sent = None;
                 // Устаревший пакет: seek уже сдвинул serial, а очередь пакетов
@@ -910,7 +997,7 @@ fn video_thread(
                 // Сверка с ТЕКУЩИМ serial (а не с защёлкнутым my_serial)
                 // отбрасывает backlog сразу — иначе после seek декодируется
                 // до ~4 с мусора (лаг seek), а кадры рассинхронизированы.
-                if owned.serial < serial.load(Ordering::Relaxed) {
+                if owned.serial != serial.load(Ordering::Acquire) {
                     continue;
                 }
                 let s = owned.serial;
@@ -927,6 +1014,8 @@ fn video_thread(
                     pkts_since_frame = 0;
                     await_keyframe = false;
                     last_pts_us = None;
+                    recovery.packets.clear();
+                    replay_until = None;
                     // SAFETY: эксклюзивный доступ к контексту.
                     unsafe { av::avcodec_flush_buffers(codec.as_mut_ptr()) };
                 }
@@ -966,6 +1055,10 @@ fn video_thread(
                     unsafe { av::avcodec_send_packet(codec.as_mut_ptr(), owned.as_mut_ptr()) };
                 if code == AVERROR_EAGAIN {
                     drain_frames!(continue);
+                    if !replay.is_empty() {
+                        replay.push_back(PacketMsg::Data(owned));
+                        continue;
+                    }
                     if await_keyframe {
                         // В дренаже сработал откат HW->SW: mid-GOP пакет
                         // свежему декодеру не даём (см. await_keyframe выше).
@@ -979,6 +1072,9 @@ fn video_thread(
                     decode_errors += 1;
                     gen_errors += 1;
                     tracing::warn!(target: "video", code, "ffmpeg: видеопакет пропущен (send_packet)");
+                }
+                if hw {
+                    recovery.remember(owned);
                 }
                 // Выгребаем все готовые кадры.
                 drain_frames!(continue);
@@ -1007,6 +1103,14 @@ fn video_thread(
                 if generation != serial.load(Ordering::Acquire) {
                     continue;
                 }
+                if generation != my_serial {
+                    // A seek straight to EOF may have no intervening packet.
+                    recovery.packets.clear();
+                    my_serial = generation;
+                    last_pts_us = None;
+                    replay_until = None;
+                    unsafe { av::avcodec_flush_buffers(codec.as_mut_ptr()) };
+                }
                 // Маркер конца потока: сброс декодера и дренаж кадров.
                 if eof_sent != Some(generation) {
                     eof_sent = Some(generation);
@@ -1017,8 +1121,16 @@ fn video_thread(
                         tracing::warn!(target: "video", code, "ffmpeg: сброс видеодекодера (EOF)");
                     }
                     drain_frames!(break);
+                    if hw && last_pts_us.is_none() && !recovery.packets.is_empty() {
+                        fallback_to_sw!("нет кадров к концу потока");
+                    }
+                    if !replay.is_empty() {
+                        replay.push_back(PacketMsg::Eof(generation));
+                        continue;
+                    }
+                    recovery.packets.clear();
                     eof.store(generation, Ordering::Release);
-                    if !send_frame(&frame_tx, FrameMsg::Eof(generation), &quit) {
+                    if !send_frame(&frame_tx, FrameMsg::Eof(generation), &quit, &serial) {
                         return;
                     }
                 }
@@ -1035,10 +1147,18 @@ fn video_thread(
 fn send_frame(
     frame_tx: &Sender<FrameMsg>,
     mut msg: FrameMsg,
-    quit: &std::sync::atomic::AtomicBool,
+    quit: &AtomicBool,
+    serial: &AtomicU64,
 ) -> bool {
+    let generation = match &msg {
+        FrameMsg::Frame(frame) => frame.serial,
+        FrameMsg::Eof(generation) => *generation,
+    };
     let t0 = Instant::now();
     loop {
+        if generation != serial.load(Ordering::Acquire) {
+            return true;
+        }
         match frame_tx.try_send(msg) {
             Ok(()) => {
                 let wait = t0.elapsed();
@@ -1071,6 +1191,7 @@ fn demux_thread(
     output_rate: u32,
     seek_us: Arc<AtomicU64>,
     ready_tx: Sender<Result<SessionInit, String>>,
+    error_tx: Sender<String>,
     frame_tx: Sender<FrameMsg>,
     video_pkt_tx: Sender<PacketMsg>,
     video_pkt_rx: Receiver<PacketMsg>,
@@ -1085,8 +1206,15 @@ fn demux_thread(
     opts: VideoOpenOptions,
 ) {
     // ---- Открытие: строго в этом потоке (UI-поток не читает диск) ----
+    let interrupt = Arc::new(ffi::IoInterrupt {
+        quit: Arc::clone(&quit),
+        requested: Arc::clone(&serial),
+        reading: AtomicU64::new(0),
+    });
     let opened = (|| -> Result<(ffi::AvFormat, ffi::AvCodecCtx, SessionParts), String> {
-        let mut fmt = ffi::AvFormat::open(path).map_err(|e| e.to_string())?;
+        let mut fmt = ffi::AvFormat::open_with_interrupt(path, Some(Arc::clone(&interrupt)))
+            .map_err(|e| e.to_string())?;
+        crate::prof::mark_once("video: stream probe complete");
         let video_index = fmt
             .best_stream(av::AVMediaType::AVMEDIA_TYPE_VIDEO)
             .map_err(|e| e.to_string())?;
@@ -1388,42 +1516,43 @@ fn demux_thread(
     };
 
     // Видео-поток декодирования (с аппаратным переносом/откатом).
-    let video_join = match std::thread::Builder::new()
-        .name("video-decode".into())
-        .spawn({
-            let frame_tx = frame_tx.clone();
-            let serial = Arc::clone(&serial);
-            let eof = Arc::clone(&eof);
-            let quit = Arc::clone(&quit);
-            let hw_flag = Arc::clone(&hw_flag);
-            move || {
-                video_thread(
-                    video_codec,
-                    parts.video_params,
-                    parts.hw_active,
-                    video_pkt_rx,
-                    frame_tx,
-                    serial,
-                    eof,
-                    quit,
-                    hw_flag,
-                    parts.time_base,
-                    parts.base_us,
-                )
-            }
-        }) {
-        Ok(h) => h,
-        Err(e) => {
-            let _ = ready_tx.send(Err(format!("не удалось запустить видео-поток: {e}")));
-            return;
+    if quit.load(Ordering::Acquire) {
+        return;
+    }
+    if let Err(e) = spawn_worker("video-decode", {
+        let error_tx = error_tx.clone();
+        let serial = Arc::clone(&serial);
+        let eof = Arc::clone(&eof);
+        let quit = Arc::clone(&quit);
+        let hw_flag = Arc::clone(&hw_flag);
+        move || {
+            video_thread(
+                video_codec,
+                parts.video_params,
+                parts.hw_active,
+                video_pkt_rx,
+                frame_tx,
+                error_tx,
+                serial,
+                eof,
+                quit,
+                hw_flag,
+                parts.time_base,
+                parts.base_us,
+                #[cfg(test)]
+                false,
+            )
         }
-    };
+    }) {
+        let _ = ready_tx.send(Err(format!("не удалось запустить видео-поток: {e}")));
+        return;
+    }
 
     // Ответ UI-потоку: метаданные + аудио-части (pkt_rx уже внутри).
     let audio = parts.audio;
-    let info = parts.info.clone();
-    let streams = parts.streams.clone();
-    let fonts = parts.fonts.clone();
+    let info = parts.info;
+    let streams = parts.streams;
+    let fonts = parts.fonts;
     let external = parts.external;
     // Заголовок ASS-дорожки (CodecPrivate) — из параметров кодека потока.
     let sub_extradata = parts.sub_index.and_then(|i| {
@@ -1437,7 +1566,6 @@ fn demux_thread(
     });
     if ready_tx
         .send(Ok(SessionInit {
-            video_join,
             info,
             audio,
             streams,
@@ -1478,6 +1606,7 @@ fn demux_thread(
         let requested = serial.load(Ordering::Acquire);
         if requested != generation {
             generation = requested;
+            interrupt.reading.store(generation, Ordering::Release);
             let us = seek_us.load(Ordering::Relaxed);
             video_staging.clear();
             // Demux is the only sender. All buffered audio still belongs to
@@ -1495,7 +1624,9 @@ fn demux_thread(
             unsafe {
                 let stream = fmt.stream(parts.video_index);
                 let ts = av::av_rescale_q(
-                    (us as i64).saturating_add(parts.base_us),
+                    i64::try_from(us)
+                        .unwrap_or(i64::MAX)
+                        .saturating_add(parts.base_us),
                     av::AVRational {
                         num: 1,
                         den: 1_000_000,
@@ -1513,13 +1644,27 @@ fn demux_thread(
                     seek_code = av::av_seek_frame(
                         fmt.as_mut_ptr(),
                         -1,
-                        (us as i64).saturating_add(parts.base_us),
+                        i64::try_from(us)
+                            .unwrap_or(i64::MAX)
+                            .saturating_add(parts.base_us),
                         av::AVSEEK_FLAG_BACKWARD,
                     );
                 }
             }
             just_seeked = true;
             tracing::debug!(target: "video", pos_us = us, code = seek_code, "demux: перемотка");
+            if seek_code < 0 {
+                // Never relabel packets from an unknown position as current.
+                if generation == serial.load(Ordering::Acquire) {
+                    fail_session(
+                        &quit,
+                        &error_tx,
+                        format!("Ошибка перемотки видео (av_seek_frame: {seek_code})"),
+                    );
+                    return;
+                }
+                continue;
+            }
         }
 
         if fmt_eof {
@@ -1530,10 +1675,26 @@ fn demux_thread(
 
         // SAFETY: чтение в пустой пакет.
         let code = unsafe { av::av_read_frame(fmt.as_mut_ptr(), pkt.as_mut_ptr()) };
+        if generation != serial.load(Ordering::Acquire) || quit.load(Ordering::Acquire) {
+            unsafe { av::av_packet_unref(pkt.as_mut_ptr()) };
+            continue;
+        }
+        if code == AVERROR_EAGAIN {
+            std::thread::park_timeout(Duration::from_millis(2));
+            continue;
+        }
         if code < 0 {
             if code != AVERROR_EOF {
-                tracing::warn!(target: "video", code, "demux: av_read_frame (остановка потока)");
+                fail_session(
+                    &quit,
+                    &error_tx,
+                    format!("Ошибка чтения видео (av_read_frame: {code})"),
+                );
+                return;
             }
+            // Let the player hand the clock to video before waiting for
+            // space in any video queue. Audio packets have no staging.
+            send_eof_marker(&audio_pkt_tx, &quit, generation, &serial);
             // Drain in FIFO order, unless a newer seek superseded these packets.
             while let Some(owned) = video_staging.pop_front() {
                 if generation != serial.load(Ordering::Acquire) {
@@ -1545,7 +1706,6 @@ fn demux_thread(
                 continue;
             }
             send_eof_marker(&video_pkt_tx, &quit, generation, &serial);
-            send_eof_marker(&audio_pkt_tx, &quit, generation, &serial);
             // Последнее текстовое событие: показать ещё 4 с.
             if let Some((prev_start, kind)) = pending.take() {
                 flush_pending(
@@ -2272,6 +2432,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn terminal_error_stops_both_workers_and_reports_only_once() {
+        let quit = AtomicBool::new(false);
+        let (tx, rx) = bounded(1);
+        fail_session(&quit, &tx, "av_read_frame".into());
+        assert!(quit.load(Ordering::Acquire));
+        assert_eq!(rx.try_recv().unwrap(), "av_read_frame");
+        fail_session(&quit, &tx, "av_seek_frame".into());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn subtitles_carry_demux_generation_through_pending_and_eof() {
         let (tx, rx) = bounded(2);
         flush_pending(0, PendingKind::Text(vec!["old".into()]), 2_000_000, &tx, 7);
@@ -2288,10 +2459,92 @@ mod tests {
     }
 
     #[test]
+    fn ten_transfer_failures_replay_one_gop_in_software_without_a_gpu() {
+        ffmpeg_lazy::FfmpegRuntime::get().expect("FFmpeg");
+        let mut bytes = b"YUV4MPEG2 W16 H16 F25:1 Ip A1:1 C420jpeg\n".to_vec();
+        for i in 0..12 {
+            bytes.extend_from_slice(b"FRAME\n");
+            bytes.extend_from_slice(&[i; 384]);
+        }
+        let path = std::env::temp_dir().join(format!("koma-transfer-{}.y4m", std::process::id()));
+        std::fs::File::create_new(&path)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes))
+            .expect("fixture");
+        let mut fmt = ffi::AvFormat::open(&path).expect("Y4M");
+        let index = fmt
+            .best_stream(av::AVMediaType::AVMEDIA_TYPE_VIDEO)
+            .unwrap();
+        // SAFETY: the selected video stream belongs to the live format.
+        let stream = unsafe { fmt.stream(index) };
+        let tb = unsafe { (*stream).time_base };
+        let mut params =
+            unsafe { ffi::AvCodecParams::copy_from_stream((*stream).codecpar) }.unwrap();
+        // Rawvideo has no device configuration. Open must fall back to SW.
+        let (mut decoder, configured) =
+            hwaccel::open_decoder(&mut params, &AtomicBool::new(false)).unwrap();
+        assert!(!configured);
+        unsafe { (*decoder.as_mut_ptr()).pkt_timebase = tb };
+        let (packets, input) = bounded(13);
+        for i in 0..12 {
+            let mut pkt = ffi::AvPacket::new();
+            // SAFETY: read into an empty packet, then mark only the first
+            // as a recovery point to simulate a single long GOP.
+            unsafe {
+                assert!(av::av_read_frame(fmt.as_mut_ptr(), pkt.as_mut_ptr()) >= 0);
+                (*pkt.as_mut_ptr()).flags = if i == 0 { av::AV_PKT_FLAG_KEY } else { 0 };
+            }
+            packets
+                .send(PacketMsg::Data(OwnedPacket { serial: 0, pkt }))
+                .unwrap();
+        }
+        drop(fmt);
+        std::fs::remove_file(path).unwrap();
+        packets.send(PacketMsg::Eof(0)).unwrap();
+        drop(packets);
+        let (output, frames) = bounded(32);
+        let active = Arc::new(AtomicBool::new(true));
+        video_thread(
+            decoder,
+            params,
+            true,
+            input,
+            output,
+            bounded(1).0,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(u64::MAX)),
+            Arc::new(AtomicBool::new(false)),
+            active.clone(),
+            tb,
+            0,
+            true,
+        );
+        assert!(!active.load(Ordering::Acquire));
+        for i in 0..12 {
+            let FrameMsg::Frame(frame) = frames.try_recv().expect("replayed frame") else {
+                panic!("premature EOF")
+            };
+            assert!(frame.pool_slot.is_none());
+            assert_eq!(frame.pts_us, i * 40_000);
+            assert_eq!(unsafe { *(*frame.frame.as_ptr()).data[0] }, i as u8);
+        }
+        assert!(matches!(frames.try_recv(), Ok(FrameMsg::Eof(0))));
+    }
+
+    #[test]
     fn eof_send_stops_when_frame_queue_is_full() {
         let (tx, _rx) = bounded(1);
-        assert!(send_frame(&tx, FrameMsg::Eof(0), &AtomicBool::new(false)));
-        assert!(!send_frame(&tx, FrameMsg::Eof(0), &AtomicBool::new(true)));
+        assert!(send_frame(
+            &tx,
+            FrameMsg::Eof(0),
+            &AtomicBool::new(false),
+            &AtomicU64::new(0)
+        ));
+        assert!(!send_frame(
+            &tx,
+            FrameMsg::Eof(0),
+            &AtomicBool::new(true),
+            &AtomicU64::new(0)
+        ));
     }
 
     #[test]

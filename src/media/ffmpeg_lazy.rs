@@ -93,14 +93,33 @@ pub mod ffi {
 
     use core::ffi::c_int;
     use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use super::{AVERROR_EOF, AvError};
     use crate::media::ffmpeg_lazy::AVERROR_EAGAIN;
     use ffmpeg_sys_next as av;
 
+    pub struct IoInterrupt {
+        pub quit: Arc<AtomicBool>,
+        pub requested: Arc<AtomicU64>,
+        pub reading: AtomicU64,
+    }
+
+    unsafe extern "C" fn interrupt_io(opaque: *mut core::ffi::c_void) -> c_int {
+        // SAFETY: AvFormat owns the Arc until avformat_close_input returns.
+        // No borrow of demux state or allocation in this native callback.
+        let state = unsafe { &*opaque.cast::<IoInterrupt>() };
+        c_int::from(
+            state.quit.load(Ordering::Acquire)
+                || state.requested.load(Ordering::Acquire) != state.reading.load(Ordering::Acquire),
+        )
+    }
+
     /// `AVFormatContext` + `avformat_close_input`.
     pub struct AvFormat {
         ptr: *mut av::AVFormatContext,
+        _interrupt: Option<Arc<IoInterrupt>>,
     }
 
     // SAFETY: владение эксклюзивное; libav-контексты используются только
@@ -110,6 +129,13 @@ pub mod ffi {
     impl AvFormat {
         /// Открыть файл (`avformat_open_input` + `avformat_find_stream_info`).
         pub fn open(path: &Path) -> Result<Self, AvError> {
+            Self::open_with_interrupt(path, None)
+        }
+
+        pub fn open_with_interrupt(
+            path: &Path,
+            interrupt: Option<Arc<IoInterrupt>>,
+        ) -> Result<Self, AvError> {
             // Строго после FfmpegRuntime::get (инвариант №2).
             debug_assert!(super::super::ffmpeg_lazy::FfmpegRuntime::get().is_ok());
             let cpath = match path.to_str() {
@@ -120,6 +146,20 @@ pub mod ffi {
                 None => return Err(AvError::new(-1, "путь не является валидным UTF-8")),
             };
             let mut ptr: *mut av::AVFormatContext = core::ptr::null_mut();
+            if let Some(state) = &interrupt {
+                // SAFETY: avformat_open_input accepts a preallocated context
+                // and frees it on error. Set the callback before opening I/O.
+                ptr = unsafe { av::avformat_alloc_context() };
+                if ptr.is_null() {
+                    return Err(AvError::new(-1, "avformat_alloc_context"));
+                }
+                unsafe {
+                    (*ptr).interrupt_callback = av::AVIOInterruptCB {
+                        callback: Some(interrupt_io),
+                        opaque: Arc::as_ptr(state).cast_mut().cast(),
+                    };
+                }
+            }
             // SAFETY: cpath — валидная C-строка; ps — корректный out-параметр.
             let code = unsafe {
                 av::avformat_open_input(
@@ -138,7 +178,10 @@ pub mod ffi {
                 unsafe { av::avformat_close_input(&mut ptr) };
                 return Err(AvError::new(code, "avformat_find_stream_info"));
             }
-            Ok(Self { ptr })
+            Ok(Self {
+                ptr,
+                _interrupt: interrupt,
+            })
         }
 
         pub fn as_mut_ptr(&mut self) -> *mut av::AVFormatContext {

@@ -1309,6 +1309,27 @@ fn arm_hud_hide(timer: &Rc<slint::Timer>, weak: &slint::Weak<MainWindow>) {
     );
 }
 
+fn report_video_error(
+    player: &RefCell<player::Player>,
+    renderer: &RefCell<render::Renderer>,
+    ui: &MainWindow,
+) -> bool {
+    let error = player
+        .borrow()
+        .video_session()
+        .and_then(|session| session.take_error());
+    if let Some(error) = error {
+        player.borrow_mut().stop();
+        renderer.borrow_mut().clear_video();
+        ui.set_playing(false);
+        ui.set_status_text(format!("Видео: {error}").into());
+        ui.window().request_redraw();
+        true
+    } else {
+        false
+    }
+}
+
 /// Один тик таймера видео (Repeating, 8 мс): субтитры, петля A <-> B,
 /// HUD-таймлайн (~30 Гц) и запрос перерисовки, когда кадр «на время»
 /// ([`render::video_pass::VideoPass::redraw_delay`]).
@@ -1327,6 +1348,10 @@ fn video_tick(
     timer: &Rc<slint::Timer>,
 ) {
     let Some(ui) = weak.upgrade() else { return };
+    if report_video_error(player, renderer, &ui) {
+        timer.stop();
+        return;
+    }
     // Чистый текст субтитров (Plain Text) - опрос в UI.
     let text = renderer
         .borrow()
@@ -2917,6 +2942,10 @@ fn main() -> anyhow::Result<()> {
                         start_aux();
                     }
                 }
+            }
+            if report_video_error(&player, &renderer, &ui) {
+                timer.stop();
+                return;
             }
             // Видео без аудиопотока: конец по EOF + близости позиции к концу
             // (с аудио конец приходит через AudioEvent::Ended). EOF demux
