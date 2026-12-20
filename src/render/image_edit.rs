@@ -74,7 +74,6 @@ impl Pixels {
                 .collect(),
         }
     }
-
 }
 
 // ---------------------------------------------------------------------------
@@ -173,7 +172,10 @@ impl Orientation {
         if self.flip_v {
             self
         } else {
-            Self { quarter_turns: (4 - self.quarter_turns) % 4, flip_v: false }
+            Self {
+                quarter_turns: (4 - self.quarter_turns) % 4,
+                flip_v: false,
+            }
         }
     }
 
@@ -436,7 +438,11 @@ impl ColorAdjustment {
         }
         if self.gamma != 1.0 {
             let e = 1.0 / self.gamma;
-            c = [c[0].max(0.0).powf(e), c[1].max(0.0).powf(e), c[2].max(0.0).powf(e)];
+            c = [
+                c[0].max(0.0).powf(e),
+                c[1].max(0.0).powf(e),
+                c[2].max(0.0).powf(e),
+            ];
         }
         if self.filter > 0.0 {
             let sep = [
@@ -590,7 +596,13 @@ fn sharpen_channels<T: Chan>(src: &[T], width: u32, height: u32, amount: f32) ->
 ///
 /// Формула зума совпадает с GPU-пассом (`auto_crop_zoom` в image_pass.rs)
 /// и с шейдером: k = max((w·cos+h·sin)/w, (w·sin+h·cos)/h).
-pub fn rotate_pixels(pixels: &Pixels, width: u32, height: u32, deg: f32, auto_crop: bool) -> Pixels {
+pub fn rotate_pixels(
+    pixels: &Pixels,
+    width: u32,
+    height: u32,
+    deg: f32,
+    auto_crop: bool,
+) -> Pixels {
     if deg.abs() < 1e-4 {
         return pixels.clone();
     }
@@ -610,7 +622,13 @@ pub fn rotate_cover_zoom_ext(w: f32, h: f32, deg: f32) -> f32 {
     ((w * c + h * s) / w).max((w * s + h * c) / h)
 }
 
-fn rotate_channels<T: Chan>(src: &[T], width: u32, height: u32, deg: f32, auto_crop: bool) -> Vec<T> {
+fn rotate_channels<T: Chan>(
+    src: &[T],
+    width: u32,
+    height: u32,
+    deg: f32,
+    auto_crop: bool,
+) -> Vec<T> {
     let (w, h) = (width as usize, height as usize);
     let (wf, hf) = (width as f32, height as f32);
     // Пиксельно-центровые координаты: домен [0, w−1], центр (w−1)/2 —
@@ -632,8 +650,7 @@ fn rotate_channels<T: Chan>(src: &[T], width: u32, height: u32, deg: f32, auto_c
             let sx = cx + (c * dx + s * dy) / zoom;
             let sy = cy + (-s * dx + c * dy) / zoom;
             // Внутри ли точка источника (иначе — прозрачный угол).
-            let inside =
-                sx >= 0.0 && sx <= wf - 1.0 && sy >= 0.0 && sy <= hf - 1.0;
+            let inside = sx >= 0.0 && sx <= wf - 1.0 && sy >= 0.0 && sy <= hf - 1.0;
             let (x0, y0) = (sx.floor() as isize, sy.floor() as isize);
             let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
             for ch in 0..3 {
@@ -706,7 +723,15 @@ pub fn sample_pixel(
             *c += color.sharpen * (*c - blur[ch] / 9.0);
         }
     }
-    Some(finish_sample(rgb, color, x, y, width, height, alpha * 255.0))
+    Some(finish_sample(
+        rgb,
+        color,
+        x,
+        y,
+        width,
+        height,
+        alpha * 255.0,
+    ))
 }
 
 /// Хвост пипетки: виньетка + точечная коррекция + упаковка в RGBA8.
@@ -744,14 +769,26 @@ pub struct Histogram {
 
 impl Default for Histogram {
     fn default() -> Self {
-        Self { r: [0; 256], g: [0; 256], b: [0; 256], luma: [0; 256] }
+        Self {
+            r: [0; 256],
+            g: [0; 256],
+            b: [0; 256],
+            luma: [0; 256],
+        }
     }
 }
 
 impl Histogram {
     /// Максимум по всем бинам всех каналов (для нормировки высоты).
     pub fn max(&self) -> u32 {
-        self.r.iter().chain(&self.g).chain(&self.b).chain(&self.luma).copied().max().unwrap_or(0)
+        self.r
+            .iter()
+            .chain(&self.g)
+            .chain(&self.b)
+            .chain(&self.luma)
+            .copied()
+            .max()
+            .unwrap_or(0)
     }
 }
 
@@ -764,8 +801,8 @@ pub fn compute_histogram(rgba: &[u8]) -> Histogram {
         h.r[r] += 1;
         h.g[g] += 1;
         h.b[b] += 1;
-        let l = (LUMA_W[0] * r as f32 + LUMA_W[1] * g as f32 + LUMA_W[2] * b as f32).round()
-            as usize;
+        let l =
+            (LUMA_W[0] * r as f32 + LUMA_W[1] * g as f32 + LUMA_W[2] * b as f32).round() as usize;
         h.luma[l.min(255)] += 1;
     }
     h
@@ -776,9 +813,8 @@ pub fn compute_histogram(rgba: &[u8]) -> Histogram {
 /// смешение каналов) + светло-серая линия люминанса поверх.
 pub fn render_histogram(hist: &Histogram, w: usize, h: usize) -> Vec<u8> {
     let max = hist.max().max(1) as f32;
-    let height_at = |count: u32| -> usize {
-        ((count as f32 / max) * h as f32).round().min(h as f32) as usize
-    };
+    let height_at =
+        |count: u32| -> usize { ((count as f32 / max) * h as f32).round().min(h as f32) as usize };
     let (hr, hg, hb, hl) = (
         hist.r.map(height_at),
         hist.g.map(height_at),
@@ -875,7 +911,10 @@ pub fn resize_pixels(
     dst_h: u32,
     method: ResizeMethod,
 ) -> anyhow::Result<Pixels> {
-    anyhow::ensure!(dst_w > 0 && dst_h > 0, "размер ресайза должен быть положительным");
+    anyhow::ensure!(
+        dst_w > 0 && dst_h > 0,
+        "размер ресайза должен быть положительным"
+    );
     anyhow::ensure!(
         (dst_w as u64) * (dst_h as u64) <= MAX_RESIZE_PIXELS,
         "слишком большой размер ресайза ({dst_w}×{dst_h})"
@@ -900,12 +939,7 @@ pub fn resize_pixels(
 
     match pixels {
         Pixels::U8(v) => {
-            let src = fir::images::ImageRef::new(
-                width,
-                height,
-                v,
-                fir::PixelType::U8x4,
-            )?;
+            let src = fir::images::ImageRef::new(width, height, v, fir::PixelType::U8x4)?;
             let mut dst = fir::images::Image::new(dst_w, dst_h, fir::PixelType::U8x4);
             resizer.resize(&src, &mut dst, &options)?;
             Ok(Pixels::U8(dst.buffer().to_vec()))
@@ -939,9 +973,7 @@ pub fn resize_pixels(
 /// SAFETY вынесена в отдельные функции с явными инвариантами длины.
 fn bytemuck_u16_as_u8(v: &[u16]) -> &[u8] {
     // SAFETY: u16 — выровненный POD; длина байтов ровно вдвое больше.
-    unsafe {
-        core::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2)
-    }
+    unsafe { core::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) }
 }
 
 fn buffer_as_u16(v: &[u8]) -> &[u16] {
@@ -981,7 +1013,10 @@ pub fn blurred_thumbnail(
     anyhow::ensure!(w > 0 && h > 0 && rgba.len() == (w as usize) * (h as usize) * 4);
     // Целевые размеры: вписаться в max_side с сохранением пропорции.
     let scale = f32::min(max_side as f32 / w as f32, max_side as f32 / h as f32).min(1.0);
-    let (tw, th) = ((w as f32 * scale).round().max(1.0) as u32, (h as f32 * scale).round().max(1.0) as u32);
+    let (tw, th) = (
+        (w as f32 * scale).round().max(1.0) as u32,
+        (h as f32 * scale).round().max(1.0) as u32,
+    );
 
     // Даунскейл SIMD-ресайзером (быстрее и качественнее стрид-сэмплинга).
     let src = fir::images::ImageRef::new(w, h, rgba, fir::PixelType::U8x4)?;
@@ -1033,7 +1068,11 @@ fn box_blur_pass(rgba: &mut [u8], w: usize, h: usize, radius: usize, horizontal:
             // Репликация краёв: позиции за границами дают крайний пиксель.
             let neg = radius.saturating_sub(i);
             let over = (i + radius).saturating_sub(len - 1);
-            let out = if horizontal { line * w + i } else { i * w + line } * 4;
+            let out = if horizontal {
+                line * w + i
+            } else {
+                i * w + line
+            } * 4;
             for ch in 0..3 {
                 let mut s = pref[hi + 1][ch] - pref[lo][ch];
                 s += neg as u32 * scratch[ch] as u32;
@@ -1139,7 +1178,13 @@ pub fn export_pixels(
     // 2.5 Произвольный поворот (выравнивание горизонта) — билинейная
     // выборка, размеры кадра сохраняются (как на GPU).
     let owned_rot: Option<Pixels> = if straighten.abs() > 1e-4 {
-        Some(rotate_pixels(cur, cur_w, cur_h, straighten, straighten_auto))
+        Some(rotate_pixels(
+            cur,
+            cur_w,
+            cur_h,
+            straighten,
+            straighten_auto,
+        ))
     } else {
         None
     };
@@ -1178,7 +1223,11 @@ pub fn export_pixels(
         Pixels::F32(v) => {
             let mut v = v.clone();
             color.apply_f32(&mut v, cur_w, cur_h);
-            Pixels::U8(v.iter().map(|&x| (x.clamp(0.0, 1.0) * 255.0).round() as u8).collect())
+            Pixels::U8(
+                v.iter()
+                    .map(|&x| (x.clamp(0.0, 1.0) * 255.0).round() as u8)
+                    .collect(),
+            )
         }
     };
 
@@ -1213,7 +1262,10 @@ fn encode_rgba8(
     use zune_image::codecs::ImageFormat;
 
     let (w, h) = (width as usize, height as usize);
-    anyhow::ensure!(rgba.len() == w * h * 4, "размер буфера не совпадает с {w}×{h}");
+    anyhow::ensure!(
+        rgba.len() == w * h * 4,
+        "размер буфера не совпадает с {w}×{h}"
+    );
 
     match format {
         ExportFormat::Png => {
@@ -1250,7 +1302,10 @@ fn encode_rgba16_png(rgba: &[u16], width: u32, height: u32) -> anyhow::Result<Ve
     use zune_image::codecs::ImageFormat;
 
     let (w, h) = (width as usize, height as usize);
-    anyhow::ensure!(rgba.len() == w * h * 4, "размер буфера не совпадает с {w}×{h}");
+    anyhow::ensure!(
+        rgba.len() == w * h * 4,
+        "размер буфера не совпадает с {w}×{h}"
+    );
     let img = zune_image::image::Image::from_u16(rgba, w, h, ColorSpace::RGBA);
     debug_assert_eq!(img.depth(), BitDepth::Sixteen);
     let mut out = Vec::new();
@@ -1324,12 +1379,7 @@ mod tests {
 
     /// Эталонное перестановочное отображение: попиксельно через map_point
     /// обратной ориентации (независимый от bake_channels путь).
-    fn bake_reference(
-        src: &[u8],
-        width: u32,
-        height: u32,
-        o: Orientation,
-    ) -> Vec<u8> {
+    fn bake_reference(src: &[u8], width: u32, height: u32, o: Orientation) -> Vec<u8> {
         let (w, h) = o.dims(width, height);
         let inv = o.inverse();
         let mut out = vec![0u8; w as usize * h as usize * 4];
@@ -1355,24 +1405,58 @@ mod tests {
     }
 
     const ALL_ORIENTATIONS: [Orientation; 8] = [
-        Orientation { quarter_turns: 0, flip_v: false },
-        Orientation { quarter_turns: 1, flip_v: false },
-        Orientation { quarter_turns: 2, flip_v: false },
-        Orientation { quarter_turns: 3, flip_v: false },
-        Orientation { quarter_turns: 0, flip_v: true },
-        Orientation { quarter_turns: 1, flip_v: true },
-        Orientation { quarter_turns: 2, flip_v: true },
-        Orientation { quarter_turns: 3, flip_v: true },
+        Orientation {
+            quarter_turns: 0,
+            flip_v: false,
+        },
+        Orientation {
+            quarter_turns: 1,
+            flip_v: false,
+        },
+        Orientation {
+            quarter_turns: 2,
+            flip_v: false,
+        },
+        Orientation {
+            quarter_turns: 3,
+            flip_v: false,
+        },
+        Orientation {
+            quarter_turns: 0,
+            flip_v: true,
+        },
+        Orientation {
+            quarter_turns: 1,
+            flip_v: true,
+        },
+        Orientation {
+            quarter_turns: 2,
+            flip_v: true,
+        },
+        Orientation {
+            quarter_turns: 3,
+            flip_v: true,
+        },
     ];
 
     // --------------------------- Ориентация ---------------------------
 
     #[test]
     fn orientation_dims_swap_for_quarter_turns() {
-        let o = Orientation { quarter_turns: 1, flip_v: false };
+        let o = Orientation {
+            quarter_turns: 1,
+            flip_v: false,
+        };
         assert_eq!(o.dims(640, 480), (480, 640));
         assert_eq!(Orientation::default().dims(640, 480), (640, 480));
-        assert_eq!(Orientation { quarter_turns: 2, flip_v: true }.dims(640, 480), (640, 480));
+        assert_eq!(
+            Orientation {
+                quarter_turns: 2,
+                flip_v: true
+            }
+            .dims(640, 480),
+            (640, 480)
+        );
     }
 
     #[test]
@@ -1427,23 +1511,70 @@ mod tests {
         let px = |v: &Vec<u8>, i: usize| v[i * 4];
 
         // R(90) CW: [2 0 / 3 1].
-        let r90 = bake_channels(src, w, h, Orientation { quarter_turns: 1, flip_v: false });
-        assert_eq!([px(&r90, 0), px(&r90, 1), px(&r90, 2), px(&r90, 3)], [2, 0, 3, 1]);
+        let r90 = bake_channels(
+            src,
+            w,
+            h,
+            Orientation {
+                quarter_turns: 1,
+                flip_v: false,
+            },
+        );
+        assert_eq!(
+            [px(&r90, 0), px(&r90, 1), px(&r90, 2), px(&r90, 3)],
+            [2, 0, 3, 1]
+        );
         // R(180): [3 2 / 1 0].
-        let r180 = bake_channels(src, w, h, Orientation { quarter_turns: 2, flip_v: false });
-        assert_eq!([px(&r180, 0), px(&r180, 1), px(&r180, 2), px(&r180, 3)], [3, 2, 1, 0]);
+        let r180 = bake_channels(
+            src,
+            w,
+            h,
+            Orientation {
+                quarter_turns: 2,
+                flip_v: false,
+            },
+        );
+        assert_eq!(
+            [px(&r180, 0), px(&r180, 1), px(&r180, 2), px(&r180, 3)],
+            [3, 2, 1, 0]
+        );
         // Flip V: [2 3 / 0 1].
-        let fv = bake_channels(src, w, h, Orientation { quarter_turns: 0, flip_v: true });
-        assert_eq!([px(&fv, 0), px(&fv, 1), px(&fv, 2), px(&fv, 3)], [2, 3, 0, 1]);
+        let fv = bake_channels(
+            src,
+            w,
+            h,
+            Orientation {
+                quarter_turns: 0,
+                flip_v: true,
+            },
+        );
+        assert_eq!(
+            [px(&fv, 0), px(&fv, 1), px(&fv, 2), px(&fv, 3)],
+            [2, 3, 0, 1]
+        );
         // Flip H (R(180)∘F): [1 0 / 3 2].
-        let fh = bake_channels(src, w, h, Orientation { quarter_turns: 2, flip_v: true });
-        assert_eq!([px(&fh, 0), px(&fh, 1), px(&fh, 2), px(&fh, 3)], [1, 0, 3, 2]);
+        let fh = bake_channels(
+            src,
+            w,
+            h,
+            Orientation {
+                quarter_turns: 2,
+                flip_v: true,
+            },
+        );
+        assert_eq!(
+            [px(&fh, 0), px(&fh, 1), px(&fh, 2), px(&fh, 3)],
+            [1, 0, 3, 2]
+        );
     }
 
     #[test]
     fn orientation_ops_semantics() {
         // H и V — разные операции, но обе — инволюции; R и Shift+R взаимны.
-        let o = Orientation { quarter_turns: 1, flip_v: false };
+        let o = Orientation {
+            quarter_turns: 1,
+            flip_v: false,
+        };
         assert_eq!(o.rotated_cw().rotated_ccw(), o);
         assert_ne!(o.flipped_horizontally(), o.flipped_vertically());
         assert_eq!(o.flipped_horizontally().flipped_horizontally(), o);
@@ -1464,13 +1595,27 @@ mod tests {
                 let (bw, bh) = o2.dims(w, h);
                 let twice = bake_channels(&once, bw, bh, o1);
                 let direct = bake_channels(src, w, h, composed);
-                assert_eq!(&twice, &direct, "compose {o1:?}∘{o2:?} != последовательности");
+                assert_eq!(
+                    &twice, &direct,
+                    "compose {o1:?}∘{o2:?} != последовательности"
+                );
             }
         }
         // F∘R(k) = R(−k)∘F — ключевое тождество алгебры.
-        let fv = Orientation { quarter_turns: 0, flip_v: true };
-        assert_eq!(fv.compose(Orientation { quarter_turns: 1, flip_v: false }),
-                   Orientation { quarter_turns: 3, flip_v: true });
+        let fv = Orientation {
+            quarter_turns: 0,
+            flip_v: true,
+        };
+        assert_eq!(
+            fv.compose(Orientation {
+                quarter_turns: 1,
+                flip_v: false
+            }),
+            Orientation {
+                quarter_turns: 3,
+                flip_v: true
+            }
+        );
     }
 
     #[test]
@@ -1482,7 +1627,10 @@ mod tests {
             let once = bake_channels(src, w, h, o);
             let (bw, bh) = o.dims(w, h);
             let twice = bake_channels(&once, bw, bh, o.inverse());
-            assert_eq!(&twice, src, "обратная ориентация {o:?} не восстановила кадр");
+            assert_eq!(
+                &twice, src,
+                "обратная ориентация {o:?} не восстановила кадр"
+            );
         }
     }
 
@@ -1495,7 +1643,10 @@ mod tests {
         for o in ALL_ORIENTATIONS {
             let (ow, oh) = o.dims(w, h);
             let mapped = o.map_rect(rect, w, h);
-            assert!(mapped.x + mapped.w <= ow && mapped.y + mapped.h <= oh, "{o:?} -> {mapped:?}");
+            assert!(
+                mapped.x + mapped.w <= ow && mapped.y + mapped.h <= oh,
+                "{o:?} -> {mapped:?}"
+            );
             assert_eq!(o.map_rect_inv(mapped, w, h), rect, "{o:?}");
         }
     }
@@ -1506,7 +1657,9 @@ mod tests {
     fn crop_matches_reference() {
         let (pixels, w, _h) = pattern(10, 8);
         let rect = Rect::new(3, 2, 5, 4);
-        let Pixels::U8(cropped) = crop_pixels(&pixels, w, rect) else { panic!() };
+        let Pixels::U8(cropped) = crop_pixels(&pixels, w, rect) else {
+            panic!()
+        };
         let Pixels::U8(src) = &pixels else { panic!() };
         assert_eq!(cropped, crop_reference(src, w, rect));
     }
@@ -1525,7 +1678,9 @@ mod tests {
     fn crop_1x1_takes_exact_pixel() {
         let (pixels, w, _) = pattern(5, 5);
         let Pixels::U8(src) = &pixels else { panic!() };
-        let Pixels::U8(cropped) = crop_pixels(&pixels, w, Rect::new(2, 3, 1, 1)) else { panic!() };
+        let Pixels::U8(cropped) = crop_pixels(&pixels, w, Rect::new(2, 3, 1, 1)) else {
+            panic!()
+        };
         let expected = (3 * w + 2) as usize * 4;
         assert_eq!(cropped[0], src[expected]);
     }
@@ -1546,22 +1701,29 @@ mod tests {
         // Ресайз 2×2 → 4×4 bilinear: края сохраняют крайние значения
         // (функция интерполяции fast_image_resize центрирует ядра).
         let (pixels, w, h) = pattern(2, 2);
-        let resized =
-            resize_pixels(&pixels, w, h, 4, 4, ResizeMethod::Bilinear).unwrap();
+        let resized = resize_pixels(&pixels, w, h, 4, 4, ResizeMethod::Bilinear).unwrap();
         assert_eq!(resized.pixel_count(), 16);
     }
 
     #[test]
     fn resize_downscale_all_methods() {
         let (pixels, w, h) = pattern(16, 12);
-        for method in [ResizeMethod::Bilinear, ResizeMethod::Bicubic, ResizeMethod::Lanczos3] {
+        for method in [
+            ResizeMethod::Bilinear,
+            ResizeMethod::Bicubic,
+            ResizeMethod::Lanczos3,
+        ] {
             let resized = resize_pixels(&pixels, w, h, 7, 5, method).unwrap();
             assert_eq!(resized.pixel_count(), 35, "{method:?}");
             let Pixels::U8(v) = &resized else { panic!() };
             // Конволюционные фильтры (Lanczos3/CatmullRom) дают допустимый
             // рингинг (overshoot) — проверяем лишь грубый диапазон и альфу.
-            assert!(v.iter().step_by(4).all(|&x| (-50i16..=305).contains(&(x as i16))),
-                "{method:?}: значения вне диапазона рингинга");
+            assert!(
+                v.iter()
+                    .step_by(4)
+                    .all(|&x| (-50i16..=305).contains(&(x as i16))),
+                "{method:?}: значения вне диапазона рингинга"
+            );
             assert!(v.iter().skip(3).step_by(4).all(|&x| x == 255));
         }
     }
@@ -1623,17 +1785,29 @@ mod tests {
         // Яркость +1 → сплошной белый, −1 → сплошной чёрный (документация
         // pl_color_adjustment).
         let mut v = vec![77u8; 4 * 4];
-        ColorAdjustment { brightness: 1.0, ..Default::default() }.apply_u8(&mut v, 4, 4);
+        ColorAdjustment {
+            brightness: 1.0,
+            ..Default::default()
+        }
+        .apply_u8(&mut v, 4, 4);
         assert!(v.iter().step_by(4).all(|&x| x == 255));
         let mut v = vec![77u8; 4 * 4];
-        ColorAdjustment { brightness: -1.0, ..Default::default() }.apply_u8(&mut v, 4, 4);
+        ColorAdjustment {
+            brightness: -1.0,
+            ..Default::default()
+        }
+        .apply_u8(&mut v, 4, 4);
         assert!(v.iter().step_by(4).all(|&x| x == 0));
     }
 
     #[test]
     fn color_contrast_zero_is_black() {
         let mut v = vec![128u8; 4 * 4];
-        ColorAdjustment { contrast: 0.0, ..Default::default() }.apply_u8(&mut v, 4, 4);
+        ColorAdjustment {
+            contrast: 0.0,
+            ..Default::default()
+        }
+        .apply_u8(&mut v, 4, 4);
         assert!(v.iter().step_by(4).all(|&x| x == 0));
     }
 
@@ -1642,7 +1816,11 @@ mod tests {
         // BT.709: Y = 0.2126R + 0.7152G + 0.0722B.
         let mut v = vec![0u8; 4];
         v.copy_from_slice(&[200, 100, 50, 255]);
-        ColorAdjustment { saturation: 0.0, ..Default::default() }.apply_u8(&mut v, 1, 1);
+        ColorAdjustment {
+            saturation: 0.0,
+            ..Default::default()
+        }
+        .apply_u8(&mut v, 1, 1);
         let y: f32 = 0.2126 * 200.0 + 0.7152 * 100.0 + 0.0722 * 50.0;
         let expected = y.round() as u8;
         assert_eq!(v[0], expected, "обесцвечивание даёт BT.709 люминанс");
@@ -1658,9 +1836,16 @@ mod tests {
         let mut v = vec![0u8; 4];
         v.copy_from_slice(&[120, 100, 90, 255]);
         let before = lum(&v);
-        ColorAdjustment { saturation: 1.7, ..Default::default() }.apply_u8(&mut v, 1, 1);
+        ColorAdjustment {
+            saturation: 1.7,
+            ..Default::default()
+        }
+        .apply_u8(&mut v, 1, 1);
         let after = lum(&v);
-        assert!((before - after).abs() < 4.0, "люминанс сместился: {before} -> {after}");
+        assert!(
+            (before - after).abs() < 4.0,
+            "люминанс сместился: {before} -> {after}"
+        );
     }
 
     #[test]
@@ -1668,16 +1853,35 @@ mod tests {
         // pow(c, 1/gamma): малая гамма → возведение в большую степень →
         // затемнение к чёрному; большая гамма → осветление.
         let mut v = vec![128u8; 4 * 4];
-        ColorAdjustment { gamma: 0.01, ..Default::default() }.apply_u8(&mut v, 4, 4);
-        assert!(v.iter().step_by(4).all(|&x| x < 4), "pow(c, 100) → 0 → чёрный");
+        ColorAdjustment {
+            gamma: 0.01,
+            ..Default::default()
+        }
+        .apply_u8(&mut v, 4, 4);
+        assert!(
+            v.iter().step_by(4).all(|&x| x < 4),
+            "pow(c, 100) → 0 → чёрный"
+        );
         let mut v = vec![128u8; 4 * 4];
-        ColorAdjustment { gamma: 4.0, ..Default::default() }.apply_u8(&mut v, 4, 4);
+        ColorAdjustment {
+            gamma: 4.0,
+            ..Default::default()
+        }
+        .apply_u8(&mut v, 4, 4);
         // gamma > 1 → pow(c, 1/gamma) с меньшей степенью → осветление.
         assert!(v.iter().step_by(4).all(|&x| x > 128), "гамма > 1 осветляет");
         // gamma 2.0 на 50% сером: pow(0.502, 0.5) ≈ 0.709 → заметно светлее.
         let mut v = vec![128u8; 4];
-        ColorAdjustment { gamma: 2.0, ..Default::default() }.apply_u8(&mut v, 1, 1);
-        assert!(v[0] > 170 && v[0] < 190, "гамма 2.0 на средне-сером: {} != ~181", v[0]);
+        ColorAdjustment {
+            gamma: 2.0,
+            ..Default::default()
+        }
+        .apply_u8(&mut v, 1, 1);
+        assert!(
+            v[0] > 170 && v[0] < 190,
+            "гамма 2.0 на средне-сером: {} != ~181",
+            v[0]
+        );
     }
 
     // ---------------- Новые параметры цветокоррекции (этап 2) --------
@@ -1688,14 +1892,22 @@ mod tests {
         // умножение, идентично шейдеру).
         let mut v = vec![0u8; 4];
         v.copy_from_slice(&[50, 100, 150, 255]);
-        ColorAdjustment { exposure: 1.0, ..Default::default() }.apply_u8(&mut v, 1, 1);
+        ColorAdjustment {
+            exposure: 1.0,
+            ..Default::default()
+        }
+        .apply_u8(&mut v, 1, 1);
         assert_eq!(v[0], 100);
         assert_eq!(v[1], 200);
         assert_eq!(v[2], 255, "кламп верхнего диапазона");
         // −1 EV → половина.
         let mut v = vec![0u8; 4];
         v.copy_from_slice(&[50, 100, 150, 255]);
-        ColorAdjustment { exposure: -1.0, ..Default::default() }.apply_u8(&mut v, 1, 1);
+        ColorAdjustment {
+            exposure: -1.0,
+            ..Default::default()
+        }
+        .apply_u8(&mut v, 1, 1);
         assert_eq!(v[0], 25);
         assert_eq!(v[1], 50);
         assert_eq!(v[2], 75);
@@ -1706,13 +1918,21 @@ mod tests {
         // Тени +1: тёмный пиксель светлеет, белый не меняется.
         let mut v = vec![0u8; 2 * 4];
         v.copy_from_slice(&[30, 30, 30, 255, 250, 250, 250, 255]);
-        ColorAdjustment { shadows: 1.0, ..Default::default() }.apply_u8(&mut v, 2, 1);
+        ColorAdjustment {
+            shadows: 1.0,
+            ..Default::default()
+        }
+        .apply_u8(&mut v, 2, 1);
         assert!(v[0] > 30, "тёмный пиксель должен светлеть: {}", v[0]);
         assert_eq!(v[4], 250, "света не должны затрагиваться тенями");
         // Тени −1: тёмный темнеет.
         let mut v = vec![0u8; 4];
         v.copy_from_slice(&[60, 60, 60, 255]);
-        ColorAdjustment { shadows: -1.0, ..Default::default() }.apply_u8(&mut v, 1, 1);
+        ColorAdjustment {
+            shadows: -1.0,
+            ..Default::default()
+        }
+        .apply_u8(&mut v, 1, 1);
         assert!(v[0] < 60, "отрицательные тени затемняют: {}", v[0]);
     }
 
@@ -1721,13 +1941,21 @@ mod tests {
         // Света −1: яркий пиксель темнеет, чёрный не меняется.
         let mut v = vec![0u8; 2 * 4];
         v.copy_from_slice(&[240, 240, 240, 255, 10, 10, 10, 255]);
-        ColorAdjustment { highlights: -1.0, ..Default::default() }.apply_u8(&mut v, 2, 1);
+        ColorAdjustment {
+            highlights: -1.0,
+            ..Default::default()
+        }
+        .apply_u8(&mut v, 2, 1);
         assert!(v[0] < 240, "яркий пиксель должен темнеть: {}", v[0]);
         assert_eq!(v[4], 10, "тени не должны затрагиваться светами");
         // Света +1: яркий светлеет.
         let mut v = vec![0u8; 4];
         v.copy_from_slice(&[200, 200, 200, 255]);
-        ColorAdjustment { highlights: 1.0, ..Default::default() }.apply_u8(&mut v, 1, 1);
+        ColorAdjustment {
+            highlights: 1.0,
+            ..Default::default()
+        }
+        .apply_u8(&mut v, 1, 1);
         assert!(v[0] > 200);
     }
 
@@ -1737,7 +1965,11 @@ mod tests {
         let warm = |t: f32| {
             let mut v = vec![0u8; 4];
             v.copy_from_slice(&[128, 128, 128, 255]);
-            ColorAdjustment { temperature: t, ..Default::default() }.apply_u8(&mut v, 1, 1);
+            ColorAdjustment {
+                temperature: t,
+                ..Default::default()
+            }
+            .apply_u8(&mut v, 1, 1);
             (v[0], v[2])
         };
         let (wr, wb) = warm(1.0);
@@ -1750,11 +1982,19 @@ mod tests {
     fn color_tint_green_magenta() {
         let mut v = vec![0u8; 4];
         v.copy_from_slice(&[100, 100, 100, 255]);
-        ColorAdjustment { tint: 1.0, ..Default::default() }.apply_u8(&mut v, 1, 1);
+        ColorAdjustment {
+            tint: 1.0,
+            ..Default::default()
+        }
+        .apply_u8(&mut v, 1, 1);
         assert!(v[1] < 100, "маджента (+тинт) уменьшает зелёный: {}", v[1]);
         let mut v = vec![0u8; 4];
         v.copy_from_slice(&[100, 100, 100, 255]);
-        ColorAdjustment { tint: -1.0, ..Default::default() }.apply_u8(&mut v, 1, 1);
+        ColorAdjustment {
+            tint: -1.0,
+            ..Default::default()
+        }
+        .apply_u8(&mut v, 1, 1);
         assert!(v[1] > 100, "зелёный (−тинт) увеличивает зелёный: {}", v[1]);
     }
 
@@ -1763,14 +2003,26 @@ mod tests {
         // 11×11, тёмная виньетка −0.5: центр почти без изменений, угол темнее.
         let (w, h) = (11u32, 11u32);
         let mut v = vec![200u8; (w * h * 4) as usize];
-        ColorAdjustment { vignette: -0.5, ..Default::default() }.apply_u8(&mut v, w, h);
+        ColorAdjustment {
+            vignette: -0.5,
+            ..Default::default()
+        }
+        .apply_u8(&mut v, w, h);
         let at = |x: usize, y: usize| v[(y * w as usize + x) * 4];
         assert!(at(5, 5) > 190, "центр почти не тронут: {}", at(5, 5));
         assert!(at(0, 0) < 160, "угол затемнён: {}", at(0, 0));
         // Светлая виньетка +0.5: угол светлеет (кламп на 255 может съесть).
         let mut v = vec![100u8; (w * h * 4) as usize];
-        ColorAdjustment { vignette: 0.5, ..Default::default() }.apply_u8(&mut v, w, h);
-        assert!(at(0, 0) > 100, "светлая виньетка осветляет угол: {}", at(0, 0));
+        ColorAdjustment {
+            vignette: 0.5,
+            ..Default::default()
+        }
+        .apply_u8(&mut v, w, h);
+        assert!(
+            at(0, 0) > 100,
+            "светлая виньетка осветляет угол: {}",
+            at(0, 0)
+        );
     }
 
     #[test]
@@ -1778,14 +2030,27 @@ mod tests {
         // Сила фильтра 1.0 на сером даёт классический сепия-тон (R > G > B).
         let mut v = vec![0u8; 4];
         v.copy_from_slice(&[128, 128, 128, 255]);
-        let mut c = ColorAdjustment { filter: 1.0, ..Default::default() };
+        let mut c = ColorAdjustment {
+            filter: 1.0,
+            ..Default::default()
+        };
         c.saturation = 0.0;
         c.apply_u8(&mut v, 1, 1);
-        assert!(v[0] > v[1] && v[1] > v[2], "сепия: R={} G={} B={}", v[0], v[1], v[2]);
+        assert!(
+            v[0] > v[1] && v[1] > v[2],
+            "сепия: R={} G={} B={}",
+            v[0],
+            v[1],
+            v[2]
+        );
         // Сила 0 — не меняет.
         let mut v = vec![0u8; 4];
         v.copy_from_slice(&[128, 100, 60, 255]);
-        ColorAdjustment { filter: 0.0, ..Default::default() }.apply_u8(&mut v, 1, 1);
+        ColorAdjustment {
+            filter: 0.0,
+            ..Default::default()
+        }
+        .apply_u8(&mut v, 1, 1);
         assert_eq!(&v[..3], &[128, 100, 60]);
     }
 
@@ -1837,7 +2102,11 @@ mod tests {
         assert!(at(50, 25) > 8, "центр сохраняет цвет: {}", at(50, 25));
         // Автообрезка: углы не прозрачные (покрытие источником).
         for (x, y) in [(0, 0), (100, 0), (0, 50), (100, 50)] {
-            assert_eq!(r[(y * w as usize + x) * 4 + 3], 255, "угол ({x},{y}) не прозрачен при автообрезке");
+            assert_eq!(
+                r[(y * w as usize + x) * 4 + 3],
+                255,
+                "угол ({x},{y}) не прозрачен при автообрезке"
+            );
         }
     }
 
@@ -1901,14 +2170,20 @@ mod tests {
         let lmax = *h.luma.iter().max().unwrap();
         let bin = h.luma.iter().position(|&x| x == lmax).unwrap();
         let top = (bin) * 4; // строка y=0 (верх), колонка bin
-        assert!(img[top] > 100 || img[top + 1] > 100 || img[top + 2] > 100, "верх столбца данных не фон");
+        assert!(
+            img[top] > 100 || img[top + 1] > 100 || img[top + 2] > 100,
+            "верх столбца данных не фон"
+        );
     }
 
     #[test]
     fn sample_pixel_applies_color() {
         // Пипетка: яркость +1 → белый пиксель; координаты вне кадра — None.
         let (pixels, w, h) = pattern(4, 4);
-        let c = ColorAdjustment { brightness: 1.0, ..Default::default() };
+        let c = ColorAdjustment {
+            brightness: 1.0,
+            ..Default::default()
+        };
         let px = sample_pixel(&pixels, w, h, 1.0, 2.0, &c).unwrap();
         assert_eq!([px[0], px[1], px[2]], [255, 255, 255]);
         assert!(sample_pixel(&pixels, w, h, -0.5, 1.0, &c).is_none());
@@ -1922,7 +2197,11 @@ mod tests {
     #[test]
     fn color_u16_range() {
         let mut v = vec![32768u16; 4 * 4];
-        ColorAdjustment { brightness: 1.0, ..Default::default() }.apply_u16(&mut v, 4, 4);
+        ColorAdjustment {
+            brightness: 1.0,
+            ..Default::default()
+        }
+        .apply_u16(&mut v, 4, 4);
         assert!(v.iter().step_by(4).all(|&x| x == 65535));
     }
 
@@ -1931,7 +2210,9 @@ mod tests {
     fn export_roundtrip_checks(format: ExportFormat, quality: u8) -> (u32, u32, String) {
         let (pixels, w, h) = pattern(9, 7);
         let data = export_pixels(
-            &pixels, w, h,
+            &pixels,
+            w,
+            h,
             Orientation::default(),
             None,
             ColorAdjustment::default(),
@@ -1984,11 +2265,38 @@ mod tests {
     #[test]
     fn export_jpeg_quality_changes_size() {
         let (pixels, w, h) = pattern(64, 64);
-        let small = export_pixels(&pixels, w, h, Orientation::default(), None,
-            ColorAdjustment::default(), ExportFormat::Jpeg, 10, 0.0, false).unwrap();
-        let large = export_pixels(&pixels, w, h, Orientation::default(), None,
-            ColorAdjustment::default(), ExportFormat::Jpeg, 100, 0.0, false).unwrap();
-        assert!(small.len() < large.len(), "качество 10 ({}) должно давать файл меньше, чем 100 ({})", small.len(), large.len());
+        let small = export_pixels(
+            &pixels,
+            w,
+            h,
+            Orientation::default(),
+            None,
+            ColorAdjustment::default(),
+            ExportFormat::Jpeg,
+            10,
+            0.0,
+            false,
+        )
+        .unwrap();
+        let large = export_pixels(
+            &pixels,
+            w,
+            h,
+            Orientation::default(),
+            None,
+            ColorAdjustment::default(),
+            ExportFormat::Jpeg,
+            100,
+            0.0,
+            false,
+        )
+        .unwrap();
+        assert!(
+            small.len() < large.len(),
+            "качество 10 ({}) должно давать файл меньше, чем 100 ({})",
+            small.len(),
+            large.len()
+        );
     }
 
     #[test]
@@ -1996,8 +2304,19 @@ mod tests {
         // BMP — бескодировочный формат: пиксели восстанавливаются точно.
         let (pixels, w, h) = pattern(4, 3);
         let Pixels::U8(src) = &pixels else { panic!() };
-        let data = export_pixels(&pixels, w, h, Orientation::default(), None,
-            ColorAdjustment::default(), ExportFormat::Bmp, 0, 0.0, false).unwrap();
+        let data = export_pixels(
+            &pixels,
+            w,
+            h,
+            Orientation::default(),
+            None,
+            ColorAdjustment::default(),
+            ExportFormat::Bmp,
+            0,
+            0.0,
+            false,
+        )
+        .unwrap();
         // Проверка сигнатуры и V5-заголовка.
         assert_eq!(&data[..2], b"BM");
         let header_size = u32::from_le_bytes(data[14..18].try_into().unwrap());
@@ -2012,8 +2331,11 @@ mod tests {
             for x in 0..w {
                 let s = ((y * w + x) as usize) * 4;
                 let d = offset + ((y * w + x) as usize) * 4;
-                assert_eq!([data[d + 2], data[d + 1], data[d], data[d + 3]],
-                    [src[s], src[s + 1], src[s + 2], src[s + 3]], "пиксель ({x},{y})");
+                assert_eq!(
+                    [data[d + 2], data[d + 1], data[d], data[d + 3]],
+                    [src[s], src[s + 1], src[s + 2], src[s + 3]],
+                    "пиксель ({x},{y})"
+                );
             }
         }
     }
@@ -2022,31 +2344,63 @@ mod tests {
     fn export_pipeline_orientation_crop_color() {
         // Полный конвейер: поворот 90° + кроп + яркость → размеры и структура.
         let (pixels, w, h) = pattern(8, 6);
-        let o = Orientation { quarter_turns: 1, flip_v: false };
+        let o = Orientation {
+            quarter_turns: 1,
+            flip_v: false,
+        };
         // Кроп в ориентированном пространстве: 3×3 из 6×8.
         let crop = Rect::new(1, 1, 3, 3);
-        let data = export_pixels(&pixels, w, h, o, Some(crop),
-            ColorAdjustment { brightness: 0.5, ..Default::default() },
-            ExportFormat::Png, 0, 0.0, false).unwrap();
+        let data = export_pixels(
+            &pixels,
+            w,
+            h,
+            o,
+            Some(crop),
+            ColorAdjustment {
+                brightness: 0.5,
+                ..Default::default()
+            },
+            ExportFormat::Png,
+            0,
+            0.0,
+            false,
+        )
+        .unwrap();
         let img = zune_image::image::Image::read(
             zune_core::bytestream::ZCursor::new(data),
             zune_core::options::DecoderOptions::default(),
-        ).unwrap();
+        )
+        .unwrap();
         let (dw, dh) = img.metadata().dimensions();
         assert_eq!((dw, dh), (3, 3), "кроп определяет итоговые размеры");
         // Яркость +0.5 на тёмном паттерне (значения 0..47) должна заметно
         // поднять яркость.
         let planes = img.channels_ref(true);
         let ch = planes[0].reinterpret_as::<u8>().unwrap();
-        assert!(*ch.iter().max().unwrap() > 100, "яркость +0.5 не применилась");
+        assert!(
+            *ch.iter().max().unwrap() > 100,
+            "яркость +0.5 не применилась"
+        );
     }
 
     #[test]
     fn export_crop_out_of_bounds_fails() {
         let (pixels, w, h) = pattern(5, 5);
-        assert!(export_pixels(&pixels, w, h, Orientation::default(),
-            Some(Rect::new(3, 3, 4, 4)), ColorAdjustment::default(),
-            ExportFormat::Png, 0, 0.0, false).is_err());
+        assert!(
+            export_pixels(
+                &pixels,
+                w,
+                h,
+                Orientation::default(),
+                Some(Rect::new(3, 3, 4, 4)),
+                ColorAdjustment::default(),
+                ExportFormat::Png,
+                0,
+                0.0,
+                false
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2054,20 +2408,63 @@ mod tests {
         // Поворот +10° с автообрезкой: размеры сохранены, цвет применён.
         let (w, h) = (32u32, 24u32);
         let (pixels, _, _) = pattern(w, h);
-        let data = export_pixels(&pixels, w, h, Orientation::default(), None,
-            ColorAdjustment { exposure: 1.0, ..Default::default() },
-            ExportFormat::Png, 0, 10.0, true).unwrap();
+        let data = export_pixels(
+            &pixels,
+            w,
+            h,
+            Orientation::default(),
+            None,
+            ColorAdjustment {
+                exposure: 1.0,
+                ..Default::default()
+            },
+            ExportFormat::Png,
+            0,
+            10.0,
+            true,
+        )
+        .unwrap();
         let img = zune_image::image::Image::read(
             zune_core::bytestream::ZCursor::new(data),
             zune_core::options::DecoderOptions::default(),
-        ).unwrap();
+        )
+        .unwrap();
         let (dw, dh) = img.metadata().dimensions();
-        assert_eq!((dw as u32, dh as u32), (w, h), "поворот сохраняет размеры кадра");
+        assert_eq!(
+            (dw as u32, dh as u32),
+            (w, h),
+            "поворот сохраняет размеры кадра"
+        );
         // Нулевой угол не меняет буфер (идентичный экспорт).
-        let a = export_pixels(&pixels, w, h, Orientation::default(), None,
-            ColorAdjustment::default(), ExportFormat::Png, 0, 0.0, false).unwrap();
-        assert_eq!(a, export_pixels(&pixels, w, h, Orientation::default(), None,
-            ColorAdjustment::default(), ExportFormat::Png, 0, 0.00001, false).unwrap());
+        let a = export_pixels(
+            &pixels,
+            w,
+            h,
+            Orientation::default(),
+            None,
+            ColorAdjustment::default(),
+            ExportFormat::Png,
+            0,
+            0.0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            a,
+            export_pixels(
+                &pixels,
+                w,
+                h,
+                Orientation::default(),
+                None,
+                ColorAdjustment::default(),
+                ExportFormat::Png,
+                0,
+                0.00001,
+                false
+            )
+            .unwrap()
+        );
     }
 
     // --------------------- Миниатюра фона (блюр) ---------------------
@@ -2112,9 +2509,10 @@ mod tests {
         let (px, _, _) = blurred_thumbnail(&rgba, w, h, 64).unwrap();
         let after: u16 = px.iter().step_by(4).map(|&v| v as u16).max().unwrap()
             - px.iter().step_by(4).map(|&v| v as u16).min().unwrap();
-        assert!(after < before, "блюр не сгладил контраст: {after} vs {before}");
+        assert!(
+            after < before,
+            "блюр не сгладил контраст: {after} vs {before}"
+        );
         assert!(after < 80, "шахматка должна уйти в полутон: {after}");
     }
 }
-
-

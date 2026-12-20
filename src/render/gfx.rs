@@ -48,7 +48,12 @@ struct Rt {
 
 impl Rt {
     fn target(&self) -> RenderTarget {
-        RenderTarget { texture: self.tex.get(), fbo: self.fbo.get(), w: self.w, h: self.h }
+        RenderTarget {
+            texture: self.tex.get(),
+            fbo: self.fbo.get(),
+            w: self.w,
+            h: self.h,
+        }
     }
 }
 
@@ -193,9 +198,20 @@ const SHARPEN_UNIS: [&str; 3] = ["u_tex", "u_size", "u_sharpen"];
 
 /// Имена uniform'ов единого пасса трансформации (индексы = порядок записи).
 const GEO_UNIS: [&str; 14] = [
-    "u_tex", "u_size", "u_center", "u_mat",
-    "u_exposure", "u_brightness", "u_contrast", "u_saturation", "u_gamma",
-    "u_shadows", "u_highlights", "u_temperature", "u_tint", "u_filter",
+    "u_tex",
+    "u_size",
+    "u_center",
+    "u_mat",
+    "u_exposure",
+    "u_brightness",
+    "u_contrast",
+    "u_saturation",
+    "u_gamma",
+    "u_shadows",
+    "u_highlights",
+    "u_temperature",
+    "u_tint",
+    "u_filter",
 ];
 
 impl ColorProg {
@@ -446,7 +462,10 @@ impl GlassGfx {
     pub unsafe fn begin_image_pass(&self, gl: &glow::Context) {
         if let Some(rt) = &self.image_rt {
             unsafe {
-                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(glow::NativeFramebuffer(rt.fbo)));
+                gl.bind_framebuffer(
+                    glow::DRAW_FRAMEBUFFER,
+                    Some(glow::NativeFramebuffer(rt.fbo)),
+                );
                 gl.viewport(0, 0, rt.w, rt.h);
                 gl.disable(glow::SCISSOR_TEST);
                 gl.disable(glow::BLEND);
@@ -566,12 +585,7 @@ impl GlassGfx {
     /// (зум масштабирует квад целиком - пересчёт не нужен).
     ///
     /// SAFETY: контекст current.
-    pub fn ensure_vignette(
-        &mut self,
-        gl: &glow::Context,
-        vignette: f32,
-        aspect: f32,
-    ) {
+    pub fn ensure_vignette(&mut self, gl: &glow::Context, vignette: f32, aspect: f32) {
         let key = (vignette.to_bits(), aspect.to_bits());
         if self.vig_cache == key && self.vig_tex.is_some() {
             return;
@@ -696,7 +710,10 @@ impl GlassGfx {
     pub unsafe fn bind_scene(&self, gl: &glow::Context) {
         if let Some(rt) = &self.scene {
             unsafe {
-                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(glow::NativeFramebuffer(rt.fbo)));
+                gl.bind_framebuffer(
+                    glow::DRAW_FRAMEBUFFER,
+                    Some(glow::NativeFramebuffer(rt.fbo)),
+                );
                 gl.viewport(0, 0, rt.w, rt.h);
                 gl.disable(glow::SCISSOR_TEST);
                 gl.disable(glow::BLEND);
@@ -738,11 +755,12 @@ impl GlassGfx {
         vp_h: i32,
         rects: &[GlassRect],
     ) {
-        let (Some(scene), Some(a), Some(b)) = (&self.scene, &self.blur_a, &self.blur_b)
-        else {
+        let (Some(scene), Some(a), Some(b)) = (&self.scene, &self.blur_a, &self.blur_b) else {
             return;
         };
-        let screen = u32::try_from(screen_fbo.max(0)).ok().and_then(NonZeroU32::new);
+        let screen = u32::try_from(screen_fbo.max(0))
+            .ok()
+            .and_then(NonZeroU32::new);
         let copy = self.copy.as_ref().expect("ensure создал программы");
         let kawase = self.kawase.as_ref().expect("ensure создал программы");
         let composite = self.composite.as_ref().expect("ensure создал программы");
@@ -755,10 +773,7 @@ impl GlassGfx {
             self.draw_quad(gl);
 
             // 2. Kawase-проходы A -> B -> A (растущий радиус).
-            for (dst, src, radius) in [
-                (&b, a, 1.0f32),
-                (&a, b, 2.2f32),
-            ] {
+            for (dst, src, radius) in [(&b, a, 1.0f32), (&a, b, 2.2f32)] {
                 gl.bind_framebuffer(
                     glow::DRAW_FRAMEBUFFER,
                     Some(glow::NativeFramebuffer(dst.fbo)),
@@ -777,10 +792,7 @@ impl GlassGfx {
             }
 
             // 3. Сцена целиком -> экран (резкий кадр).
-            gl.bind_framebuffer(
-                glow::DRAW_FRAMEBUFFER,
-                screen.map(glow::NativeFramebuffer),
-            );
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, screen.map(glow::NativeFramebuffer));
             gl.viewport(0, 0, vp_w, vp_h);
             gl.disable(glow::SCISSOR_TEST);
             gl.use_program(Some(copy.program));
@@ -843,13 +855,12 @@ impl GlassGfx {
     /// в TEXTURE0 - юнит по умолчанию).
     ///
     /// SAFETY: контекст current.
-    unsafe fn compile(
-        gl: &glow::Context,
-        is_es: bool,
-        vs: &str,
-        fs: &str,
-    ) -> anyhow::Result<Prog> {
-        let version = if is_es { "#version 300 es\nprecision mediump float;\n" } else { "#version 330 core\n" };
+    unsafe fn compile(gl: &glow::Context, is_es: bool, vs: &str, fs: &str) -> anyhow::Result<Prog> {
+        let version = if is_es {
+            "#version 300 es\nprecision mediump float;\n"
+        } else {
+            "#version 330 core\n"
+        };
         let (vs, fs) = (format!("{version}{vs}"), format!("{version}{fs}"));
 
         let shader = |kind: u32, src: &str| -> anyhow::Result<glow::NativeShader> {
@@ -905,12 +916,20 @@ impl GlassGfx {
         // SAFETY: контекст current; программа создаётся и линкуется здесь.
         let prog = unsafe { Self::compile(gl, is_es, VS, FS_GEO)? };
         // SAFETY: валидная слинкованная программа.
-        let u = unsafe { GEO_UNIS.iter().map(|n| gl.get_uniform_location(prog.program, n)).collect() };
+        let u = unsafe {
+            GEO_UNIS
+                .iter()
+                .map(|n| gl.get_uniform_location(prog.program, n))
+                .collect()
+        };
         // SAFETY: контекст current; программа резкости.
         let sharp = unsafe { Self::compile(gl, is_es, VS, FS_SHARPEN)? };
         // SAFETY: валидная слинкованная программа.
         let u_sharp = unsafe {
-            SHARPEN_UNIS.iter().map(|n| gl.get_uniform_location(sharp.program, n)).collect()
+            SHARPEN_UNIS
+                .iter()
+                .map(|n| gl.get_uniform_location(sharp.program, n))
+                .collect()
         };
         // SAFETY: контекст current; программа виньеточного квада.
         let vig = unsafe { Self::compile(gl, is_es, VS_VIG, FS_COPY)? };
@@ -929,7 +948,8 @@ impl GlassGfx {
     /// Создание RGBA8-таргета (текстура с LINEAR/CLAMP + FBO).
     ///
     /// SAFETY: контекст current.
-    unsafe fn create_rt(gl: &glow::Context, w: i32, h: i32, name: &str) -> anyhow::Result<Rt> {        unsafe {
+    unsafe fn create_rt(gl: &glow::Context, w: i32, h: i32, name: &str) -> anyhow::Result<Rt> {
+        unsafe {
             let tex = gl
                 .create_texture()
                 .map_err(|e| anyhow::anyhow!("текстура {name}: {e}"))?;
@@ -945,10 +965,26 @@ impl GlassGfx {
                 glow::UNSIGNED_BYTE,
                 glow::PixelUnpackData::Slice(None),
             );
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
             gl.bind_texture(glow::TEXTURE_2D, None);
 
             let fbo = gl

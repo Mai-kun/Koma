@@ -80,7 +80,9 @@ $img = [System.Drawing.Image]::FromStream($ms);\
 ";
     match Command::new("powershell")
         .args([
-            "-NoProfile", "-STA", "-Command",
+            "-NoProfile",
+            "-STA",
+            "-Command",
             "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing;",
             script,
         ])

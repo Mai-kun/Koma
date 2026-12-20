@@ -132,7 +132,9 @@ impl PrefetchCache {
         while (inner.map.len() >= self.capacity || inner.total_bytes + bytes > MAX_PREFETCH_BYTES)
             && !inner.order.is_empty()
         {
-            let Some(evict) = inner.order.pop_back() else { break };
+            let Some(evict) = inner.order.pop_back() else {
+                break;
+            };
             if let Some(removed) = inner.map.remove(&evict) {
                 inner.total_bytes = inner.total_bytes.saturating_sub(image_bytes(&removed));
             }
@@ -204,13 +206,17 @@ impl PrefetchCache {
         if let Some(next1) = pos.checked_add(1).filter(|p| *p < paths.len()) {
             candidates.push(next1);
         }
-        if radius >= 2 && let Some(next2) = pos.checked_add(2).filter(|p| *p < paths.len()) {
+        if radius >= 2
+            && let Some(next2) = pos.checked_add(2).filter(|p| *p < paths.len())
+        {
             candidates.push(next2);
         }
         if let Some(prev1) = pos.checked_sub(1) {
             candidates.push(prev1);
         }
-        if radius >= 2 && let Some(prev2) = pos.checked_sub(2) {
+        if radius >= 2
+            && let Some(prev2) = pos.checked_sub(2)
+        {
             candidates.push(prev2);
         }
         for i in 3..=radius {
@@ -265,7 +271,14 @@ fn thumb_from_pixels(
     let resized = if dst_w == width && dst_h == height {
         src
     } else {
-        crate::render::image_edit::resize_pixels(&src, width, height, dst_w, dst_h, crate::render::image_edit::ResizeMethod::Bilinear)?
+        crate::render::image_edit::resize_pixels(
+            &src,
+            width,
+            height,
+            dst_w,
+            dst_h,
+            crate::render::image_edit::ResizeMethod::Bilinear,
+        )?
     };
     match resized {
         crate::render::image_edit::Pixels::U8(rgba) => Ok(Thumb {
@@ -327,7 +340,10 @@ mod tests {
         cache.put(img("new"), stamp);
         assert!(cache.get(Path::new("new")).is_some());
         cache.put(img("stale"), stamp - 1);
-        assert!(cache.get(Path::new("stale")).is_none(), "устаревший результат отброшен");
+        assert!(
+            cache.get(Path::new("stale")).is_none(),
+            "устаревший результат отброшен"
+        );
     }
 
     /// mark_in_flight: true один раз, после put - можно снова.
@@ -337,26 +353,49 @@ mod tests {
         assert!(cache.mark_in_flight(Path::new("x")));
         assert!(!cache.mark_in_flight(Path::new("x")), "дубликат не нужен");
         cache.put(img("x"), cache.bump_generation());
-        assert!(cache.mark_in_flight(Path::new("x")), "после завершения задача снова доступна");
+        assert!(
+            cache.mark_in_flight(Path::new("x")),
+            "после завершения задача снова доступна"
+        );
     }
 
     /// Соседи ±2 вокруг текущего индекса; края не паникуют.
     #[test]
     fn missing_neighbors_window() {
         let cache = PrefetchCache::new(8);
-        let paths: Vec<PathBuf> = ["a", "b", "c", "d", "e"].iter().map(PathBuf::from).collect();
+        let paths: Vec<PathBuf> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
         // Всё отсутствует: приоритет вперёд (+1, +2, -1, -2) для текущего c - [d, e, b, a].
         let missing = cache.missing_neighbors(&paths, Path::new("c"), 2);
-        assert_eq!(missing, [PathBuf::from("d"), PathBuf::from("e"), PathBuf::from("b"), PathBuf::from("a")], "{missing:?}");
+        assert_eq!(
+            missing,
+            [
+                PathBuf::from("d"),
+                PathBuf::from("e"),
+                PathBuf::from("b"),
+                PathBuf::from("a")
+            ],
+            "{missing:?}"
+        );
         // Кэшируем d: соседи больше не содержат d.
         cache.put(img("d"), cache.bump_generation());
         let missing = cache.missing_neighbors(&paths, Path::new("c"), 2);
         assert!(!missing.contains(&PathBuf::from("d")));
         // Текущего нет в списке - пусто.
-        assert!(cache.missing_neighbors(&paths, Path::new("zzz"), 2).is_empty());
+        assert!(
+            cache
+                .missing_neighbors(&paths, Path::new("zzz"), 2)
+                .is_empty()
+        );
         // Край: первый элемент - правые соседи (+1, +2).
         let missing = cache.missing_neighbors(&paths, Path::new("a"), 2);
-        assert_eq!(missing, [PathBuf::from("b"), PathBuf::from("c")], "{missing:?}");
+        assert_eq!(
+            missing,
+            [PathBuf::from("b"), PathBuf::from("c")],
+            "{missing:?}"
+        );
     }
 
     /// invalidate убирает одну запись, clear - весь кэш.

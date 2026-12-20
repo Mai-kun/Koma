@@ -15,9 +15,9 @@
 //! рендера профайлер не вызывается. Целевые метрики старта: 15–25 мс для
 //! фото/аудио, 35–50 мс для видео.
 
+use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 use std::time::Instant;
 
 /// Условный ноль старта (первая строка `main()`).
@@ -83,7 +83,11 @@ pub fn print_summary_once() {
         prev = *ms;
     }
     if let Some(&(total, _)) = sorted.last() {
-        let budget = if total > 50 { "ПРЕВЫШЕНА" } else { "в норме" };
+        let budget = if total > 50 {
+            "ПРЕВЫШЕНА"
+        } else {
+            "в норме"
+        };
         out.push_str(&format!(
             "  итого до первого кадра: {total} мс (цели: 15–25 мс фото/аудио, 35–50 мс видео — {budget})"
         ));
@@ -109,7 +113,10 @@ mod tests {
         let marks = MARKS.get().unwrap().lock().unwrap();
         assert!(marks.iter().any(|(_, n)| n == "prof-тест: первая метка"));
         assert_eq!(
-            marks.iter().filter(|(_, n)| n == "prof-тест: единственная").count(),
+            marks
+                .iter()
+                .filter(|(_, n)| n == "prof-тест: единственная")
+                .count(),
             1,
             "mark_once не должен дублировать метку"
         );

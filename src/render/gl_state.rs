@@ -33,10 +33,7 @@ struct Saved {
 
 /// i32-хэндл из `glGetInteger` -> опциональный glow-объект (`0` = `None`).
 fn native<T>(id: i32, ctor: fn(NonZeroU32) -> T) -> Option<T> {
-    u32::try_from(id)
-        .ok()
-        .and_then(NonZeroU32::new)
-        .map(ctor)
+    u32::try_from(id).ok().and_then(NonZeroU32::new).map(ctor)
 }
 
 /// RAII-обёртка: на создании — сохраняет состояние и выключает scissor/blend,

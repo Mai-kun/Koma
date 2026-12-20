@@ -80,7 +80,9 @@ impl Renderer {
         // Диагностика: KOMA_DUMP=путь.png — glReadPixels underlay-кадра в PNG
         // и завершение процесса (автоматическая проверка трансформаций).
         // KOMA_DUMP_FRAME=N — пропуск N кадров перед выгрузкой (по умолчанию 2).
-        let dump_path = std::env::var("KOMA_DUMP").ok().map(std::path::PathBuf::from);
+        let dump_path = std::env::var("KOMA_DUMP")
+            .ok()
+            .map(std::path::PathBuf::from);
         let dump_frames = std::env::var("KOMA_DUMP_FRAME")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
@@ -247,7 +249,9 @@ impl Renderer {
                     tracing::info!(target: "render", override = v, "KOMA_MAX_TEX");
                     max_tex_size = v;
                 }
-                _ => tracing::warn!(target: "render", "KOMA_MAX_TEX задан некорректно, игнорируется"),
+                _ => {
+                    tracing::warn!(target: "render", "KOMA_MAX_TEX задан некорректно, игнорируется")
+                }
             }
         }
         self.image_pass.set_max_tex_size(max_tex_size);
@@ -486,8 +490,12 @@ impl Renderer {
     /// пиксель изображения) в процентах, 100% в режиме 1:1. Обновляется
     /// ТОЛЬКО при изменении значения (иначе каждый кадр просил перерисовку).
     fn sync_zoom_indicator(&mut self) {
-        let Some(ui) = self.ui.as_ref().and_then(slint::Weak::upgrade) else { return };
-        let Some((_, _, scale)) = self.image_pass.display_mapping() else { return };
+        let Some(ui) = self.ui.as_ref().and_then(slint::Weak::upgrade) else {
+            return;
+        };
+        let Some((_, _, scale)) = self.image_pass.display_mapping() else {
+            return;
+        };
         let percent = (scale * 100.0).round().clamp(1.0, 25_600.0) as i32;
         if percent != self.last_zoom_percent {
             self.last_zoom_percent = percent;
@@ -503,7 +511,9 @@ impl Renderer {
             self.dump_frames.set(self.dump_frames.get() - 1);
             return;
         }
-        let Some(path) = self.dump_path.take() else { return };
+        let Some(path) = self.dump_path.take() else {
+            return;
+        };
 
         // SAFETY: контекст current в BeforeRendering; чтение backbuffer'а
         // текущего FBO.
@@ -512,7 +522,15 @@ impl Renderer {
             gl.get_parameter_i32_slice(glow::VIEWPORT, &mut vp);
             let (w, h) = (vp[2] as usize, vp[3] as usize);
             let mut pixels = vec![0u8; w * h * 4];
-            gl.read_pixels(0, 0, vp[2], vp[3], glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(pixels.as_mut_slice())));
+            gl.read_pixels(
+                0,
+                0,
+                vp[2],
+                vp[3],
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(pixels.as_mut_slice())),
+            );
             (w as u32, h as u32, pixels)
         };
         // GL читает снизу вверх — переворачиваем строки (верх-низ).
@@ -547,7 +565,9 @@ impl Renderer {
             self.dump_ui_frames.set(self.dump_ui_frames.get() - 1);
             return;
         }
-        let Some(path) = self.dump_ui_path.take() else { return };
+        let Some(path) = self.dump_ui_path.take() else {
+            return;
+        };
         let Some(gl) = &self.gl else { return };
 
         let (w, h, pixels) = unsafe {
@@ -555,7 +575,15 @@ impl Renderer {
             gl.get_parameter_i32_slice(glow::VIEWPORT, &mut vp);
             let (w, h) = (vp[2] as usize, vp[3] as usize);
             let mut pixels = vec![0u8; w * h * 4];
-            gl.read_pixels(0, 0, vp[2], vp[3], glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(pixels.as_mut_slice())));
+            gl.read_pixels(
+                0,
+                0,
+                vp[2],
+                vp[3],
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(pixels.as_mut_slice())),
+            );
             (w as u32, h as u32, pixels)
         };
         let stride = w as usize * 4;

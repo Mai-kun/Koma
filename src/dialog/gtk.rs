@@ -137,8 +137,9 @@ impl Gtk {
                 *const c_char,
                 *const c_char,
             ) -> *mut c_void>(b"gtk_file_chooser_native_new\0")?;
-            let set_modal = self
-                .sym::<unsafe extern "C" fn(*mut c_void, c_int)>(b"gtk_native_dialog_set_modal\0")?;
+            let set_modal = self.sym::<unsafe extern "C" fn(*mut c_void, c_int)>(
+                b"gtk_native_dialog_set_modal\0",
+            )?;
             let set_multiple = self.sym::<unsafe extern "C" fn(*mut c_void, c_int)>(
                 b"gtk_file_chooser_set_select_multiple\0",
             )?;
@@ -154,20 +155,19 @@ impl Gtk {
                 self.sym::<unsafe extern "C" fn(*mut c_void)>(b"gtk_native_dialog_hide\0")?;
             let destroy =
                 self.sym::<unsafe extern "C" fn(*mut c_void)>(b"gtk_native_dialog_destroy\0")?;
-            let events_pending = self.sym::<unsafe extern "C" fn() -> c_int>(
-                b"gtk_events_pending\0",
-            )?;
-            let iteration_do = self.sym::<unsafe extern "C" fn(c_int) -> c_int>(
-                b"gtk_main_iteration_do\0",
-            )?;
+            let events_pending =
+                self.sym::<unsafe extern "C" fn() -> c_int>(b"gtk_events_pending\0")?;
+            let iteration_do =
+                self.sym::<unsafe extern "C" fn(c_int) -> c_int>(b"gtk_main_iteration_do\0")?;
             let get_filename = self.sym::<unsafe extern "C" fn(*mut c_void) -> *mut c_char>(
                 b"gtk_file_chooser_get_filename\0",
             )?;
             let get_filenames = self.sym::<unsafe extern "C" fn(*mut c_void) -> *mut GSList>(
                 b"gtk_file_chooser_get_filenames\0",
             )?;
-            let add_filter = self
-                .sym::<unsafe extern "C" fn(*mut c_void, *mut c_void)>(b"gtk_file_chooser_add_filter\0")?;
+            let add_filter = self.sym::<unsafe extern "C" fn(*mut c_void, *mut c_void)>(
+                b"gtk_file_chooser_add_filter\0",
+            )?;
             let filter_new =
                 self.sym::<unsafe extern "C" fn() -> *mut c_void>(b"gtk_file_filter_new\0")?;
             let filter_set_name = self.sym::<unsafe extern "C" fn(*mut c_void, *const c_char)>(
@@ -178,8 +178,7 @@ impl Gtk {
             )?;
             let unref = self.sym::<unsafe extern "C" fn(*mut c_void)>(b"g_object_unref\0")?;
             let g_free = self.sym::<unsafe extern "C" fn(*mut c_void)>(b"g_free\0")?;
-            let slist_free =
-                self.sym::<unsafe extern "C" fn(*mut GSList)>(b"g_slist_free\0")?;
+            let slist_free = self.sym::<unsafe extern "C" fn(*mut GSList)>(b"g_slist_free\0")?;
 
             let native = new(
                 title_c.as_ptr(),
@@ -191,8 +190,8 @@ impl Gtk {
                 } else {
                     ACTION_OPEN
                 },
-                core::ptr::null(),     // accept_label — по умолчанию
-                core::ptr::null(),     // cancel_label — по умолчанию
+                core::ptr::null(), // accept_label — по умолчанию
+                core::ptr::null(), // cancel_label — по умолчанию
             );
             anyhow::ensure!(!native.is_null(), "gtk_file_chooser_native_new вернул NULL");
 
@@ -309,8 +308,10 @@ fn run_impl(
         }
     };
     // SAFETY: GTK инициализирован (gtk_init_check в Gtk::get), UI-поток.
-    unsafe { gtk.run_dialog(title, filters, multiple, save, dir, default_name) }.unwrap_or_else(|err| {
-        tracing::warn!(target: "app", error = %err, "диалог файлов не выполнен");
-        Vec::new()
-    })
+    unsafe { gtk.run_dialog(title, filters, multiple, save, dir, default_name) }.unwrap_or_else(
+        |err| {
+            tracing::warn!(target: "app", error = %err, "диалог файлов не выполнен");
+            Vec::new()
+        },
+    )
 }

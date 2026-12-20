@@ -9,8 +9,8 @@
 //! перед записью нового PCM — без щелчков.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -38,7 +38,10 @@ pub enum AudioCommand {
     Shutdown,
     /// Установить границы петли A <-> B (в мкс). Если a_us и b_us заданы и a < b,
     /// при достижении позиции b поток перематывается на точку a.
-    SetLoop { a_us: Option<u64>, b_us: Option<u64> },
+    SetLoop {
+        a_us: Option<u64>,
+        b_us: Option<u64>,
+    },
 }
 
 impl std::fmt::Debug for AudioCommand {
@@ -159,7 +162,17 @@ impl Player {
             let output_rate = output.sample_rate;
             thread::Builder::new()
                 .name("audio-decode".into())
-                .spawn(move || decode_worker(ctrl_rx, events_tx, producer, clock, clear, dsp_params, output_rate))?
+                .spawn(move || {
+                    decode_worker(
+                        ctrl_rx,
+                        events_tx,
+                        producer,
+                        clock,
+                        clear,
+                        dsp_params,
+                        output_rate,
+                    )
+                })?
         };
         self.output = Some(output);
         self.clock = Some(clock);
@@ -367,7 +380,9 @@ impl Player {
 
     #[allow(dead_code)]
     pub fn is_visualizer_enabled(&self) -> bool {
-        self.output.as_ref().is_some_and(|o| o.is_visualizer_enabled())
+        self.output
+            .as_ref()
+            .is_some_and(|o| o.is_visualizer_enabled())
     }
 
     pub fn take_viz_consumer(&mut self) -> Option<rtrb::Consumer<f32>> {
@@ -445,7 +460,8 @@ impl Player {
         fade_out: f32,
         gain_db: f32,
     ) {
-        self.dsp_params.set_edit_preview(active, trim_start, trim_end, fade_in, fade_out, gain_db);
+        self.dsp_params
+            .set_edit_preview(active, trim_start, trim_end, fade_in, fade_out, gain_db);
     }
 }
 
@@ -507,13 +523,13 @@ fn decode_worker(
 
     loop {
         let do_seek = |pos_us: u64,
-                           pending: &mut Vec<f32>,
-                           pending_off: &mut usize,
-                           dsp_out: &mut Vec<f32>,
-                           dsp: &mut DspProcessor,
-                           eof: &mut bool,
-                           ended_sent: &mut bool,
-                           current: &mut Option<Box<dyn AudioDecoder>>| {
+                       pending: &mut Vec<f32>,
+                       pending_off: &mut usize,
+                       dsp_out: &mut Vec<f32>,
+                       dsp: &mut DspProcessor,
+                       eof: &mut bool,
+                       ended_sent: &mut bool,
+                       current: &mut Option<Box<dyn AudioDecoder>>| {
             pending.clear();
             *pending_off = 0;
             dsp_out.clear();
@@ -547,9 +563,11 @@ fn decode_worker(
                         clear.store(true, Ordering::Relaxed);
                         clock.set_position_us(0);
                         wait_cleared(&clear);
-                            match audio_dec::open_decoder(&path, output_rate) {
+                        match audio_dec::open_decoder(&path, output_rate) {
                             Ok(mut dec) => {
-                                crate::prof::mark_once("audio: декодер открыт (symphonia / FFmpeg-фолбэк)");
+                                crate::prof::mark_once(
+                                    "audio: декодер открыт (symphonia / FFmpeg-фолбэк)",
+                                );
                                 let cover = dec.extract_cover_art();
                                 events
                                     .send(AudioEvent::Started {
@@ -735,8 +753,8 @@ fn decode_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
     use crate::media::audio_dec::{AudioError, DecodeStatus, TrackInfo};
+    use std::sync::Mutex;
 
     struct MockDecoder {
         pos_us: u64,
@@ -745,11 +763,22 @@ mod tests {
     }
 
     impl AudioDecoder for MockDecoder {
-        fn sample_rate(&self) -> u32 { self.sample_rate }
-        fn channels(&self) -> u16 { 2 }
-        fn duration_us(&self) -> Option<u64> { Some(10_000_000) }
-        fn track_info(&self) -> TrackInfo { TrackInfo::default() }
-        fn decode_next_packet(&mut self, out_pcm: &mut Vec<f32>) -> Result<DecodeStatus, AudioError> {
+        fn sample_rate(&self) -> u32 {
+            self.sample_rate
+        }
+        fn channels(&self) -> u16 {
+            2
+        }
+        fn duration_us(&self) -> Option<u64> {
+            Some(10_000_000)
+        }
+        fn track_info(&self) -> TrackInfo {
+            TrackInfo::default()
+        }
+        fn decode_next_packet(
+            &mut self,
+            out_pcm: &mut Vec<f32>,
+        ) -> Result<DecodeStatus, AudioError> {
             out_pcm.clear();
             out_pcm.resize(1024, 0.0);
             self.pos_us += (512 * 1_000_000) / self.sample_rate as u64;
@@ -760,7 +789,9 @@ mod tests {
             self.pos_us = pos_us;
             Ok(())
         }
-        fn extract_cover_art(&mut self) -> Option<Vec<u8>> { None }
+        fn extract_cover_art(&mut self) -> Option<Vec<u8>> {
+            None
+        }
     }
 
     #[test]
@@ -817,12 +848,16 @@ mod tests {
         });
 
         // Загружаем поток, включаем воспроизведение и выставляем петлю A-B
-        ctrl_tx.send(AudioCommand::LoadExternal(Box::new(dec))).unwrap();
+        ctrl_tx
+            .send(AudioCommand::LoadExternal(Box::new(dec)))
+            .unwrap();
         ctrl_tx.send(AudioCommand::Play).unwrap();
-        ctrl_tx.send(AudioCommand::SetLoop {
-            a_us: Some(100_000),
-            b_us: Some(250_000),
-        }).unwrap();
+        ctrl_tx
+            .send(AudioCommand::SetLoop {
+                a_us: Some(100_000),
+                b_us: Some(250_000),
+            })
+            .unwrap();
 
         // Даем воркеру обработать загрузку
         std::thread::sleep(Duration::from_millis(20));
@@ -839,8 +874,14 @@ mod tests {
         }
 
         let recorded = seeks.lock().unwrap().clone();
-        assert!(!recorded.is_empty(), "воркер должен был выполнить seek при превышении точки B");
-        assert_eq!(recorded[0], 100_000, "seek должен быть выполнен на точку A (100_000 мкс)");
+        assert!(
+            !recorded.is_empty(),
+            "воркер должен был выполнить seek при превышении точки B"
+        );
+        assert_eq!(
+            recorded[0], 100_000,
+            "seek должен быть выполнен на точку A (100_000 мкс)"
+        );
 
         // Завершаем воркер и фоновый считыватель
         ctrl_tx.send(AudioCommand::Shutdown).unwrap();

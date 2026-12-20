@@ -163,12 +163,8 @@ fn webp_exif_blob(bytes: &[u8]) -> Option<&[u8]> {
     let mut i = 12usize;
     while i + 8 <= end {
         let kind = &bytes[i..i + 4];
-        let len = u32::from_le_bytes([
-            bytes[i + 4],
-            bytes[i + 5],
-            bytes[i + 6],
-            bytes[i + 7],
-        ]) as usize;
+        let len =
+            u32::from_le_bytes([bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]) as usize;
         let data = bytes.get(i + 8..i + 8 + len)?;
         if kind == b"EXIF" {
             // Редкий вариант с префиксом «Exif\0\0» (как в JPEG APP1).
@@ -191,7 +187,8 @@ fn jxl_exif_blob(bytes: &[u8]) -> Option<&[u8]> {
     }
     let mut i = SIG.len();
     while i + 8 <= bytes.len() {
-        let size = u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
+        let size =
+            u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
         let kind = &bytes[i + 4..i + 8];
         if kind == b"Exif" {
             // Payload: префикс выравнивания (4 байта) + TIFF. Ищем порядок
@@ -218,17 +215,22 @@ fn jxl_exif_blob(bytes: &[u8]) -> Option<&[u8]> {
 }
 
 /// Разобрать TIFF-блоб (IFD0 + SubIFD Exif) в список подписанных тегов.
-fn tiff_tags(tiff: &[u8]) -> ExifTags {    let little = match tiff.get(0..2) {
+fn tiff_tags(tiff: &[u8]) -> ExifTags {
+    let little = match tiff.get(0..2) {
         Some(b"II") => true,
         Some(b"MM") => false,
         _ => return Vec::new(),
     };
     // Магия 42 (u16 по выбранному порядку байт) + смещение IFD0.
-    let Some(magic) = u16_at(tiff, 2, little) else { return Vec::new() };
+    let Some(magic) = u16_at(tiff, 2, little) else {
+        return Vec::new();
+    };
     if magic != 42 {
         return Vec::new();
     }
-    let Some(ifd0) = u32_at(tiff, 4, little) else { return Vec::new() };
+    let Some(ifd0) = u32_at(tiff, 4, little) else {
+        return Vec::new();
+    };
     let ifd0 = ifd0 as usize;
 
     let mut out = Vec::new();
@@ -240,7 +242,14 @@ fn tiff_tags(tiff: &[u8]) -> ExifTags {    let little = match tiff.get(0..2) {
             match e.tag {
                 0x010F => push_str(&mut out, "Камера", tiff, e, little, str::to_owned),
                 0x0110 => push_str(&mut out, "Модель камеры", tiff, e, little, str::to_owned),
-                0xA433 => push_str(&mut out, "Производитель объектива", tiff, e, little, str::to_owned),
+                0xA433 => push_str(
+                    &mut out,
+                    "Производитель объектива",
+                    tiff,
+                    e,
+                    little,
+                    str::to_owned,
+                ),
                 0xA434 => push_str(&mut out, "Объектив", tiff, e, little, str::to_owned),
                 0x0132 => push_str(&mut out, "Дата изменения", tiff, e, little, str::to_owned),
                 0x8769 => exif_sub = ifd_value_u32(tiff, e, little),
@@ -257,37 +266,81 @@ fn tiff_tags(tiff: &[u8]) -> ExifTags {    let little = match tiff.get(0..2) {
     {
         for e in entries {
             match e.tag {
-                0x829A => push_rational(&mut out, tiff, e, little, |sec| {
-                    fmt_exposure_time(sec.0, sec.1)
-                }, "Выдержка"),
-                0x829D => push_rational(&mut out, tiff, e, little, |f| {
-                    format!("f/{:.1}", f.0 as f64 / f.1 as f64)
-                }, "Диафрагма"),
-                0x8827 => push_int(&mut out, tiff, e, little, |v| format!("ISO {v}"), "Чувствительность"),
-                0x920A => push_rational(&mut out, tiff, e, little, |mm| {
-                    format!("{:.0} мм", mm.0 as f64 / mm.1 as f64)
-                }, "Фокусное расстояние"),
-                0xA405 => push_rational(&mut out, tiff, e, little, |mm| {
-                    format!("{:.0} мм (эквив. 35 мм)", mm.0 as f64 / mm.1 as f64)
-                }, "Фокусное расстояние"),
-                0x9204 => push_srational(&mut out, tiff, e, little, |ev| {
-                    // Экспокоррекция: −3…+3 EV, обычно шаг 1/3.
-                    fmt_exposure_bias(ev.0, ev.1)
-                }, "Экспокоррекция"),
+                0x829A => push_rational(
+                    &mut out,
+                    tiff,
+                    e,
+                    little,
+                    |sec| fmt_exposure_time(sec.0, sec.1),
+                    "Выдержка",
+                ),
+                0x829D => push_rational(
+                    &mut out,
+                    tiff,
+                    e,
+                    little,
+                    |f| format!("f/{:.1}", f.0 as f64 / f.1 as f64),
+                    "Диафрагма",
+                ),
+                0x8827 => push_int(
+                    &mut out,
+                    tiff,
+                    e,
+                    little,
+                    |v| format!("ISO {v}"),
+                    "Чувствительность",
+                ),
+                0x920A => push_rational(
+                    &mut out,
+                    tiff,
+                    e,
+                    little,
+                    |mm| format!("{:.0} мм", mm.0 as f64 / mm.1 as f64),
+                    "Фокусное расстояние",
+                ),
+                0xA405 => push_rational(
+                    &mut out,
+                    tiff,
+                    e,
+                    little,
+                    |mm| format!("{:.0} мм (эквив. 35 мм)", mm.0 as f64 / mm.1 as f64),
+                    "Фокусное расстояние",
+                ),
+                0x9204 => push_srational(
+                    &mut out,
+                    tiff,
+                    e,
+                    little,
+                    |ev| {
+                        // Экспокоррекция: −3…+3 EV, обычно шаг 1/3.
+                        fmt_exposure_bias(ev.0, ev.1)
+                    },
+                    "Экспокоррекция",
+                ),
                 0x9209 => push_int(&mut out, tiff, e, little, flash_desc, "Вспышка"),
-                0xA403 => push_int(&mut out, tiff, e, little, |v| {
-                    match v {
+                0xA403 => push_int(
+                    &mut out,
+                    tiff,
+                    e,
+                    little,
+                    |v| match v {
                         1 => "ручной".to_string(),
                         _ => "авто".to_string(),
-                    }
-                }, "Баланс белого"),
-                0xA001 => push_int(&mut out, tiff, e, little, |v| {
-                    match v {
+                    },
+                    "Баланс белого",
+                ),
+                0xA001 => push_int(
+                    &mut out,
+                    tiff,
+                    e,
+                    little,
+                    |v| match v {
                         1 => "sRGB".to_string(),
                         2 => "Adobe RGB".to_string(),
                         _ => "не задано".to_string(),
-                    }
-                }, "Цветовое пространство"),
+                    },
+                    "Цветовое пространство",
+                ),
                 0x9003 => push_str(&mut out, "Дата съёмки", tiff, e, little, str::to_owned),
                 _ => {}
             }
@@ -297,7 +350,10 @@ fn tiff_tags(tiff: &[u8]) -> ExifTags {    let little = match tiff.get(0..2) {
     if let Some(off) = gps_sub
         && let Some(coords) = gps_tags(tiff, off as usize, little)
     {
-        let alt = coords.altitude.map(|a| format!(", {:.0} м", a)).unwrap_or_default();
+        let alt = coords
+            .altitude
+            .map(|a| format!(", {:.0} м", a))
+            .unwrap_or_default();
         push(
             &mut out,
             "Координаты",
@@ -337,10 +393,8 @@ fn gps_tags(tiff: &[u8], off: usize, little: bool) -> Option<GpsCoords> {
             0x0004 => lon = dms_triplet(tiff, *e, little),
             0x0006 => {
                 if let Some(off_v) = e.value_offset(little)
-                    && let (Some(num), Some(den)) = (
-                        u32_at(tiff, off_v, little),
-                        u32_at(tiff, off_v + 4, little),
-                    )
+                    && let (Some(num), Some(den)) =
+                        (u32_at(tiff, off_v, little), u32_at(tiff, off_v + 4, little))
                     && den > 0
                 {
                     let sign = if alt_below { -1.0 } else { 1.0 };
@@ -415,7 +469,9 @@ fn push_str(
     fmt: impl Fn(&str) -> String,
 ) {
     // ASCII: строка лежит по смещению (или инлайн при count <= 4).
-    let Some(value) = value_string(tiff, e, little) else { return };
+    let Some(value) = value_string(tiff, e, little) else {
+        return;
+    };
     push(out, label, fmt(&value));
 }
 
@@ -441,9 +497,10 @@ fn push_rational(
     label: &str,
 ) {
     // RATIONAL: два LONG — числитель и знаменатель, по смещению значения.
-    let Some(off) = e.value_offset(little) else { return };
-    let (Some(num), Some(den)) = (u32_at(tiff, off, little), u32_at(tiff, off + 4, little))
-    else {
+    let Some(off) = e.value_offset(little) else {
+        return;
+    };
+    let (Some(num), Some(den)) = (u32_at(tiff, off, little), u32_at(tiff, off + 4, little)) else {
         return;
     };
     if den > 0 {
@@ -460,7 +517,9 @@ fn push_srational(
     label: &str,
 ) {
     // SRATIONAL: два LONG в дополнительном коде — числитель и знаменатель.
-    let Some(off) = e.value_offset(little) else { return };
+    let Some(off) = e.value_offset(little) else {
+        return;
+    };
     let num = i32::from_be_bytes(u32_at(tiff, off, little).unwrap_or(0).to_be_bytes());
     let den = i32::from_be_bytes(u32_at(tiff, off + 4, little).unwrap_or(0).to_be_bytes());
     if den > 0 {
@@ -518,11 +577,7 @@ fn value_string(tiff: &[u8], e: IfdEntry, little: bool) -> Option<String> {
 }
 
 /// Прочитать записи IFD по смещению: (записи, смещение следующего IFD).
-fn ifd_entries(
-    tiff: &[u8],
-    off: usize,
-    little: bool,
-) -> Option<(Vec<IfdEntry>, Option<u32>)> {
+fn ifd_entries(tiff: &[u8], off: usize, little: bool) -> Option<(Vec<IfdEntry>, Option<u32>)> {
     let n = u16_at(tiff, off, little)? as usize;
     let mut out = Vec::with_capacity(n);
     let mut p = off + 2;
@@ -562,7 +617,7 @@ fn ifd_value_u64(tiff: &[u8], e: IfdEntry, little: bool) -> Option<u64> {
         return ifd_value_u32(tiff, e, little).map(u64::from);
     }
     // Массив (ISO может быть SHORT[2]): первое значение по смещению или инлайн.
-    
+
     match e.type_ {
         3 => {
             if e.count * 2 <= 4 {
@@ -649,10 +704,8 @@ pub fn icc_profile_name(icc: &[u8]) -> Option<String> {
             // Первая запись: язык 2 + страна 2 + размер 4 + смещение 4
             // (смещение — от начала блока mluc).
             let rec = &body[16..16 + 12];
-            let size =
-                u32::from_be_bytes([rec[4], rec[5], rec[6], rec[7]]) as usize;
-            let str_off =
-                u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]) as usize;
+            let size = u32::from_be_bytes([rec[4], rec[5], rec[6], rec[7]]) as usize;
+            let str_off = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]) as usize;
             let raw = body.get(str_off..str_off.saturating_add(size))?;
             let units: Vec<u16> = raw
                 .as_chunks::<2>()
@@ -734,19 +787,27 @@ mod tests {
         let tiff = synth_tiff();
         let tags = tiff_tags(&tiff);
         assert_eq!(
-            tags.iter().find(|(l, _)| l == "Камера").map(|(_, v)| v.as_str()),
+            tags.iter()
+                .find(|(l, _)| l == "Камера")
+                .map(|(_, v)| v.as_str()),
             Some("TestCam")
         );
         assert_eq!(
-            tags.iter().find(|(l, _)| l == "Выдержка").map(|(_, v)| v.as_str()),
+            tags.iter()
+                .find(|(l, _)| l == "Выдержка")
+                .map(|(_, v)| v.as_str()),
             Some("1/250 с")
         );
         assert_eq!(
-            tags.iter().find(|(l, _)| l == "Диафрагма").map(|(_, v)| v.as_str()),
+            tags.iter()
+                .find(|(l, _)| l == "Диафрагма")
+                .map(|(_, v)| v.as_str()),
             Some("f/2.8")
         );
         assert_eq!(
-            tags.iter().find(|(l, _)| l == "Чувствительность").map(|(_, v)| v.as_str()),
+            tags.iter()
+                .find(|(l, _)| l == "Чувствительность")
+                .map(|(_, v)| v.as_str()),
             Some("ISO 400")
         );
     }
@@ -879,7 +940,15 @@ mod tests {
 
         // Данные: широта 55/1, 45/1, 21/1; долгота 37/1, 37/1, 2/1; 150/1.
         let mut data = Vec::new();
-        for (num, den) in [(55u32, 1u32), (45, 1), (21, 1), (37, 1), (37, 1), (2, 1), (150, 1)] {
+        for (num, den) in [
+            (55u32, 1u32),
+            (45, 1),
+            (21, 1),
+            (37, 1),
+            (37, 1),
+            (2, 1),
+            (150, 1),
+        ] {
             data.extend_from_slice(&num.to_le_bytes());
             data.extend_from_slice(&den.to_le_bytes());
         }
@@ -895,8 +964,16 @@ mod tests {
         let tags = tiff_tags(&tiff);
         let coords = gps_coords(&tags).expect("координаты найдены");
         // 55°45′21″ = 55.755833…, 37°37′2″ = 37.617222…
-        assert!((coords.lat - 55.755833).abs() < 1.0e-5, "lat = {}", coords.lat);
-        assert!((coords.lon - 37.617222).abs() < 1.0e-5, "lon = {}", coords.lon);
+        assert!(
+            (coords.lat - 55.755833).abs() < 1.0e-5,
+            "lat = {}",
+            coords.lat
+        );
+        assert!(
+            (coords.lon - 37.617222).abs() < 1.0e-5,
+            "lon = {}",
+            coords.lon
+        );
         assert_eq!(coords.altitude, Some(150.0));
     }
 
@@ -943,7 +1020,10 @@ mod tests {
         assert_eq!(flash_desc(1 | (1 << 3)), "сработала, принудительная");
         assert_eq!(flash_desc(1 | (2 << 3)), "сработала, запрет");
         assert_eq!(flash_desc(1 | (3 << 3)), "сработала, авто");
-        assert_eq!(flash_desc(1 | (3 << 3) | (1 << 6)), "сработала, авто, подавление красных глаз");
+        assert_eq!(
+            flash_desc(1 | (3 << 3) | (1 << 6)),
+            "сработала, авто, подавление красных глаз"
+        );
         assert_eq!(flash_desc(1 | 0x20), "не сработала");
     }
 
@@ -976,7 +1056,11 @@ mod tests {
         jxl.extend_from_slice(&20u32.to_be_bytes());
         jxl.extend_from_slice(b"junk");
         jxl.extend_from_slice(&[0; 12]);
-        let payload = [0u8, 0, 0, 0].iter().copied().chain(tiff.iter().copied()).collect::<Vec<u8>>();
+        let payload = [0u8, 0, 0, 0]
+            .iter()
+            .copied()
+            .chain(tiff.iter().copied())
+            .collect::<Vec<u8>>();
         jxl.extend_from_slice(&(8 + payload.len() as u32).to_be_bytes());
         jxl.extend_from_slice(b"Exif");
         jxl.extend_from_slice(&payload);

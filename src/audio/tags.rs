@@ -3,11 +3,11 @@
 //! Читает и записывает метаданные (Title, Artist, Album, Album Artist, Year,
 //! Track Number, Genre) напрямую в файл без перекодирования аудиопотока и без FFmpeg.
 
-use std::path::Path;
 use lofty::config::WriteOptions;
 use lofty::prelude::*;
 use lofty::probe::Probe;
 use lofty::tag::{ItemKey, Tag};
+use std::path::Path;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AudioMetadataTags {
@@ -24,7 +24,9 @@ impl AudioMetadataTags {
     /// Прочитать теги из аудиофайла.
     pub fn read_from_file(path: &Path) -> anyhow::Result<Self> {
         let tagged_file = Probe::open(path)?.read()?;
-        let tag = tagged_file.primary_tag().or_else(|| tagged_file.first_tag());
+        let tag = tagged_file
+            .primary_tag()
+            .or_else(|| tagged_file.first_tag());
         let mut meta = Self::default();
         if let Some(tag) = tag {
             if let Some(t) = tag.title() {
@@ -155,8 +157,7 @@ mod tests {
         initial_tags
             .save_to_file(&test_file)
             .expect("save tags to wav");
-        let read_tags =
-            AudioMetadataTags::read_from_file(&test_file).expect("read tags from wav");
+        let read_tags = AudioMetadataTags::read_from_file(&test_file).expect("read tags from wav");
 
         assert_eq!(read_tags.title, "Test Track");
         assert_eq!(read_tags.artist, "Test Artist");

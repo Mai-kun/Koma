@@ -16,8 +16,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 mod audio;
@@ -115,11 +115,7 @@ fn parse_time_ms(s: &str) -> Option<f64> {
 }
 
 /// Синхронизация состояния аудио-редактора с UI.
-fn sync_audio_edit_ui(
-    ui: &MainWindow,
-    history: &audio::edit::AudioEditHistory,
-    duration_sec: f64,
-) {
+fn sync_audio_edit_ui(ui: &MainWindow, history: &audio::edit::AudioEditHistory, duration_sec: f64) {
     let cur = history.current();
     let s_ratio = if duration_sec > 0.0 {
         (cur.trim_start_sec / duration_sec).clamp(0.0, 1.0) as f32
@@ -258,7 +254,10 @@ fn sync_video_edits(
     } else {
         edits.clone()
     };
-    renderer.borrow_mut().video_pass_mut().set_edits(render_edits);
+    renderer
+        .borrow_mut()
+        .video_pass_mut()
+        .set_edits(render_edits);
     ui.set_video_edited(!edits.is_neutral());
     ui.set_video_geo_active(
         edits.quarter_turns != 0 || edits.flip_h || edits.flip_v || edits.crop.is_some(),
@@ -305,7 +304,12 @@ fn video_display_rect(
     );
     let scale = ui.window().scale_factor();
     let scale = if scale > 0.0 { scale } else { 1.0 };
-    Some(video_tools::Rect::new(dx / scale, dy / scale, dw / scale, dh / scale))
+    Some(video_tools::Rect::new(
+        dx / scale,
+        dy / scale,
+        dw / scale,
+        dh / scale,
+    ))
 }
 
 /// Геометрия кроп-оверлея: отображаемый кадр + текущая рамка + размер
@@ -331,20 +335,19 @@ fn sync_video_crop_ui(
     ui.set_video_crop_rect_w(rect.w);
     ui.set_video_crop_rect_h(rect.h);
     // Размер отображаемого региона в пикселях исходного кадра.
-    let (vw, vh, deg) = player.borrow().video_session().map_or(
-        (0u32, 0u32, 0.0f64),
-        |s| (s.info.width, s.info.height, s.info.rotation_deg),
-    );
+    let (vw, vh, deg) = player
+        .borrow()
+        .video_session()
+        .map_or((0u32, 0u32, 0.0f64), |s| {
+            (s.info.width, s.info.height, s.info.rotation_deg)
+        });
     let edits = history.borrow().current().clone();
     let q = video_tools::combined_quarters(deg, edits.quarter_turns);
     let (cw, ch) = crop.map_or((vw as f32, vh as f32), |c| {
-        let fr =
-            video_tools::crop_to_frame(c, q, edits.flip_h, edits.flip_v, vw, vh);
+        let fr = video_tools::crop_to_frame(c, q, edits.flip_h, edits.flip_v, vw, vh);
         (fr.width(), fr.height())
     });
-    ui.set_video_crop_size_text(
-        format!("{} × {} px", cw.round() as u32, ch.round() as u32).into(),
-    );
+    ui.set_video_crop_size_text(format!("{} × {} px", cw.round() as u32, ch.round() as u32).into());
 }
 
 /// Размер файла в человекочитаемом виде (Б / КБ / МБ / ГБ).
@@ -491,10 +494,17 @@ fn build_info_rows(
                     "Соотношение сторон",
                     aspect_ratio_str(img.width, img.height),
                 ));
-                let model = if img.channels.is_empty() { "неизвестна" } else { &img.channels };
+                let model = if img.channels.is_empty() {
+                    "неизвестна"
+                } else {
+                    &img.channels
+                };
                 rows.push(info_row(
                     "Цветовая модель",
-                    format!("{model}, альфа-канал: {}", if img.alpha { "есть" } else { "нет" }),
+                    format!(
+                        "{model}, альфа-канал: {}",
+                        if img.alpha { "есть" } else { "нет" }
+                    ),
                 ));
                 rows.push(info_row(
                     "Встроенный ICC-профиль",
@@ -563,7 +573,11 @@ fn build_info_rows(
                 }
                 // Явная строка при пустом EXIF (заголовок секции - как при
                 // наличии данных).
-                if !img.exif.iter().any(|(l, _)| l == "Камера" || l == "Модель камеры") {
+                if !img
+                    .exif
+                    .iter()
+                    .any(|(l, _)| l == "Камера" || l == "Модель камеры")
+                {
                     rows.push(info_header("Съёмка"));
                     rows.push(info_row("EXIF-данные камеры", "отсутствуют"));
                 }
@@ -588,7 +602,10 @@ fn build_info_rows(
                 if let Some(dur) = a.duration_us {
                     rows.push(info_row("Длительность", fmt_time(dur)));
                 }
-                rows.push(info_row("Частота дискретизации", format!("{} Гц", a.sample_rate)));
+                rows.push(info_row(
+                    "Частота дискретизации",
+                    format!("{} Гц", a.sample_rate),
+                ));
                 rows.push(info_row("Каналы", fmt_channels(a.channels)));
                 rows.push(info_row("Битрейт (примерно)", fmt_bitrate(a.bitrate())));
                 if a.file_size > 0 {
@@ -623,7 +640,10 @@ fn build_info_rows(
                 if v.level > 0 {
                     rows.push(info_row("Уровень", format_level(v.level)));
                 }
-                rows.push(info_row("Разрешение", format!("{} × {} px", v.width, v.height)));
+                rows.push(info_row(
+                    "Разрешение",
+                    format!("{} × {} px", v.width, v.height),
+                ));
                 if v.sar > 0.0 && (v.sar - 1.0).abs() > 0.001 {
                     rows.push(info_row(
                         "SAR / DAR",
@@ -662,7 +682,10 @@ fn build_info_rows(
                     rows.push(info_row("Декодирование", hw_status(hw)));
                 }
                 if v.rotation_deg.abs() > 0.5 {
-                    rows.push(info_row("Поворот (метаданные)", format!("{}°", v.rotation_deg)));
+                    rows.push(info_row(
+                        "Поворот (метаданные)",
+                        format!("{}°", v.rotation_deg),
+                    ));
                 }
 
                 // ---- Аудиопоток текущей дорожки ----
@@ -700,10 +723,7 @@ fn build_info_rows(
                     if !streams.subs.is_empty() {
                         rows.push(info_header("Субтитры"));
                         for s in &streams.subs {
-                            rows.push(info_row(
-                                format!("Дорожка {}", s.index),
-                                sub_track_desc(s),
-                            ));
+                            rows.push(info_row(format!("Дорожка {}", s.index), sub_track_desc(s)));
                         }
                     }
                 }
@@ -810,7 +830,9 @@ fn refresh_info_panel(
     audio_info: &AudioInfoSlot,
     gps_slot: &Rc<RefCell<Option<media::exif::GpsCoords>>>,
 ) {
-    let Some((path, kind)) = current_media.borrow().clone() else { return };
+    let Some((path, kind)) = current_media.borrow().clone() else {
+        return;
+    };
     let image = renderer.borrow().image_pass().info_snapshot();
     // GPS: только для изображений (координаты разбираются из EXIF-тегов).
     *gps_slot.borrow_mut() = match &image {
@@ -855,18 +877,20 @@ fn refresh_settings_panel(ui: &MainWindow, prefs: &VideoPrefs) {
     let g = settings::global();
     // Аудио: «По умолчанию» + список дорожек.
     let mut audio: Vec<SharedString> = vec!["По умолчанию".into()];
-    audio.extend(prefs.audio_streams.iter().map(|s| prefs.audio_label(s).into()));
+    audio.extend(
+        prefs
+            .audio_streams
+            .iter()
+            .map(|s| prefs.audio_label(s).into()),
+    );
     ui.set_audio_tracks(slint::ModelRc::new(slint::VecModel::from(audio)));
-    ui.set_audio_track_index(prefs.audio.map_or(
-        0,
-        |idx| {
-            prefs
-                .audio_streams
-                .iter()
-                .position(|s| s.index == idx)
-                .map_or(0, |p| p + 1) as i32
-        },
-    ));
+    ui.set_audio_track_index(prefs.audio.map_or(0, |idx| {
+        prefs
+            .audio_streams
+            .iter()
+            .position(|s| s.index == idx)
+            .map_or(0, |p| p + 1) as i32
+    }));
 
     // Субтитры: «Авто», «Отключены», дорожки контейнера, внешний файл.
     let mut subs: Vec<SharedString> = vec!["Авто".into(), "Отключены".into()];
@@ -929,11 +953,7 @@ struct NavProfile {
 
 /// Пересобрать модель ленты миниатюр из плейлиста (дёшево: пути + готовые
 /// изображения; декодирования в UI-потоке нет).
-fn sync_filmstrip(
-    ui: &MainWindow,
-    playlist: &Rc<RefCell<router::Playlist>>,
-    thumbs: &ThumbCache,
-) {
+fn sync_filmstrip(ui: &MainWindow, playlist: &Rc<RefCell<router::Playlist>>, thumbs: &ThumbCache) {
     let pl = playlist.borrow();
     let thumbs = thumbs.borrow();
     let items: Vec<FilmstripItem> = pl
@@ -954,7 +974,10 @@ fn sync_filmstrip(
                 router::MediaKind::Audio => 1,
                 router::MediaKind::Video => 2,
             },
-            thumb: thumbs.get(&m.path).map(|t| t.image.clone()).unwrap_or_default(),
+            thumb: thumbs
+                .get(&m.path)
+                .map(|t| t.image.clone())
+                .unwrap_or_default(),
             current: i == pl.position(),
         })
         .collect();
@@ -979,7 +1002,11 @@ fn sync_audio_list(
     let cur_path = pl.current().map(|m| m.path.clone());
     let mut rows: Vec<TrackRow> = Vec::new();
     let mut current = 0usize;
-    for m in pl.items().iter().filter(|m| m.kind == router::MediaKind::Audio) {
+    for m in pl
+        .items()
+        .iter()
+        .filter(|m| m.kind == router::MediaKind::Audio)
+    {
         if cur_path.as_ref() == Some(&m.path) {
             current = rows.len();
         }
@@ -992,9 +1019,11 @@ fn sync_audio_list(
         let meta = metas.get(&m.path);
         let thumb = meta.filter(|x| x.cover_rgba.is_some()).map(|x| {
             let rgba = x.cover_rgba.as_ref().expect("проверено выше");
-            slint::Image::from_rgba8(slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-                rgba, x.cover_w, x.cover_h,
-            ))
+            slint::Image::from_rgba8(
+                slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                    rgba, x.cover_w, x.cover_h,
+                ),
+            )
         });
         let (thumb, has_thumb) = match thumb {
             Some(img) => (img, true),
@@ -1158,7 +1187,9 @@ fn spawn_prefetch(
             continue;
         }
         let cache = Arc::clone(cache);
-        let stamp = cache.generation().load(std::sync::atomic::Ordering::Relaxed);
+        let stamp = cache
+            .generation()
+            .load(std::sync::atomic::Ordering::Relaxed);
         std::thread::spawn(move || {
             match crate::render::image_pass::decode_image_proxy(&p) {
                 Ok(img) => {
@@ -1194,7 +1225,6 @@ struct ImageMailbox {
     last_shown_gen: Arc<AtomicU64>,
 }
 
-
 /// URL карты OpenStreetMap по GPS-координатам.
 fn osm_url(gps: &media::exif::GpsCoords) -> String {
     format!(
@@ -1215,12 +1245,10 @@ fn sync_bg_picker(ui: &MainWindow, r: u8, g: u8, b: u8) {
 
 /// Применить «свой цвет» фона из готового hex (пикер): каналы + предпросмотр
 /// + немедленное применение к рендеру (режим 3).
-fn apply_bg_custom(
-    ui: &MainWindow,
-    editor: &Rc<RefCell<image_editor::ImageEditor>>,
-    hex: &str,
-) {
-    let Some((r, g, b)) = image_editor::parse_hex_color(hex) else { return };
+fn apply_bg_custom(ui: &MainWindow, editor: &Rc<RefCell<image_editor::ImageEditor>>, hex: &str) {
+    let Some((r, g, b)) = image_editor::parse_hex_color(hex) else {
+        return;
+    };
     let (r, g, b) = (
         (r * 255.0).round().clamp(0.0, 255.0) as u8,
         (g * 255.0).round().clamp(0.0, 255.0) as u8,
@@ -1233,14 +1261,14 @@ fn apply_bg_custom(
 
 /// Диагностика KOMA_DIAG=keep-ui: автоскрытие HUD отключено (дампы UI
 /// поверх живого кадра без имитации движения мыши).
-static DIAG_KEEP_UI: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    std::env::var("KOMA_DIAG").as_deref() == Ok("keep-ui")
-});
+static DIAG_KEEP_UI: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("KOMA_DIAG").as_deref() == Ok("keep-ui"));
 
 /// Взвести SingleShot-таймер автоскрытия HUD (2.5 с без движения мыши).
 /// Если курсор стоит над панелью управления - скрытие откладывается
 /// (перевзводим таймер).
-fn arm_hud_hide(timer: &Rc<slint::Timer>, weak: &slint::Weak<MainWindow>) {    let cb_timer = Rc::clone(timer);
+fn arm_hud_hide(timer: &Rc<slint::Timer>, weak: &slint::Weak<MainWindow>) {
+    let cb_timer = Rc::clone(timer);
     let cb_weak = weak.clone();
     timer.start(
         slint::TimerMode::SingleShot,
@@ -1310,9 +1338,10 @@ fn video_tick(
     if ui.get_has_video()
         && let (Some(a_sec), Some(b_sec)) = (vloop_a.get(), vloop_b.get())
         && a_sec < b_sec
-        && player.borrow().position_us().is_some_and(|p| {
-            p >= (b_sec as f64 * 1.0e6) as u64
-        })
+        && player
+            .borrow()
+            .position_us()
+            .is_some_and(|p| p >= (b_sec as f64 * 1.0e6) as u64)
     {
         let a_us = (a_sec as f64 * 1.0e6) as u64;
         let _ = player.borrow_mut().seek(a_us);
@@ -1329,9 +1358,7 @@ fn video_tick(
         let due = hud_last
             .get()
             .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(33));
-        if due
-            && let Some(us) = player.borrow().position_us()
-        {
+        if due && let Some(us) = player.borrow().position_us() {
             ui.set_position_sec(us as f32 / 1.0e6);
             ui.set_position_text(fmt_time(us).into());
             hud_last.set(Some(now));
@@ -1452,7 +1479,8 @@ fn main() -> anyhow::Result<()> {
     let editor = image_editor::ImageEditor::new(Rc::clone(&renderer), ui.as_weak());
     // Плейлист объявлен до poll-цикла: готовые сканы из фонового потока
     // применяются в poll/audio_poll (см. spawn_playlist_scan).
-    let playlist: Rc<RefCell<router::Playlist>> = Rc::new(RefCell::new(router::Playlist::default()));
+    let playlist: Rc<RefCell<router::Playlist>> =
+        Rc::new(RefCell::new(router::Playlist::default()));
     let nav_profile: Rc<RefCell<Option<NavProfile>>> = Rc::new(RefCell::new(None));
     ui.window().set_rendering_notifier({
         let renderer = Rc::clone(&renderer);
@@ -1511,7 +1539,9 @@ fn main() -> anyhow::Result<()> {
     // Текущий медиафайл + характеристики аудио: источники панели
     // «Характеристики медиа» (клавиша I / ⓘ).
     let current_media: CurrentMedia = Rc::new(RefCell::new(
-        cli_arg.as_ref().map(|p| (p.clone(), router::MediaKind::Image)),
+        cli_arg
+            .as_ref()
+            .map(|p| (p.clone(), router::MediaKind::Image)),
     ));
     let audio_info: AudioInfoSlot = Rc::new(RefCell::new(None));
     // GPS-геометка изображения (кнопки «Открыть на карте» / «Копировать
@@ -1612,7 +1642,8 @@ fn main() -> anyhow::Result<()> {
     // Таймер и воркер бесшовного апгрейда экранного прокси (≤2560px) до полного разрешения.
     // Если пользователь задержался на фото ≥150 мс (или приблизил зумом / включил инструмент),
     // в фоне декодируется оригинал и подменяет текстуры без сброса зума/пана/кропа.
-    let (upgrade_tx, upgrade_rx) = crossbeam_channel::unbounded::<render::image_pass::DecodedImage>();
+    let (upgrade_tx, upgrade_rx) =
+        crossbeam_channel::unbounded::<render::image_pass::DecodedImage>();
     let upgrade_timer = Rc::new(slint::Timer::default());
     let start_poll_slot: LateFnSlot = Rc::new(RefCell::new(None));
     let schedule_upgrade: Rc<dyn Fn(u64)> = {
@@ -1691,9 +1722,7 @@ fn main() -> anyhow::Result<()> {
                     other => other.to_rgba8(),
                 };
                 let pixel_buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-                    &rgba,
-                    img.width,
-                    img.height,
+                    &rgba, img.width, img.height,
                 );
                 ui.set_audio_cover(slint::Image::from_rgba8(pixel_buf));
                 ui.set_audio_has_cover(true);
@@ -1702,7 +1731,8 @@ fn main() -> anyhow::Result<()> {
                 ui.set_has_image(true);
                 ui.set_has_audio(false);
                 ui.set_has_video(false);
-                *current_media.borrow_mut() = Some((PathBuf::from(&img.path), router::MediaKind::Image));
+                *current_media.borrow_mut() =
+                    Some((PathBuf::from(&img.path), router::MediaKind::Image));
                 ui.set_file_title(img.path.clone().into());
             }
             ui.set_status_text(String::new().into());
@@ -1722,7 +1752,14 @@ fn main() -> anyhow::Result<()> {
             }
             if diag.get() && !is_cover {
                 diag.set(false);
-                refresh_info_panel(&ui, &renderer, &player, &current_media, &audio_info, &gps_slot);
+                refresh_info_panel(
+                    &ui,
+                    &renderer,
+                    &player,
+                    &current_media,
+                    &audio_info,
+                    &gps_slot,
+                );
                 ui.set_info_open(true);
             }
             ui.window().request_redraw();
@@ -1788,7 +1825,10 @@ fn main() -> anyhow::Result<()> {
                 drop(pass);
                 if is_current && is_proxy {
                     tracing::info!(target: "app", path = %full_img.path, "апгрейд прокси до полного разрешения завершён");
-                    poll_renderer.borrow_mut().image_pass_mut().upgrade_to_full(full_img);
+                    poll_renderer
+                        .borrow_mut()
+                        .image_pass_mut()
+                        .upgrade_to_full(full_img);
                     ui.window().request_redraw();
                 }
             }
@@ -1820,14 +1860,10 @@ fn main() -> anyhow::Result<()> {
         let poll = Rc::clone(&poll);
         move || {
             pending.set(pending.get() + 1);
-            timer.start(
-                slint::TimerMode::Repeated,
-                Duration::from_millis(60),
-                {
-                    let poll = Rc::clone(&poll);
-                    move || poll()
-                },
-            );
+            timer.start(slint::TimerMode::Repeated, Duration::from_millis(60), {
+                let poll = Rc::clone(&poll);
+                move || poll()
+            });
         }
     };
     *start_poll_slot.borrow_mut() = Some(Rc::new(start_poll.clone()));
@@ -1990,7 +2026,11 @@ fn main() -> anyhow::Result<()> {
     let nav_image: Rc<dyn Fn(isize)> = {
         let playlist = Rc::clone(&playlist);
         let switch_image = Rc::clone(&switch_image);
-        let last_nav_time = Rc::new(Cell::new(Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now)));
+        let last_nav_time = Rc::new(Cell::new(
+            Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now),
+        ));
         Rc::new(move |dir: isize| {
             let next = {
                 let mut pl = playlist.borrow_mut();
@@ -2008,8 +2048,15 @@ fn main() -> anyhow::Result<()> {
     // ---- Этап 3: файловые операции (корзина / переименование) ----
     // События файловых операций: воркер → aux-таймер → UI.
     enum FsEvent {
-        Trashed { old: PathBuf, result: anyhow::Result<PathBuf> },
-        Renamed { old: PathBuf, new: PathBuf, result: anyhow::Result<()> },
+        Trashed {
+            old: PathBuf,
+            result: anyhow::Result<PathBuf>,
+        },
+        Renamed {
+            old: PathBuf,
+            new: PathBuf,
+            result: anyhow::Result<()>,
+        },
     }
     let (fs_tx, fs_rx) = crossbeam_channel::bounded::<FsEvent>(4);
     let fs_busy = Rc::new(Cell::new(false));
@@ -2105,18 +2152,14 @@ fn main() -> anyhow::Result<()> {
         Rc::new(move |text: &str| {
             let Some(ui) = weak.upgrade() else { return };
             ui.set_toast(text.into());
-            timer.start(
-                slint::TimerMode::SingleShot,
-                Duration::from_secs(2),
-                {
-                    let weak = weak.clone();
-                    move || {
-                        if let Some(ui) = weak.upgrade() {
-                            ui.set_toast(String::new().into());
-                        }
+            timer.start(slint::TimerMode::SingleShot, Duration::from_secs(2), {
+                let weak = weak.clone();
+                move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_toast(String::new().into());
                     }
-                },
-            );
+                }
+            });
         })
     };
 
@@ -2146,7 +2189,10 @@ fn main() -> anyhow::Result<()> {
                 slint::TimerMode::Repeated,
                 Duration::from_millis(interval_ms),
                 move || {
-                    let Some(ui) = weak2.upgrade() else { tick_timer.stop(); return };
+                    let Some(ui) = weak2.upgrade() else {
+                        tick_timer.stop();
+                        return;
+                    };
                     // Пауза: открытые панели или уход из режима фото.
                     let panel_open = ui.get_crop_open()
                         || ui.get_color_open()
@@ -2236,7 +2282,15 @@ fn main() -> anyhow::Result<()> {
             let vloop_b = Rc::clone(&vloop_b);
             let tick_timer = Rc::clone(&timer);
             let tick = move || {
-                video_tick(&renderer, &player, &weak, &hud_last, &vloop_a, &vloop_b, &tick_timer)
+                video_tick(
+                    &renderer,
+                    &player,
+                    &weak,
+                    &hud_last,
+                    &vloop_a,
+                    &vloop_b,
+                    &tick_timer,
+                )
             };
             timer.start(slint::TimerMode::Repeated, Duration::from_millis(8), tick);
         })
@@ -2270,7 +2324,9 @@ fn main() -> anyhow::Result<()> {
             // Явная смена режима: остаточный кадр видео очищается гарантированно
             // (баг «фото не появляется после видео»), image-пасс тоже пуст до
             // прихода декода.
-            renderer.borrow_mut().set_media_mode(render::ActiveMediaMode::Image);
+            renderer
+                .borrow_mut()
+                .set_media_mode(render::ActiveMediaMode::Image);
             // Редактор: новый файл - сброс undo/режимов.
             editor.borrow_mut().reset_for_new_file();
             // Панель «ⓘ»: источник - изображение, аудио-характеристик нет.
@@ -2355,7 +2411,9 @@ fn main() -> anyhow::Result<()> {
                     ui.set_audio_cover(slint::Image::default());
                     // Явная смена режима: видео-пасс (остаточный кадр) очищен,
                     // старая картинка/обложка тоже.
-                    renderer.borrow_mut().set_media_mode(render::ActiveMediaMode::Image);
+                    renderer
+                        .borrow_mut()
+                        .set_media_mode(render::ActiveMediaMode::Image);
                     renderer.borrow_mut().clear_image();
                     // Панель «ⓘ»: характеристики придут с событием Started.
                     *current_media.borrow_mut() = Some((path.clone(), router::MediaKind::Audio));
@@ -2470,7 +2528,9 @@ fn main() -> anyhow::Result<()> {
                     ui.set_audio_loop_a_text("".into());
                     ui.set_audio_loop_b_text("".into());
                     // Явная смена режима: старая картинка/обложка очищена.
-                    renderer.borrow_mut().set_media_mode(render::ActiveMediaMode::Video);
+                    renderer
+                        .borrow_mut()
+                        .set_media_mode(render::ActiveMediaMode::Video);
                     renderer.borrow_mut().clear_image();
                     // Панель «ⓘ»: источник - видео (характеристики из сессии).
                     *current_media.borrow_mut() = Some((path.clone(), router::MediaKind::Video));
@@ -2497,7 +2557,8 @@ fn main() -> anyhow::Result<()> {
                             {
                                 let p = player.borrow();
                                 if let Some(session) = p.video_session() {
-                                    let clock = p.clock().expect("аудиовыход создан play_video").clone();
+                                    let clock =
+                                        p.clock().expect("аудиовыход создан play_video").clone();
                                     renderer.borrow_mut().video_pass_mut().set_source(
                                         render::video_pass::VideoSource {
                                             frame_rx: session.frame_rx.clone(),
@@ -2562,7 +2623,9 @@ fn main() -> anyhow::Result<()> {
                 }
                 None => {
                     ui.set_status_text("Неподдерживаемый формат файла".into());
-                    renderer.borrow_mut().set_media_mode(render::ActiveMediaMode::Empty);
+                    renderer
+                        .borrow_mut()
+                        .set_media_mode(render::ActiveMediaMode::Empty);
                     *current_media.borrow_mut() = None;
                     *audio_info.borrow_mut() = None;
                 }
@@ -2579,7 +2642,11 @@ fn main() -> anyhow::Result<()> {
         Rc::new(move |dir| {
             let next = {
                 let mut pl = playlist.borrow_mut();
-                if dir >= 0 { pl.next().cloned() } else { pl.prev().cloned() }
+                if dir >= 0 {
+                    pl.next().cloned()
+                } else {
+                    pl.prev().cloned()
+                }
             };
             if let Some(file) = next {
                 match file.kind {
@@ -2633,7 +2700,10 @@ fn main() -> anyhow::Result<()> {
                 let _ = player.borrow_mut().restart();
                 return;
             }
-            let next_target = playlist.borrow_mut().on_track_ended().map(|m| m.path.clone());
+            let next_target = playlist
+                .borrow_mut()
+                .on_track_ended()
+                .map(|m| m.path.clone());
             match next_target {
                 Some(path) => {
                     open_path(path);
@@ -2710,8 +2780,7 @@ fn main() -> anyhow::Result<()> {
                 if p.has_video() && !p.video_has_audio() && p.video_ended() {
                     let dur_us = (ui.get_duration_sec() * 1.0e6) as u64;
                     let pos_us = p.position_us().unwrap_or(0);
-                    let near_end =
-                        dur_us == 0 || pos_us.saturating_add(1_000_000) >= dur_us;
+                    let near_end = dur_us == 0 || pos_us.saturating_add(1_000_000) >= dur_us;
                     if near_end {
                         drop(p);
                         timer.stop();
@@ -2725,11 +2794,16 @@ fn main() -> anyhow::Result<()> {
             // События собираем под коротким borrow: обработка (track_ended →
             // advance → open_path) сама берёт player.borrow_mut() - RefCell
             // не должен быть занят.
-            let events: Vec<player::AudioEvent> =
-                player.borrow().events().try_iter().collect();
+            let events: Vec<player::AudioEvent> = player.borrow().events().try_iter().collect();
             for ev in events {
                 match ev {
-                    player::AudioEvent::Started { sample_rate, channels, duration_us, cover, info } => {
+                    player::AudioEvent::Started {
+                        sample_rate,
+                        channels,
+                        duration_us,
+                        cover,
+                        info,
+                    } => {
                         let dur = duration_us.unwrap_or(0);
                         ui.set_duration_sec(dur as f32 / 1.0e6);
                         ui.set_duration_text(fmt_time(dur).into());
@@ -2764,8 +2838,9 @@ fn main() -> anyhow::Result<()> {
                         if ui.get_audio_viz_open()
                             && let Some(consumer) = player.borrow_mut().take_viz_consumer()
                         {
-                            *viz_processor.borrow_mut() =
-                                Some(audio::visualizer::VisualizerProcessor::new(consumer, sample_rate));
+                            *viz_processor.borrow_mut() = Some(
+                                audio::visualizer::VisualizerProcessor::new(consumer, sample_rate),
+                            );
                         }
                         tracing::debug!(
                             target: "app",
@@ -2820,7 +2895,8 @@ fn main() -> anyhow::Result<()> {
             }
 
             // Таймлайн - только когда HUD видим и трек играет.
-            if ui.get_playing() && ui.get_hud_visible()
+            if ui.get_playing()
+                && ui.get_hud_visible()
                 && let Some(us) = player.borrow().position_us()
             {
                 ui.set_position_sec(us as f32 / 1.0e6);
@@ -2883,7 +2959,9 @@ fn main() -> anyhow::Result<()> {
                     if let Some(proc) = proc_ref.as_mut() {
                         let (still_active, levels) = proc.update(is_paused);
                         let levels_vec: Vec<f32> = levels.to_vec();
-                        ui.set_audio_viz_bands(slint::ModelRc::new(slint::VecModel::from(levels_vec)));
+                        ui.set_audio_viz_bands(slint::ModelRc::new(slint::VecModel::from(
+                            levels_vec,
+                        )));
                         if is_paused && !still_active {
                             // Инвариант энергосбережения: 0% CPU на паузе!
                             timer_cb.stop();
@@ -2940,12 +3018,15 @@ fn main() -> anyhow::Result<()> {
                             &t.rgba, t.width, t.height,
                         ),
                     );
-                    thumbs.borrow_mut().insert(path, CachedThumb {
-                        image: img,
-                        width: t.width,
-                        height: t.height,
-                        pixels,
-                    });
+                    thumbs.borrow_mut().insert(
+                        path,
+                        CachedThumb {
+                            image: img,
+                            width: t.width,
+                            height: t.height,
+                            pixels,
+                        },
+                    );
                     filmstrip_dirty = true;
                 }
             }
@@ -3064,10 +3145,16 @@ fn main() -> anyhow::Result<()> {
                 match ev {
                     batch::BatchEvent::FileDone => {
                         if let Some(p) = batch_progress.borrow().as_ref() {
-                            ui.set_batch_done(p.done.load(std::sync::atomic::Ordering::Relaxed) as i32);
+                            ui.set_batch_done(
+                                p.done.load(std::sync::atomic::Ordering::Relaxed) as i32
+                            );
                         }
                     }
-                    batch::BatchEvent::Finished { ok, failed, cancelled } => {
+                    batch::BatchEvent::Finished {
+                        ok,
+                        failed,
+                        cancelled,
+                    } => {
                         batch_busy.set(false);
                         ui.set_batch_running(false);
                         let text = if cancelled {
@@ -3352,14 +3439,18 @@ fn main() -> anyhow::Result<()> {
                 ui.set_resize_open(false);
                 ui.set_save_open(false);
             }
-            editor.borrow_mut().on_color_panel_toggled(ui.get_color_open());
+            editor
+                .borrow_mut()
+                .on_color_panel_toggled(ui.get_color_open());
         });
     }
     {
         // Слайдеры коррекции: единая таблица полей 0..12 (12 - поворот).
         let editor = Rc::clone(&editor);
         ui.on_color_changed(move |field, v| {
-            editor.borrow_mut().set_color_field(field, v.clamp(0.0, 1.0));
+            editor
+                .borrow_mut()
+                .set_color_field(field, v.clamp(0.0, 1.0));
         });
     }
     {
@@ -3370,7 +3461,9 @@ fn main() -> anyhow::Result<()> {
         // Ручной ввод значения цветокоррекции (LineEdit в панели, Enter).
         let editor = Rc::clone(&editor);
         ui.on_color_value_entered(move |field, text| {
-            editor.borrow_mut().set_color_value_text(field, text.as_ref());
+            editor
+                .borrow_mut()
+                .set_color_value_text(field, text.as_ref());
         });
     }
     {
@@ -3568,7 +3661,9 @@ fn main() -> anyhow::Result<()> {
         // Индикатор масштаба: «150» + Enter - точный зум в процентах.
         let editor = Rc::clone(&editor);
         ui.on_zoom_percent_entered(move |text| {
-            editor.borrow_mut().set_zoom_percent(text.trim().parse().unwrap_or(100.0));
+            editor
+                .borrow_mut()
+                .set_zoom_percent(text.trim().parse().unwrap_or(100.0));
         });
     }
 
@@ -3593,7 +3688,10 @@ fn main() -> anyhow::Result<()> {
                 // VideoPass отличает нарочитую паузу от гейта старта
                 // (снятие гейта не расталкивает паузу пользователя).
                 if player.has_video() {
-                    renderer.borrow_mut().video_pass_mut().on_pause_changed(true);
+                    renderer
+                        .borrow_mut()
+                        .video_pass_mut()
+                        .on_pause_changed(true);
                     video_timer.stop();
                 }
             } else {
@@ -3612,7 +3710,10 @@ fn main() -> anyhow::Result<()> {
                     start_viz_timer();
                 }
                 if player.has_video() {
-                    renderer.borrow_mut().video_pass_mut().on_pause_changed(false);
+                    renderer
+                        .borrow_mut()
+                        .video_pass_mut()
+                        .on_pause_changed(false);
                     start_video_timer();
                     ui.window().request_redraw();
                 }
@@ -4035,13 +4136,13 @@ fn main() -> anyhow::Result<()> {
                 player.borrow_mut().pause();
                 ui.set_playing(false);
                 audio_timer.stop();
-                renderer.borrow_mut().video_pass_mut().on_pause_changed(true);
+                renderer
+                    .borrow_mut()
+                    .video_pass_mut()
+                    .on_pause_changed(true);
                 video_timer.stop();
             }
-            let fps = player
-                .borrow()
-                .video_session()
-                .map_or(0.0, |s| s.info.fps);
+            let fps = player.borrow().video_session().map_or(0.0, |s| s.info.fps);
             let interval = video_tools::frame_interval_us(fps);
             let cur = player.borrow().position_us().unwrap_or(0);
             let dur_us = (ui.get_duration_sec() * 1.0e6) as u64;
@@ -4154,7 +4255,9 @@ fn main() -> anyhow::Result<()> {
         let weak = ui.as_weak();
         ui.on_video_reset_edits(move || {
             let Some(ui) = weak.upgrade() else { return };
-            history.borrow_mut().push_state(video_tools::VideoEdits::default());
+            history
+                .borrow_mut()
+                .push_state(video_tools::VideoEdits::default());
             sync_video_edits(&ui, &renderer, &history);
         });
     }
@@ -4166,7 +4269,10 @@ fn main() -> anyhow::Result<()> {
         ui.on_video_compare_hold(move |on| {
             let Some(ui) = weak.upgrade() else { return };
             let has_edits = !history.borrow().current().is_neutral();
-            renderer.borrow_mut().video_pass_mut().set_compare(on && has_edits);
+            renderer
+                .borrow_mut()
+                .video_pass_mut()
+                .set_compare(on && has_edits);
             ui.set_video_compare_active(on && has_edits);
             ui.window().request_redraw();
         });
@@ -4210,7 +4316,9 @@ fn main() -> anyhow::Result<()> {
         let weak = ui.as_weak();
         ui.on_video_crop_drag_start(move |x, y| {
             let Some(ui) = weak.upgrade() else { return };
-            let Some(disp) = video_display_rect(&ui, &player, &history) else { return };
+            let Some(disp) = video_display_rect(&ui, &player, &history) else {
+                return;
+            };
             let cur_rect = editing
                 .borrow()
                 .map_or(disp, |c| video_tools::crop_to_rect(c, disp));
@@ -4245,7 +4353,9 @@ fn main() -> anyhow::Result<()> {
         let weak = ui.as_weak();
         ui.on_video_crop_drag_move(move |x, y| {
             let Some(ui) = weak.upgrade() else { return };
-            let Some(disp) = video_display_rect(&ui, &player, &history) else { return };
+            let Some(disp) = video_display_rect(&ui, &player, &history) else {
+                return;
+            };
             let Some(d) = *drag.borrow() else { return };
             let rect = video_tools::crop_apply_drag(
                 d.handle,
@@ -4289,7 +4399,9 @@ fn main() -> anyhow::Result<()> {
             let Some(ui) = weak.upgrade() else { return };
             ratio.set(i.clamp(0, 4));
             ui.set_video_crop_ratio_index(ratio.get());
-            let Some(disp) = video_display_rect(&ui, &player, &history) else { return };
+            let Some(disp) = video_display_rect(&ui, &player, &history) else {
+                return;
+            };
             let cur_rect = editing
                 .borrow()
                 .map_or(disp, |c| video_tools::crop_to_rect(c, disp));
@@ -4372,7 +4484,10 @@ fn main() -> anyhow::Result<()> {
             video_tools::set_color_field(&mut cur.color, field, v.clamp(0.0, 1.0));
             // Живой предпросмотр без записи шага истории (push на drag-end).
             history.borrow_mut().update_current(cur.clone());
-            renderer.borrow_mut().video_pass_mut().set_edits(cur.clone());
+            renderer
+                .borrow_mut()
+                .video_pass_mut()
+                .set_edits(cur.clone());
             let (vals, texts) = video_color_models(&cur);
             ui.set_video_color_values(slint::ModelRc::new(slint::VecModel::from(vals)));
             ui.set_video_color_texts(slint::ModelRc::new(slint::VecModel::from(texts)));
@@ -4557,7 +4672,9 @@ fn main() -> anyhow::Result<()> {
                 );
             } else {
                 ui.set_audio_edit_playing_selection(false);
-                player.borrow().set_edit_preview(false, 0.0, 0.0, 0.0, 0.0, 0.0);
+                player
+                    .borrow()
+                    .set_edit_preview(false, 0.0, 0.0, 0.0, 0.0, 0.0);
             }
         });
     }
@@ -4568,7 +4685,9 @@ fn main() -> anyhow::Result<()> {
             if let Some(ui) = weak.upgrade() {
                 ui.set_audio_edit_playing_selection(false);
             }
-            player.borrow().set_edit_preview(false, 0.0, 0.0, 0.0, 0.0, 0.0);
+            player
+                .borrow()
+                .set_edit_preview(false, 0.0, 0.0, 0.0, 0.0, 0.0);
         });
     }
     {
@@ -4702,7 +4821,10 @@ fn main() -> anyhow::Result<()> {
         let weak = ui.as_weak();
         ui.on_audio_edit_set_start_current(move || {
             let Some(ui) = weak.upgrade() else { return };
-            let cur_sec = player.borrow().position_us().map_or(0.0, |us| us as f64 / 1.0e6);
+            let cur_sec = player
+                .borrow()
+                .position_us()
+                .map_or(0.0, |us| us as f64 / 1.0e6);
             let dur = ui.get_duration_sec() as f64;
             let mut cur = history.borrow().current().clone();
             cur.trim_start_sec = cur_sec.clamp(0.0, cur.trim_end_sec);
@@ -4724,7 +4846,10 @@ fn main() -> anyhow::Result<()> {
         let weak = ui.as_weak();
         ui.on_audio_edit_set_end_current(move || {
             let Some(ui) = weak.upgrade() else { return };
-            let cur_sec = player.borrow().position_us().map_or(0.0, |us| us as f64 / 1.0e6);
+            let cur_sec = player
+                .borrow()
+                .position_us()
+                .map_or(0.0, |us| us as f64 / 1.0e6);
             let dur = ui.get_duration_sec() as f64;
             let mut cur = history.borrow().current().clone();
             cur.trim_end_sec = cur_sec.clamp(cur.trim_start_sec, dur);
@@ -4903,8 +5028,16 @@ fn main() -> anyhow::Result<()> {
             let cur = history.borrow().current().clone();
             let points = ui.get_audio_waveform_points();
             let num_pts = points.row_count();
-            let s_ratio = if dur > 0.0 { cur.trim_start_sec / dur } else { 0.0 };
-            let e_ratio = if dur > 0.0 { cur.trim_end_sec / dur } else { 1.0 };
+            let s_ratio = if dur > 0.0 {
+                cur.trim_start_sec / dur
+            } else {
+                0.0
+            };
+            let e_ratio = if dur > 0.0 {
+                cur.trim_end_sec / dur
+            } else {
+                1.0
+            };
             let mut peak: f32 = 0.0;
             if num_pts > 0 {
                 let start_idx = ((s_ratio * num_pts as f64).floor() as usize).min(num_pts - 1);
@@ -4957,9 +5090,7 @@ fn main() -> anyhow::Result<()> {
             let format_labels: Vec<slint::SharedString> =
                 formats.iter().map(|f| f.label().into()).collect();
             *export_formats.borrow_mut() = formats;
-            ui.set_audio_export_formats(slint::ModelRc::new(slint::VecModel::from(
-                format_labels,
-            )));
+            ui.set_audio_export_formats(slint::ModelRc::new(slint::VecModel::from(format_labels)));
             ui.set_audio_export_selected_format(0);
             ui.set_audio_export_selected_bitrate(3); // 256 kbps
             ui.set_audio_export_exporting(false);
@@ -4969,7 +5100,10 @@ fn main() -> anyhow::Result<()> {
             if let Some((path, _)) = current_media.borrow().as_ref() {
                 let parent = path.parent().unwrap_or(Path::new(""));
                 let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
-                let ext = export_formats.borrow().first().map_or("wav", |f| f.extension());
+                let ext = export_formats
+                    .borrow()
+                    .first()
+                    .map_or("wav", |f| f.extension());
                 let default_output = parent.join(format!("{stem}_edited.{ext}"));
                 ui.set_audio_export_path(default_output.to_string_lossy().to_string().into());
             }
@@ -5009,7 +5143,8 @@ fn main() -> anyhow::Result<()> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("output.wav");
             let filters = &[("Аудио", &["wav", "flac", "mp3", "m4a", "ogg"][..])];
-            if let Some(chosen) = dialog::save_file("Экспорт аудио", filters, initial_name) {
+            if let Some(chosen) = dialog::save_file("Экспорт аудио", filters, initial_name)
+            {
                 ui.set_audio_export_path(chosen.to_string_lossy().to_string().into());
             }
         });
@@ -5026,7 +5161,9 @@ fn main() -> anyhow::Result<()> {
             let out_path = PathBuf::from(ui.get_audio_export_path().as_str());
             let formats = export_formats.borrow();
             let fmt_idx = ui.get_audio_export_selected_format() as usize;
-            let Some(&format) = formats.get(fmt_idx) else { return };
+            let Some(&format) = formats.get(fmt_idx) else {
+                return;
+            };
             let bitrate_idx = ui.get_audio_export_selected_bitrate();
             let bitrate_kbps = match bitrate_idx {
                 0 => 96,
@@ -5036,7 +5173,9 @@ fn main() -> anyhow::Result<()> {
                 4 => 320,
                 _ => 256,
             };
-            let Some((src_path, _)) = current_media.borrow().clone() else { return };
+            let Some((src_path, _)) = current_media.borrow().clone() else {
+                return;
+            };
             let edit_state = history.borrow().current().clone();
             let dsp_params = Arc::clone(player.borrow().dsp_params());
 
@@ -5117,7 +5256,9 @@ fn main() -> anyhow::Result<()> {
                 return;
             }
             let media_binding = current_media.borrow();
-            let Some((path, _)) = media_binding.as_ref() else { return };
+            let Some((path, _)) = media_binding.as_ref() else {
+                return;
+            };
             match audio::tags::AudioMetadataTags::read_from_file(path) {
                 Ok(tags) => {
                     ui.set_audio_tags_title(tags.title.as_str().into());
@@ -5201,7 +5342,9 @@ fn main() -> anyhow::Result<()> {
         let weak = ui.as_weak();
         ui.on_audio_tags_save(move || {
             let Some(ui) = weak.upgrade() else { return };
-            let Some((path, _)) = current_media.borrow().clone() else { return };
+            let Some((path, _)) = current_media.borrow().clone() else {
+                return;
+            };
             let tags = audio::tags::AudioMetadataTags {
                 title: ui.get_audio_tags_title().trim().to_string(),
                 artist: ui.get_audio_tags_artist().trim().to_string(),
@@ -5454,7 +5597,14 @@ fn main() -> anyhow::Result<()> {
         ui.on_info_toggle(move || {
             let Some(ui) = weak.upgrade() else { return };
             if !ui.get_info_open() {
-                refresh_info_panel(&ui, &renderer, &player, &current_media, &audio_info, &gps_slot);
+                refresh_info_panel(
+                    &ui,
+                    &renderer,
+                    &player,
+                    &current_media,
+                    &audio_info,
+                    &gps_slot,
+                );
             }
             ui.set_info_open(!ui.get_info_open());
             ui.window().request_redraw();
@@ -5471,7 +5621,14 @@ fn main() -> anyhow::Result<()> {
         let weak = ui.as_weak();
         ui.on_info_copy(move || {
             let Some(ui) = weak.upgrade() else { return };
-            refresh_info_panel(&ui, &renderer, &player, &current_media, &audio_info, &gps_slot);
+            refresh_info_panel(
+                &ui,
+                &renderer,
+                &player,
+                &current_media,
+                &audio_info,
+                &gps_slot,
+            );
             let model = ui.get_info_rows();
             let rows: Vec<InfoRow> = slint::Model::iter(&model).collect();
             let text = info_rows_to_text(&rows);
@@ -5670,7 +5827,9 @@ fn main() -> anyhow::Result<()> {
         let start_aux = Rc::clone(&start_aux);
         let pause = Rc::clone(&pause_slideshow);
         Rc::new(move || {
-            let Some((path, kind)) = current_media.borrow().clone() else { return };
+            let Some((path, kind)) = current_media.borrow().clone() else {
+                return;
+            };
             if kind != router::MediaKind::Image || fs_busy.get() {
                 return;
             }
@@ -5694,7 +5853,9 @@ fn main() -> anyhow::Result<()> {
         let weak = ui.as_weak();
         ui.on_rename_requested(move || {
             let Some(ui) = weak.upgrade() else { return };
-            let Some((path, kind)) = current_media.borrow().clone() else { return };
+            let Some((path, kind)) = current_media.borrow().clone() else {
+                return;
+            };
             if kind != router::MediaKind::Image {
                 return;
             }
@@ -5727,7 +5888,9 @@ fn main() -> anyhow::Result<()> {
         Rc::new(move |name, new_ext| {
             let Some(ui) = weak.upgrade() else { return };
             ui.set_rename_open(false);
-            let Some((path, kind)) = current_media.borrow().clone() else { return };
+            let Some((path, kind)) = current_media.borrow().clone() else {
+                return;
+            };
             if kind != router::MediaKind::Image || fs_busy.get() {
                 return;
             }
@@ -5758,7 +5921,9 @@ fn main() -> anyhow::Result<()> {
             start_aux();
             let export_fmt = render::image_edit::ExportFormat::from_extension(&target_ext);
             std::thread::spawn(move || {
-                let result = if let Some(fmt) = export_fmt && target_ext != old_ext {
+                let result = if let Some(fmt) = export_fmt
+                    && target_ext != old_ext
+                {
                     (|| -> anyhow::Result<()> {
                         let decoded = render::image_pass::decode_image_file(&path)?;
                         let pixels = decoded.pixels;
@@ -5781,7 +5946,11 @@ fn main() -> anyhow::Result<()> {
                 } else {
                     std::fs::rename(&path, &new_path).map_err(anyhow::Error::from)
                 };
-                let _ = tx.send(FsEvent::Renamed { old: path, new: new_path, result });
+                let _ = tx.send(FsEvent::Renamed {
+                    old: path,
+                    new: new_path,
+                    result,
+                });
             });
         })
     };
@@ -5805,7 +5974,9 @@ fn main() -> anyhow::Result<()> {
         let weak = ui.as_weak();
         ui.on_save_direct_requested(move || {
             let Some(ui) = weak.upgrade() else { return };
-            let Some((path, kind)) = current_media.borrow().clone() else { return };
+            let Some((path, kind)) = current_media.borrow().clone() else {
+                return;
+            };
             if kind != router::MediaKind::Image {
                 return;
             }
@@ -6038,13 +6209,13 @@ fn main() -> anyhow::Result<()> {
             let weak = weak.clone();
             move || {
                 let Some(ui) = weak.upgrade() else { return };
-                if let Some(dir) = dialog::pick_dir("Целевая папка пакетной обработки") {
+                if let Some(dir) = dialog::pick_dir("Целевая папка пакетной обработки")
+                {
                     ui.set_batch_out_dir(dir.display().to_string().into());
                 }
             }
         });
     }
-
 
     ui.show()?;
 
@@ -6199,92 +6370,92 @@ fn main() -> anyhow::Result<()> {
         .map(str::trim)
     {
         match panel {
-        // Панели редактора изображений (проверка вёрстки поверх живого кадра).
-        "crop" => {
-            editor.borrow_mut().crop_begin();
-            tracing::info!(target: "app", "KOMA_PANEL=crop: режим кропа на старте");
-        }
-        "color" => {
-            ui.set_color_open(true);
-            tracing::info!(target: "app", "KOMA_PANEL=color: панель цвета на старте");
-        }
-        "trans" => {
-            ui.set_trans_popover_open(true);
-            tracing::info!(target: "app", "KOMA_PANEL=trans: поповер трансформации");
-        }
-        "view" => {
-            ui.set_view_popover_open(true);
-            tracing::info!(target: "app", "KOMA_PANEL=view: поповер вида");
-        }
-        "file" => {
-            ui.set_file_popover_open(true);
-            tracing::info!(target: "app", "KOMA_PANEL=file: поповер файла");
-        }
-        "bg" => {
-            ui.set_bg_open(true);
-            // Сразу режим «Свой цвет» с пикером (проверка вёрстки пикера).
-            let hex = std::env::var("KOMA_BG_COLOR").unwrap_or_else(|_| "#12121a".into());
-            apply_bg_custom(&ui, &editor, &hex);
-            tracing::info!(target: "app", "KOMA_PANEL=bg: панель фона на старте (пикер)");
-        }
-        "menu" => {
-            // Контекстное меню ПКМ по центру-трети окна (проверка вёрстки);
-            // координаты - после map (окно до него нулевого размера).
-            ui.set_ctx_open(true);
-            let weak = ui.as_weak();
-            Box::leak(Box::new(slint::Timer::default())).start(
-                slint::TimerMode::SingleShot,
-                Duration::from_millis(400),
-                move || {
-                    let Some(ui) = weak.upgrade() else { return };
-                    let sf = ui.window().scale_factor();
-                    let size = ui.window().size();
-                    ui.set_ctx_x(size.width as f32 / sf / 2.0);
-                    ui.set_ctx_y(size.height as f32 / sf / 4.0);
-                },
-            );
-            tracing::info!(target: "app", "KOMA_PANEL=menu: контекстное меню на старте");
-        }
-        "resize" => {
-            editor.borrow_mut().resize_begin();
-            tracing::info!(target: "app", "KOMA_PANEL=resize: панель ресайза на старте");
-        }
-        "save" => {
-            editor.borrow_mut().save_begin();
-            tracing::info!(target: "app", "KOMA_PANEL=save: панель сохранения на старте");
-        }
-        "filmstrip" => {
-            ui.set_filmstrip_open(true);
-            tracing::info!(target: "app", "KOMA_PANEL=filmstrip: лента миниатюр на старте");
-        }
-        "tracks" | "tracks_covers" => {
-            let covers = panel == "tracks_covers";
-            ui.set_audio_list_open(true);
-            if covers {
-                ui.set_audio_list_mode(1);
+            // Панели редактора изображений (проверка вёрстки поверх живого кадра).
+            "crop" => {
+                editor.borrow_mut().crop_begin();
+                tracing::info!(target: "app", "KOMA_PANEL=crop: режим кропа на старте");
             }
-            // Синхронизация сразу (скан плейлиста мог прийти ДО установки
-            // флага - гонка с drain'ом в audio_poll); заявки метаданных -
-            // как при открытии через тумблер.
-            sync_audio_list(&ui, &playlist, &track_metas);
-            if request_track_meta(
-                &playlist,
-                &track_metas,
-                &track_meta_in_flight,
-                &track_meta_pending,
-                &track_jobs_tx,
-            ) > 0
-            {
-                start_aux();
+            "color" => {
+                ui.set_color_open(true);
+                tracing::info!(target: "app", "KOMA_PANEL=color: панель цвета на старте");
             }
-            tracing::info!(target: "app", covers, "KOMA_PANEL=tracks: панель «Треки» на старте");
-        }
-        "eyedropper" => {
-            let ed = Rc::clone(&editor);
-            let weak_ui = ui.as_weak();
-            let timer = Box::leak(Box::new(slint::Timer::default()));
-            let tick_timer = &*timer;
-            timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
+            "trans" => {
+                ui.set_trans_popover_open(true);
+                tracing::info!(target: "app", "KOMA_PANEL=trans: поповер трансформации");
+            }
+            "view" => {
+                ui.set_view_popover_open(true);
+                tracing::info!(target: "app", "KOMA_PANEL=view: поповер вида");
+            }
+            "file" => {
+                ui.set_file_popover_open(true);
+                tracing::info!(target: "app", "KOMA_PANEL=file: поповер файла");
+            }
+            "bg" => {
+                ui.set_bg_open(true);
+                // Сразу режим «Свой цвет» с пикером (проверка вёрстки пикера).
+                let hex = std::env::var("KOMA_BG_COLOR").unwrap_or_else(|_| "#12121a".into());
+                apply_bg_custom(&ui, &editor, &hex);
+                tracing::info!(target: "app", "KOMA_PANEL=bg: панель фона на старте (пикер)");
+            }
+            "menu" => {
+                // Контекстное меню ПКМ по центру-трети окна (проверка вёрстки);
+                // координаты - после map (окно до него нулевого размера).
+                ui.set_ctx_open(true);
+                let weak = ui.as_weak();
+                Box::leak(Box::new(slint::Timer::default())).start(
+                    slint::TimerMode::SingleShot,
+                    Duration::from_millis(400),
+                    move || {
+                        let Some(ui) = weak.upgrade() else { return };
+                        let sf = ui.window().scale_factor();
+                        let size = ui.window().size();
+                        ui.set_ctx_x(size.width as f32 / sf / 2.0);
+                        ui.set_ctx_y(size.height as f32 / sf / 4.0);
+                    },
+                );
+                tracing::info!(target: "app", "KOMA_PANEL=menu: контекстное меню на старте");
+            }
+            "resize" => {
+                editor.borrow_mut().resize_begin();
+                tracing::info!(target: "app", "KOMA_PANEL=resize: панель ресайза на старте");
+            }
+            "save" => {
+                editor.borrow_mut().save_begin();
+                tracing::info!(target: "app", "KOMA_PANEL=save: панель сохранения на старте");
+            }
+            "filmstrip" => {
+                ui.set_filmstrip_open(true);
+                tracing::info!(target: "app", "KOMA_PANEL=filmstrip: лента миниатюр на старте");
+            }
+            "tracks" | "tracks_covers" => {
+                let covers = panel == "tracks_covers";
+                ui.set_audio_list_open(true);
+                if covers {
+                    ui.set_audio_list_mode(1);
+                }
+                // Синхронизация сразу (скан плейлиста мог прийти ДО установки
+                // флага - гонка с drain'ом в audio_poll); заявки метаданных -
+                // как при открытии через тумблер.
+                sync_audio_list(&ui, &playlist, &track_metas);
+                if request_track_meta(
+                    &playlist,
+                    &track_metas,
+                    &track_meta_in_flight,
+                    &track_meta_pending,
+                    &track_jobs_tx,
+                ) > 0
+                {
+                    start_aux();
+                }
+                tracing::info!(target: "app", covers, "KOMA_PANEL=tracks: панель «Треки» на старте");
+            }
+            "eyedropper" => {
+                let ed = Rc::clone(&editor);
+                let weak_ui = ui.as_weak();
+                let timer = Box::leak(Box::new(slint::Timer::default()));
+                let tick_timer = &*timer;
+                timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
                 let Some(ui) = weak_ui.upgrade() else { return };
                 if !ui.get_has_image() {
                     return;
@@ -6301,187 +6472,195 @@ fn main() -> anyhow::Result<()> {
                     tracing::info!(target: "app", hex = %hex, "KOMA_PANEL=eyedropper: пипетка активирована на кадре");
                 }
             });
-            tracing::info!(target: "app", "KOMA_PANEL=eyedropper: пипетка на старте");
-        }
-        "rename" => {
-            // Диалог переименования с реальным именем открытого файла
-            // (клик по панели не нужен - проверка вёрстки).
-            if early_decode
-                && let Some(path) = cli_arg.as_ref()
-            {
-                let base = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let ext = path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default()
-                    .to_string();
-                ui.set_rename_base(base.clone().into());
-                ui.set_rename_ext(ext.clone().into());
-                ui.set_rename_new_ext(ext.into());
-                ui.set_rename_text(base.into());
+                tracing::info!(target: "app", "KOMA_PANEL=eyedropper: пипетка на старте");
             }
-            ui.set_rename_open(true);
-            tracing::info!(target: "app", "KOMA_PANEL=rename: диалог переименования на старте");
-        }
-        "overwrite" => {
-            ui.set_overwrite_name("фото-2026-11-16.png".into());
-            ui.set_overwrite_open(true);
-            tracing::info!(target: "app", "KOMA_PANEL=overwrite: подтверждение перезаписи на старте");
-        }
-        "batch" => {
-            ui.set_batch_open(true);
-            tracing::info!(target: "app", "KOMA_PANEL=batch: панель пакетной обработки на старте");
-        }
-        "volume" => {
-            ui.set_audio_vol_open(true);
-            tracing::info!(target: "app", "KOMA_PANEL=volume: поповер громкости аудио");
-        }
-        "speed" => {
-            ui.set_audio_speed_open(true);
-            tracing::info!(target: "app", "KOMA_PANEL=speed: поповер скорости аудио");
-        }
-        "eq" => {
-            ui.set_audio_eq_open(true);
-            tracing::info!(target: "app", "KOMA_PANEL=eq: 10-полосный эквалайзер");
-        }
-        "edit" => {
-            ui.set_audio_edit_open(true);
-            let dur = ui.get_duration_sec() as f64;
-            let dur = if dur > 0.0 { dur } else { 10.0 };
-            let initial = audio::edit::AudioEditState {
-                trim_start_sec: 0.0,
-                trim_end_sec: dur,
-                fade_in_sec: 0.0,
-                fade_out_sec: 0.0,
-                gain_db: 0.0,
-                include_eq_and_speed: true,
-            };
-            *audio_edit_history.borrow_mut() = audio::edit::AudioEditHistory::new(initial);
-            sync_audio_edit_ui(&ui, &audio_edit_history.borrow(), dur);
-            tracing::info!(target: "app", "KOMA_PANEL=edit: редактор аудио Trim/Fade");
-        }
-        "tags" => {
-            if let Some((path, _)) = current_media.borrow().as_ref() {
-                if let Ok(tags) = audio::tags::AudioMetadataTags::read_from_file(path) {
-                    ui.set_audio_tags_title(tags.title.as_str().into());
-                    ui.set_audio_tags_artist(tags.artist.as_str().into());
-                    ui.set_audio_tags_album(tags.album.as_str().into());
-                    ui.set_audio_tags_album_artist(tags.album_artist.as_str().into());
-                    ui.set_audio_tags_year(tags.year.as_str().into());
-                    ui.set_audio_tags_track(tags.track_number.as_str().into());
-                    ui.set_audio_tags_genre(tags.genre.as_str().into());
+            "rename" => {
+                // Диалог переименования с реальным именем открытого файла
+                // (клик по панели не нужен - проверка вёрстки).
+                if early_decode && let Some(path) = cli_arg.as_ref() {
+                    let base = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let ext = path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    ui.set_rename_base(base.clone().into());
+                    ui.set_rename_ext(ext.clone().into());
+                    ui.set_rename_new_ext(ext.into());
+                    ui.set_rename_text(base.into());
                 }
-            } else {
-                ui.set_audio_tags_title("Koma Test Track".into());
-                ui.set_audio_tags_artist("Antigravity".into());
-                ui.set_audio_tags_album("Test Album".into());
-                ui.set_audio_tags_album_artist("Antigravity".into());
-                ui.set_audio_tags_year("2026".into());
-                ui.set_audio_tags_track("1".into());
-                ui.set_audio_tags_genre("Electronic".into());
+                ui.set_rename_open(true);
+                tracing::info!(target: "app", "KOMA_PANEL=rename: диалог переименования на старте");
             }
-            ui.set_audio_tags_open(true);
-            tracing::info!(target: "app", "KOMA_PANEL=tags: диалог тегов аудио");
-        }
-        "export" => {
-            let formats = audio::export::get_available_export_formats();
-            let format_labels: Vec<slint::SharedString> =
-                formats.iter().map(|f| f.label().into()).collect();
-            *export_formats.borrow_mut() = formats;
-            ui.set_audio_export_formats(slint::ModelRc::new(slint::VecModel::from(
-                format_labels,
-            )));
-            ui.set_audio_export_selected_format(0);
-            ui.set_audio_export_selected_bitrate(3); // 256 kbps
-            ui.set_audio_export_exporting(false);
-            ui.set_audio_export_progress(0.0);
-            ui.set_audio_export_status(String::new().into());
-            if let Some((path, _)) = current_media.borrow().as_ref() {
-                let parent = path.parent().unwrap_or(Path::new(""));
-                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
-                let ext = export_formats.borrow().first().map_or("wav", |f| f.extension());
-                let default_output = parent.join(format!("{stem}_edited.{ext}"));
-                ui.set_audio_export_path(default_output.to_string_lossy().to_string().into());
-            } else {
-                ui.set_audio_export_path("/tmp/track_edited.wav".into());
+            "overwrite" => {
+                ui.set_overwrite_name("фото-2026-11-16.png".into());
+                ui.set_overwrite_open(true);
+                tracing::info!(target: "app", "KOMA_PANEL=overwrite: подтверждение перезаписи на старте");
             }
-            ui.set_audio_export_open(true);
-            tracing::info!(target: "app", "KOMA_PANEL=export: окно экспорта аудио");
-        }
-        "viz" => {
-            ui.set_audio_viz_open(true);
-            player.borrow().set_visualizer_enabled(true);
-            run_start_viz(&start_viz_slot);
-            tracing::info!(target: "app", "KOMA_PANEL=viz: спектроанализатор");
-        }
-        "zoom" | "cover_zoom" => {
-            ui.set_audio_cover_zoomed(true);
-            tracing::info!(target: "app", "KOMA_PANEL=zoom: увеличенная обложка аудио");
-        }
-        // Панели видео-режима (проверка вёрстки поверх кадра; HUD видим).
-        "video_speed" => {
-            ui.set_video_speed_open(true);
-            tracing::info!(target: "app", "KOMA_PANEL=video_speed: поповер скорости видео");
-        }
-        "video_geo" => {
-            ui.set_video_geo_open(true);
-            tracing::info!(target: "app", "KOMA_PANEL=video_geo: поповер геометрии видео");
-        }
-        "video_color" => {
-            ui.set_video_color_open(true);
-            tracing::info!(target: "app", "KOMA_PANEL=video_color: панель цвета видео");
-        }
-        "video_crop" => {
-            // Режим кропа: рамка — весь кадр (геометрия считается по
-            // метаданным, без ожидания отрисовки; окно видео по желанию).
-            ui.set_video_speed_open(false);
-            ui.set_video_geo_open(false);
-            ui.set_video_color_open(false);
-            ui.set_video_crop_open(true);
-            *video_crop_editing.borrow_mut() = None;
-            video_crop_ratio.set(0);
-            ui.set_video_crop_ratio_index(0);
-            sync_video_edits(&ui, &renderer, &video_history);
-            sync_video_crop_ui(&ui, &player, &video_history, &video_crop_editing);
-            tracing::info!(target: "app", "KOMA_PANEL=video_crop: кроп-оверлей видео");
-        }
-        "settings" => {
-            refresh_settings_panel(&ui, &video_prefs.borrow());
-            ui.set_settings_open(true);
-            tracing::info!(target: "app", "KOMA_PANEL=settings: панель открыта на старте");
-        }
-        "info" => {
-            if early_decode {
-                diag_info_pending.set(true);
-            } else {
-                // Аудио/видео: характеристики приходят асинхронно (событие
-                // Started / первый кадр) - открыть с задержкой, имитируя
-                // реальное нажатие I после старта воспроизведения.
-                let weak = ui.as_weak();
-                let renderer = Rc::clone(&renderer);
-                let player = Rc::clone(&player);
-                let current_media = Rc::clone(&current_media);
-                let audio_info = Rc::clone(&audio_info);
-                let gps_slot = Rc::clone(&gps_slot);
-                // Таймер намеренно «утекает» (diagnostic-хук живёт весь
-                // процесс): сброшенный Timer остановился бы до срабатывания.
-                Box::leak(Box::new(slint::Timer::default())).start(
-                    slint::TimerMode::SingleShot,
-                    Duration::from_millis(1200),
-                    move || {
-                        let Some(ui) = weak.upgrade() else { return };
-                        refresh_info_panel(&ui, &renderer, &player, &current_media, &audio_info, &gps_slot);
-                        ui.set_info_open(true);
-                    },
-                );
+            "batch" => {
+                ui.set_batch_open(true);
+                tracing::info!(target: "app", "KOMA_PANEL=batch: панель пакетной обработки на старте");
             }
-            tracing::info!(target: "app", "KOMA_PANEL=info: панель характеристик на старте");
-        }
-        _ => {}
+            "volume" => {
+                ui.set_audio_vol_open(true);
+                tracing::info!(target: "app", "KOMA_PANEL=volume: поповер громкости аудио");
+            }
+            "speed" => {
+                ui.set_audio_speed_open(true);
+                tracing::info!(target: "app", "KOMA_PANEL=speed: поповер скорости аудио");
+            }
+            "eq" => {
+                ui.set_audio_eq_open(true);
+                tracing::info!(target: "app", "KOMA_PANEL=eq: 10-полосный эквалайзер");
+            }
+            "edit" => {
+                ui.set_audio_edit_open(true);
+                let dur = ui.get_duration_sec() as f64;
+                let dur = if dur > 0.0 { dur } else { 10.0 };
+                let initial = audio::edit::AudioEditState {
+                    trim_start_sec: 0.0,
+                    trim_end_sec: dur,
+                    fade_in_sec: 0.0,
+                    fade_out_sec: 0.0,
+                    gain_db: 0.0,
+                    include_eq_and_speed: true,
+                };
+                *audio_edit_history.borrow_mut() = audio::edit::AudioEditHistory::new(initial);
+                sync_audio_edit_ui(&ui, &audio_edit_history.borrow(), dur);
+                tracing::info!(target: "app", "KOMA_PANEL=edit: редактор аудио Trim/Fade");
+            }
+            "tags" => {
+                if let Some((path, _)) = current_media.borrow().as_ref() {
+                    if let Ok(tags) = audio::tags::AudioMetadataTags::read_from_file(path) {
+                        ui.set_audio_tags_title(tags.title.as_str().into());
+                        ui.set_audio_tags_artist(tags.artist.as_str().into());
+                        ui.set_audio_tags_album(tags.album.as_str().into());
+                        ui.set_audio_tags_album_artist(tags.album_artist.as_str().into());
+                        ui.set_audio_tags_year(tags.year.as_str().into());
+                        ui.set_audio_tags_track(tags.track_number.as_str().into());
+                        ui.set_audio_tags_genre(tags.genre.as_str().into());
+                    }
+                } else {
+                    ui.set_audio_tags_title("Koma Test Track".into());
+                    ui.set_audio_tags_artist("Antigravity".into());
+                    ui.set_audio_tags_album("Test Album".into());
+                    ui.set_audio_tags_album_artist("Antigravity".into());
+                    ui.set_audio_tags_year("2026".into());
+                    ui.set_audio_tags_track("1".into());
+                    ui.set_audio_tags_genre("Electronic".into());
+                }
+                ui.set_audio_tags_open(true);
+                tracing::info!(target: "app", "KOMA_PANEL=tags: диалог тегов аудио");
+            }
+            "export" => {
+                let formats = audio::export::get_available_export_formats();
+                let format_labels: Vec<slint::SharedString> =
+                    formats.iter().map(|f| f.label().into()).collect();
+                *export_formats.borrow_mut() = formats;
+                ui.set_audio_export_formats(slint::ModelRc::new(slint::VecModel::from(
+                    format_labels,
+                )));
+                ui.set_audio_export_selected_format(0);
+                ui.set_audio_export_selected_bitrate(3); // 256 kbps
+                ui.set_audio_export_exporting(false);
+                ui.set_audio_export_progress(0.0);
+                ui.set_audio_export_status(String::new().into());
+                if let Some((path, _)) = current_media.borrow().as_ref() {
+                    let parent = path.parent().unwrap_or(Path::new(""));
+                    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
+                    let ext = export_formats
+                        .borrow()
+                        .first()
+                        .map_or("wav", |f| f.extension());
+                    let default_output = parent.join(format!("{stem}_edited.{ext}"));
+                    ui.set_audio_export_path(default_output.to_string_lossy().to_string().into());
+                } else {
+                    ui.set_audio_export_path("/tmp/track_edited.wav".into());
+                }
+                ui.set_audio_export_open(true);
+                tracing::info!(target: "app", "KOMA_PANEL=export: окно экспорта аудио");
+            }
+            "viz" => {
+                ui.set_audio_viz_open(true);
+                player.borrow().set_visualizer_enabled(true);
+                run_start_viz(&start_viz_slot);
+                tracing::info!(target: "app", "KOMA_PANEL=viz: спектроанализатор");
+            }
+            "zoom" | "cover_zoom" => {
+                ui.set_audio_cover_zoomed(true);
+                tracing::info!(target: "app", "KOMA_PANEL=zoom: увеличенная обложка аудио");
+            }
+            // Панели видео-режима (проверка вёрстки поверх кадра; HUD видим).
+            "video_speed" => {
+                ui.set_video_speed_open(true);
+                tracing::info!(target: "app", "KOMA_PANEL=video_speed: поповер скорости видео");
+            }
+            "video_geo" => {
+                ui.set_video_geo_open(true);
+                tracing::info!(target: "app", "KOMA_PANEL=video_geo: поповер геометрии видео");
+            }
+            "video_color" => {
+                ui.set_video_color_open(true);
+                tracing::info!(target: "app", "KOMA_PANEL=video_color: панель цвета видео");
+            }
+            "video_crop" => {
+                // Режим кропа: рамка — весь кадр (геометрия считается по
+                // метаданным, без ожидания отрисовки; окно видео по желанию).
+                ui.set_video_speed_open(false);
+                ui.set_video_geo_open(false);
+                ui.set_video_color_open(false);
+                ui.set_video_crop_open(true);
+                *video_crop_editing.borrow_mut() = None;
+                video_crop_ratio.set(0);
+                ui.set_video_crop_ratio_index(0);
+                sync_video_edits(&ui, &renderer, &video_history);
+                sync_video_crop_ui(&ui, &player, &video_history, &video_crop_editing);
+                tracing::info!(target: "app", "KOMA_PANEL=video_crop: кроп-оверлей видео");
+            }
+            "settings" => {
+                refresh_settings_panel(&ui, &video_prefs.borrow());
+                ui.set_settings_open(true);
+                tracing::info!(target: "app", "KOMA_PANEL=settings: панель открыта на старте");
+            }
+            "info" => {
+                if early_decode {
+                    diag_info_pending.set(true);
+                } else {
+                    // Аудио/видео: характеристики приходят асинхронно (событие
+                    // Started / первый кадр) - открыть с задержкой, имитируя
+                    // реальное нажатие I после старта воспроизведения.
+                    let weak = ui.as_weak();
+                    let renderer = Rc::clone(&renderer);
+                    let player = Rc::clone(&player);
+                    let current_media = Rc::clone(&current_media);
+                    let audio_info = Rc::clone(&audio_info);
+                    let gps_slot = Rc::clone(&gps_slot);
+                    // Таймер намеренно «утекает» (diagnostic-хук живёт весь
+                    // процесс): сброшенный Timer остановился бы до срабатывания.
+                    Box::leak(Box::new(slint::Timer::default())).start(
+                        slint::TimerMode::SingleShot,
+                        Duration::from_millis(1200),
+                        move || {
+                            let Some(ui) = weak.upgrade() else { return };
+                            refresh_info_panel(
+                                &ui,
+                                &renderer,
+                                &player,
+                                &current_media,
+                                &audio_info,
+                                &gps_slot,
+                            );
+                            ui.set_info_open(true);
+                        },
+                    );
+                }
+                tracing::info!(target: "app", "KOMA_PANEL=info: панель характеристик на старте");
+            }
+            _ => {}
         }
     }
 
@@ -6490,7 +6669,10 @@ fn main() -> anyhow::Result<()> {
     // "rot=1,flip_h,aspect=4,crop=0.1,0.1,0.7,0.75,br=0.1,con=1.2,sat=1.3,
     //  gam=1.1,exp=0.3,temp=0.4,tint=-0.2,sharp=0.8" (поворот/флипы/аспект/
     //  кроп в нормированных координатах/цветовые поля 0..1 слайдера).
-    if let Some(spec) = std::env::var("KOMA_VIDEO_EDITS").ok().filter(|s| !s.is_empty()) {
+    if let Some(spec) = std::env::var("KOMA_VIDEO_EDITS")
+        .ok()
+        .filter(|s| !s.is_empty())
+    {
         let mut edits = VideoEdits::default();
         let mut crop_fields = Vec::new();
         for token in spec.split(',').map(str::trim).filter(|t| !t.is_empty()) {
@@ -6499,24 +6681,48 @@ fn main() -> anyhow::Result<()> {
                 "rot" => edits.quarter_turns = val.parse::<u8>().unwrap_or(0) % 4,
                 "flip_h" => edits.flip_h = true,
                 "flip_v" => edits.flip_v = true,
-                "aspect" => edits.aspect = video_tools::AspectMode::from_index(val.parse().unwrap_or(0)),
+                "aspect" => {
+                    edits.aspect = video_tools::AspectMode::from_index(val.parse().unwrap_or(0))
+                }
                 // Формат "crop=x0:y0:x1:y1" (двоеточия — запятые заняты
                 // разделителем токенов).
-                "crop" => crop_fields.extend(val.split(':').filter_map(|v| v.trim().parse::<f32>().ok())),
-                "br" => video_tools::set_color_field(&mut edits.color, 0, val.parse().unwrap_or(0.5)),
-                "con" => video_tools::set_color_field(&mut edits.color, 1, val.parse().unwrap_or(0.27)),
-                "sat" => video_tools::set_color_field(&mut edits.color, 2, val.parse().unwrap_or(0.333)),
-                "gam" => video_tools::set_color_field(&mut edits.color, 3, val.parse().unwrap_or(0.2)),
-                "exp" => video_tools::set_color_field(&mut edits.color, 4, val.parse().unwrap_or(0.5)),
-                "temp" => video_tools::set_color_field(&mut edits.color, 5, val.parse().unwrap_or(0.5)),
-                "tint" => video_tools::set_color_field(&mut edits.color, 6, val.parse().unwrap_or(0.5)),
-                "sharp" => video_tools::set_color_field(&mut edits.color, 7, val.parse().unwrap_or(0.0)),
+                "crop" => {
+                    crop_fields.extend(val.split(':').filter_map(|v| v.trim().parse::<f32>().ok()))
+                }
+                "br" => {
+                    video_tools::set_color_field(&mut edits.color, 0, val.parse().unwrap_or(0.5))
+                }
+                "con" => {
+                    video_tools::set_color_field(&mut edits.color, 1, val.parse().unwrap_or(0.27))
+                }
+                "sat" => {
+                    video_tools::set_color_field(&mut edits.color, 2, val.parse().unwrap_or(0.333))
+                }
+                "gam" => {
+                    video_tools::set_color_field(&mut edits.color, 3, val.parse().unwrap_or(0.2))
+                }
+                "exp" => {
+                    video_tools::set_color_field(&mut edits.color, 4, val.parse().unwrap_or(0.5))
+                }
+                "temp" => {
+                    video_tools::set_color_field(&mut edits.color, 5, val.parse().unwrap_or(0.5))
+                }
+                "tint" => {
+                    video_tools::set_color_field(&mut edits.color, 6, val.parse().unwrap_or(0.5))
+                }
+                "sharp" => {
+                    video_tools::set_color_field(&mut edits.color, 7, val.parse().unwrap_or(0.0))
+                }
                 _ => {}
             }
         }
         if crop_fields.len() == 4 {
-            let (x0, y0, x1, y1) =
-                (crop_fields[0], crop_fields[1], crop_fields[2], crop_fields[3]);
+            let (x0, y0, x1, y1) = (
+                crop_fields[0],
+                crop_fields[1],
+                crop_fields[2],
+                crop_fields[3],
+            );
             if x1 > x0 && y1 > y0 {
                 edits.crop = Some(video_tools::CropRect::new(
                     x0.clamp(0.0, 1.0),
@@ -6558,9 +6764,9 @@ fn main() -> anyhow::Result<()> {
     // Применяется дважды: до показа и после (часть композиторов игнорирует
     // размер до map). Часть композиторов (тайлинг) может не применяет вообще.
     if let Ok(spec) = std::env::var("KOMA_WIN")
-        && let Some((w, h)) = spec.split_once('x').and_then(|(a, b)| {
-            Some((a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?))
-        })
+        && let Some((w, h)) = spec
+            .split_once('x')
+            .and_then(|(a, b)| Some((a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?)))
     {
         ui.window().set_size(slint::LogicalSize::new(w, h));
         let weak = ui.as_weak();
@@ -6605,7 +6811,10 @@ fn main() -> anyhow::Result<()> {
             .get(1)
             .and_then(|f| render::image_edit::ExportFormat::from_extension(f))
             .unwrap_or_default();
-        let quality = parts.get(2).and_then(|q| q.parse::<u8>().ok()).unwrap_or(90);
+        let quality = parts
+            .get(2)
+            .and_then(|q| q.parse::<u8>().ok())
+            .unwrap_or(90);
         // Экспорт после декода и применения KOMA_EDIT: опрос готовности
         // (снапшот есть, bake-воркеры завершились) вместо фиксированной
         // задержки - декод/выпекание крупных изображений непредсказуемы
@@ -6734,7 +6943,10 @@ fn main() -> anyhow::Result<()> {
     }
 
     // ---- Диагностический env-хук: KOMA_FS="rename:<новое имя>" ----
-    if let Some(spec) = std::env::var("KOMA_FS").ok().filter(|s| s.starts_with("rename:")) {
+    if let Some(spec) = std::env::var("KOMA_FS")
+        .ok()
+        .filter(|s| s.starts_with("rename:"))
+    {
         let new_name = spec.trim_start_matches("rename:").to_string();
         if !new_name.is_empty() {
             let apply_rename = Rc::clone(&apply_rename);

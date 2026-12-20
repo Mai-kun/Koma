@@ -75,7 +75,10 @@ impl AvError {
     /// Обернуть отрицательный код libav* (например, возвращённый
     /// `av_read_frame`/`avcodec_*`).
     pub fn new(code: c_int, context: &str) -> Self {
-        Self { code, message: context.to_string() }
+        Self {
+            code,
+            message: context.to_string(),
+        }
     }
 
     #[allow(dead_code)] // используется тестами/будущими пассами
@@ -91,7 +94,7 @@ pub mod ffi {
     use core::ffi::c_int;
     use std::path::Path;
 
-    use super::{AvError, AVERROR_EOF};
+    use super::{AVERROR_EOF, AvError};
     use crate::media::ffmpeg_lazy::AVERROR_EAGAIN;
     use ffmpeg_sys_next as av;
 
@@ -119,7 +122,12 @@ pub mod ffi {
             let mut ptr: *mut av::AVFormatContext = core::ptr::null_mut();
             // SAFETY: cpath — валидная C-строка; ps — корректный out-параметр.
             let code = unsafe {
-                av::avformat_open_input(&mut ptr, cpath.as_ptr(), core::ptr::null_mut(), core::ptr::null_mut())
+                av::avformat_open_input(
+                    &mut ptr,
+                    cpath.as_ptr(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                )
             };
             if code < 0 {
                 return Err(AvError::new(code, "avformat_open_input"));

@@ -83,10 +83,7 @@ fn sniff_magic(path: &Path) -> Option<MediaKind> {
             || (m.len() >= 2 && m[0] == 0xFF && m[1] & 0xE0 == 0xE0)
         {
             Some(MediaKind::Audio)
-        } else if starts(b"\x89PNG")
-            || starts(b"\xFF\xD8\xFF")
-            || starts(b"GIF8")
-            || starts(b"BM")
+        } else if starts(b"\x89PNG") || starts(b"\xFF\xD8\xFF") || starts(b"GIF8") || starts(b"BM")
         {
             Some(MediaKind::Image)
         } else if m.len() >= 8 && &m[4..8] == b"ftyp" {
@@ -156,7 +153,10 @@ pub fn scan_playlist(path: &Path) -> Vec<MediaFile> {
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let (mut i, mut j) = (0usize, 0usize);
     while i < a.len() && j < b.len() {
-        let (da, db) = (a.as_bytes()[i].is_ascii_digit(), b.as_bytes()[j].is_ascii_digit());
+        let (da, db) = (
+            a.as_bytes()[i].is_ascii_digit(),
+            b.as_bytes()[j].is_ascii_digit(),
+        );
         match (da, db) {
             (true, true) => {
                 // Число: пропускаем ведущие нули, сравниваем значащие части.
@@ -170,14 +170,8 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
                 }
                 let na = &a.as_bytes()[s0..i];
                 let nb = &b.as_bytes()[t0..j];
-                let sa = na
-                    .iter()
-                    .position(|&c| c != b'0')
-                    .unwrap_or(na.len());
-                let sb = nb
-                    .iter()
-                    .position(|&c| c != b'0')
-                    .unwrap_or(nb.len());
+                let sa = na.iter().position(|&c| c != b'0').unwrap_or(na.len());
+                let sb = nb.iter().position(|&c| c != b'0').unwrap_or(nb.len());
                 let (ma, mb) = (&na[sa..], &nb[sb..]);
                 let ord = ma.len().cmp(&mb.len()).then_with(|| ma.cmp(mb));
                 if ord != Ordering::Equal {
@@ -509,7 +503,10 @@ mod tests {
         assert_eq!(natural_cmp("", ""), Ordering::Equal);
         assert_eq!(natural_cmp("ab", "abc"), Ordering::Less);
         // Многозначные числа без переполнения.
-        assert_eq!(natural_cmp("99999999999999999999", "100000000000000000000"), Ordering::Less);
+        assert_eq!(
+            natural_cmp("99999999999999999999", "100000000000000000000"),
+            Ordering::Less
+        );
     }
 
     #[test]
@@ -534,7 +531,11 @@ mod tests {
             ("noext_id3", b"ID3\x04\x00", MediaKind::Audio),
             ("noext_mp3sync", &[0xFF, 0xFB, 0x90, 0x00], MediaKind::Audio),
             ("noext_wav", b"RIFF\x04\x00\x00\x00WAVE", MediaKind::Audio),
-            ("noext_webp", b"RIFF\x04\x00\x00\x00WEBPVP8 ", MediaKind::Image),
+            (
+                "noext_webp",
+                b"RIFF\x04\x00\x00\x00WEBPVP8 ",
+                MediaKind::Image,
+            ),
             ("noext_png", b"\x89PNG\r\n\x1a\n", MediaKind::Image),
             ("noext_jpg", b"\xFF\xD8\xFF\xE0", MediaKind::Image),
             ("noext_gif", b"GIF89a", MediaKind::Image),
@@ -609,7 +610,11 @@ mod tests {
 
         let opened = dir.join("2.flac");
         let pl = Playlist::new_around(&opened);
-        assert_eq!(pl.len(), 3, "только файлы верхнего уровня поддерживаемых типов");
+        assert_eq!(
+            pl.len(),
+            3,
+            "только файлы верхнего уровня поддерживаемых типов"
+        );
         // Обход от курсора открытого файла: плейлист отсортирован натурально
         // (1.mkv < 2.flac < 10.jpg), обход идёт по кругу от 2.flac.
         let names: Vec<String> = {
@@ -629,7 +634,11 @@ mod tests {
             }
             out
         };
-        assert_eq!(names, ["2.flac", "10.jpg", "1.mkv"], "натуральный циклический порядок");
+        assert_eq!(
+            names,
+            ["2.flac", "10.jpg", "1.mkv"],
+            "натуральный циклический порядок"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -645,7 +654,11 @@ mod tests {
         let ghost = dir.join("deleted.png");
         let pl = Playlist::new_around(&ghost);
         assert_eq!(pl.len(), 2, "файлы папки найдены");
-        assert_eq!(pl.current().unwrap().path, dir.join("a.png"), "курсор на первом элементе");
+        assert_eq!(
+            pl.current().unwrap().path,
+            dir.join("a.png"),
+            "курсор на первом элементе"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -670,17 +683,32 @@ mod tests {
         // Порядок: a.jpg, b.flac, c.mp4, d.png, e.mkv, f.webp.
         let mut pl = Playlist::new_around(&dir.join("a.jpg"));
         assert_eq!(pl.len(), 6);
-        assert_eq!(pl.step_kind(1, MediaKind::Image).unwrap().path, dir.join("d.png"));
-        assert_eq!(pl.step_kind(1, MediaKind::Image).unwrap().path, dir.join("f.webp"));
+        assert_eq!(
+            pl.step_kind(1, MediaKind::Image).unwrap().path,
+            dir.join("d.png")
+        );
+        assert_eq!(
+            pl.step_kind(1, MediaKind::Image).unwrap().path,
+            dir.join("f.webp")
+        );
         // Через круг назад: f.webp → d.png → a.jpg.
-        assert_eq!(pl.step_kind(-1, MediaKind::Image).unwrap().path, dir.join("d.png"));
-        assert_eq!(pl.step_kind(-1, MediaKind::Image).unwrap().path, dir.join("a.jpg"));
+        assert_eq!(
+            pl.step_kind(-1, MediaKind::Image).unwrap().path,
+            dir.join("d.png")
+        );
+        assert_eq!(
+            pl.step_kind(-1, MediaKind::Image).unwrap().path,
+            dir.join("a.jpg")
+        );
         // Единственное изображение: курсор не двигается.
         let mut one = Playlist::new_around(&dir.join("a.jpg"));
         // Сузим плейлист до одного элемента вручную (файлы уже на диске).
         one.items.truncate(1);
         one.index = 0;
-        assert_eq!(one.step_kind(1, MediaKind::Image).unwrap().path, dir.join("a.jpg"));
+        assert_eq!(
+            one.step_kind(1, MediaKind::Image).unwrap().path,
+            dir.join("a.jpg")
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -688,9 +716,10 @@ mod tests {
     #[test]
     fn step_kind_no_target_kind() {
         let mut pl = Playlist {
-            items: vec![
-                MediaFile { path: PathBuf::from("/x/a.mp3"), kind: MediaKind::Audio },
-            ],
+            items: vec![MediaFile {
+                path: PathBuf::from("/x/a.mp3"),
+                kind: MediaKind::Audio,
+            }],
             index: 0,
             ..Default::default()
         };
@@ -735,7 +764,11 @@ mod tests {
         let mut pl = Playlist::new_around(&dir.join("a.jpg"));
         let new_path = dir.join("renamed.jpg");
         assert!(pl.replace_path(&dir.join("a.jpg"), new_path.clone()));
-        assert_eq!(pl.current().unwrap().path, new_path, "курсор следует за файлом");
+        assert_eq!(
+            pl.current().unwrap().path,
+            new_path,
+            "курсор следует за файлом"
+        );
         // Чужой путь — false.
         assert!(!pl.replace_path(&dir.join("nope.jpg"), new_path.clone()));
         std::fs::remove_dir_all(&dir).ok();
@@ -757,7 +790,10 @@ mod tests {
         // 2. RepeatMode::Off - доходит до конца и останавливается (None)
         pl.set_repeat_mode(RepeatMode::Off);
         assert_eq!(pl.on_track_ended().unwrap().path, dir.join("2.flac"));
-        assert!(pl.on_track_ended().is_none(), "конец списка в режиме Off возвращает None");
+        assert!(
+            pl.on_track_ended().is_none(),
+            "конец списка в режиме Off возвращает None"
+        );
 
         // 3. RepeatMode::All - зацикливается по кругу
         pl.set_repeat_mode(RepeatMode::All);
@@ -797,7 +833,10 @@ mod tests {
         for _ in 0..4 {
             let next = pl.next().unwrap();
             let inserted = visited.insert(next.path.clone());
-            assert!(inserted, "в режиме shuffle каждый трек посещается ровно один раз");
+            assert!(
+                inserted,
+                "в режиме shuffle каждый трек посещается ровно один раз"
+            );
         }
         assert_eq!(visited.len(), 5, "все 5 треков пройдены без повторов");
 

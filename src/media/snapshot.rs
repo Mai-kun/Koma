@@ -88,7 +88,12 @@ pub unsafe fn render_snapshot_png(job: &SnapshotJob) -> anyhow::Result<Vec<u8>> 
 
         // Выход RGBA8: строка dst_w*4, без паддинга.
         let mut rgba: Vec<u8> = vec![0; dst_w as usize * dst_h as usize * 4];
-        let dst_data: [*mut u8; 4] = [rgba.as_mut_ptr(), core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut()];
+        let dst_data: [*mut u8; 4] = [
+            rgba.as_mut_ptr(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        ];
         let dst_stride: [i32; 4] = [(dst_w * 4) as i32, 0, 0, 0];
 
         // sws: конверсия кропа в RGBA8 родного разрешения.
@@ -360,7 +365,10 @@ mod tests {
     #[test]
     fn snapshot_name_format() {
         let name = snapshot_file_name(Some(Path::new("/media/clip.mkv")));
-        assert!(name.starts_with("clip_") && name.ends_with(".png"), "{name}");
+        assert!(
+            name.starts_with("clip_") && name.ends_with(".png"),
+            "{name}"
+        );
         let suffix = name.trim_start_matches("clip_").trim_end_matches(".png");
         assert_eq!(suffix.len(), 8, "ЧЧ-ММ-СС: {suffix}");
         assert_eq!(suffix.matches('-').count(), 2);
@@ -397,9 +405,11 @@ mod integration {
     #[test]
     #[ignore]
     fn snapshot_first_frame() {
-        use crate::{media::video_dec::VideoSession, render::image_edit::ColorAdjustment, video_tools};
-        let path = std::env::var("KOMA_REPRO_FILE")
-            .unwrap_or_else(|_| "/tmp/koma-video/test.mp4".into());
+        use crate::{
+            media::video_dec::VideoSession, render::image_edit::ColorAdjustment, video_tools,
+        };
+        let path =
+            std::env::var("KOMA_REPRO_FILE").unwrap_or_else(|_| "/tmp/koma-video/test.mp4".into());
         let _ = tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
             .with_test_writer()
@@ -415,7 +425,10 @@ mod integration {
         .expect("видео-сессия");
         // Первый кадр из очереди (конвейер декодирует без часов).
         let frame = loop {
-            match session.frame_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            match session
+                .frame_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+            {
                 Ok(crate::media::video_dec::FrameMsg::Frame(f)) => break f,
                 Ok(crate::media::video_dec::FrameMsg::Eof) => panic!("EOF до первого кадра"),
                 Err(err) => panic!("кадр не получен: {err}"),

@@ -34,19 +34,19 @@
 //! поколений. Субтитры перематывать не нужно: события подаются в libass с
 //! абсолютными временами и выбираются рендером по текущему времени.
 
-use core::ffi::{c_char, c_int, CStr};
+use core::ffi::{CStr, c_char, c_int};
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{bounded, Receiver, Sender};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use ffmpeg_sys_next as av;
 
 use crate::media::audio_dec::{AudioDecoder, AudioError, DecodeStatus};
-use crate::media::ffmpeg_lazy::{self, ffi, AVERROR_EAGAIN, AVERROR_EOF, AV_NOPTS_VALUE};
+use crate::media::ffmpeg_lazy::{self, AV_NOPTS_VALUE, AVERROR_EAGAIN, AVERROR_EOF, ffi};
 use crate::media::hwaccel;
 use crate::media::subtitles::{self, srt_to_ass_dialogue};
 
@@ -174,7 +174,10 @@ pub struct OwnedPacket {
 impl OwnedPacket {
     /// Переместить ссылку из `pkt` (для повторного чтения demux-потоком).
     pub fn from_pkt(serial: u64, pkt: &mut ffi::AvPacket) -> Self {
-        Self { serial, pkt: pkt.take() }
+        Self {
+            serial,
+            pkt: pkt.take(),
+        }
     }
 
     /// # Safety
@@ -434,10 +437,10 @@ impl AudioDecoder for ChannelAudioDecoder {
                         // Нет пакетов — пустой Progress: поток декодирования
                         // заснёт на 2 мс и повторит (см. player::decode_worker).
                         Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                            return Ok(DecodeStatus::Progress)
+                            return Ok(DecodeStatus::Progress);
                         }
                         Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                            return Ok(DecodeStatus::Eof)
+                            return Ok(DecodeStatus::Eof);
                         }
                     }
                 }
@@ -638,7 +641,14 @@ unsafe fn frame_pts_us(frame: *const av::AVFrame, time_base: av::AVRational, bas
         } else {
             0
         };
-        let us = av::av_rescale_q(p, time_base, av::AVRational { num: 1, den: 1_000_000 });
+        let us = av::av_rescale_q(
+            p,
+            time_base,
+            av::AVRational {
+                num: 1,
+                den: 1_000_000,
+            },
+        );
         (us - base_us).max(0) as u64
     }
 }
@@ -929,9 +939,8 @@ fn video_thread(
                     let pts = unsafe { (*owned.as_mut_ptr()).pts };
                     tracing::debug!(target: "video", pts, "первый пакет после отката");
                 }
-                let mut code = unsafe {
-                    av::avcodec_send_packet(codec.as_mut_ptr(), owned.as_mut_ptr())
-                };
+                let mut code =
+                    unsafe { av::avcodec_send_packet(codec.as_mut_ptr(), owned.as_mut_ptr()) };
                 if code == AVERROR_EAGAIN {
                     drain_frames!(continue);
                     if await_keyframe {
@@ -940,9 +949,8 @@ fn video_thread(
                         continue;
                     }
                     // SAFETY: контекст и пакет валидны (повтор после дренажа).
-                    code = unsafe {
-                        av::avcodec_send_packet(codec.as_mut_ptr(), owned.as_mut_ptr())
-                    };
+                    code =
+                        unsafe { av::avcodec_send_packet(codec.as_mut_ptr(), owned.as_mut_ptr()) };
                 }
                 if code < 0 && code != AVERROR_EAGAIN {
                     decode_errors += 1;
@@ -1004,7 +1012,8 @@ fn send_frame(
     let mut msg = Some(msg);
     let t0 = Instant::now();
     loop {
-        match frame_tx.try_send(msg.take().expect("сообщение кадра не потреблено")) {
+        match frame_tx.try_send(msg.take().expect("сообщение кадра не потреблено"))
+        {
             Ok(()) => {
                 let wait = t0.elapsed();
                 if wait > Duration::from_millis(20) {
@@ -1059,9 +1068,7 @@ fn demux_thread(
         // Аудио: предпочтительная дорожка или лучшая.
         let audio_index = match opts.audio_pref {
             Some(i) if i < fmt.nb_streams() && stream_is_audio(&fmt, i) => Some(i),
-            _ => fmt
-                .best_stream(av::AVMediaType::AVMEDIA_TYPE_AUDIO)
-                .ok(),
+            _ => fmt.best_stream(av::AVMediaType::AVMEDIA_TYPE_AUDIO).ok(),
         };
 
         // Списки дорожек и вшитые шрифты (attachments).
@@ -1074,11 +1081,7 @@ fn demux_thread(
         // Дорожка субтитров: явный выбор / лучшая (pref ASS/SSA) / нет.
         let sub_index = match opts.sub_pref {
             Some(None) => None,
-            Some(Some(i)) => streams
-                .subs
-                .iter()
-                .find(|s| s.index == i)
-                .map(|s| s.index),
+            Some(Some(i)) => streams.subs.iter().find(|s| s.index == i).map(|s| s.index),
             None => best_sub_stream(&streams).map(|s| s.index),
         };
 
@@ -1112,10 +1115,9 @@ fn demux_thread(
         // Видео-декодер: аппаратный с бесшовным откатом или программный.
         let (mut video_codec, video_params, hw_active) = if opts.hwaccel {
             // SAFETY: копия параметров валидного потока.
-            let mut params = unsafe {
-                ffi::AvCodecParams::copy_from_stream((*video_stream).codecpar)
-            }
-            .map_err(|e| e.to_string())?;
+            let mut params =
+                unsafe { ffi::AvCodecParams::copy_from_stream((*video_stream).codecpar) }
+                    .map_err(|e| e.to_string())?;
             match hwaccel::open_decoder(params.as_mut_ptr()) {
                 Ok((codec, setup)) => {
                     if setup.is_some() {
@@ -1130,19 +1132,16 @@ fn demux_thread(
                 Err(e) => {
                     tracing::info!(target: "video", error = %e, "hwaccel: откат на программный декодер");
                     // SAFETY: параметры валидного потока.
-                    let codec = ffi::AvCodecCtx::open_decoder(video_stream)
-                        .map_err(|e| e.to_string())?;
+                    let codec =
+                        ffi::AvCodecCtx::open_decoder(video_stream).map_err(|e| e.to_string())?;
                     (codec, params, false)
                 }
             }
         } else {
             // SAFETY: параметры валидного потока.
-            let params = unsafe {
-                ffi::AvCodecParams::copy_from_stream((*video_stream).codecpar)
-            }
-            .map_err(|e| e.to_string())?;
-            let codec = ffi::AvCodecCtx::open_decoder(video_stream)
+            let params = unsafe { ffi::AvCodecParams::copy_from_stream((*video_stream).codecpar) }
                 .map_err(|e| e.to_string())?;
+            let codec = ffi::AvCodecCtx::open_decoder(video_stream).map_err(|e| e.to_string())?;
             (codec, params, false)
         };
         // PTS кадров считаем в time_base потока (pkt_timebase).
@@ -1168,8 +1167,7 @@ fn demux_thread(
                 // SAFETY: индекс валиден.
                 let stream = unsafe { fmt.stream(i) };
                 let tb = unsafe { (*stream).time_base };
-                let mut codec = ffi::AvCodecCtx::open_decoder(stream)
-                    .map_err(|e| e.to_string())?;
+                let mut codec = ffi::AvCodecCtx::open_decoder(stream).map_err(|e| e.to_string())?;
                 // SAFETY: эксклюзивный доступ к контексту.
                 unsafe { (*codec.as_mut_ptr()).pkt_timebase = tb };
                 Ok((codec, tb))
@@ -1192,13 +1190,9 @@ fn demux_thread(
                         &c.ch_layout as *const av::AVChannelLayout,
                     )
                 };
-                let swr = ffi::Swr::to_stereo_f32(
-                    layout,
-                    sample_fmt,
-                    sample_rate,
-                    output_rate as i32,
-                )
-                .map_err(|e| e.to_string())?;
+                let swr =
+                    ffi::Swr::to_stereo_f32(layout, sample_fmt, sample_rate, output_rate as i32)
+                        .map_err(|e| e.to_string())?;
                 // Имя кодека и теги дорожки (панель «ⓘ»).
                 // SAFETY: валидные контекст и метаданные потока.
                 let (codec_name, tags) = unsafe {
@@ -1339,7 +1333,14 @@ fn demux_thread(
         let base_us = if start_time > 0 {
             // SAFETY: чистая арифметика libavutil.
             unsafe {
-                av::av_rescale_q(start_time, time_base, av::AVRational { num: 1, den: 1_000_000 })
+                av::av_rescale_q(
+                    start_time,
+                    time_base,
+                    av::AVRational {
+                        num: 1,
+                        den: 1_000_000,
+                    },
+                )
             }
         } else {
             0
@@ -1421,9 +1422,8 @@ fn demux_thread(
         unsafe {
             let par = (*fmt.stream(i)).codecpar;
             let (size, data) = ((*par).extradata_size, (*par).extradata);
-            (size > 0 && !data.is_null()).then(|| {
-                std::slice::from_raw_parts(data, size as usize).to_vec()
-            })
+            (size > 0 && !data.is_null())
+                .then(|| std::slice::from_raw_parts(data, size as usize).to_vec())
         }
     });
     let _ = ready_tx.send(Ok(SessionInit {
@@ -1459,7 +1459,7 @@ fn demux_thread(
     // Staging видеопакетов при полном канале (развязка с аудио — см. ниже).
     let mut video_staging: VecDeque<OwnedPacket> = VecDeque::new();
     let mut stop = false; // локальный флаг остановки (имя не `quit`: Arc-флаг
-                          // сессии с тем же смыслом передан в route-функции)
+    // сессии с тем же смыслом передан в route-функции)
 
     loop {
         // Команды UI-потока.
@@ -1476,7 +1476,10 @@ fn demux_thread(
                         let stream = fmt.stream(parts.video_index);
                         let ts = av::av_rescale_q(
                             us as i64,
-                            av::AVRational { num: 1, den: 1_000_000 },
+                            av::AVRational {
+                                num: 1,
+                                den: 1_000_000,
+                            },
                             (*stream).time_base,
                         );
                         seek_code = av::av_seek_frame(
@@ -1570,8 +1573,15 @@ fn demux_thread(
             let owned = OwnedPacket::from_pkt(serial.load(Ordering::Relaxed), &mut pkt);
             route_video(&video_pkt_tx, owned, &mut video_staging, &quit);
         } else if Some(idx) == parts.audio_index {
-            route_packet(&audio_pkt_tx, serial.load(Ordering::Relaxed), &mut pkt, &quit);
-        } else if Some(idx) == parts.sub_index && let Some(sub_ctx) = sub_codec.as_mut() {
+            route_packet(
+                &audio_pkt_tx,
+                serial.load(Ordering::Relaxed),
+                &mut pkt,
+                &quit,
+            );
+        } else if Some(idx) == parts.sub_index
+            && let Some(sub_ctx) = sub_codec.as_mut()
+        {
             // Субтитры декодируются здесь (текстовые кодеки — дёшево);
             // режим Off гейтит только рендер: события продолжают поступать,
             // чтобы включение субтитров «на лету» не давало пропусков.
@@ -1600,20 +1610,17 @@ fn demux_thread(
                             av::av_rescale_q(
                                 dur,
                                 tb,
-                                av::AVRational { num: 1, den: 1_000_000 },
+                                av::AVRational {
+                                    num: 1,
+                                    den: 1_000_000,
+                                },
                             )
                         }
                     } else {
                         0
                     }
                 };
-                decode_subtitle(
-                    &sub,
-                    pkt_dur_us,
-                    parts.base_us,
-                    &sub_tx,
-                    &mut pending,
-                );
+                decode_subtitle(&sub, pkt_dur_us, parts.base_us, &sub_tx, &mut pending);
                 // SAFETY: sub освобождается после обработки.
                 unsafe { av::avsubtitle_free(&mut sub) };
             }
@@ -1644,10 +1651,7 @@ fn send_eof_marker(tx: &Sender<Option<OwnedPacket>>, quit: &AtomicBool) {
 }
 
 /// Flush staging в канал (столько, сколько помещается; строго FIFO).
-fn flush_staging(
-    tx: &Sender<Option<OwnedPacket>>,
-    staging: &mut VecDeque<OwnedPacket>,
-) {
+fn flush_staging(tx: &Sender<Option<OwnedPacket>>, staging: &mut VecDeque<OwnedPacket>) {
     while let Some(owned) = staging.pop_front() {
         match tx.try_send(Some(owned)) {
             Ok(()) => {}
@@ -1708,11 +1712,7 @@ fn route_video(
 /// `try_send` + короткий сон; остановка сессии — по флагу `quit` (не по
 /// вычитыванию команд: см. [`send_eof_marker`]). Телеметрия: длительное
 /// ожидание места = обратное давление очереди (диагностика фризов).
-fn route_owned(
-    tx: &Sender<Option<OwnedPacket>>,
-    mut owned: OwnedPacket,
-    quit: &AtomicBool,
-) {
+fn route_owned(tx: &Sender<Option<OwnedPacket>>, mut owned: OwnedPacket, quit: &AtomicBool) {
     let t0 = Instant::now();
     loop {
         match tx.try_send(Some(owned)) {
@@ -1744,7 +1744,12 @@ fn route_owned(
 
 /// Отправка пакета из demux-цикла: обёртка [`route_owned`] с захватом
 /// поколения на момент чтения пакета.
-fn route_packet(tx: &Sender<Option<OwnedPacket>>, serial: u64, pkt: &mut ffi::AvPacket, quit: &AtomicBool) {
+fn route_packet(
+    tx: &Sender<Option<OwnedPacket>>,
+    serial: u64,
+    pkt: &mut ffi::AvPacket,
+    quit: &AtomicBool,
+) {
     let owned = OwnedPacket::from_pkt(serial, pkt);
     route_owned(tx, owned, quit);
 }
@@ -1779,8 +1784,11 @@ fn stream_is_audio(fmt: &ffi::AvFormat, index: usize) -> bool {
 unsafe fn dict_str(dict: *const av::AVDictionary, key: &[u8]) -> Option<String> {
     unsafe {
         let entry = av::av_dict_get(dict, key.as_ptr().cast(), core::ptr::null(), 0);
-        (!entry.is_null())
-            .then(|| CStr::from_ptr((*entry).value).to_string_lossy().into_owned())
+        (!entry.is_null()).then(|| {
+            CStr::from_ptr((*entry).value)
+                .to_string_lossy()
+                .into_owned()
+        })
     }
 }
 
@@ -1799,7 +1807,9 @@ fn container_name(fmt: &ffi::AvFormat) -> String {
         String::new()
     } else {
         // SAFETY: name — NUL-терминированная статическая строка FFmpeg.
-        unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(name) }
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -1811,7 +1821,9 @@ fn codec_id_name(id: av::AVCodecID) -> String {
         String::new()
     } else {
         // SAFETY: NUL-терминированная статическая строка FFmpeg.
-        unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(name) }
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -1828,7 +1840,9 @@ pub fn pix_fmt_name(fmt: c_int) -> String {
         String::new()
     } else {
         // SAFETY: NUL-терминированная статическая строка FFmpeg.
-        unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(name) }
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -1887,13 +1901,24 @@ unsafe fn stream_meta(fmt: &ffi::AvFormat, index: usize) -> StreamInfo {
         };
         // Аудио-параметры (для панели «ⓘ»): частота и число каналов.
         let is_audio = (*par).codec_type == av::AVMediaType::AVMEDIA_TYPE_AUDIO;
-        let sample_rate = if is_audio { u32::try_from((*par).sample_rate).unwrap_or(0) } else { 0 };
+        let sample_rate = if is_audio {
+            u32::try_from((*par).sample_rate).unwrap_or(0)
+        } else {
+            0
+        };
         let channels = if is_audio {
             u16::try_from((*par).ch_layout.nb_channels).unwrap_or(0)
         } else {
             0
         };
-        StreamInfo { index, title, language, codec, sample_rate, channels }
+        StreamInfo {
+            index,
+            title,
+            language,
+            codec,
+            sample_rate,
+            channels,
+        }
     }
 }
 
@@ -1939,7 +1964,10 @@ fn extract_attachments(fmt: &mut ffi::AvFormat) -> Vec<(String, Vec<u8>)> {
         unsafe {
             let stream = fmt.stream(index);
             let id = (*(*stream).codecpar).codec_id;
-            if matches!(id, av::AVCodecID::AV_CODEC_ID_TTF | av::AVCodecID::AV_CODEC_ID_OTF) {
+            if matches!(
+                id,
+                av::AVCodecID::AV_CODEC_ID_TTF | av::AVCodecID::AV_CODEC_ID_OTF
+            ) {
                 return true;
             }
             let mime = dict_str((*stream).metadata, b"mimetype\0").unwrap_or_default();
@@ -1965,7 +1993,10 @@ fn extract_attachments(fmt: &mut ffi::AvFormat) -> Vec<(String, Vec<u8>)> {
             // SAFETY: индексы < nb_streams.
             let t = unsafe { (*(*fmt.stream(i)).codecpar).codec_type };
             if t == av::AVMediaType::AVMEDIA_TYPE_ATTACHMENT && is_font(fmt, i) {
-                v.push((i, attachment_name(fmt, i).unwrap_or_else(|| format!("font{i}"))));
+                v.push((
+                    i,
+                    attachment_name(fmt, i).unwrap_or_else(|| format!("font{i}")),
+                ));
             }
         }
         v
@@ -1983,9 +2014,8 @@ fn extract_attachments(fmt: &mut ffi::AvFormat) -> Vec<(String, Vec<u8>)> {
         let extra = unsafe {
             let par = (*fmt.stream(i)).codecpar;
             let (size, data) = ((*par).extradata_size, (*par).extradata);
-            (size > 0 && !data.is_null()).then(|| {
-                std::slice::from_raw_parts(data, size as usize).to_vec()
-            })
+            (size > 0 && !data.is_null())
+                .then(|| std::slice::from_raw_parts(data, size as usize).to_vec())
         };
         match extra {
             Some(bytes) => results.push((name, bytes)),
@@ -2021,7 +2051,8 @@ fn extract_attachments(fmt: &mut ffi::AvFormat) -> Vec<(String, Vec<u8>)> {
                 if size > 0 && !data.is_null() {
                     // SAFETY: data указывает на size байт (контракт libavformat).
                     unsafe {
-                        buf.1.extend_from_slice(std::slice::from_raw_parts(data, size as usize))
+                        buf.1
+                            .extend_from_slice(std::slice::from_raw_parts(data, size as usize))
                     };
                     missing -= 1;
                 }
@@ -2158,8 +2189,7 @@ fn decode_subtitle(
         if !ass_parts.is_empty() {
             send_ass_parts(start_us, end_us, &ass_parts, sub_tx);
         } else if !text_parts.is_empty() {
-            let line =
-                srt_to_ass_dialogue(start_us as u64, end_us as u64, &text_parts.join("\n"));
+            let line = srt_to_ass_dialogue(start_us as u64, end_us as u64, &text_parts.join("\n"));
             let _ = sub_tx.try_send(SubEvent { line });
         }
         return;
@@ -2183,12 +2213,7 @@ enum PendingKind {
 }
 
 /// Отправка завершённого события с реконструкцией `Dialogue:`-строки.
-fn flush_pending(
-    start_us: i64,
-    kind: PendingKind,
-    end_us: i64,
-    sub_tx: &Sender<SubEvent>,
-) {
+fn flush_pending(start_us: i64, kind: PendingKind, end_us: i64, sub_tx: &Sender<SubEvent>) {
     let end_us = end_us.max(start_us + 500_000); // минимум 0.5 с показа
     match kind {
         PendingKind::Ass(parts) => send_ass_parts(start_us, end_us, &parts, sub_tx),
@@ -2205,12 +2230,7 @@ fn flush_pending(
 /// FFmpeg кладёт в rect.ass поля блока с ReadOrder первым полем
 /// («Ro,Layer,Style,…»); если второе поле — число (Layer), ReadOrder
 /// отбрасывается.
-fn send_ass_parts(
-    start_us: i64,
-    end_us: i64,
-    parts: &[String],
-    sub_tx: &Sender<SubEvent>,
-) {
+fn send_ass_parts(start_us: i64, end_us: i64, parts: &[String], sub_tx: &Sender<SubEvent>) {
     let ts_start = subtitles::ass_timestamp(start_us as u64);
     let ts_end = subtitles::ass_timestamp(end_us as u64);
     for part in parts {
@@ -2245,10 +2265,12 @@ mod tests {
     fn koma_decoder_monotonic() {
         use crate::media::ffmpeg_lazy::FfmpegRuntime;
         FfmpegRuntime::get().expect("ffmpeg");
-        let path = std::env::var("KOMA_REPRO_FILE")
-            .unwrap_or_else(|_| "/tmp/koma_hevc_test.mp4".into());
+        let path =
+            std::env::var("KOMA_REPRO_FILE").unwrap_or_else(|_| "/tmp/koma_hevc_test.mp4".into());
         let mut fmt = ffi::AvFormat::open(Path::new(&path)).expect("open");
-        let vidx = fmt.best_stream(av::AVMediaType::AVMEDIA_TYPE_VIDEO).expect("vstream");
+        let vidx = fmt
+            .best_stream(av::AVMediaType::AVMEDIA_TYPE_VIDEO)
+            .expect("vstream");
         // SAFETY: индекс валиден.
         let stream = unsafe { fmt.stream(vidx) };
         let tb = unsafe { (*stream).time_base };
@@ -2258,8 +2280,8 @@ mod tests {
             (c, false)
         } else {
             // SAFETY: параметры валидного потока.
-            let mut params = unsafe { ffi::AvCodecParams::copy_from_stream(
-                (*stream).codecpar) }.expect("params");
+            let mut params = unsafe { ffi::AvCodecParams::copy_from_stream((*stream).codecpar) }
+                .expect("params");
             let (c, setup) = hwaccel::open_decoder(params.as_mut_ptr()).expect("hw decoder");
             (c, setup.is_some())
         };
@@ -2274,7 +2296,9 @@ mod tests {
             if code < 0 {
                 // EOF: дренаж.
                 unsafe { av::avcodec_send_packet(codec.as_mut_ptr(), core::ptr::null()) };
-                while let ffi::Receive::Frame = ffi::receive_frame(codec.as_mut_ptr(), frame.as_mut_ptr()) {
+                while let ffi::Receive::Frame =
+                    ffi::receive_frame(codec.as_mut_ptr(), frame.as_mut_ptr())
+                {
                     // SAFETY: чтение полей кадра.
                     let be = unsafe { (*frame.as_ptr()).best_effort_timestamp };
                     out.push(be);
@@ -2290,7 +2314,9 @@ mod tests {
             }
             // SAFETY: контекст и пакет валидны.
             unsafe { av::avcodec_send_packet(codec.as_mut_ptr(), pkt.as_mut_ptr()) };
-            while let ffi::Receive::Frame = ffi::receive_frame(codec.as_mut_ptr(), frame.as_mut_ptr()) {
+            while let ffi::Receive::Frame =
+                ffi::receive_frame(codec.as_mut_ptr(), frame.as_mut_ptr())
+            {
                 // SAFETY: чтение полей кадра.
                 let be = unsafe { (*frame.as_ptr()).best_effort_timestamp };
                 if let Some(&prev) = out.last()
@@ -2319,11 +2345,13 @@ mod tests {
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
             .with_test_writer()
             .try_init();
-        let path = std::env::var("KOMA_REPRO_FILE")
-            .unwrap_or_else(|_| "/tmp/koma_hevc_test.mp4".into());
-        let opts = VideoOpenOptions { hwaccel: true, ..Default::default() };
-        let mut session = VideoSession::open(Path::new(&path), 48_000, opts)
-            .expect("видео-сессия");
+        let path =
+            std::env::var("KOMA_REPRO_FILE").unwrap_or_else(|_| "/tmp/koma_hevc_test.mp4".into());
+        let opts = VideoOpenOptions {
+            hwaccel: true,
+            ..Default::default()
+        };
+        let mut session = VideoSession::open(Path::new(&path), 48_000, opts).expect("видео-сессия");
         let mut audio = session.audio_decoder.take();
         let mut queue: std::collections::VecDeque<VideoFrame> = Default::default();
         let mut pcm = Vec::new();

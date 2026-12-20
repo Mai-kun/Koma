@@ -200,8 +200,7 @@ pub fn crop_apply_drag(
 ) -> Rect {
     let min = min_px.max(1.0);
     // Прямоугольник «предлагаемый» драгом: меняются только стороны ручки.
-    let (mut x0, mut y0, mut x1, mut y1) =
-        (start.x, start.y, start.right(), start.bottom());
+    let (mut x0, mut y0, mut x1, mut y1) = (start.x, start.y, start.right(), start.bottom());
     // Ограничение дельт окном сразу: ручка не выходит за disp.
     let clamp = |v: f32, lo: f32, hi: f32| v.clamp(lo, hi);
     match handle {
@@ -302,17 +301,39 @@ fn fit_ratio(
         CropHandle::TopRight => (x0, x0 + w, y1 - h, y1),
         CropHandle::BottomLeft => (x1 - w, x1, y0, y0 + h),
         CropHandle::BottomRight => (x0, x0 + w, y0, y0 + h),
-        CropHandle::Top => ((x0 + x1) / 2.0 - w / 2.0, (x0 + x1) / 2.0 + w / 2.0, y1 - h, y1),
-        CropHandle::Bottom => ((x0 + x1) / 2.0 - w / 2.0, (x0 + x1) / 2.0 + w / 2.0, y0, y0 + h),
-        CropHandle::Left => (x1 - w, x1, (y0 + y1) / 2.0 - h / 2.0, (y0 + y1) / 2.0 + h / 2.0),
-        CropHandle::Right => (x0, x0 + w, (y0 + y1) / 2.0 - h / 2.0, (y0 + y1) / 2.0 + h / 2.0),
+        CropHandle::Top => (
+            (x0 + x1) / 2.0 - w / 2.0,
+            (x0 + x1) / 2.0 + w / 2.0,
+            y1 - h,
+            y1,
+        ),
+        CropHandle::Bottom => (
+            (x0 + x1) / 2.0 - w / 2.0,
+            (x0 + x1) / 2.0 + w / 2.0,
+            y0,
+            y0 + h,
+        ),
+        CropHandle::Left => (
+            x1 - w,
+            x1,
+            (y0 + y1) / 2.0 - h / 2.0,
+            (y0 + y1) / 2.0 + h / 2.0,
+        ),
+        CropHandle::Right => (
+            x0,
+            x0 + w,
+            (y0 + y1) / 2.0 - h / 2.0,
+            (y0 + y1) / 2.0 + h / 2.0,
+        ),
         CropHandle::Move => return None,
     };
     // Кламп в окно (центрированные ручки могут вылезти за disp).
     let cw = nx1 - nx0;
     let ch = ny1 - ny0;
     let cx = nx0.clamp(disp.x, disp.right() - cw).min(disp.right() - cw);
-    let cy = ny0.clamp(disp.y, disp.bottom() - ch).min(disp.bottom() - ch);
+    let cy = ny0
+        .clamp(disp.y, disp.bottom() - ch)
+        .min(disp.bottom() - ch);
     Some((cx, cy, cx + cw, cy + ch))
 }
 
@@ -366,10 +387,8 @@ pub fn crop_preset_rect(rect: Rect, ratio: Option<(f32, f32)>, disp: Rect) -> Re
         h = (w / target).min(disp.h);
     }
     // Центр прежней рамки, кламп в отображаемый кадр.
-    let cx = (rect.x + rect.w / 2.0 - w / 2.0)
-        .clamp(disp.x, (disp.right() - w).max(disp.x));
-    let cy = (rect.y + rect.h / 2.0 - h / 2.0)
-        .clamp(disp.y, (disp.bottom() - h).max(disp.y));
+    let cx = (rect.x + rect.w / 2.0 - w / 2.0).clamp(disp.x, (disp.right() - w).max(disp.x));
+    let cy = (rect.y + rect.h / 2.0 - h / 2.0).clamp(disp.y, (disp.bottom() - h).max(disp.y));
     Rect::new(cx, cy, w, h)
 }
 
@@ -502,7 +521,11 @@ pub const SPEED_MAX: f32 = 4.0;
 /// 0.25x–0.5x — реже (без спама лишними кадрами).
 pub fn wall_delay_us(pts_us: u64, clock_us: u64, speed: f32) -> u64 {
     let delta = pts_us.saturating_sub(clock_us);
-    let speed = if speed.is_finite() && speed > 0.05 { speed } else { 1.0 };
+    let speed = if speed.is_finite() && speed > 0.05 {
+        speed
+    } else {
+        1.0
+    };
     ((delta as f64 / f64::from(speed)).round() as u64).max(1)
 }
 
@@ -534,14 +557,14 @@ pub const COLOR_FIELDS: usize = 8;
 /// Диапазоны параметров (min, max): позиция слайдера 0..1 масштабируется.
 fn color_range(field: usize) -> (f32, f32) {
     match field {
-        0 => (-1.0, 1.0),   // brightness
-        1 => (0.25, 3.0),   // contrast
-        2 => (0.0, 3.0),    // saturation
-        3 => (0.25, 4.0),   // gamma
-        4 => (-3.0, 3.0),   // exposure (EV)
-        5 => (-1.0, 1.0),   // temperature
-        6 => (-1.0, 1.0),   // tint
-        _ => (0.0, 2.0),    // sharpen
+        0 => (-1.0, 1.0), // brightness
+        1 => (0.25, 3.0), // contrast
+        2 => (0.0, 3.0),  // saturation
+        3 => (0.25, 4.0), // gamma
+        4 => (-3.0, 3.0), // exposure (EV)
+        5 => (-1.0, 1.0), // temperature
+        6 => (-1.0, 1.0), // tint
+        _ => (0.0, 2.0),  // sharpen
     }
 }
 
@@ -615,7 +638,9 @@ pub fn color_field_text(color: &ColorAdjustment, field: usize) -> String {
 /// Ручной ввод значения: parse → позиция слайдера. `false` — не число.
 pub fn set_color_value_text(color: &mut ColorAdjustment, field: usize, text: &str) -> bool {
     let text = text.trim().replace(',', ".");
-    let Ok(v) = text.parse::<f32>() else { return false };
+    let Ok(v) = text.parse::<f32>() else {
+        return false;
+    };
     let (lo, hi) = color_range(field);
     let pos = ((v.clamp(lo, hi)) - lo) / (hi - lo);
     set_color_field(color, field, pos);
@@ -633,8 +658,7 @@ pub fn reset_color_field(color: &mut ColorAdjustment, field: usize) {
 
 /// Неразрушающий стек правок видео (геометрия + цвет). Скорость и петля
 /// A/B — состояние воспроизведения, сюда не входят.
-#[derive(Debug, Clone, PartialEq)]
-#[derive(Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct VideoEdits {
     /// Пользовательский поворот: четверти по часовой от ориентации метаданных.
     pub quarter_turns: u8,
@@ -650,13 +674,11 @@ pub struct VideoEdits {
     pub color: ColorAdjustment,
 }
 
-
 impl VideoEdits {
     /// Все правки нейтральны (GPU-пасс не нужен, сравнение «До/После» пусто).
     pub fn is_neutral(&self) -> bool {
         *self == Self::default()
     }
-
 }
 
 /// История правок видео: undo/redo, dedup одинаковых состояний.
@@ -803,11 +825,18 @@ mod tests {
     fn crop_hit_test_priority() {
         let r = Rect::new(200.0, 100.0, 400.0, 300.0);
         assert_eq!(crop_hit_test(200.0, 100.0, r), Some(CropHandle::TopLeft));
-        assert_eq!(crop_hit_test(600.0, 400.0, r), Some(CropHandle::BottomRight));
+        assert_eq!(
+            crop_hit_test(600.0, 400.0, r),
+            Some(CropHandle::BottomRight)
+        );
         assert_eq!(crop_hit_test(400.0, 100.0, r), Some(CropHandle::Top));
         assert_eq!(crop_hit_test(600.0, 250.0, r), Some(CropHandle::Right));
         assert_eq!(crop_hit_test(350.0, 200.0, r), Some(CropHandle::Move));
-        assert_eq!(crop_hit_test(150.0, 200.0, r), None, "вне рамки — новое выделение");
+        assert_eq!(
+            crop_hit_test(150.0, 200.0, r),
+            None,
+            "вне рамки — новое выделение"
+        );
     }
 
     #[test]
@@ -830,8 +859,15 @@ mod tests {
             CROP_MIN_PX,
             None,
         );
-        assert!(s.w >= CROP_MIN_PX && s.h >= CROP_MIN_PX, "минимальный кроп {s:?}");
-        assert_eq!((s.right(), s.bottom()), (600.0, 350.0), "противоположный угол закреплён");
+        assert!(
+            s.w >= CROP_MIN_PX && s.h >= CROP_MIN_PX,
+            "минимальный кроп {s:?}"
+        );
+        assert_eq!(
+            (s.right(), s.bottom()),
+            (600.0, 350.0),
+            "противоположный угол закреплён"
+        );
     }
 
     #[test]
@@ -859,7 +895,10 @@ mod tests {
             CROP_MIN_PX,
             Some((16.0, 9.0)),
         );
-        assert!((b.w / b.h - 16.0 / 9.0).abs() < 0.05, "16:9 сохранён: {b:?}");
+        assert!(
+            (b.w / b.h - 16.0 / 9.0).abs() < 0.05,
+            "16:9 сохранён: {b:?}"
+        );
     }
 
     #[test]
@@ -934,27 +973,41 @@ mod tests {
     fn dest_rect_aspect_modes() {
         // 4:3 источник 640x480 в квадратном окне 720x720: fit по ширине,
         // letterbox сверху/снизу (высота 540, dy = 90).
-        let (dx, dy, dw, dh) = dest_rect_edits(640.0, 480.0, 1.0, 0, AspectMode::Auto, 720.0, 720.0);
+        let (dx, dy, dw, dh) =
+            dest_rect_edits(640.0, 480.0, 1.0, 0, AspectMode::Auto, 720.0, 720.0);
         assert_eq!((dw, dh), (720.0, 540.0));
         assert_eq!((dx, dy), (0.0, 90.0));
 
         // Растянуть в 16:9: aw' = 720*(16/9)=1280 > окна → fit по ширине.
-        let (dx, _dy, dw, dh) = dest_rect_edits(640.0, 480.0, 1.0, 0, AspectMode::W16H9, 720.0, 720.0);
-        assert!((dw / dh - 16.0 / 9.0).abs() < 0.01, "пропорция 16:9: {dw}/{dh}");
-        assert!(dh < 720.0 && dx.abs() < 0.01, "вписан по ширине с letterbox");
+        let (dx, _dy, dw, dh) =
+            dest_rect_edits(640.0, 480.0, 1.0, 0, AspectMode::W16H9, 720.0, 720.0);
+        assert!(
+            (dw / dh - 16.0 / 9.0).abs() < 0.01,
+            "пропорция 16:9: {dw}/{dh}"
+        );
+        assert!(
+            dh < 720.0 && dx.abs() < 0.01,
+            "вписан по ширине с letterbox"
+        );
 
         // Заполнить окно: cover — обе стороны ≥ окна, излишки за краем.
-        let (dx, dy, dw, dh) = dest_rect_edits(640.0, 360.0, 1.0, 0, AspectMode::Fill, 720.0, 720.0);
+        let (dx, dy, dw, dh) =
+            dest_rect_edits(640.0, 360.0, 1.0, 0, AspectMode::Fill, 720.0, 720.0);
         assert!(dw >= 720.0 && dh >= 720.0, "cover: {dw}x{dh}");
         assert!(dx <= 0.0 && dy <= 0.0, "центрирован с выходом за края");
 
         // SAR 2.0 в Auto: удвоенная ширина.
-        let (_dx, _dy, dw, _dh) = dest_rect_edits(100.0, 100.0, 2.0, 0, AspectMode::Auto, 400.0, 100.0);
+        let (_dx, _dy, dw, _dh) =
+            dest_rect_edits(100.0, 100.0, 2.0, 0, AspectMode::Auto, 400.0, 100.0);
         assert!((dw - 200.0).abs() < 0.01);
 
         // Поворот 90 меняет стороны местами.
-        let (_dx, _dy, dw, dh) = dest_rect_edits(1920.0, 1080.0, 1.0, 1, AspectMode::Auto, 1000.0, 2000.0);
-        assert!((dw - 1000.0).abs() < 0.01, "fit по ширине (высота поворота 1080)");
+        let (_dx, _dy, dw, dh) =
+            dest_rect_edits(1920.0, 1080.0, 1.0, 1, AspectMode::Auto, 1000.0, 2000.0);
+        assert!(
+            (dw - 1000.0).abs() < 0.01,
+            "fit по ширине (высота поворота 1080)"
+        );
         assert!((dh - 1777.78).abs() < 0.5);
     }
 
@@ -965,7 +1018,10 @@ mod tests {
         let mut c = ColorAdjustment::default();
         for f in 0..COLOR_FIELDS {
             let center = color_field_center(f).unwrap_or(0.0);
-            assert!((color_field_pos(&c, f) - center).abs() < 1e-4, "нейтраль поля {f}");
+            assert!(
+                (color_field_pos(&c, f) - center).abs() < 1e-4,
+                "нейтраль поля {f}"
+            );
             set_color_field(&mut c, f, 0.75);
             let (lo, hi) = color_range(f);
             let v = color_field_value(&c, f);

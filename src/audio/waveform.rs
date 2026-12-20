@@ -8,10 +8,10 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::codecs::CodecParameters;
-use symphonia::core::formats::probe::Hint;
+use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::probe::Hint;
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 
@@ -141,10 +141,8 @@ pub fn compute_waveform_peaks(path: &Path, num_bins: usize) -> anyhow::Result<Ve
         _ => return Err(anyhow::anyhow!("не аудиодорожка")),
     };
 
-    let mut decoder = symphonia::default::get_codecs().make_audio_decoder(
-        &codec_params,
-        &AudioDecoderOptions::default(),
-    )?;
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())?;
 
     // Читаем пакетами и собираем локальные блоки min/max (например по ~1024 сэмплов)
     let mut block_peaks: Vec<(f32, f32)> = Vec::new();
@@ -172,8 +170,12 @@ pub fn compute_waveform_peaks(path: &Path, num_bins: usize) -> anyhow::Result<Ve
             let mut min_val = 0.0_f32;
             let mut max_val = 0.0_f32;
             for &s in chunk {
-                if s < min_val { min_val = s; }
-                if s > max_val { max_val = s; }
+                if s < min_val {
+                    min_val = s;
+                }
+                if s > max_val {
+                    max_val = s;
+                }
             }
             block_peaks.push((min_val, max_val));
         }
@@ -188,12 +190,18 @@ pub fn compute_waveform_peaks(path: &Path, num_bins: usize) -> anyhow::Result<Ve
     let total_blocks = block_peaks.len();
     for b in 0..num_bins {
         let start_i = b * total_blocks / num_bins;
-        let end_i = ((b + 1) * total_blocks / num_bins).max(start_i + 1).min(total_blocks);
+        let end_i = ((b + 1) * total_blocks / num_bins)
+            .max(start_i + 1)
+            .min(total_blocks);
         let mut min_val = 0.0_f32;
         let mut max_val = 0.0_f32;
         for &(bl_min, bl_max) in &block_peaks[start_i..end_i] {
-            if bl_min < min_val { min_val = bl_min; }
-            if bl_max > max_val { max_val = bl_max; }
+            if bl_min < min_val {
+                min_val = bl_min;
+            }
+            if bl_max > max_val {
+                max_val = bl_max;
+            }
         }
         result.push(WaveformPoint {
             min: min_val.clamp(-1.0, 0.0),

@@ -110,12 +110,7 @@ pub fn find_peak_amplitude(pcm: &[f32]) -> f32 {
 }
 
 /// Применение фейдов (Fade In / Fade Out) и усиления (Gain) к PCM-буферу in-place.
-pub fn apply_edits_to_pcm(
-    pcm: &mut [f32],
-    sample_rate: u32,
-    channels: u16,
-    edit: &AudioEditState,
-) {
+pub fn apply_edits_to_pcm(pcm: &mut [f32], sample_rate: u32, channels: u16, edit: &AudioEditState) {
     let ch = channels.max(1) as usize;
     let total_frames = pcm.len() / ch;
     if total_frames == 0 {

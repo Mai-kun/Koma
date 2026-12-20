@@ -8,8 +8,8 @@
 //! прямо в колбэке (нулевые аллокации); производитель (поток декодирования)
 //! всегда пишет interleaved stereo f32 на частоте устройства.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
@@ -108,7 +108,8 @@ impl AudioOutput {
         let underruns = Arc::new(AtomicU64::new(0));
         let armed = Arc::new(AtomicBool::new(false));
 
-        let (viz_enabled, mut viz_prod, viz_consumer) = crate::audio::visualizer::create_visualizer_channel();
+        let (viz_enabled, mut viz_prod, viz_consumer) =
+            crate::audio::visualizer::create_visualizer_channel();
         let cb_viz_enabled = Arc::clone(&viz_enabled);
 
         let cb_clock = Arc::clone(&clock);
@@ -154,12 +155,12 @@ impl AudioOutput {
                 // хвост меньше периода никогда не будет вычитан и EOS не
                 // наступит.
                 let want = consumer.slots().min(frames * 2);
-                if want > 0 && let Ok(chunk) = consumer.read_chunk(want) {
+                if want > 0
+                    && let Ok(chunk) = consumer.read_chunk(want)
+                {
                     let (a, b) = chunk.as_slices();
                     let total = a.len() + b.len();
-                    let get = |i: usize| -> f32 {
-                        if i < a.len() { a[i] } else { b[i - a.len()] }
-                    };
+                    let get = |i: usize| -> f32 { if i < a.len() { a[i] } else { b[i - a.len()] } };
                     let mut src = 0usize; // индекс стерео-сэмпла
                     for frame in 0..frames {
                         if src + 1 >= total {

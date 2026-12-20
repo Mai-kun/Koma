@@ -6,8 +6,8 @@
 //! (`audio-decode`), прямо перед записью в SPSC кольцо `rtrb`. RT-колбэк
 //! `cpal` остаётся строго zero-alloc и lock-free.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Частоты 10 полос эквалайзера по стандарту ISO (Гц).
 pub const EQ_FREQUENCIES: [f32; 10] = [
@@ -51,7 +51,10 @@ impl EqPreset {
             Self::Rock => (-1.0, [4.0, 3.0, 1.0, -1.0, -2.0, -1.0, 1.0, 2.0, 3.0, 4.0]),
             Self::Electronic => (-2.0, [5.0, 4.0, 1.0, 0.0, -1.0, 1.0, 2.0, 3.0, 4.0, 4.0]),
             Self::Classical => (0.0, [3.0, 3.0, 2.0, 1.0, -1.0, -1.0, 0.0, 1.0, 2.0, 3.0]),
-            Self::Night => (-1.0, [-4.0, -3.0, -1.0, 1.0, 2.0, 2.0, 1.0, 0.0, -2.0, -4.0]),
+            Self::Night => (
+                -1.0,
+                [-4.0, -3.0, -1.0, 1.0, 2.0, 2.0, 1.0, 0.0, -2.0, -4.0],
+            ),
         }
     }
 }
@@ -191,10 +194,14 @@ impl DspSharedParams {
         fade_out: f32,
         gain_db: f32,
     ) {
-        self.edit_trim_start.store(trim_start.to_bits(), Ordering::Relaxed);
-        self.edit_trim_end.store(trim_end.to_bits(), Ordering::Relaxed);
-        self.edit_fade_in.store(fade_in.to_bits(), Ordering::Relaxed);
-        self.edit_fade_out.store(fade_out.to_bits(), Ordering::Relaxed);
+        self.edit_trim_start
+            .store(trim_start.to_bits(), Ordering::Relaxed);
+        self.edit_trim_end
+            .store(trim_end.to_bits(), Ordering::Relaxed);
+        self.edit_fade_in
+            .store(fade_in.to_bits(), Ordering::Relaxed);
+        self.edit_fade_out
+            .store(fade_out.to_bits(), Ordering::Relaxed);
         self.edit_gain.store(gain_db.to_bits(), Ordering::Relaxed);
         self.edit_preview_active.store(active, Ordering::Release);
         self.version.fetch_add(1, Ordering::Release);
@@ -414,7 +421,8 @@ impl WsolaTimeStretch {
         let mut window = Vec::with_capacity(window_size);
         for i in 0..window_size {
             // Окно Хэннинга
-            let v = 0.5 * (1.0 - (2.0 * std::f64::consts::PI * (i as f64) / (window_size as f64)).cos());
+            let v = 0.5
+                * (1.0 - (2.0 * std::f64::consts::PI * (i as f64) / (window_size as f64)).cos());
             window.push(v as f32);
         }
 
@@ -628,7 +636,8 @@ impl DspProcessor {
         self.sample_rate = sample_rate;
         self.sync_params(shared, true);
         self.wsola = WsolaTimeStretch::new(sample_rate);
-        self.eq.set_sample_rate(sample_rate, shared.preamp(), &self.read_bands(shared));
+        self.eq
+            .set_sample_rate(sample_rate, shared.preamp(), &self.read_bands(shared));
     }
 
     fn read_bands(&self, shared: &DspSharedParams) -> [f32; 10] {
@@ -656,12 +665,7 @@ impl DspProcessor {
 
     /// Обработать пакет PCM: сначала меняется скорость (WSOLA/ресемплинг),
     /// затем применяется эквалайзер и мягкий лимитер. Результат пишется в `out`.
-    pub fn process_packet(
-        &mut self,
-        input: &[f32],
-        out: &mut Vec<f32>,
-        shared: &DspSharedParams,
-    ) {
+    pub fn process_packet(&mut self, input: &[f32], out: &mut Vec<f32>, shared: &DspSharedParams) {
         self.sync_params(shared, false);
 
         self.speed_buf.clear();
@@ -681,7 +685,8 @@ impl DspProcessor {
             let frames = self.speed_buf.len() / ch;
             for f in 0..frames {
                 let mut factor = gain_linear;
-                let t_rel = ((self.playback_frame + f as u64) as f32 / self.sample_rate as f32) - trim_start;
+                let t_rel = ((self.playback_frame + f as u64) as f32 / self.sample_rate as f32)
+                    - trim_start;
                 if t_rel >= 0.0 {
                     if fade_in > 0.0 && t_rel < fade_in {
                         factor *= t_rel / fade_in;

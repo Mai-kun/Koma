@@ -193,19 +193,22 @@ impl Settings {
             .ok()
             .map(|s| {
                 s.iter()
-                    .filter_map(|(_, d)| d.as_ref().map(|src| ShaderSource {
-                        name: src.name.clone(),
-                        data: src.data.clone(),
-                    }))
+                    .filter_map(|(_, d)| {
+                        d.as_ref().map(|src| ShaderSource {
+                            name: src.name.clone(),
+                            data: src.data.clone(),
+                        })
+                    })
                     .collect()
             })
             .unwrap_or_default()
     }
 
     pub fn icc_path(&self) -> Option<PathBuf> {
-        self.icc.lock().ok().and_then(|i| {
-            i.as_ref().map(|(p, _)| p.clone())
-        })
+        self.icc
+            .lock()
+            .ok()
+            .and_then(|i| i.as_ref().map(|(p, _)| p.clone()))
     }
 
     /// Установить ICC-профиль (байты читает рабочий поток).
@@ -227,18 +230,15 @@ impl Settings {
         if !self.icc_dirty.swap(false, Ordering::Relaxed) {
             return None;
         }
-        self.icc
-            .lock()
-            .ok()
-            .map(|i| {
-                i.as_ref().and_then(|(p, d)| {
-                    if d.is_empty() {
-                        None // байты ещё не дочитаны — трактуем как «снят»
-                    } else {
-                        Some((p.clone(), d.clone()))
-                    }
-                })
+        self.icc.lock().ok().map(|i| {
+            i.as_ref().and_then(|(p, d)| {
+                if d.is_empty() {
+                    None // байты ещё не дочитаны — трактуем как «снят»
+                } else {
+                    Some((p.clone(), d.clone()))
+                }
             })
+        })
     }
 }
 

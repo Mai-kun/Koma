@@ -4,9 +4,8 @@ use std::path::PathBuf;
 
 /// Есть ли исполняемый файл с именем `bin` в PATH.
 pub fn which(bin: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file())
-    })
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file()))
 }
 
 /// Percent-decoding (`%XX`) для путей из URI; `+` НЕ превращаем в пробел
@@ -63,7 +62,10 @@ mod tests {
 
     #[test]
     fn percent_decode_utf8_and_spaces() {
-        assert_eq!(percent_decode("/home/u/pic%20name.png"), "/home/u/pic name.png");
+        assert_eq!(
+            percent_decode("/home/u/pic%20name.png"),
+            "/home/u/pic name.png"
+        );
         assert_eq!(
             percent_decode("/%D0%9C%D1%83%D0%B7%D1%8B%D0%BA%D0%B0/a.flac"),
             "/Музыка/a.flac"

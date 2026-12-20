@@ -5,8 +5,8 @@
 //! 2. Энергосбережение: при паузе полосы плавно опускаются в 0, после чего таймер
 //!    визуализатора полностью останавливается (0% CPU на паузе!).
 
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 pub const SPECTRUM_BANDS: usize = 32;
 pub const FFT_SIZE: usize = 512;
@@ -40,7 +40,8 @@ impl VisualizerProcessor {
         let mut window = [0.0_f32; FFT_SIZE];
         for (i, w) in window.iter_mut().enumerate() {
             // Окно Ханна: 0.5 * (1 - cos(2*pi*n / (N-1)))
-            *w = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * (i as f32) / (FFT_SIZE as f32 - 1.0)).cos());
+            *w = 0.5
+                * (1.0 - (2.0 * std::f32::consts::PI * (i as f32) / (FFT_SIZE as f32 - 1.0)).cos());
         }
 
         // Логарифмическое распределение полос от 35 Гц до ~16 кГц
@@ -52,7 +53,8 @@ impl VisualizerProcessor {
         let mut band_bins = [(0, 0); SPECTRUM_BANDS];
         for (b, bin) in band_bins.iter_mut().enumerate() {
             let f_low = min_freq * (max_freq / min_freq).powf(b as f32 / SPECTRUM_BANDS as f32);
-            let f_high = min_freq * (max_freq / min_freq).powf((b + 1) as f32 / SPECTRUM_BANDS as f32);
+            let f_high =
+                min_freq * (max_freq / min_freq).powf((b + 1) as f32 / SPECTRUM_BANDS as f32);
 
             let bin_start = ((f_low / bin_hz).floor() as usize).clamp(1, FFT_SIZE / 2 - 2);
             let bin_end = ((f_high / bin_hz).ceil() as usize).clamp(bin_start + 1, FFT_SIZE / 2);
@@ -294,9 +296,16 @@ mod tests {
 
         let max_level = levels.iter().copied().fold(0.0_f32, f32::max);
         // При 0 dBFS пиковый уровень должен быть живым и в пределах 0.8..1.0, не упираясь всеми полосами в потолок
-        assert!(max_level >= 0.8 && max_level <= 1.0, "max_level: {}", max_level);
+        assert!(
+            max_level >= 0.8 && max_level <= 1.0,
+            "max_level: {}",
+            max_level
+        );
         // Не все полосы должны быть 1.0 (не сплошная стена)
         let count_ceiling = levels.iter().filter(|&&v| v > 0.99).count();
-        assert!(count_ceiling <= 2, "полосы не должны упираться стеной в потолок");
+        assert!(
+            count_ceiling <= 2,
+            "полосы не должны упираться стеной в потолок"
+        );
     }
 }

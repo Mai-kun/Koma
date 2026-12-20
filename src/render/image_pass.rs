@@ -24,14 +24,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use glow::HasContext;
 use fast_image_resize as fir;
+use glow::HasContext;
 
 use super::context::{CLEAR_COLOR, PlaceboContext};
 use super::gfx::{GlassGfx, GlassRect, RenderTarget};
 use super::gl_state::GlStateGuard;
-pub use super::image_edit::{ColorAdjustment, Orientation, Pixels, Rect};
 use super::image_edit::{BG_THUMB_SIDE, ResizeMethod, blurred_thumbnail, resize_pixels};
+pub use super::image_edit::{ColorAdjustment, Orientation, Pixels, Rect};
 use super::placebo;
 
 /// `GL_RGBA8` - внутренний формат target-обёртки (см. `pl_opengl_wrap_params`).
@@ -439,27 +439,31 @@ fn decode_options() -> zune_core::options::DecoderOptions {
 }
 
 /// Конверсия декодированного `zune-image` кадра в packed RGBA для GPU.
-fn image_to_decoded(mut img: zune_image::image::Image, label: &str) -> anyhow::Result<DecodedImage> {
+fn image_to_decoded(
+    mut img: zune_image::image::Image,
+    label: &str,
+) -> anyhow::Result<DecodedImage> {
     let src_colorspace = img.colorspace();
     let src_depth = img.depth();
     let hdr = src_depth == zune_core::bit_depth::BitDepth::Float32;
 
     // Конвертация цветового пространства в RGBA; если конвертер не умеет
     // работать с родной разрядностью - падаем на 8 бит.
-    img.convert_color(zune_core::colorspace::ColorSpace::RGBA).or_else(|conv_err| {
-        if src_depth == zune_core::bit_depth::BitDepth::Eight {
-            Err(conv_err)
-        } else {
-            tracing::warn!(
-                target: "render",
-                path = label,
-                error = %conv_err,
-                "конвертация цветов безуспешна в родной разрядности - понижаю до 8 бит"
-            );
-            img.convert_depth(zune_core::bit_depth::BitDepth::Eight)?;
-            img.convert_color(zune_core::colorspace::ColorSpace::RGBA)
-        }
-    })?;
+    img.convert_color(zune_core::colorspace::ColorSpace::RGBA)
+        .or_else(|conv_err| {
+            if src_depth == zune_core::bit_depth::BitDepth::Eight {
+                Err(conv_err)
+            } else {
+                tracing::warn!(
+                    target: "render",
+                    path = label,
+                    error = %conv_err,
+                    "конвертация цветов безуспешна в родной разрядности - понижаю до 8 бит"
+                );
+                img.convert_depth(zune_core::bit_depth::BitDepth::Eight)?;
+                img.convert_color(zune_core::colorspace::ColorSpace::RGBA)
+            }
+        })?;
 
     let (width, height) = img.metadata().dimensions();
     anyhow::ensure!(
@@ -581,10 +585,7 @@ fn sniff_signature(bytes: &[u8]) -> &'static str {
         "PNG"
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         "JPEG"
-    } else if bytes.len() >= 12
-        && &bytes[0..4] == b"RIFF"
-        && &bytes[8..12] == b"WEBP"
-    {
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         "WebP"
     } else if bytes.starts_with(b"\x00\x00\x00\x0CJXL") || bytes.starts_with(&[0xFF, 0x0A]) {
         "JPEG XL"
@@ -642,7 +643,14 @@ fn make_hist_thumb(pixels: &Pixels, width: u32, height: u32) -> Option<Arc<HistT
         ((width as f32 * scale).round().max(1.0)) as u32,
         ((height as f32 * scale).round().max(1.0)) as u32,
     );
-    match resize_pixels(&Pixels::U8(rgba.to_vec()), width, height, tw, th, ResizeMethod::Bilinear) {
+    match resize_pixels(
+        &Pixels::U8(rgba.to_vec()),
+        width,
+        height,
+        tw,
+        th,
+        ResizeMethod::Bilinear,
+    ) {
         Ok(Pixels::U8(px)) => Some(Arc::new(HistThumb {
             width: tw,
             height: th,
@@ -739,7 +747,11 @@ struct View {
 
 impl Default for View {
     fn default() -> Self {
-        Self { zoom: 1.0, pan_x: 0.0, pan_y: 0.0 }
+        Self {
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+        }
     }
 }
 
@@ -754,13 +766,7 @@ fn fit_scale(img_w: u32, img_h: u32, win_w: f32, win_h: f32) -> f32 {
 impl View {
     /// Прямоугольник изображения в окне: (dx, dy) - верхний левый угол,
     /// `scale` - текущий масштаб.
-    fn dest_rect(
-        &self,
-        img_w: u32,
-        img_h: u32,
-        win_w: f32,
-        win_h: f32,
-    ) -> (f32, f32, f32) {
+    fn dest_rect(&self, img_w: u32, img_h: u32, win_w: f32, win_h: f32) -> (f32, f32, f32) {
         let fit = fit_scale(img_w, img_h, win_w, win_h);
         let scale = fit * self.zoom;
         let dw = img_w as f32 * scale;
@@ -947,7 +953,9 @@ impl ImagePass {
 
     /// Путь к текущему активному или ожидающему файлу.
     pub fn active_path(&self) -> Option<&str> {
-        self.pending.as_ref().map(|p| p.path.as_str())
+        self.pending
+            .as_ref()
+            .map(|p| p.path.as_str())
             .or_else(|| self.active.as_ref().map(|a| a.path.as_str()))
     }
 
@@ -1033,7 +1041,11 @@ impl ImagePass {
     /// Лимит ещё не запрошен (панель открыта до первого кадра) - типичный
     /// максимум 8192, чтобы не считать сетку 1×1 px.
     fn tiles_count_grid(&self, width: u32, height: u32) -> usize {
-        let max = if self.max_tex_size > 0 { self.max_tex_size } else { 8192 };
+        let max = if self.max_tex_size > 0 {
+            self.max_tex_size
+        } else {
+            8192
+        };
         tile_rects(width, height, max).map_or(1, |t| t.len())
     }
 
@@ -1210,25 +1222,37 @@ impl ImagePass {
             FitMode::Fill => {
                 let zoom = f32::max(win_w / dw.max(1) as f32, win_h / dh.max(1) as f32)
                     / fit.max(f32::EPSILON);
-                View { zoom: zoom.clamp(MIN_ZOOM, MAX_ZOOM), pan_x: 0.0, pan_y: 0.0 }
+                View {
+                    zoom: zoom.clamp(MIN_ZOOM, MAX_ZOOM),
+                    pan_x: 0.0,
+                    pan_y: 0.0,
+                }
             }
-            FitMode::Percent => {
-                View { zoom: (1.0 / fit.max(f32::EPSILON)).clamp(MIN_ZOOM, MAX_ZOOM), pan_x: 0.0, pan_y: 0.0 }
-            }
+            FitMode::Percent => View {
+                zoom: (1.0 / fit.max(f32::EPSILON)).clamp(MIN_ZOOM, MAX_ZOOM),
+                pan_x: 0.0,
+                pan_y: 0.0,
+            },
         };
     }
 
     /// Точный масштаб по проценту (индикатор масштаба: «150» + Enter):
     /// зум = (p/100) / fit_scale, пан сбрасывается в центр.
     pub fn set_zoom_percent(&mut self, percent: f32) {
-        let Some((win_w, win_h)) = self.last_viewport else { return };
+        let Some((win_w, win_h)) = self.last_viewport else {
+            return;
+        };
         let (dw, dh) = self.display_dims();
         if dw == 0 || dh == 0 {
             return;
         }
         let fit = fit_scale(dw, dh, win_w, win_h);
         let zoom = (percent / 100.0 / fit.max(f32::EPSILON)).clamp(MIN_ZOOM, MAX_ZOOM);
-        self.view = View { zoom, pan_x: 0.0, pan_y: 0.0 };
+        self.view = View {
+            zoom,
+            pan_x: 0.0,
+            pan_y: 0.0,
+        };
         self.fit_mode = FitMode::Percent;
     }
 
@@ -1288,10 +1312,7 @@ impl ImagePass {
         let (c, s) = (t.cos(), t.sin());
         let (ddx, ddy) = (x - cx, y - cy);
         let k = scale * zoom;
-        let (ix, iy) = (
-            (c * ddx + s * ddy) / k,
-            (-s * ddx + c * ddy) / k,
-        );
+        let (ix, iy) = ((c * ddx + s * ddy) / k, (-s * ddx + c * ddy) / k);
         let (cx_off, cy_off) = self.crop_origin();
         Some((dw as f32 / 2.0 + ix + cx_off, dh as f32 / 2.0 + iy + cy_off))
     }
@@ -1468,7 +1489,12 @@ impl ImagePass {
         } else {
             // Простой путь: экран.
             (
-                RenderTarget { texture: 0, fbo: fbo.max(0) as u32, w: vp_w, h: vp_h },
+                RenderTarget {
+                    texture: 0,
+                    fbo: fbo.max(0) as u32,
+                    w: vp_w,
+                    h: vp_h,
+                },
                 fbo,
             )
         };
@@ -1544,8 +1570,15 @@ impl ImagePass {
             let a = self.active.as_ref().expect("проверено выше");
             (a.width, a.height)
         };
-        let view_rect = self.crop.unwrap_or(Rect { x: 0, y: 0, w: buf_w, h: buf_h });
-        let (crop_scale_x, crop_scale_y) = if let Some(a) = self.active.as_ref() && a.is_proxy {
+        let view_rect = self.crop.unwrap_or(Rect {
+            x: 0,
+            y: 0,
+            w: buf_w,
+            h: buf_h,
+        });
+        let (crop_scale_x, crop_scale_y) = if let Some(a) = self.active.as_ref()
+            && a.is_proxy
+        {
             (
                 a.proxy_width as f32 / a.width as f32,
                 a.proxy_height as f32 / a.height as f32,
@@ -1558,7 +1591,8 @@ impl ImagePass {
             unsafe { placebo::pl_tex_destroy(gpu, &mut target_tex) };
             if scene_needed {
                 unsafe {
-                    self.gfx.blur_and_composite(gl, screen_fbo, vp_w, vp_h, &glass);
+                    self.gfx
+                        .blur_and_composite(gl, screen_fbo, vp_w, vp_h, &glass);
                 }
             }
             drop(guard);
@@ -1655,12 +1689,7 @@ impl ImagePass {
                 // границами канваса) - libplacebo сам клампит к фреймбуферу
                 // и ретро-корректирует src-рект; ручная обрезка здесь давала
                 // растяжение всего тайла в видимую часть.
-                crop: placebo::pl_rect2df {
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                },
+                crop: placebo::pl_rect2df { x0, y0, x1, y1 },
                 rotation: placebo::PL_ROTATION_0 as i32,
                 ..unsafe { zeroed() }
             };
@@ -1684,8 +1713,12 @@ impl ImagePass {
         // окна меняет FBO/размеры - на следующем кадре обёртка пересоздаётся).
         unsafe { placebo::pl_tex_destroy(gpu, &mut target_tex) };
 
-        if rendered == 0 && !self.tiles.is_empty() && disp_x1 > 0.0 && disp_y1 > 0.0
-            && disp_x0 < win_w && disp_y0 < win_h
+        if rendered == 0
+            && !self.tiles.is_empty()
+            && disp_x1 > 0.0
+            && disp_y1 > 0.0
+            && disp_x0 < win_w
+            && disp_y0 < win_h
         {
             anyhow::bail!("ни один тайл не отрисован (см. лог libplacebo выше)");
         }
@@ -1735,7 +1768,8 @@ impl ImagePass {
         if scene_needed {
             // SAFETY: контекст current; состояние восстановит GlStateGuard.
             unsafe {
-                self.gfx.blur_and_composite(gl, screen_fbo, vp_w, vp_h, &glass);
+                self.gfx
+                    .blur_and_composite(gl, screen_fbo, vp_w, vp_h, &glass);
             }
         }
 
@@ -1757,7 +1791,12 @@ impl ImagePass {
             BgMode::Dark => {
                 // SAFETY: контекст current; обычная заливка.
                 unsafe {
-                    gl.clear_color(CLEAR_COLOR[0], CLEAR_COLOR[1], CLEAR_COLOR[2], CLEAR_COLOR[3]);
+                    gl.clear_color(
+                        CLEAR_COLOR[0],
+                        CLEAR_COLOR[1],
+                        CLEAR_COLOR[2],
+                        CLEAR_COLOR[3],
+                    );
                     gl.clear(glow::COLOR_BUFFER_BIT);
                 }
             }
@@ -1782,7 +1821,12 @@ impl ImagePass {
                 let Some(thumb) = self.bg_thumb.clone() else {
                     // SAFETY: контекст current; обычная заливка.
                     unsafe {
-                        gl.clear_color(CLEAR_COLOR[0], CLEAR_COLOR[1], CLEAR_COLOR[2], CLEAR_COLOR[3]);
+                        gl.clear_color(
+                            CLEAR_COLOR[0],
+                            CLEAR_COLOR[1],
+                            CLEAR_COLOR[2],
+                            CLEAR_COLOR[3],
+                        );
                         gl.clear(glow::COLOR_BUFFER_BIT);
                     }
                     return Ok(());
@@ -1842,7 +1886,12 @@ impl ImagePass {
                         ..unsafe { zeroed() }
                     },
                     color: frame_color_space(false),
-                    crop: placebo::pl_rect2df { x0: sx0, y0: sy0, x1: sx1, y1: sy1 },
+                    crop: placebo::pl_rect2df {
+                        x0: sx0,
+                        y0: sy0,
+                        x1: sx1,
+                        y1: sy1,
+                    },
                     rotation: placebo::PL_ROTATION_0 as i32,
                     ..unsafe { zeroed() }
                 };
@@ -2010,7 +2059,11 @@ impl ImagePass {
         'upload: loop {
             self.destroy_tex();
             let native = !matches!(
-                self.active.as_ref().expect("проверено выше").pixels.as_ref(),
+                self.active
+                    .as_ref()
+                    .expect("проверено выше")
+                    .pixels
+                    .as_ref(),
                 Pixels::U8(_)
             );
 
@@ -2025,7 +2078,10 @@ impl ImagePass {
                     Self::upload_tile(gpu, proxy_w, &a.pixels, &upload_rect)
                 };
                 let tex = uploaded?;
-                self.tiles.push(Tile { tex, rect: logical_rect });
+                self.tiles.push(Tile {
+                    tex,
+                    rect: logical_rect,
+                });
             } else {
                 let rects = tile_rects(key.1, key.2, max_tex)?;
                 for rect in &rects {
@@ -2046,8 +2102,12 @@ impl ImagePass {
                                 error = %err,
                                 "загрузка в родной разрядности не удалась - фолбэк в RGBA8"
                             );
-                            let fallback =
-                                self.active.as_ref().expect("проверено выше").pixels.to_rgba8();
+                            let fallback = self
+                                .active
+                                .as_ref()
+                                .expect("проверено выше")
+                                .pixels
+                                .to_rgba8();
                             if let Some(a) = self.active.as_mut() {
                                 a.pixels = Arc::new(Pixels::U8(fallback));
                             }
@@ -2094,12 +2154,16 @@ impl ImagePass {
                     if end > v.len() {
                         return Err(anyhow::anyhow!("выход тайла за пределы буфера пикселей"));
                     }
-                    (None, v[start..end].as_ptr().cast::<c_void>(), rect.w as usize * 4)
+                    (
+                        None,
+                        v[start..end].as_ptr().cast::<c_void>(),
+                        rect.w as usize * 4,
+                    )
                 } else {
                     let mut out = Vec::with_capacity(rect.w as usize * rect.h as usize * 4);
                     for row in 0..rect.h {
-                        let start = ((rect.y + row) as usize * image_width as usize
-                            + rect.x as usize) * 4;
+                        let start =
+                            ((rect.y + row) as usize * image_width as usize + rect.x as usize) * 4;
                         let end = start + rect.w as usize * 4;
                         if end <= v.len() {
                             out.extend_from_slice(&v[start..end]);
@@ -2119,21 +2183,24 @@ impl ImagePass {
                     if end > v.len() {
                         return Err(anyhow::anyhow!("выход тайла за пределы U16 буфера"));
                     }
-                    (None, v[start..end].as_ptr().cast::<c_void>(), rect.w as usize * 8)
+                    (
+                        None,
+                        v[start..end].as_ptr().cast::<c_void>(),
+                        rect.w as usize * 8,
+                    )
                 } else {
                     let mut out = Vec::with_capacity(rect.w as usize * rect.h as usize * 4);
                     for row in 0..rect.h {
-                        let start = ((rect.y + row) as usize * image_width as usize
-                            + rect.x as usize) * 4;
+                        let start =
+                            ((rect.y + row) as usize * image_width as usize + rect.x as usize) * 4;
                         let end = start + rect.w as usize * 4;
                         if end <= v.len() {
                             out.extend_from_slice(&v[start..end]);
                         }
                     }
                     let ptr = out.as_ptr().cast::<c_void>();
-                    let byte_slice = unsafe {
-                        core::slice::from_raw_parts(ptr.cast::<u8>(), out.len() * 2)
-                    };
+                    let byte_slice =
+                        unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), out.len() * 2) };
                     (Some(byte_slice.to_vec()), ptr, rect.w as usize * 8)
                 }
             }
@@ -2147,21 +2214,24 @@ impl ImagePass {
                     if end > v.len() {
                         return Err(anyhow::anyhow!("выход тайла за пределы F32 буфера"));
                     }
-                    (None, v[start..end].as_ptr().cast::<c_void>(), rect.w as usize * 16)
+                    (
+                        None,
+                        v[start..end].as_ptr().cast::<c_void>(),
+                        rect.w as usize * 16,
+                    )
                 } else {
                     let mut out = Vec::with_capacity(rect.w as usize * rect.h as usize * 4);
                     for row in 0..rect.h {
-                        let start = ((rect.y + row) as usize * image_width as usize
-                            + rect.x as usize) * 4;
+                        let start =
+                            ((rect.y + row) as usize * image_width as usize + rect.x as usize) * 4;
                         let end = start + rect.w as usize * 4;
                         if end <= v.len() {
                             out.extend_from_slice(&v[start..end]);
                         }
                     }
                     let ptr = out.as_ptr().cast::<c_void>();
-                    let byte_slice = unsafe {
-                        core::slice::from_raw_parts(ptr.cast::<u8>(), out.len() * 4)
-                    };
+                    let byte_slice =
+                        unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), out.len() * 4) };
                     (Some(byte_slice.to_vec()), ptr, rect.w as usize * 16)
                 }
             }
@@ -2230,7 +2300,15 @@ mod tests {
     fn tile_rects_small_image_single_tile() {
         let rects = tile_rects(100, 80, 4096).unwrap();
         assert_eq!(rects.len(), 1);
-        assert_eq!(rects[0], Rect { x: 0, y: 0, w: 100, h: 80 });
+        assert_eq!(
+            rects[0],
+            Rect {
+                x: 0,
+                y: 0,
+                w: 100,
+                h: 80
+            }
+        );
     }
 
     #[test]
@@ -2238,10 +2316,30 @@ mod tests {
         // 100x70 при лимите 64 -> сетка 2x2 с остаточными тайлами.
         let rects = tile_rects(100, 70, 64).unwrap();
         assert_eq!(rects.len(), 4);
-        assert!(rects.contains(&Rect { x: 0, y: 0, w: 64, h: 64 }));
-        assert!(rects.contains(&Rect { x: 64, y: 0, w: 36, h: 64 }));
-        assert!(rects.contains(&Rect { x: 0, y: 64, w: 64, h: 6 }));
-        assert!(rects.contains(&Rect { x: 64, y: 64, w: 36, h: 6 }));
+        assert!(rects.contains(&Rect {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 64
+        }));
+        assert!(rects.contains(&Rect {
+            x: 64,
+            y: 0,
+            w: 36,
+            h: 64
+        }));
+        assert!(rects.contains(&Rect {
+            x: 0,
+            y: 64,
+            w: 64,
+            h: 6
+        }));
+        assert!(rects.contains(&Rect {
+            x: 64,
+            y: 64,
+            w: 36,
+            h: 6
+        }));
 
         // Площадь тайлов равна площади изображения, пересечений нет.
         let area: u64 = rects.iter().map(|r| r.w as u64 * r.h as u64).sum();
@@ -2250,7 +2348,10 @@ mod tests {
             for b in &rects[i + 1..] {
                 let overlap_x = a.x < b.x + b.w && b.x < a.x + a.w;
                 let overlap_y = a.y < b.y + b.h && b.y < a.y + a.h;
-                assert!(!(overlap_x && overlap_y), "тайлы пересекаются: {a:?} vs {b:?}");
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "тайлы пересекаются: {a:?} vs {b:?}"
+                );
             }
         }
     }
@@ -2282,7 +2383,8 @@ mod tests {
         assert_eq!(area, 9000u64 * 6000);
         for (i, a) in rects.iter().enumerate() {
             for b in &rects[i + 1..] {
-                let overlap = a.x < b.x + b.w && a.y < b.y + b.h && b.x < a.x + a.w && b.y < a.y + a.h;
+                let overlap =
+                    a.x < b.x + b.w && a.y < b.y + b.h && b.x < a.x + a.w && b.y < a.y + a.h;
                 assert!(!overlap, "тайлы пересекаются: {a:?} vs {b:?}");
             }
         }
@@ -2371,7 +2473,8 @@ mod tests {
             h,
             zune_core::colorspace::ColorSpace::RGB,
         );
-        img.save_to(&path, zune_image::codecs::ImageFormat::PNG).unwrap();
+        img.save_to(&path, zune_image::codecs::ImageFormat::PNG)
+            .unwrap();
 
         let decoded = decode_image_file(&path).unwrap();
         assert_eq!((decoded.width, decoded.height), (w as u32, h as u32));
@@ -2421,7 +2524,13 @@ mod tests {
 
         // Меняем всё подряд.
         pass.set_crop(Some(Rect::new(2, 2, 4, 4)));
-        pass.set_color(ColorAdjustment { brightness: 0.3, contrast: 1.4, saturation: 0.8, gamma: 1.2, ..Default::default() });
+        pass.set_color(ColorAdjustment {
+            brightness: 0.3,
+            contrast: 1.4,
+            saturation: 0.8,
+            gamma: 1.2,
+            ..Default::default()
+        });
         pass.set_fit_mode(FitMode::Percent);
 
         // Откат: снапшот вернул всё.
@@ -2493,7 +2602,10 @@ mod tests {
 
         // Применяем кроп и цветокоррекцию:
         pass.set_crop(Some(Rect::new(1, 1, 6, 6)));
-        let col = ColorAdjustment { brightness: 0.2, ..Default::default() };
+        let col = ColorAdjustment {
+            brightness: 0.2,
+            ..Default::default()
+        };
         pass.set_color(col);
 
         let mut snap_edited = pass.edit_snapshot().unwrap();
@@ -2575,7 +2687,8 @@ mod tests {
                 zune_core::colorspace::ColorSpace::RGBA,
             );
             let path = dir.join(name);
-            img.save_to(&path, zune_image::codecs::ImageFormat::PNG).unwrap();
+            img.save_to(&path, zune_image::codecs::ImageFormat::PNG)
+                .unwrap();
         }
     }
 

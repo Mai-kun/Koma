@@ -102,7 +102,8 @@ impl AudioClock {
             return;
         }
         let speed = self.speed();
-        let us = ((frames as f64 * 1_000_000.0 * speed as f64) / f64::from(sample_rate)).round() as u64;
+        let us =
+            ((frames as f64 * 1_000_000.0 * speed as f64) / f64::from(sample_rate)).round() as u64;
         self.position_us.fetch_add(us, Ordering::Relaxed);
     }
 
@@ -115,11 +116,7 @@ impl AudioClock {
     /// Текущий множитель скорости воспроизведения.
     pub fn speed(&self) -> f32 {
         let bits = self.speed.load(Ordering::Relaxed);
-        if bits == 0 {
-            1.0
-        } else {
-            f32::from_bits(bits)
-        }
+        if bits == 0 { 1.0 } else { f32::from_bits(bits) }
     }
 
     /// Пауза: RT-колбэк выводит тишину и не продвигает часы.
@@ -189,7 +186,10 @@ mod tests {
         for _ in 0..100 {
             clock.add_samples_played(48, 48_000); // +1 мс за итерацию
         }
-        assert!(clock.position_us() > 10_000_000, "часы идут вперёд после недогруза");
+        assert!(
+            clock.position_us() > 10_000_000,
+            "часы идут вперёд после недогруза"
+        );
     }
 
     #[test]
@@ -232,7 +232,10 @@ mod tests {
         let mut last = clock.position_us();
         for _ in 0..10_000 {
             let now = clock.position_us();
-            assert!(now >= last, "фаза 1 (стабильная латентность): {last} -> {now}");
+            assert!(
+                now >= last,
+                "фаза 1 (стабильная латентность): {last} -> {now}"
+            );
             last = now;
         }
 
@@ -240,7 +243,10 @@ mod tests {
         jitter_on.store(true, Ordering::Relaxed);
         for _ in 0..10_000 {
             let now = clock.position_us();
-            assert!(now >= last, "фаза 2 (дрожание латентности): {last} -> {now}");
+            assert!(
+                now >= last,
+                "фаза 2 (дрожание латентности): {last} -> {now}"
+            );
             last = now;
         }
         stop.store(true, Ordering::Relaxed);
@@ -257,7 +263,11 @@ mod tests {
         assert_eq!(clock.position_us(), 10_000);
         clock.set_position_us(60_000_000);
         clock.add_samples_played(48, 48_000);
-        assert_eq!(clock.position_us(), 60_001_000, "позиция после seek = новая + 1 мс");
+        assert_eq!(
+            clock.position_us(),
+            60_001_000,
+            "позиция после seek = новая + 1 мс"
+        );
         // Перемотка назад: монотонный максимум сброшен новой позицией.
         clock.set_position_us(5_000_000);
         assert_eq!(clock.position_us(), 5_000_000);

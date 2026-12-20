@@ -13,11 +13,7 @@ use std::process::Command;
 
 /// Результат: `None` — утилит нет; `Some` — диалог завершён (пустой `Vec` =
 /// отмена). Ошибка запуска найденной утилиты деградирует в отмену.
-pub fn pick(
-    title: &str,
-    filters: &[(&str, &[&str])],
-    multiple: bool,
-) -> Option<Vec<PathBuf>> {
+pub fn pick(title: &str, filters: &[(&str, &[&str])], multiple: bool) -> Option<Vec<PathBuf>> {
     if which("zenity") {
         return zenity_pick(title, filters, multiple).ok();
     }
@@ -30,11 +26,7 @@ pub fn pick(
 
 /// Диалог сохранения (Save As): тот же принцип, что и `pick`.
 /// `default_name` — предзаполненное имя файла.
-pub fn save(
-    title: &str,
-    filters: &[(&str, &[&str])],
-    default_name: &str,
-) -> Option<Vec<PathBuf>> {
+pub fn save(title: &str, filters: &[(&str, &[&str])], default_name: &str) -> Option<Vec<PathBuf>> {
     if which("zenity") {
         return zenity_save(title, filters, default_name).ok();
     }
@@ -96,7 +88,10 @@ fn zenity_pick(
         cmd.arg("--multiple").arg("--separator=\n");
     }
     for (name, pats) in filters {
-        let globs: Vec<String> = pats.iter().map(|p| crate::dialog::glob_pattern(p)).collect();
+        let globs: Vec<String> = pats
+            .iter()
+            .map(|p| crate::dialog::glob_pattern(p))
+            .collect();
         cmd.arg(format!("--file-filter={name} | {}", globs.join(" ")));
     }
     // Список фильтров ограничивает видимые файлы — нужен «выход» из фильтра.
@@ -121,15 +116,15 @@ fn kdialog_pick(
     let mut filter: Vec<String> = filters
         .iter()
         .map(|(name, pats)| {
-            let globs: Vec<String> =
-                pats.iter().map(|p| crate::dialog::glob_pattern(p)).collect();
+            let globs: Vec<String> = pats
+                .iter()
+                .map(|p| crate::dialog::glob_pattern(p))
+                .collect();
             format!("{}|{name}", globs.join(" "))
         })
         .collect();
     filter.push("*|Все файлы".into());
-    cmd.arg("--getopenfilename")
-        .arg(".")
-        .arg(filter.join("\n"));
+    cmd.arg("--getopenfilename").arg(".").arg(filter.join("\n"));
     if multiple {
         cmd.arg("--multiple");
     }
@@ -166,7 +161,10 @@ fn zenity_save(
         .arg("--title")
         .arg(title);
     for (name, pats) in filters {
-        let globs: Vec<String> = pats.iter().map(|p| crate::dialog::glob_pattern(p)).collect();
+        let globs: Vec<String> = pats
+            .iter()
+            .map(|p| crate::dialog::glob_pattern(p))
+            .collect();
         cmd.arg(format!("--file-filter={name} | {}", globs.join(" ")));
     }
     cmd.arg("--file-filter=Все файлы | *");
@@ -188,8 +186,10 @@ fn kdialog_save(
     let mut filter: Vec<String> = filters
         .iter()
         .map(|(name, pats)| {
-            let globs: Vec<String> =
-                pats.iter().map(|p| crate::dialog::glob_pattern(p)).collect();
+            let globs: Vec<String> = pats
+                .iter()
+                .map(|p| crate::dialog::glob_pattern(p))
+                .collect();
             format!("{}|{name}", globs.join(" "))
         })
         .collect();
@@ -212,7 +212,10 @@ mod tests {
     fn parse_paths_lines_and_urls() {
         let paths = parse_paths("file:///home/user/pic%20name.png\n/tmp/a.flac\n\n");
         assert_eq!(paths.len(), 2);
-        assert_eq!(paths[0], std::path::PathBuf::from("/home/user/pic name.png"));
+        assert_eq!(
+            paths[0],
+            std::path::PathBuf::from("/home/user/pic name.png")
+        );
         assert_eq!(paths[1], std::path::PathBuf::from("/tmp/a.flac"));
     }
 

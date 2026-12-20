@@ -18,12 +18,12 @@ use std::sync::Arc;
 
 use slint::ComponentHandle;
 
+use crate::render::Renderer;
 use crate::render::image_edit::{
-    compute_histogram, crop_pixels, export_pixels, render_histogram, resize_pixels,
-    ColorAdjustment, ExportFormat, Orientation, Rect, ResizeMethod,
+    ColorAdjustment, ExportFormat, Orientation, Rect, ResizeMethod, compute_histogram, crop_pixels,
+    export_pixels, render_histogram, resize_pixels,
 };
 use crate::render::image_pass::{BgMode, DecodedImage, EditSnapshot, FitMode, Pixels};
-use crate::render::Renderer;
 
 /// Максимальная глубина undo-истории (буферы - Arc, память растёт только
 /// при операциях, меняющих буфер: ресайз/выпекание).
@@ -152,7 +152,10 @@ pub struct ImageEditor {
 }
 
 impl ImageEditor {
-    pub fn new(renderer: Rc<RefCell<Renderer>>, ui: slint::Weak<crate::MainWindow>) -> Rc<RefCell<Self>> {
+    pub fn new(
+        renderer: Rc<RefCell<Renderer>>,
+        ui: slint::Weak<crate::MainWindow>,
+    ) -> Rc<RefCell<Self>> {
         let (tx, rx) = crossbeam_channel::bounded::<EditResult>(8);
         let editor = Rc::new(RefCell::new(Self {
             renderer,
@@ -334,8 +337,12 @@ impl ImageEditor {
             if self.compare_saved.is_some() {
                 return true; // уже включено (повторное нажатие клавиши)
             }
-            let Some(cur) = self.pass().edit_snapshot() else { return false };
-            let Some(orig) = self.original.clone() else { return false };
+            let Some(cur) = self.pass().edit_snapshot() else {
+                return false;
+            };
+            let Some(orig) = self.original.clone() else {
+                return false;
+            };
             self.compare_saved = Some(cur);
             self.buffer_orient = orig.buffer_orient;
             self.pass().restore_edit(orig);
@@ -347,7 +354,9 @@ impl ImageEditor {
             self.sync_color_sliders();
             true
         } else {
-            let Some(saved) = self.compare_saved.take() else { return false };
+            let Some(saved) = self.compare_saved.take() else {
+                return false;
+            };
             self.buffer_orient = saved.buffer_orient;
             self.pass().restore_edit(saved);
             if let Some(ui) = self.ui() {
@@ -369,7 +378,9 @@ impl ImageEditor {
     /// Полный сброс к исходному изображению (кроп + поворот + ресайз + цвет).
     /// Текущее состояние уходит в redo - сброс сам обратим через Ctrl+Y.
     pub fn reset_all(&mut self) {
-        let Some(first) = self.undo.first().cloned() else { return };
+        let Some(first) = self.undo.first().cloned() else {
+            return;
+        };
         // Снапшот отдельно (см. undo): RefMut пасса не пересекается с мутацией.
         let cur = self.pass().edit_snapshot();
         if let Some(cur) = cur {
@@ -434,7 +445,9 @@ impl ImageEditor {
     /// Запуск отложенного выпекания: дельта от текущего состояния буфера
     /// до накопленной целевой ориентации.
     fn flush_pending_orient(&mut self) {
-        let Some(target) = self.pending_orient.take() else { return };
+        let Some(target) = self.pending_orient.take() else {
+            return;
+        };
         // Дельта от текущего буфера до накопленной цели.
         let delta = target.compose(self.buffer_orient.inverse());
         if delta.is_neutral() {
@@ -476,7 +489,11 @@ impl ImageEditor {
             0 => BgMode::Blur,
             1 => BgMode::Dark,
             2 => BgMode::Checker,
-            _ => BgMode::Custom { r: 0.09, g: 0.09, b: 0.13 },
+            _ => BgMode::Custom {
+                r: 0.09,
+                g: 0.09,
+                b: 0.13,
+            },
         };
         let mode = if let BgMode::Custom { .. } = mode {
             parse_hex_color(custom_hex).map_or(mode, |(r, g, b)| BgMode::Custom { r, g, b })
@@ -606,7 +623,12 @@ impl ImageEditor {
     /// Enter в LineEdit; некорректный ввод игнорируется (поле вернётся к
     /// актуальному значению при следующей синхронизации).
     pub fn set_color_value_text(&mut self, field: i32, text: &str) {
-        let Ok(v) = text.trim().trim_end_matches('°').replace(',', ".").parse::<f32>() else {
+        let Ok(v) = text
+            .trim()
+            .trim_end_matches('°')
+            .replace(',', ".")
+            .parse::<f32>()
+        else {
             return;
         };
         let field = field.clamp(0, 12) as usize;
@@ -751,7 +773,8 @@ impl ImageEditor {
         };
         self.push_undo();
         self.pass().set_color(clip.color);
-        self.pass().set_straighten(clip.straighten, clip.straighten_auto);
+        self.pass()
+            .set_straighten(clip.straighten, clip.straighten_auto);
         self.preset_index = clip.preset;
         self.sync_color_sliders();
         self.request_redraw();
@@ -854,19 +877,28 @@ impl ImageEditor {
             return; // панель закрыта - считать незачем
         }
         let (thumb, color) = if ui.get_compare_active() {
-            let Some(orig) = self.original.as_ref() else { return };
-            let Some(thumb) = orig.img.hist_thumb.clone() else { return };
+            let Some(orig) = self.original.as_ref() else {
+                return;
+            };
+            let Some(thumb) = orig.img.hist_thumb.clone() else {
+                return;
+            };
             (thumb, orig.color)
         } else {
-            let Some(thumb) = self.pass().hist_thumb() else { return };
+            let Some(thumb) = self.pass().hist_thumb() else {
+                return;
+            };
             (thumb, self.pass().color())
         };
-        let Pixels::U8(rgba) = thumb.pixels.as_ref() else { return };
+        let Pixels::U8(rgba) = thumb.pixels.as_ref() else {
+            return;
+        };
         let mut px = rgba.clone();
         color.apply_u8(&mut px, thumb.width, thumb.height);
         let hist = compute_histogram(&px);
         let img = render_histogram(&hist, HIST_W, HIST_H);
-        let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(HIST_W as u32, HIST_H as u32);
+        let mut buf =
+            slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(HIST_W as u32, HIST_H as u32);
         for (i, b) in img.as_chunks::<4>().0.iter().enumerate() {
             buf.make_mut_slice()[i] = slint::Rgba8Pixel::new(b[0], b[1], b[2], b[3]);
         }
@@ -1007,7 +1039,9 @@ impl ImageEditor {
             std::time::Duration::from_millis(120),
             move || {
                 let Some(ed) = weak.upgrade() else { return };
-                let Ok(mut ed) = ed.try_borrow_mut() else { return };
+                let Ok(mut ed) = ed.try_borrow_mut() else {
+                    return;
+                };
                 if !ed.ui().is_some_and(|u| u.get_crop_open()) {
                     timer_cb.stop();
                     return;
@@ -1059,11 +1093,7 @@ impl ImageEditor {
             h: ((frame.3 - frame.1).round() as u32).max(1),
         };
         // Рамка на всё изображение - кропа нет.
-        let effective = if rect_u.x == 0
-            && rect_u.y == 0
-            && rect_u.w >= dw
-            && rect_u.h >= dh
-        {
+        let effective = if rect_u.x == 0 && rect_u.y == 0 && rect_u.w >= dw && rect_u.h >= dh {
             None
         } else {
             Some(rect_u)
@@ -1117,7 +1147,9 @@ impl ImageEditor {
     /// Начало перетаскивания (`x`,`y` - логические пиксели окна).
     /// Ручки: 4 угла + 4 середины сторон (всего 8).
     pub fn crop_drag_start(&mut self, x: f32, y: f32) {
-        let Some((ix, iy)) = self.image_pt(x, y) else { return };
+        let Some((ix, iy)) = self.image_pt(x, y) else {
+            return;
+        };
         let (dw, dh) = self.pass().display_dims();
         let rect = self.current_drag_rect(dw, dh);
         let scale = self.image_scale().max(f32::EPSILON);
@@ -1165,14 +1197,19 @@ impl ImageEditor {
     /// Неразрушающий кроп: меняется ТОЛЬКО рамка оверлея (drag_rect + UI),
     /// пиксели/GPU-кроп не трогаются до «Применить».
     pub fn crop_drag_move(&mut self, x: f32, y: f32) {
-        let Some((ix, iy)) = self.image_pt(x, y) else { return };
+        let Some((ix, iy)) = self.image_pt(x, y) else {
+            return;
+        };
         let (dw, dh) = self.pass().display_dims();
         let (max_w, max_h) = (dw as f32, dh as f32);
 
         const MIN_SIZE: f32 = 16.0;
 
         match self.drag {
-            CropDrag::Move { start_rect, start_pt } => {
+            CropDrag::Move {
+                start_rect,
+                start_pt,
+            } => {
                 let (w, h) = (start_rect.2 - start_rect.0, start_rect.3 - start_rect.1);
                 let dx = ix - start_pt.0;
                 let dy = iy - start_pt.1;
@@ -1180,7 +1217,9 @@ impl ImageEditor {
                 let y0 = (start_rect.1 + dy).clamp(0.0, (max_h - h).max(0.0));
                 self.drag_rect = Some((x0, y0, x0 + w, y0 + h));
             }
-            CropDrag::Resize { start_rect, handle, .. } => {
+            CropDrag::Resize {
+                start_rect, handle, ..
+            } => {
                 let (mut x0, mut y0, mut x1, mut y1) = start_rect;
                 match handle {
                     CropHandle::TL => {
@@ -1325,7 +1364,13 @@ impl ImageEditor {
         let (dx, dy, scale) = pass.display_mapping()?;
         let sf = ui.window().scale_factor();
         let (dw, dh) = pass.display_dims();
-        Some((dx / sf, dy / sf, dw as f32 * scale / sf, dh as f32 * scale / sf, scale / sf))
+        Some((
+            dx / sf,
+            dy / sf,
+            dw as f32 * scale / sf,
+            dh as f32 * scale / sf,
+            scale / sf,
+        ))
     }
 
     /// Точка изображения (float-пиксели отображаемой области) по логическим
@@ -1549,7 +1594,9 @@ impl ImageEditor {
         if !ui.get_save_open() || self.save_format_touched {
             return;
         }
-        let Some(info) = self.pass().info_snapshot() else { return };
+        let Some(info) = self.pass().info_snapshot() else {
+            return;
+        };
         let fmt = ExportFormat::from_extension(&info.format.to_lowercase()).unwrap_or_default();
         ui.set_save_format_index(match fmt {
             ExportFormat::Png => 0,
@@ -1578,7 +1625,9 @@ impl ImageEditor {
     /// формате (подтверждение перезаписи - со стороны UI/main.rs).
     /// После успешной записи признак несохранённых изменений сбрасывается.
     pub fn save_direct(&mut self) {
-        let Some(snap) = self.pass().edit_snapshot() else { return };
+        let Some(snap) = self.pass().edit_snapshot() else {
+            return;
+        };
         let path = std::path::PathBuf::from(&snap.img.path);
         if !path.is_absolute() {
             return; // обложка/тестовый декод - некуда сохранять
@@ -1598,7 +1647,9 @@ impl ImageEditor {
     /// обмена как PNG (Ctrl+C). Экспорт - в рабочем потоке; результат -
     /// через poll_results (тост «Изображение скопировано»).
     pub fn copy_image_to_clipboard(&mut self) {
-        let Some(mut snap) = self.pass().edit_snapshot() else { return };
+        let Some(mut snap) = self.pass().edit_snapshot() else {
+            return;
+        };
         let (crop, color) = (snap.crop, snap.color);
         let (straighten, straighten_auto) = (snap.straighten, snap.straighten_auto);
         let tx = self.result_tx.clone();
@@ -1613,8 +1664,16 @@ impl ImageEditor {
             };
             let (w, h) = (snap.img.width, snap.img.height);
             let img = export_pixels(
-                &pixels, w, h, Orientation::default(), crop, color,
-                ExportFormat::Png, 90, straighten, straighten_auto,
+                &pixels,
+                w,
+                h,
+                Orientation::default(),
+                crop,
+                color,
+                ExportFormat::Png,
+                90,
+                straighten,
+                straighten_auto,
             )
             .and_then(|png| {
                 if crate::clipboard::copy_image_png(&png) {
@@ -1639,7 +1698,11 @@ impl ImageEditor {
                     Err(anyhow::anyhow!("нет wl-copy/xclip в PATH"))
                 }
             });
-            let _ = tx.send(EditResult { task: EditTask::CopyImage, img, crop: None });
+            let _ = tx.send(EditResult {
+                task: EditTask::CopyImage,
+                img,
+                crop: None,
+            });
         });
     }
 
@@ -1731,7 +1794,9 @@ impl ImageEditor {
 
     /// Экспорт в указанный путь (общий путь save_apply и диагностики).
     fn export_to(&mut self, path: std::path::PathBuf, format: ExportFormat, quality: u8) {
-        let Some(mut snap) = self.pass().edit_snapshot() else { return };
+        let Some(mut snap) = self.pass().edit_snapshot() else {
+            return;
+        };
         tracing::info!(target: "app", path = %path.display(), format = ?format, quality, "экспорт изображения");
 
         let (crop, color) = (snap.crop, snap.color);
@@ -1743,7 +1808,11 @@ impl ImageEditor {
             let pixels = match snap.img.ensure_cpu_pixels() {
                 Ok(p) => p,
                 Err(e) => {
-                    let _ = tx.send(EditResult { task: EditTask::Export, img: Err(e), crop: None });
+                    let _ = tx.send(EditResult {
+                        task: EditTask::Export,
+                        img: Err(e),
+                        crop: None,
+                    });
                     return;
                 }
             };
@@ -1773,7 +1842,11 @@ impl ImageEditor {
                         ..DecodedImage::default()
                     })
                 });
-            let _ = tx.send(EditResult { task: EditTask::Export, img, crop: None });
+            let _ = tx.send(EditResult {
+                task: EditTask::Export,
+                img,
+                crop: None,
+            });
         });
     }
 
@@ -1810,10 +1883,13 @@ impl ImageEditor {
             "flipv" => self.transform(Orientation::flipped_vertically),
             _ => {
                 if let Some(rest) = token.strip_prefix("crop=") {
-                    let nums: Vec<u32> =
-                        rest.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                    let nums: Vec<u32> = rest
+                        .split(',')
+                        .filter_map(|s| s.trim().parse().ok())
+                        .collect();
                     if nums.len() == 4 && nums[2] > 0 && nums[3] > 0 {
-                        self.pass().set_crop(Some(Rect::new(nums[0], nums[1], nums[2], nums[3])));
+                        self.pass()
+                            .set_crop(Some(Rect::new(nums[0], nums[1], nums[2], nums[3])));
                         self.sync_crop_ui();
                         self.request_redraw();
                     }
@@ -1890,8 +1966,10 @@ impl ImageEditor {
                         self.request_redraw();
                     }
                 } else if let Some(rest) = token.strip_prefix("color=") {
-                    let nums: Vec<f32> =
-                        rest.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                    let nums: Vec<f32> = rest
+                        .split(',')
+                        .filter_map(|s| s.trim().parse().ok())
+                        .collect();
                     if nums.len() == 4 {
                         self.pass().set_color(ColorAdjustment {
                             brightness: nums[0],
@@ -1952,7 +2030,9 @@ impl ImageEditor {
 
     /// Ресайз в рабочем потоке: кроп (в буферное пространство) + масштаб.
     fn spawn_resize(&mut self, dst_w: u32, dst_h: u32, method: ResizeMethod) {
-        let Some(mut snap) = self.pass().edit_snapshot() else { return };
+        let Some(mut snap) = self.pass().edit_snapshot() else {
+            return;
+        };
         let crop = snap.crop;
         let (hdr, path, format, bit_depth, meta) = (
             snap.img.hdr,
@@ -1970,29 +2050,48 @@ impl ImageEditor {
             let pixels = match snap.img.ensure_cpu_pixels() {
                 Ok(p) => p,
                 Err(e) => {
-                    let _ = tx.send(EditResult { task: EditTask::Resize, img: Err(e), crop: None });
+                    let _ = tx.send(EditResult {
+                        task: EditTask::Resize,
+                        img: Err(e),
+                        crop: None,
+                    });
                     return;
                 }
             };
             let (w, h) = (snap.img.width, snap.img.height);
-            let img = make_decoded(|| {
-                let resized = match crop {
-                    Some(rect) => {
-                        let cropped = crop_pixels(&pixels, w, rect);
-                        resize_pixels(&cropped, rect.w, rect.h, bw, bh, method)?
-                    }
-                    None => resize_pixels(&pixels, w, h, bw, bh, method)?,
-                };
-                Ok((resized, bw, bh))
-            }, path, hdr, 0, format, bit_depth, Vec::new(), meta);
-            let _ = tx.send(EditResult { task: EditTask::Resize, img, crop: None });
+            let img = make_decoded(
+                || {
+                    let resized = match crop {
+                        Some(rect) => {
+                            let cropped = crop_pixels(&pixels, w, rect);
+                            resize_pixels(&cropped, rect.w, rect.h, bw, bh, method)?
+                        }
+                        None => resize_pixels(&pixels, w, h, bw, bh, method)?,
+                    };
+                    Ok((resized, bw, bh))
+                },
+                path,
+                hdr,
+                0,
+                format,
+                bit_depth,
+                Vec::new(),
+                meta,
+            );
+            let _ = tx.send(EditResult {
+                task: EditTask::Resize,
+                img,
+                crop: None,
+            });
         });
     }
 
     /// Выпекание ориентации в буфер в рабочем потоке (точная перестановка).
     /// Кроп преобразуется вместе с буфером - видимая область не меняется.
     fn spawn_bake(&mut self, target: Orientation) {
-        let Some(mut snap) = self.pass().edit_snapshot() else { return };
+        let Some(mut snap) = self.pass().edit_snapshot() else {
+            return;
+        };
         let crop = snap.crop;
         let (hdr, path, format, bit_depth, file_size, exif, meta) = (
             snap.img.hdr,
@@ -2009,18 +2108,35 @@ impl ImageEditor {
             let pixels = match snap.img.ensure_cpu_pixels() {
                 Ok(p) => p,
                 Err(e) => {
-                    let _ = tx.send(EditResult { task: EditTask::BakeOrientation(target), img: Err(e), crop: None });
+                    let _ = tx.send(EditResult {
+                        task: EditTask::BakeOrientation(target),
+                        img: Err(e),
+                        crop: None,
+                    });
                     return;
                 }
             };
             let (w, h) = (snap.img.width, snap.img.height);
             let crop_new = crop.map(|r| target.map_rect(r, w, h));
-            let img = make_decoded(|| {
-                let baked = target.bake_pixels(&pixels, w, h);
-                let (bw, bh) = target.dims(w, h);
-                Ok((baked, bw, bh))
-            }, path, hdr, file_size, format, bit_depth, exif, meta);
-            let _ = tx.send(EditResult { task: EditTask::BakeOrientation(target), img, crop: crop_new });
+            let img = make_decoded(
+                || {
+                    let baked = target.bake_pixels(&pixels, w, h);
+                    let (bw, bh) = target.dims(w, h);
+                    Ok((baked, bw, bh))
+                },
+                path,
+                hdr,
+                file_size,
+                format,
+                bit_depth,
+                exif,
+                meta,
+            );
+            let _ = tx.send(EditResult {
+                task: EditTask::BakeOrientation(target),
+                img,
+                crop: crop_new,
+            });
         });
     }
 
@@ -2173,14 +2289,7 @@ fn enforce_ratio(
     max_w: f32,
     max_h: f32,
 ) -> (f32, f32, f32, f32) {
-    let (x0, y0, x1, y1) = clamp_rect(
-        ax.min(cx),
-        ay.min(cy),
-        ax.max(cx),
-        ay.max(cy),
-        max_w,
-        max_h,
-    );
+    let (x0, y0, x1, y1) = clamp_rect(ax.min(cx), ay.min(cy), ax.max(cx), ay.max(cy), max_w, max_h);
     let Some(ratio) = ratio else {
         return (x0, y0, x1, y1);
     };
@@ -2190,7 +2299,11 @@ fn enforce_ratio(
     let avail_y = if sy > 0.0 { max_h - ay } else { ay };
     let dx = (cx - ax).abs().max(1.0);
     let dy = (cy - ay).abs().max(1.0);
-    let (mut w, mut h) = if dx / dy > ratio { (dx, dx / ratio) } else { (dy * ratio, dy) };
+    let (mut w, mut h) = if dx / dy > ratio {
+        (dx, dx / ratio)
+    } else {
+        (dy * ratio, dy)
+    };
     if w > avail_x.max(1.0) {
         w = avail_x.max(1.0);
         h = w / ratio;
@@ -2219,7 +2332,11 @@ fn with_extension(path: std::path::PathBuf, ext: &str) -> std::path::PathBuf {
 /// RGB (0..255) → HSL: h в градусах 0..360, s/l в процентах 0..100.
 /// Классические формулы (для пипетки - формат «HSL(h°, s%, l%)»).
 fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
-    let (r, g, b) = (f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0);
+    let (r, g, b) = (
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+    );
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
     let l = (max + min) / 2.0;
@@ -2227,7 +2344,11 @@ fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
         return (0.0, 0.0, l * 100.0);
     }
     let d = max - min;
-    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
     let h = if max == r {
         (g - b) / d + if g < b { 6.0 } else { 0.0 }
     } else if max == g {
@@ -2303,7 +2424,10 @@ mod tests {
     #[test]
     fn clamp_rect_bounds_and_min_size() {
         // Рамка за границами клампится, минимальный размер 1×1.
-        assert_eq!(clamp_rect(-10.0, -5.0, 3.0, 2.0, 100.0, 100.0), (0.0, 0.0, 3.0, 2.0));
+        assert_eq!(
+            clamp_rect(-10.0, -5.0, 3.0, 2.0, 100.0, 100.0),
+            (0.0, 0.0, 3.0, 2.0)
+        );
         let r = clamp_rect(50.0, 50.0, 50.0, 50.0, 100.0, 100.0);
         assert!((r.2 - r.0) >= 1.0 && (r.3 - r.1) >= 1.0);
         // Кламп у правого нижнего угла не выходит за границы.
@@ -2416,7 +2540,10 @@ mod tests {
             let (lo, hi, def) = ImageEditor::color_range(field);
             assert!(lo < hi, "поле {field}: диапазон вырожден");
             let c = ColorAdjustment::default();
-            assert!((ImageEditor::color_get(c, field) - def).abs() < 1e-6, "поле {field}");
+            assert!(
+                (ImageEditor::color_get(c, field) - def).abs() < 1e-6,
+                "поле {field}"
+            );
         }
         // Поворот: −45..45, нейтраль 0.
         assert_eq!(ImageEditor::color_range(12), (-45.0, 45.0, 0.0));

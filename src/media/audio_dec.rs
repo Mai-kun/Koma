@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 
 use ffmpeg_sys_next as av;
 use symphonia::core::audio::AudioSpec;
-use symphonia::core::codecs::audio::{AudioDecoder as SymphAudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::CodecParameters;
+use symphonia::core::codecs::audio::{AudioDecoder as SymphAudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymphError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
@@ -76,7 +76,10 @@ pub struct TrackInfo {
 impl TrackInfo {
     /// Получить значение тега по ключу.
     pub fn tag(&self, key: &str) -> Option<&str> {
-        self.tags.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str())
+        self.tags
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
     }
 
     pub fn title(&self) -> Option<&str> {
@@ -93,11 +96,14 @@ impl TrackInfo {
 
     #[allow(dead_code)]
     pub fn album_artist(&self) -> Option<&str> {
-        self.tag("Исполнитель альбома").or_else(|| self.tag("AlbumArtist"))
+        self.tag("Исполнитель альбома")
+            .or_else(|| self.tag("AlbumArtist"))
     }
 
     pub fn year(&self) -> Option<&str> {
-        self.tag("Год").or_else(|| self.tag("Date")).or_else(|| self.tag("Year"))
+        self.tag("Год")
+            .or_else(|| self.tag("Date"))
+            .or_else(|| self.tag("Year"))
     }
 
     /// Примерный битрейт, бит/с: явный из контейнера или оценка
@@ -121,7 +127,8 @@ impl TrackInfo {
             parts.push(format!("{bits} bit"));
         }
         if let Some(kbps) = self.bitrate().map(|b| (b + 500) / 1000)
-            && kbps > 0 && self.bits_per_sample.is_none()
+            && kbps > 0
+            && self.bits_per_sample.is_none()
         {
             parts.push(format!("{kbps} kbps"));
         }
@@ -178,7 +185,8 @@ pub fn open_decoder(path: &Path, target_rate: u32) -> Result<Box<dyn AudioDecode
                 error = %err,
                 "symphonia не смогла открыть файл — фолбэк на FFmpeg"
             );
-            FfmpegAudioDecoder::open(path, target_rate).map(|d| Box::new(d) as Box<dyn AudioDecoder>)
+            FfmpegAudioDecoder::open(path, target_rate)
+                .map(|d| Box::new(d) as Box<dyn AudioDecoder>)
         }
     }
 }
@@ -396,7 +404,11 @@ impl SymphoniaDecoder {
 
         let probed_cover = reader.metadata().current().and_then(|rev| {
             Self::pick_visual(&rev.media.visuals)
-                .or_else(|| rev.per_track.iter().find_map(|t| Self::pick_visual(&t.metadata.visuals)))
+                .or_else(|| {
+                    rev.per_track
+                        .iter()
+                        .find_map(|t| Self::pick_visual(&t.metadata.visuals))
+                })
                 .map(|v| v.data.to_vec())
         });
 
@@ -405,9 +417,7 @@ impl SymphoniaDecoder {
             .tracks()
             .iter()
             .find(|t| matches!(t.codec_params, Some(CodecParameters::Audio(_))))
-            .ok_or_else(|| {
-                AudioError::UnsupportedFormat("нет аудиодорожки в контейнере".into())
-            })?
+            .ok_or_else(|| AudioError::UnsupportedFormat("нет аудиодорожки в контейнере".into()))?
             .clone();
 
         let track_id = track.id;
@@ -437,7 +447,11 @@ impl SymphoniaDecoder {
             .map(|rev| {
                 if cover.is_none() {
                     cover = Self::pick_visual(&rev.media.visuals)
-                        .or_else(|| rev.per_track.iter().find_map(|t| Self::pick_visual(&t.metadata.visuals)))
+                        .or_else(|| {
+                            rev.per_track
+                                .iter()
+                                .find_map(|t| Self::pick_visual(&t.metadata.visuals))
+                        })
                         .map(|v| v.data.to_vec());
                 }
                 let mut tags = collect_std_tags(&rev.media.tags);
@@ -456,10 +470,8 @@ impl SymphoniaDecoder {
             cover = extract_cover_with_lofty(path);
         }
 
-        let decoder = symphonia::default::get_codecs().make_audio_decoder(
-            &codec_params,
-            &AudioDecoderOptions::default(),
-        )?;
+        let decoder = symphonia::default::get_codecs()
+            .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())?;
 
         let bits_per_sample = codec_params.bits_per_sample.or_else(|| {
             use symphonia::core::codecs::audio::well_known as W;
@@ -476,7 +488,10 @@ impl SymphoniaDecoder {
         let info = TrackInfo {
             codec: codec_name(codec_params.codec).to_string(),
             sample_rate,
-            channels: codec_params.channels.as_ref().map_or(0, |c| c.count() as u16),
+            channels: codec_params
+                .channels
+                .as_ref()
+                .map_or(0, |c| c.count() as u16),
             duration_us,
             bitrate_bps: None,
             bits_per_sample,
@@ -516,17 +531,21 @@ impl SymphoniaDecoder {
 
     /// Пересоздать кодек-декодер после ResetRequired (смена спецификации).
     fn recreate_decoder(&mut self) -> Result<(), AudioError> {
-        self.decoder = symphonia::default::get_codecs().make_audio_decoder(
-            &self.codec_params,
-            &AudioDecoderOptions::default(),
-        )?;
+        self.decoder = symphonia::default::get_codecs()
+            .make_audio_decoder(&self.codec_params, &AudioDecoderOptions::default())?;
         Ok(())
     }
 
     /// Перемотка без восстановления: seek ридера + сброс декодера/ресемплера.
     fn seek_internal(&mut self, pos_us: u64) -> Result<(), AudioError> {
         let time = Time::from_nanos_u64(pos_us.saturating_mul(1_000));
-        self.reader.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: None })?;
+        self.reader.seek(
+            SeekMode::Accurate,
+            SeekTo::Time {
+                time,
+                track_id: None,
+            },
+        )?;
         self.decoder.reset();
         self.resampler.reset();
         self.inter_buf.clear();
@@ -534,7 +553,7 @@ impl SymphoniaDecoder {
         Ok(())
     }
 
-        /// Выбор лучшей обложки: FrontCover приоритетнее прочих визуалов.
+    /// Выбор лучшей обложки: FrontCover приоритетнее прочих визуалов.
     fn pick_visual(visuals: &[Visual]) -> Option<&Visual> {
         let mut fallback: Option<&Visual> = None;
         for v in visuals {
@@ -544,7 +563,10 @@ impl SymphoniaDecoder {
             if v.usage == Some(StandardVisualKey::FrontCover) {
                 return Some(v);
             }
-            if v.media_type.as_deref().is_some_and(|m| m.starts_with("image/")) && fallback.is_none()
+            if v.media_type
+                .as_deref()
+                .is_some_and(|m| m.starts_with("image/"))
+                && fallback.is_none()
             {
                 fallback = Some(v);
             }
@@ -692,7 +714,9 @@ impl AudioDecoder for SymphoniaDecoder {
             };
             if let Some(rev) = revision {
                 let picked = Self::pick_visual(&rev.media.visuals).or_else(|| {
-                    rev.per_track.iter().find_map(|t| Self::pick_visual(&t.metadata.visuals))
+                    rev.per_track
+                        .iter()
+                        .find_map(|t| Self::pick_visual(&t.metadata.visuals))
                 });
                 self.cover = picked.map(|v| v.data.to_vec());
             }
@@ -749,14 +773,21 @@ impl FfmpegAudioDecoder {
         let channels = unsafe { (*codec.as_ptr()).ch_layout.nb_channels };
         let sample_fmt = unsafe { (*codec.as_ptr()).sample_fmt };
         let in_rate = unsafe { (*codec.as_ptr()).sample_rate };
-        let duration_us = fmt
-            .duration_us()
-            .or_else(|| {
-                // Потоковая длительность: кадры * time_base -> мкс.
-                (codecpar_duration > 0)
-                    .then(|| unsafe { av::av_rescale_q(codecpar_duration, time_base, av::AVRational { num: 1, den: 1_000_000 }) })
-                    .and_then(|us| u64::try_from(us).ok())
-            });
+        let duration_us = fmt.duration_us().or_else(|| {
+            // Потоковая длительность: кадры * time_base -> мкс.
+            (codecpar_duration > 0)
+                .then(|| unsafe {
+                    av::av_rescale_q(
+                        codecpar_duration,
+                        time_base,
+                        av::AVRational {
+                            num: 1,
+                            den: 1_000_000,
+                        },
+                    )
+                })
+                .and_then(|us| u64::try_from(us).ok())
+        });
 
         let swr = super::ffmpeg_lazy::ffi::Swr::to_stereo_f32(
             unsafe { &(*codec.as_ptr()).ch_layout },
@@ -774,10 +805,20 @@ impl FfmpegAudioDecoder {
                 Some(c.bits_per_raw_sample as u32)
             } else {
                 let bytes = av::av_get_bytes_per_sample(c.sample_fmt);
-                if bytes > 0 { Some(bytes as u32 * 8) } else { None }
+                if bytes > 0 {
+                    Some(bytes as u32 * 8)
+                } else {
+                    None
+                }
             };
             (
-                if !name.is_null() { std::ffi::CStr::from_ptr(name).to_string_lossy().into_owned() } else { "неизвестный кодек".into() },
+                if !name.is_null() {
+                    std::ffi::CStr::from_ptr(name)
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    "неизвестный кодек".into()
+                },
                 (c.bit_rate > 0).then(|| u64::try_from(c.bit_rate).unwrap_or(0)),
                 bits,
             )
@@ -786,7 +827,13 @@ impl FfmpegAudioDecoder {
         let dict = |key: &[u8]| -> String {
             unsafe {
                 let entry = av::av_dict_get(meta, key.as_ptr().cast(), core::ptr::null(), 0);
-                if !entry.is_null() { std::ffi::CStr::from_ptr((*entry).value).to_string_lossy().into_owned() } else { Default::default() }
+                if !entry.is_null() {
+                    std::ffi::CStr::from_ptr((*entry).value)
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    Default::default()
+                }
             }
         };
         let mut tags = Vec::new();
@@ -904,7 +951,10 @@ impl AudioDecoder for FfmpegAudioDecoder {
     fn decode_next_packet(&mut self, out_pcm: &mut Vec<f32>) -> Result<DecodeStatus, AudioError> {
         out_pcm.clear();
         loop {
-            match super::ffmpeg_lazy::ffi::receive_frame(self.codec.as_mut_ptr(), self.frame.as_mut_ptr()) {
+            match super::ffmpeg_lazy::ffi::receive_frame(
+                self.codec.as_mut_ptr(),
+                self.frame.as_mut_ptr(),
+            ) {
                 super::ffmpeg_lazy::ffi::Receive::Frame => {
                     self.convert_frame(out_pcm);
                     if !out_pcm.is_empty() {
@@ -919,10 +969,15 @@ impl AudioDecoder for FfmpegAudioDecoder {
                         }
                         self.eof_flushed = true;
                         // SAFETY: null-пакет = сигнал сброса декодера.
-                        let code =
-                            unsafe { av::avcodec_send_packet(self.codec.as_mut_ptr(), core::ptr::null()) };
+                        let code = unsafe {
+                            av::avcodec_send_packet(self.codec.as_mut_ptr(), core::ptr::null())
+                        };
                         if code < 0 && code != super::ffmpeg_lazy::AVERROR_EOF {
-                            return Err(super::ffmpeg_lazy::AvError::new(code, "avcodec_send_packet(flush)").into());
+                            return Err(super::ffmpeg_lazy::AvError::new(
+                                code,
+                                "avcodec_send_packet(flush)",
+                            )
+                            .into());
                         }
                         // Вытолкнуть остаток ресемплера swr (внутренняя задержка).
                         let out_ptr = self.scratch.as_mut_ptr() as *mut u8;
@@ -949,7 +1004,8 @@ impl AudioDecoder for FfmpegAudioDecoder {
                         continue;
                     }
                     // SAFETY: оба указателя валидны.
-                    let code = unsafe { av::av_read_frame(self.fmt.as_mut_ptr(), self.pkt.as_mut_ptr()) };
+                    let code =
+                        unsafe { av::av_read_frame(self.fmt.as_mut_ptr(), self.pkt.as_mut_ptr()) };
                     if code < 0 {
                         if code == super::ffmpeg_lazy::AVERROR_EOF {
                             self.src_eof = true;
@@ -965,7 +1021,9 @@ impl AudioDecoder for FfmpegAudioDecoder {
                         continue;
                     }
                     // SAFETY: пакет и контекст валидны.
-                    let code = unsafe { av::avcodec_send_packet(self.codec.as_mut_ptr(), self.pkt.as_mut_ptr()) };
+                    let code = unsafe {
+                        av::avcodec_send_packet(self.codec.as_mut_ptr(), self.pkt.as_mut_ptr())
+                    };
                     unsafe { av::av_packet_unref(self.pkt.as_mut_ptr()) };
                     if code < 0 && code != super::ffmpeg_lazy::AVERROR_EAGAIN {
                         // Повреждённый пакет — пропускаем, декодирование
@@ -991,7 +1049,10 @@ impl AudioDecoder for FfmpegAudioDecoder {
         let ts = unsafe {
             av::av_rescale_q(
                 pos_us as i64,
-                av::AVRational { num: 1, den: 1_000_000 },
+                av::AVRational {
+                    num: 1,
+                    den: 1_000_000,
+                },
                 self.time_base,
             )
         };
@@ -1154,8 +1215,8 @@ mod tests {
                 continue;
             }
             checked += 1;
-            let mut dec = SymphoniaDecoder::open(&path, 48_000)
-                .unwrap_or_else(|e| panic!("{path:?}: {e}"));
+            let mut dec =
+                SymphoniaDecoder::open(&path, 48_000).unwrap_or_else(|e| panic!("{path:?}: {e}"));
             let dur = dec.duration_us();
 
             let mut pcm = Vec::new();
@@ -1167,7 +1228,8 @@ mod tests {
 
             // Seek в середину: декодирование должно продолжиться.
             if let Some(d) = dur {
-                dec.seek(d / 2).unwrap_or_else(|e| panic!("{path:?}: seek: {e}"));
+                dec.seek(d / 2)
+                    .unwrap_or_else(|e| panic!("{path:?}: seek: {e}"));
                 let mut after = 0usize;
                 while let DecodeStatus::Progress = dec.decode_next_packet(&mut pcm).unwrap() {
                     after += 1;
@@ -1184,7 +1246,10 @@ mod tests {
                 "формат декодирован"
             );
         }
-        assert!(checked >= 4, "ожидались файлы FLAC/MP3/OGG/AAC, найдено: {checked}");
+        assert!(
+            checked >= 4,
+            "ожидались файлы FLAC/MP3/OGG/AAC, найдено: {checked}"
+        );
     }
 
     #[test]

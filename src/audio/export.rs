@@ -11,11 +11,11 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::audio::dsp::{DspProcessor, DspSharedParams};
-use crate::audio::edit::{apply_edits_to_pcm, AudioEditState};
+use crate::audio::edit::{AudioEditState, apply_edits_to_pcm};
 use crate::media::ffmpeg_lazy::FfmpegRuntime;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,7 +142,7 @@ pub fn write_wav_stream<W: Write>(
 
     let format_tag: u16 = match bit_depth {
         WavBitDepth::Pcm16 | WavBitDepth::Pcm24 => 1, // WAVE_FORMAT_PCM
-        WavBitDepth::Float32 => 3,                   // WAVE_FORMAT_IEEE_FLOAT
+        WavBitDepth::Float32 => 3,                    // WAVE_FORMAT_IEEE_FLOAT
     };
 
     // RIFF chunk descriptor
@@ -215,10 +215,10 @@ pub fn decode_audio_slice(
     cancel_flag: &AtomicBool,
     on_progress: impl Fn(f32),
 ) -> anyhow::Result<(Vec<f32>, u32, u16)> {
-    use symphonia::core::codecs::audio::AudioDecoderOptions;
     use symphonia::core::codecs::CodecParameters;
-    use symphonia::core::formats::probe::Hint;
+    use symphonia::core::codecs::audio::AudioDecoderOptions;
     use symphonia::core::formats::FormatOptions;
+    use symphonia::core::formats::probe::Hint;
     use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
     use symphonia::core::meta::MetadataOptions;
     use symphonia::core::units::Time;
@@ -251,12 +251,14 @@ pub fn decode_audio_slice(
     };
 
     let sample_rate = codec_params.sample_rate.unwrap_or(44100);
-    let channels = codec_params.channels.as_ref().map(|c| c.count() as u16).unwrap_or(2);
+    let channels = codec_params
+        .channels
+        .as_ref()
+        .map(|c| c.count() as u16)
+        .unwrap_or(2);
 
-    let mut decoder = symphonia::default::get_codecs().make_audio_decoder(
-        &codec_params,
-        &AudioDecoderOptions::default(),
-    )?;
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())?;
 
     // Если trim_start > 0, перемотать близко к началу
     if trim_start_sec > 0.05 {
@@ -390,42 +392,74 @@ pub fn export_audio_async<P, C>(
                 // 4. Запись в целевой формат
                 match options.format {
                     AudioExportFormat::Wav16 => {
-                        write_wav_file(&target_path, &pcm, sample_rate, channels, WavBitDepth::Pcm16)?;
+                        write_wav_file(
+                            &target_path,
+                            &pcm,
+                            sample_rate,
+                            channels,
+                            WavBitDepth::Pcm16,
+                        )?;
                     }
                     AudioExportFormat::Wav24 => {
-                        write_wav_file(&target_path, &pcm, sample_rate, channels, WavBitDepth::Pcm24)?;
+                        write_wav_file(
+                            &target_path,
+                            &pcm,
+                            sample_rate,
+                            channels,
+                            WavBitDepth::Pcm24,
+                        )?;
                     }
                     AudioExportFormat::Wav32Float => {
-                        write_wav_file(&target_path, &pcm, sample_rate, channels, WavBitDepth::Float32)?;
+                        write_wav_file(
+                            &target_path,
+                            &pcm,
+                            sample_rate,
+                            channels,
+                            WavBitDepth::Float32,
+                        )?;
                     }
-                    AudioExportFormat::Flac | AudioExportFormat::Mp3 | AudioExportFormat::Aac | AudioExportFormat::Ogg => {
+                    AudioExportFormat::Flac
+                    | AudioExportFormat::Mp3
+                    | AudioExportFormat::Aac
+                    | AudioExportFormat::Ogg => {
                         // Инициализируем ленивый FFmpeg
-                        FfmpegRuntime::get().map_err(|e| anyhow::anyhow!("FFmpeg runtime error: {e}"))?;
+                        FfmpegRuntime::get()
+                            .map_err(|e| anyhow::anyhow!("FFmpeg runtime error: {e}"))?;
 
                         // Пишем временный WAV в pipe процесса ffmpeg
                         let mut wav_bytes = Vec::new();
-                        write_wav_stream(&mut wav_bytes, &pcm, sample_rate, channels, WavBitDepth::Pcm16)?;
+                        write_wav_stream(
+                            &mut wav_bytes,
+                            &pcm,
+                            sample_rate,
+                            channels,
+                            WavBitDepth::Pcm16,
+                        )?;
 
                         let mut cmd = Command::new("ffmpeg");
-                        cmd.arg("-y")
-                            .arg("-f").arg("wav")
-                            .arg("-i").arg("-"); // читаем из stdin
+                        cmd.arg("-y").arg("-f").arg("wav").arg("-i").arg("-"); // читаем из stdin
 
                         match options.format {
                             AudioExportFormat::Flac => {
                                 cmd.arg("-c:a").arg("flac");
                             }
                             AudioExportFormat::Mp3 => {
-                                cmd.arg("-c:a").arg("libmp3lame")
-                                    .arg("-b:a").arg(format!("{}k", options.bitrate_kbps));
+                                cmd.arg("-c:a")
+                                    .arg("libmp3lame")
+                                    .arg("-b:a")
+                                    .arg(format!("{}k", options.bitrate_kbps));
                             }
                             AudioExportFormat::Aac => {
-                                cmd.arg("-c:a").arg("aac")
-                                    .arg("-b:a").arg(format!("{}k", options.bitrate_kbps));
+                                cmd.arg("-c:a")
+                                    .arg("aac")
+                                    .arg("-b:a")
+                                    .arg(format!("{}k", options.bitrate_kbps));
                             }
                             AudioExportFormat::Ogg => {
-                                cmd.arg("-c:a").arg("libvorbis")
-                                    .arg("-b:a").arg(format!("{}k", options.bitrate_kbps));
+                                cmd.arg("-c:a")
+                                    .arg("libvorbis")
+                                    .arg("-b:a")
+                                    .arg(format!("{}k", options.bitrate_kbps));
                             }
                             _ => {}
                         }
@@ -442,7 +476,10 @@ pub fn export_audio_async<P, C>(
 
                         let status = child.wait()?;
                         if !status.success() {
-                            return Err(anyhow::anyhow!("ffmpeg завершился с кодом {:?}", status.code()));
+                            return Err(anyhow::anyhow!(
+                                "ffmpeg завершился с кодом {:?}",
+                                status.code()
+                            ));
                         }
                     }
                 }

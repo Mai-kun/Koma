@@ -160,11 +160,11 @@ impl SubtitleEngine {
         unsafe {
             ffi::ass_set_fonts(
                 renderer.ptr(),
-                core::ptr::null(),                       // default_font: из системных
-                c"Helvetica".as_ptr().cast::<c_char>(),  // семейство-фолбэк
+                core::ptr::null(), // default_font: из системных
+                c"Helvetica".as_ptr().cast::<c_char>(), // семейство-фолбэк
                 ffi::ASS_DefaultFontProvider_ASS_FONTPROVIDER_AUTODETECT as c_int,
-                core::ptr::null(),                       // config fontconfig
-                0,                                       // без пересборки кеша
+                core::ptr::null(), // config fontconfig
+                0,                 // без пересборки кеша
             );
             ffi::ass_set_hinting(renderer.ptr(), ffi::ASS_Hinting_ASS_HINTING_NONE);
         }
@@ -216,7 +216,10 @@ impl SubtitleEngine {
         }
         let rebuild = matches!(
             (self.mode, mode),
-            (SubMode::FullAss | SubMode::SimplifiedAss, SubMode::FullAss | SubMode::SimplifiedAss)
+            (
+                SubMode::FullAss | SubMode::SimplifiedAss,
+                SubMode::FullAss | SubMode::SimplifiedAss
+            )
         );
         self.mode = mode;
         if rebuild && self.source.is_some() {
@@ -230,7 +233,10 @@ impl SubtitleEngine {
 
     /// Источник: вшитый поток (extradata + последующие события).
     pub fn set_container_track(&mut self, extradata: Option<Vec<u8>>) {
-        self.source = Some(SubSource::Container { extradata, lines: Vec::new() });
+        self.source = Some(SubSource::Container {
+            extradata,
+            lines: Vec::new(),
+        });
         self.rebuild_track();
     }
 
@@ -257,7 +263,9 @@ impl SubtitleEngine {
         match CString::new(fed) {
             Ok(c) => {
                 // SAFETY: track валиден; c — валидная C-строка на время вызова.
-                unsafe { ffi::ass_process_data(track.ptr(), c.as_ptr(), c.as_bytes().len() as c_int) };
+                unsafe {
+                    ffi::ass_process_data(track.ptr(), c.as_ptr(), c.as_bytes().len() as c_int)
+                };
             }
             Err(_) => tracing::warn!(target: "video", "субтитры: строка с NUL пропущена"),
         }
@@ -271,7 +279,9 @@ impl SubtitleEngine {
         }
         self.frame_w = w;
         self.frame_h = h;
-        let Some(renderer) = &self.renderer else { return };
+        let Some(renderer) = &self.renderer else {
+            return;
+        };
         // SAFETY: renderer валиден.
         unsafe { ffi::ass_set_frame_size(renderer.ptr(), w, h) };
     }
@@ -295,11 +305,7 @@ impl SubtitleEngine {
                 {
                     // SAFETY: track/library валидны; extradata копируется libass.
                     unsafe {
-                        ffi::ass_process_codec_private(
-                            track.ptr(),
-                            c.as_ptr(),
-                            ed.len() as c_int,
-                        )
+                        ffi::ass_process_codec_private(track.ptr(), c.as_ptr(), ed.len() as c_int)
                     };
                 }
                 for line in lines {
@@ -311,7 +317,11 @@ impl SubtitleEngine {
                     if let Ok(c) = CString::new(fed) {
                         // SAFETY: track валиден; строка на время вызова.
                         unsafe {
-                            ffi::ass_process_data(track.ptr(), c.as_ptr(), c.as_bytes().len() as c_int)
+                            ffi::ass_process_data(
+                                track.ptr(),
+                                c.as_ptr(),
+                                c.as_bytes().len() as c_int,
+                            )
                         };
                     }
                 }
@@ -360,12 +370,7 @@ impl SubtitleEngine {
         // SAFETY: track/renderer валидны; detect_change не нужен (перерисовка
         // по кадру видео).
         let image = unsafe {
-            ffi::ass_render_frame(
-                renderer.ptr(),
-                track.ptr(),
-                now_ms,
-                core::ptr::null_mut(),
-            )
+            ffi::ass_render_frame(renderer.ptr(), track.ptr(), now_ms, core::ptr::null_mut())
         };
         if image.is_null() {
             return Some(Vec::new());
@@ -430,7 +435,6 @@ impl SubtitleEngine {
             Some(parts.join("\n"))
         }
     }
-
 }
 
 /// Копия битмапа libass в владеющий буфер (последняя строка не дополнена
@@ -484,7 +488,9 @@ fn block_starts_drawing(block: &str) -> bool {
     match lower.find("\\p") {
         Some(i) => {
             let rest = &lower[i + 2..];
-            rest.chars().next().is_some_and(|c| c.is_ascii_digit() && c != '0')
+            rest.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit() && c != '0')
         }
         None => false,
     }
@@ -633,9 +639,10 @@ pub fn parse_srt(text: &str) -> Vec<SrtEvent> {
         let (Some(start_raw), Some(end_raw)) = (split.next(), split.next()) else {
             continue;
         };
-        let (Some(start_us), Some(end_us)) =
-            (parse_srt_timestamp(start_raw.trim()), parse_srt_timestamp(end_raw.trim()))
-        else {
+        let (Some(start_us), Some(end_us)) = (
+            parse_srt_timestamp(start_raw.trim()),
+            parse_srt_timestamp(end_raw.trim()),
+        ) else {
             continue;
         };
         // Текст — все строки до пустой.
@@ -664,21 +671,27 @@ fn parse_srt_timestamp(s: &str) -> Option<u64> {
     let h: u64 = it.next()?.trim().parse().ok()?;
     let m: u64 = it.next()?.trim().parse().ok()?;
     let s: u64 = it.next()?.trim().parse().ok()?;
-    Some(h * 3_600_000_000 + m * 60_000_000 + s * 1_000_000 + ms.trim().parse::<u64>().ok()? * 1_000)
+    Some(
+        h * 3_600_000_000 + m * 60_000_000 + s * 1_000_000 + ms.trim().parse::<u64>().ok()? * 1_000,
+    )
 }
 
 /// Собрать ASS-файл из событий (для внешних SRT — единый путь подачи в
 /// libass через `ass_read_memory`).
 pub fn build_ass_from_events(events: &[SrtEvent]) -> String {
     let mut out = String::with_capacity(512 + events.len() * 80);
-    out.push_str("[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nWrapStyle: 0\n\n");
+    out.push_str(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nWrapStyle: 0\n\n",
+    );
     out.push_str("[V4+ Styles]\n");
     out.push_str(
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
     );
     out.push_str("Style: Default,sans-serif,48,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,0,2,20,20,26,1\n\n");
     out.push_str("[Events]\n");
-    out.push_str("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
+    out.push_str(
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+    );
     for ev in events {
         out.push_str(&srt_to_ass_dialogue(ev.start_us, ev.end_us, &ev.text));
         out.push('\n');
@@ -694,19 +707,15 @@ mod tests {
     fn simplify_removes_heavy_tags_and_drawings() {
         // Тяжёлые блоки вырезаются, лёгкие остаются.
         assert_eq!(
-            simplify_ass_line("Dialogue: 0,0:00:01.00,0:00:02.00,Def,,0,0,0,,{\\blur2\\c&HFF&}прив{\\b1}ет"),
+            simplify_ass_line(
+                "Dialogue: 0,0:00:01.00,0:00:02.00,Def,,0,0,0,,{\\blur2\\c&HFF&}прив{\\b1}ет"
+            ),
             "Dialogue: 0,0:00:01.00,0:00:02.00,Def,,0,0,0,,прив{\\b1}ет"
         );
         // Анимация \t вырезается.
-        assert_eq!(
-            simplify_ass_line("A{\\t(0,500,\\fscx150)}B"),
-            "AB"
-        );
+        assert_eq!(simplify_ass_line("A{\\t(0,500,\\fscx150)}B"), "AB");
         // Векторный рисунок: тег и содержимое удаляются.
-        assert_eq!(
-            simplify_ass_line("X{\\p1}m 0 0 l 10 10{\\p0}Y"),
-            "XY"
-        );
+        assert_eq!(simplify_ass_line("X{\\p1}m 0 0 l 10 10{\\p0}Y"), "XY");
         // Незакрытый блок печатается как есть.
         assert_eq!(simplify_ass_line("A{\\blur1"), "A{\\blur1");
     }
@@ -765,7 +774,8 @@ mod render_tests {
         let header = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,DejaVu Sans,64,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,3,1,2,40,40,50,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
         engine.set_container_track(Some(header.as_bytes().to_vec()));
         engine.set_frame_size(1920, 1080);
-        engine.feed_event("Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Тест субтитров".into());
+        engine
+            .feed_event("Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Тест субтитров".into());
         let bitmaps = engine.render(1_000_000).expect("renderable mode");
         assert!(!bitmaps.is_empty(), "libass не отрисовал ни одного битмапа");
         assert!(bitmaps.iter().all(|b| b.w > 0 && b.h > 0));
@@ -783,8 +793,16 @@ mod render_tests {
         engine.feed_event("Dialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,,{\\an8\\c&HFF00FF&}Магента{\\b1} жирный{\\b0} обычный".into());
         engine.feed_event("Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\\p1}m 100 0 l 200 100 100 200 0 100{\\p0}Рисунок и текст после".into());
         engine.feed_event("Dialogue: 0,0:00:06.00,0:00:08.00,Default,,0,0,0,,{\\move(200,900,800,900,0,1000)}Движение по экрану".into());
-        engine.feed_event("Dialogue: 0,0:00:08.00,0:00:10.00,Default,,0,0,0,,\\Nдве{\\h}строки{\\N}тест".into());
-        for (ms, label) in [(1000, "ev1"), (3000, "ev2"), (5000, "ev3"), (7000, "ev4"), (9000, "ev5")] {
+        engine.feed_event(
+            "Dialogue: 0,0:00:08.00,0:00:10.00,Default,,0,0,0,,\\Nдве{\\h}строки{\\N}тест".into(),
+        );
+        for (ms, label) in [
+            (1000, "ev1"),
+            (3000, "ev2"),
+            (5000, "ev3"),
+            (7000, "ev4"),
+            (9000, "ev5"),
+        ] {
             let bitmaps = engine.render(ms * 1000).expect("renderable");
             assert!(!bitmaps.is_empty(), "{label}: нет битмапов в окне {ms} мс");
         }
@@ -798,10 +816,15 @@ mod render_tests {
         engine.set_mode(SubMode::PlainText);
         let header = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,DejaVu Sans,64,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,3,1,2,2,40,40,50,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
         engine.set_container_track(Some(header.as_bytes().to_vec()));
-        engine.feed_event("Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\an8}Привет,\\N{\\b1}мир{\\b0}!".into());
+        engine.feed_event(
+            "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\an8}Привет,\\N{\\b1}мир{\\b0}!"
+                .into(),
+        );
         // \\h (хард-спейс) живёт в тексте вне теговых блоков — блок {\\h}
         // вырезался бы целиком как тег.
-        engine.feed_event("Dialogue: 0,0:00:03.00,0:00:05.00,Default,,0,0,0,,{\\i1}Курсив\\hстрока{\\i0}".into());
+        engine.feed_event(
+            "Dialogue: 0,0:00:03.00,0:00:05.00,Default,,0,0,0,,{\\i1}Курсив\\hстрока{\\i0}".into(),
+        );
 
         // Вне окна — None.
         assert_eq!(engine.plain_text(0), None, "до начала первого события");
@@ -816,7 +839,10 @@ mod render_tests {
         assert_eq!(text, "Курсив строка");
 
         // Режим PlainText: растровый рендер не вызывается.
-        assert!(engine.render(2_000_000).is_none(), "render() в PlainText запрещён");
+        assert!(
+            engine.render(2_000_000).is_none(),
+            "render() в PlainText запрещён"
+        );
         assert_eq!(engine.mode(), SubMode::PlainText);
     }
 

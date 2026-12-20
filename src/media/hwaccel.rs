@@ -409,7 +409,10 @@ impl HwFramePool {
         let idx = match reuse {
             Some(i) => i,
             None => {
-                self.entries.push(PoolEntry { frame: None, busy: false });
+                self.entries.push(PoolEntry {
+                    frame: None,
+                    busy: false,
+                });
                 self.entries.len() - 1
             }
         };
@@ -428,7 +431,10 @@ impl HwFramePool {
                 return Err(AvError::new(code, "av_frame_get_buffer (hw-pool)"));
             }
         }
-        self.entries[idx] = PoolEntry { frame: Some(frame), busy: true };
+        self.entries[idx] = PoolEntry {
+            frame: Some(frame),
+            busy: true,
+        };
         // Телеметрия: рост пула = потребители держат кадры дольше обычного
         // (полный кадровый буфер, большой reorder-буфер рендера).
         tracing::debug!(
@@ -468,18 +474,13 @@ impl HwFramePool {
         }
 
         let idx = self.allocate(width, height, sw_fmt)?;
-        let slot_frame = self.entries[idx]
-            .frame
-            .as_mut()
-            .expect("слот пула выделен");
+        let slot_frame = self.entries[idx].frame.as_mut().expect("слот пула выделен");
 
         // Новый владелец разделяет буфер слота; перенос идёт прямо в буфер.
         // SAFETY: slot_frame валиден (выделен пулом), ref — корректная операция.
         let mut dst = unsafe { ffi::AvFrame::ref_from(slot_frame.as_mut_ptr()) }?;
         // SAFETY: dst и src валидны; перенос выполняется libavutil.
-        let code = unsafe {
-            av::av_hwframe_transfer_data(dst.as_mut_ptr(), src, 0)
-        };
+        let code = unsafe { av::av_hwframe_transfer_data(dst.as_mut_ptr(), src, 0) };
         if code < 0 {
             // Слот занят без кадра-потребителя: вернуть сразу.
             self.entries[idx].busy = false;
@@ -531,7 +532,9 @@ mod tests {
     /// Программные форматы не считаются аппаратными, VA/D3D11 — считаются.
     #[test]
     fn hw_format_detection() {
-        assert!(!is_hw_format(av::AVPixelFormat::AV_PIX_FMT_YUV420P as c_int));
+        assert!(!is_hw_format(
+            av::AVPixelFormat::AV_PIX_FMT_YUV420P as c_int
+        ));
         assert!(!is_hw_format(av::AVPixelFormat::AV_PIX_FMT_NV12 as c_int));
         assert!(!is_hw_format(-1));
         #[cfg(target_os = "linux")]

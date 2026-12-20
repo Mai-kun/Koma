@@ -54,11 +54,7 @@ fn setup_pkgconfig() -> Result<Vec<String>> {
             .atleast_version("0")
             .probe(lib)
             .with_context(|| format!("pkg-config: библиотека `{lib}` не найдена"))?;
-        include_dirs.extend(
-            dep.include_paths
-                .iter()
-                .map(|p| p.display().to_string()),
-        );
+        include_dirs.extend(dep.include_paths.iter().map(|p| p.display().to_string()));
         for path in &dep.link_paths {
             println!("cargo:rustc-link-search=native={}", path.display());
         }
@@ -77,7 +73,9 @@ fn setup_windows() -> Result<Vec<String>> {
     if let Some(dir) = env_dir("FFMPEG_DIR") {
         include_dirs.push(include_dir_of(&dir));
     } else {
-        tracing_build_note("FFMPEG_DIR не задана — ffmpeg-sys-next будет искать FFmpeg через vcpkg");
+        tracing_build_note(
+            "FFMPEG_DIR не задана — ffmpeg-sys-next будет искать FFmpeg через vcpkg",
+        );
     }
 
     for (dir_var, static_var, lib, link_lib) in [
@@ -87,7 +85,10 @@ fn setup_windows() -> Result<Vec<String>> {
         let dir = env_dir(dir_var)
             .with_context(|| format!("{dir_var} не задана: укажите путь к сборке {lib}"))?;
         include_dirs.push(include_dir_of(&dir));
-        println!("cargo:rustc-link-search=native={}", dir.join("lib").display());
+        println!(
+            "cargo:rustc-link-search=native={}",
+            dir.join("lib").display()
+        );
         let static_link = std::env::var(static_var).is_ok_and(|v| v == "1");
         let kind = if static_link { "static" } else { "dylib" };
         println!("cargo:rustc-link-lib={kind}={link_lib}");
@@ -120,8 +121,7 @@ fn generate_bindings(include_dirs: &[String]) -> Result<()> {
     // bindgen проверяет существование top-level заголовков относительно CWD,
     // поэтому в header() подставляем полные пути: резолвим по include-каталогам
     // pkg-config/env, с фолбэком на системный /usr/include.
-    let mut candidate_dirs: Vec<PathBuf> =
-        include_dirs.iter().map(PathBuf::from).collect();
+    let mut candidate_dirs: Vec<PathBuf> = include_dirs.iter().map(PathBuf::from).collect();
     candidate_dirs.push(PathBuf::from("/usr/include"));
 
     let resolve = |headers: &[&str]| -> Result<Vec<String>> {

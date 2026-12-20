@@ -60,7 +60,9 @@ impl TrackMetaCache {
         // Вытеснение: обложки 40×40 крошечные, лимит достигается только
         // на очень больших папках — простого FIFO достаточно.
         while self.used > COVER_BUDGET {
-            let Some(oldest) = self.order.pop_front() else { break };
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
             if let Some(m) = self.map.remove(&oldest) {
                 self.used = self.used.saturating_sub(m.cover_bytes());
             }
@@ -75,7 +77,8 @@ impl TrackMetaCache {
     #[cfg(test)]
     pub fn used_bytes(&self) -> usize {
         self.used
-    }}
+    }
+}
 
 /// Прочитать теги, длительность и мини-обложку трека БЕЗ FFmpeg
 /// (lofty + zune-image + fast_image_resize). Вызывается ТОЛЬКО из
@@ -99,7 +102,11 @@ pub fn read_track_meta(path: &Path) -> anyhow::Result<TrackMeta> {
             meta.artist = a.to_string();
         }
         // Первая картинка с данными (front cover обычно первая).
-        if let Some(bytes) = tag.pictures().iter().map(|p| p.data()).find(|d| !d.is_empty())
+        if let Some(bytes) = tag
+            .pictures()
+            .iter()
+            .map(|p| p.data())
+            .find(|d| !d.is_empty())
             && let Some(cover) = cover_thumb(bytes)
         {
             meta.cover_rgba = Some(cover.rgba);
@@ -190,7 +197,11 @@ mod tests {
                 },
             );
         }
-        assert!(cache.used_bytes() <= COVER_BUDGET, "used = {}", cache.used_bytes());
+        assert!(
+            cache.used_bytes() <= COVER_BUDGET,
+            "used = {}",
+            cache.used_bytes()
+        );
         assert!(cache.len() < 4000, "старые записи вытеснены");
         // Самая старая вытеснена, недавняя — на месте.
         assert!(cache.get(Path::new("/tmp/track_0.flac")).is_none());

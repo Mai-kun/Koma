@@ -21,8 +21,8 @@ use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::num::NonZeroU32;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, TryRecvError};
@@ -33,13 +33,13 @@ use super::context::{CLEAR_COLOR, PlaceboContext};
 use super::gl_state::GlStateGuard;
 use super::placebo;
 use crate::audio::clock::AudioClock;
+use crate::media::ffmpeg_lazy::ffi;
 use crate::media::subtitles::{SubBitmap, SubtitleEngine};
 use crate::media::video_dec::{ExternalSub, FrameMsg, SubEvent, VideoFrame, VideoInfo};
 use crate::render::image_edit::ColorAdjustment;
 use crate::settings::{self, Quality, SubMode};
-use crate::media::ffmpeg_lazy::ffi;
 use crate::video_tools::{
-    combined_quarters, crop_to_frame, dest_rect_edits, wall_delay_us, FrameRect, VideoEdits,
+    FrameRect, VideoEdits, combined_quarters, crop_to_frame, dest_rect_edits, wall_delay_us,
 };
 
 /// `GL_RGBA8` — внутренний формат target-обёртки (см. `pl_opengl_wrap_params`).
@@ -220,12 +220,7 @@ void main() {
 impl VideoColorGfx {
     /// Создать программы и таргеты (идемпотентно; пересоздание — при смене
     /// размеров окна).
-    fn ensure(
-        &mut self,
-        gl: &glow::Context,
-        w: i32,
-        h: i32,
-    ) -> anyhow::Result<()> {
+    fn ensure(&mut self, gl: &glow::Context, w: i32, h: i32) -> anyhow::Result<()> {
         if w <= 0 || h <= 0 {
             anyhow::bail!("цвет-пасс видео: нулевой viewport {w}x{h}");
         }
@@ -354,10 +349,26 @@ impl VideoColorGfx {
                 glow::UNSIGNED_BYTE,
                 glow::PixelUnpackData::Slice(None),
             );
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
             gl.bind_texture(glow::TEXTURE_2D, None);
             let fbo = gl
                 .create_framebuffer()
@@ -371,11 +382,11 @@ impl VideoColorGfx {
                 0,
             );
             let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
-            anyhow::ensure!(status == glow::FRAMEBUFFER_COMPLETE, "FBO неполон (0x{status:x})");
-            let (tex_nz, fbo_nz) = (
-                NonZeroU32::new(tex.0.get()),
-                NonZeroU32::new(fbo.0.get()),
+            anyhow::ensure!(
+                status == glow::FRAMEBUFFER_COMPLETE,
+                "FBO неполон (0x{status:x})"
             );
+            let (tex_nz, fbo_nz) = (NonZeroU32::new(tex.0.get()), NonZeroU32::new(fbo.0.get()));
             let (Some(tex), Some(fbo)) = (tex_nz, fbo_nz) else {
                 anyhow::bail!("нулевые хэндлы цвет-пасса");
             };
@@ -522,45 +533,88 @@ pub(crate) fn layout_for(pixfmt: av::AVPixelFormat) -> Option<Layout> {
     use av::AVPixelFormat as P;
     let layout = |planes: Vec<PlaneSpec>| Some(Layout { planes });
     match pixfmt {
-        P::AV_PIX_FMT_YUV420P | P::AV_PIX_FMT_YUVJ420P => layout(vec![
-            full(1, 8, 0), half(1, 8, 1), half(1, 8, 2),
-        ]),
+        P::AV_PIX_FMT_YUV420P | P::AV_PIX_FMT_YUVJ420P => {
+            layout(vec![full(1, 8, 0), half(1, 8, 1), half(1, 8, 2)])
+        }
         P::AV_PIX_FMT_YUV422P | P::AV_PIX_FMT_YUVJ422P => layout(vec![
-            full(1, 8, 0), PlaneSpec { w_shift: 1, h_shift: 0, ..half(1, 8, 1) },
-            PlaneSpec { w_shift: 1, h_shift: 0, ..half(1, 8, 2) },
+            full(1, 8, 0),
+            PlaneSpec {
+                w_shift: 1,
+                h_shift: 0,
+                ..half(1, 8, 1)
+            },
+            PlaneSpec {
+                w_shift: 1,
+                h_shift: 0,
+                ..half(1, 8, 2)
+            },
         ]),
-        P::AV_PIX_FMT_YUV444P | P::AV_PIX_FMT_YUVJ444P => layout(vec![
-            full(1, 8, 0), full(1, 8, 1), full(1, 8, 2),
-        ]),
+        P::AV_PIX_FMT_YUV444P | P::AV_PIX_FMT_YUVJ444P => {
+            layout(vec![full(1, 8, 0), full(1, 8, 1), full(1, 8, 2)])
+        }
         P::AV_PIX_FMT_NV12 => layout(vec![
             full(1, 8, 0),
             // interleaved CbCr: один план с двумя компонентами.
-            PlaneSpec { w_shift: 1, h_shift: 1, components: 2, map: [1, 2, 0, 0], pixel_stride: 2, bits: 8 },
+            PlaneSpec {
+                w_shift: 1,
+                h_shift: 1,
+                components: 2,
+                map: [1, 2, 0, 0],
+                pixel_stride: 2,
+                bits: 8,
+            },
         ]),
         P::AV_PIX_FMT_NV21 => layout(vec![
             full(1, 8, 0),
-            PlaneSpec { w_shift: 1, h_shift: 1, components: 2, map: [2, 1, 0, 0], pixel_stride: 2, bits: 8 },
+            PlaneSpec {
+                w_shift: 1,
+                h_shift: 1,
+                components: 2,
+                map: [2, 1, 0, 0],
+                pixel_stride: 2,
+                bits: 8,
+            },
         ]),
-        P::AV_PIX_FMT_YUV420P10LE | P::AV_PIX_FMT_YUV420P16LE => layout(vec![
-            full(2, 16, 0), half(2, 16, 1), half(2, 16, 2),
-        ]),
+        P::AV_PIX_FMT_YUV420P10LE | P::AV_PIX_FMT_YUV420P16LE => {
+            layout(vec![full(2, 16, 0), half(2, 16, 1), half(2, 16, 2)])
+        }
         P::AV_PIX_FMT_YUV422P10LE | P::AV_PIX_FMT_YUV422P16LE => layout(vec![
             full(2, 16, 0),
-            PlaneSpec { w_shift: 1, h_shift: 0, ..half(2, 16, 1) },
-            PlaneSpec { w_shift: 1, h_shift: 0, ..half(2, 16, 2) },
+            PlaneSpec {
+                w_shift: 1,
+                h_shift: 0,
+                ..half(2, 16, 1)
+            },
+            PlaneSpec {
+                w_shift: 1,
+                h_shift: 0,
+                ..half(2, 16, 2)
+            },
         ]),
-        P::AV_PIX_FMT_YUV444P10LE | P::AV_PIX_FMT_YUV444P16LE => layout(vec![
-            full(2, 16, 0), full(2, 16, 1), full(2, 16, 2),
-        ]),
+        P::AV_PIX_FMT_YUV444P10LE | P::AV_PIX_FMT_YUV444P16LE => {
+            layout(vec![full(2, 16, 0), full(2, 16, 1), full(2, 16, 2)])
+        }
         P::AV_PIX_FMT_P010LE | P::AV_PIX_FMT_P016LE => layout(vec![
             full(2, 16, 0),
-            PlaneSpec { w_shift: 1, h_shift: 1, components: 2, map: [1, 2, 0, 0], pixel_stride: 2, bits: 16 },
+            PlaneSpec {
+                w_shift: 1,
+                h_shift: 1,
+                components: 2,
+                map: [1, 2, 0, 0],
+                pixel_stride: 2,
+                bits: 16,
+            },
         ]),
         P::AV_PIX_FMT_GBRP | P::AV_PIX_FMT_GBRP10LE | P::AV_PIX_FMT_GBRP16LE => layout(vec![
-            full(1, 8, 1), full(1, 8, 2), full(1, 8, 0), // порядок планов G, B, R
+            full(1, 8, 1),
+            full(1, 8, 2),
+            full(1, 8, 0), // порядок планов G, B, R
         ]),
         P::AV_PIX_FMT_RGB24 => layout(vec![full(3, 8, 0).with_components(3)]),
-        P::AV_PIX_FMT_BGR24 => layout(vec![PlaneSpec { map: [2, 1, 0, 0], ..full(3, 8, 0).with_components(3) }]),
+        P::AV_PIX_FMT_BGR24 => layout(vec![PlaneSpec {
+            map: [2, 1, 0, 0],
+            ..full(3, 8, 0).with_components(3)
+        }]),
         P::AV_PIX_FMT_GRAY8 => layout(vec![full(1, 8, 0)]),
         P::AV_PIX_FMT_GRAY16LE => layout(vec![full(2, 16, 0)]),
         _ => None,
@@ -716,10 +770,7 @@ struct AvContentLightMetadata {
 }
 
 /// Перенос HDR-метаданных из side data кадра в `pl_hdr_metadata`.
-unsafe fn map_hdr_metadata(
-    frame: *const av::AVFrame,
-    hdr: &mut placebo::pl_hdr_metadata,
-) {
+unsafe fn map_hdr_metadata(frame: *const av::AVFrame, hdr: &mut placebo::pl_hdr_metadata) {
     // SAFETY: frame — валидный декодированный кадр; side data читается
     // только на время вызова.
     unsafe {
@@ -727,7 +778,8 @@ unsafe fn map_hdr_metadata(
             frame,
             av::AVFrameSideDataType::AV_FRAME_DATA_MASTERING_DISPLAY_METADATA,
         );
-        if !mdm.is_null() && (*mdm).size as usize >= core::mem::size_of::<AvMasteringDisplayMetadata>()
+        if !mdm.is_null()
+            && (*mdm).size as usize >= core::mem::size_of::<AvMasteringDisplayMetadata>()
             && let Some(m) = ((*mdm).data as *const AvMasteringDisplayMetadata).as_ref()
         {
             if m.has_luminance != 0 && m.max_luminance.den > 0 {
@@ -735,7 +787,8 @@ unsafe fn map_hdr_metadata(
                 // min_luminance в FFmpeg — 1/10000 кд/м², в libplacebo —
                 // доля от 10000 кд/м² ([0..1]).
                 if m.min_luminance.den > 0 {
-                    hdr.min_luma = m.min_luminance.num as f32 / m.min_luminance.den as f32 / 10_000.0;
+                    hdr.min_luma =
+                        m.min_luminance.num as f32 / m.min_luminance.den as f32 / 10_000.0;
                 }
             }
             if m.has_primaries != 0 {
@@ -757,9 +810,18 @@ unsafe fn map_hdr_metadata(
                     }
                 };
                 hdr.prim = placebo::pl_raw_primaries {
-                    red: placebo::pl_cie_xy { x: xy(0, 0), y: xy(0, 1) },
-                    green: placebo::pl_cie_xy { x: xy(1, 0), y: xy(1, 1) },
-                    blue: placebo::pl_cie_xy { x: xy(2, 0), y: xy(2, 1) },
+                    red: placebo::pl_cie_xy {
+                        x: xy(0, 0),
+                        y: xy(0, 1),
+                    },
+                    green: placebo::pl_cie_xy {
+                        x: xy(1, 0),
+                        y: xy(1, 1),
+                    },
+                    blue: placebo::pl_cie_xy {
+                        x: xy(2, 0),
+                        y: xy(2, 1),
+                    },
                     white: placebo::pl_cie_xy { x: wp(0), y: wp(1) },
                 };
             }
@@ -769,7 +831,8 @@ unsafe fn map_hdr_metadata(
             frame,
             av::AVFrameSideDataType::AV_FRAME_DATA_CONTENT_LIGHT_LEVEL,
         );
-        if !clm.is_null() && (*clm).size as usize >= core::mem::size_of::<AvContentLightMetadata>()
+        if !clm.is_null()
+            && (*clm).size as usize >= core::mem::size_of::<AvContentLightMetadata>()
             && let Some(c) = ((*clm).data as *const AvContentLightMetadata).as_ref()
         {
             hdr.max_cll = c.max_cll as f32;
@@ -955,12 +1018,9 @@ impl VideoPass {
         } else {
             self.edits.clone()
         };
-        let (w, h, meta_deg) = self
-            .source
-            .as_ref()
-            .map_or((0u32, 0u32, 0.0f64), |s| {
-                (s.info.width, s.info.height, s.info.rotation_deg)
-            });
+        let (w, h, meta_deg) = self.source.as_ref().map_or((0u32, 0u32, 0.0f64), |s| {
+            (s.info.width, s.info.height, s.info.rotation_deg)
+        });
         let quarters = combined_quarters(meta_deg, edits.quarter_turns);
         let crop = edits
             .crop
@@ -1011,7 +1071,9 @@ impl VideoPass {
         out.extend_from_slice(&rgb);
         match std::fs::write(&path, out) {
             Ok(()) => tracing::info!(target: "video", path = %path, "KOMA_SHOT: кадр сохранён"),
-            Err(err) => tracing::warn!(target: "video", error = %err, "KOMA_SHOT: запись не удалась"),
+            Err(err) => {
+                tracing::warn!(target: "video", error = %err, "KOMA_SHOT: запись не удалась")
+            }
         }
         // Диагностика оверлеев: содержимое атласа + прямоугольники.
         if let Some(subs) = &self.subs
@@ -1172,7 +1234,6 @@ impl VideoPass {
         self.pending_step = None;
     }
 
-
     /// Освободить GL-ресурсы цветокоррекции (teardown: контекст умирает).
     /// Требует current-контекст — вызывается из `Renderer::teardown`.
     ///
@@ -1222,7 +1283,9 @@ impl VideoPass {
     /// Продвижение часов без аудиопотока (системные `Instant`-часы).
     /// Вызывается таймером UI и рендером.
     fn advance_wall(&mut self) {
-        let Some(src) = self.source.as_ref() else { return };
+        let Some(src) = self.source.as_ref() else {
+            return;
+        };
         if src.has_audio_stream || src.clock.is_paused() {
             return;
         }
@@ -1280,8 +1343,7 @@ impl VideoPass {
             // (wall_delay = (pts - clock) / speed): на 2x-4x перерисовки
             // приходят чаще (без тормозов), на 0.25x-0.5x — реже (без спама
             // лишними кадрами). Пределы — против спина и сна мимо конца.
-            let in_us =
-                wall_delay_us(head.pts_us, clock_us + EARLY_SLACK_US, clock.speed());
+            let in_us = wall_delay_us(head.pts_us, clock_us + EARLY_SLACK_US, clock.speed());
             Some(Duration::from_micros(in_us.clamp(4_000, 50_000)))
         }
     }
@@ -1357,7 +1419,12 @@ impl VideoPass {
 
         // Фоновая заливка (letterbox), как в ImagePass.
         unsafe {
-            gl.clear_color(CLEAR_COLOR[0], CLEAR_COLOR[1], CLEAR_COLOR[2], CLEAR_COLOR[3]);
+            gl.clear_color(
+                CLEAR_COLOR[0],
+                CLEAR_COLOR[1],
+                CLEAR_COLOR[2],
+                CLEAR_COLOR[3],
+            );
             gl.clear(glow::COLOR_BUFFER_BIT);
         }
         if vp_w <= 0 || vp_h <= 0 {
@@ -1405,7 +1472,10 @@ impl VideoPass {
         // Аудио-декодер и RT-колбэк стоят, пока часы на паузе: сначала кадр
         // загружается, потом часы идут с нуля — первые кадры не «опаздывают».
         if let Some(t0) = self.gate {
-            let ready = self.current.as_ref().is_some_and(|c| c.frame.serial == cur_serial)
+            let ready = self
+                .current
+                .as_ref()
+                .is_some_and(|c| c.frame.serial == cur_serial)
                 || self.queue.front().is_some_and(|f| f.serial == cur_serial);
             let expired = t0.elapsed() >= GATE_TIMEOUT;
             if ready || expired {
@@ -1466,8 +1536,7 @@ impl VideoPass {
                         let pts = f.pts_us;
                         match self.display(gpu, f) {
                             Ok(()) => {
-                                self.last_shown_pts =
-                                    self.current.as_ref().map(|c| c.frame.pts_us);
+                                self.last_shown_pts = self.current.as_ref().map(|c| c.frame.pts_us);
                                 // Часы — на позицию показанного кадра:
                                 // снятие с паузы продолжит с этой точки.
                                 clock.set_position_us(pts);
@@ -1529,10 +1598,7 @@ impl VideoPass {
                     } else {
                         match self.display(gpu, f) {
                             Ok(()) => {
-                                self.last_shown_pts = self
-                                    .current
-                                    .as_ref()
-                                    .map(|c| c.frame.pts_us);
+                                self.last_shown_pts = self.current.as_ref().map(|c| c.frame.pts_us);
                             }
                             Err(err) => {
                                 tracing::error!(target: "video", error = %err, "загрузка кадра в GPU не удалась");
@@ -1593,11 +1659,18 @@ impl VideoPass {
             (f.width.max(0) as f32, f.height.max(0) as f32)
         };
         let frame_crop = edits.crop.map(|c| {
-            crop_to_frame(c, q, edits.flip_h, edits.flip_v, frame_w as u32, frame_h as u32)
+            crop_to_frame(
+                c,
+                q,
+                edits.flip_h,
+                edits.flip_v,
+                frame_w as u32,
+                frame_h as u32,
+            )
         });
-        let (fw, fh) = frame_crop.as_ref().map_or((frame_w, frame_h), |c| {
-            (c.width(), c.height())
-        });
+        let (fw, fh) = frame_crop
+            .as_ref()
+            .map_or((frame_w, frame_h), |c| (c.width(), c.height()));
         let dest = dest_rect_edits(fw, fh, sar, q, edits.aspect, vp_w as f32, vp_h as f32);
         let color_active = !self.compare && edits.color != ColorAdjustment::default();
 
@@ -1628,12 +1701,29 @@ impl VideoPass {
             }
         } else {
             // Прямой путь: одна отрисовка кадра с оверлеями субтитров.
-            let (ovl_ptr, ovl_num) = self.subs.as_ref().and_then(|s| s.overlays.as_ref()).map_or(
-                (core::ptr::null(), 0),
-                |o| (o.overlays.as_ptr(), o.overlays.len() as c_int),
-            );
+            let (ovl_ptr, ovl_num) = self
+                .subs
+                .as_ref()
+                .and_then(|s| s.overlays.as_ref())
+                .map_or((core::ptr::null(), 0), |o| {
+                    (o.overlays.as_ptr(), o.overlays.len() as c_int)
+                });
             // SAFETY: gpu/renderer валидны, GL current (guard выше).
-            unsafe { Self::draw_plain(ctx.renderer, gpu, &image, params, vp_w, vp_h, fbo, dest, self.icc, ovl_ptr, ovl_num) }
+            unsafe {
+                Self::draw_plain(
+                    ctx.renderer,
+                    gpu,
+                    &image,
+                    params,
+                    vp_w,
+                    vp_h,
+                    fbo,
+                    dest,
+                    self.icc,
+                    ovl_ptr,
+                    ovl_num,
+                )
+            }
         };
 
         result?;
@@ -1758,7 +1848,8 @@ impl VideoPass {
             // SAFETY: data ссылается на валидную память плана кадра; кадр
             // живёт до конца загрузки (очередь держит AVFrame); tex — наш
             // кэш (NULL при пересоздании — тогда libplacebo создаст новый).
-            let ok = unsafe { placebo::pl_upload_plane(gpu, &mut plane, &mut self.tex_cache[i], &data) };
+            let ok =
+                unsafe { placebo::pl_upload_plane(gpu, &mut plane, &mut self.tex_cache[i], &data) };
             if !ok || self.tex_cache[i].is_null() {
                 // Кэш недействителен (несовместимые параметры): сбросить,
                 // следующий кадр пересоздаст текстуры.
@@ -1780,7 +1871,9 @@ impl VideoPass {
         vp_w: f32,
         vp_h: f32,
     ) -> anyhow::Result<()> {
-        let Some(subs) = &mut self.subs else { return Ok(()) };
+        let Some(subs) = &mut self.subs else {
+            return Ok(());
+        };
 
         // Синхронизация режима с глобальными настройками.
         subs.engine.set_mode(settings::global().sub_mode());
@@ -1893,7 +1986,9 @@ impl VideoPass {
             return self.build_sub_overlays(gpu, &bitmaps[..bitmaps.len() / 2], vp_w, vp_h);
         };
 
-        let Some(subs) = self.subs.as_mut() else { return Ok(()) };
+        let Some(subs) = self.subs.as_mut() else {
+            return Ok(());
+        };
 
         // ---- Заполнение буфера альфы ----
         let buf_len = (atlas_w as usize) * (atlas_h as usize);
@@ -1909,8 +2004,7 @@ impl VideoPass {
                 // Последняя строка может быть короче страйда.
                 let len = len.min(b.data.len().saturating_sub(src));
                 if len > 0 && dst + len <= buf_len {
-                    subs.atlas_buf[dst..dst + len]
-                        .copy_from_slice(&b.data[src..src + len]);
+                    subs.atlas_buf[dst..dst + len].copy_from_slice(&b.data[src..src + len]);
                 }
             }
         }
@@ -2001,15 +2095,7 @@ impl VideoPass {
                     .map_or((info.width as f32, info.height as f32), |c| {
                         (c.width(), c.height())
                     });
-                let (dx, dy, dw, dh) = dest_rect_edits(
-                    fw,
-                    fh,
-                    sar,
-                    q,
-                    edits.aspect,
-                    vp_w,
-                    vp_h,
-                );
+                let (dx, dy, dw, dh) = dest_rect_edits(fw, fh, sar, q, edits.aspect, vp_w, vp_h);
                 let (off_x, off_y) = crop.map_or((0.0, 0.0), |c| (c.x0, c.y0));
                 (dx, dy, dw, dh, off_x, off_y, fw, fh)
             }
@@ -2090,8 +2176,8 @@ impl VideoPass {
         let pixfmt_i = f.format;
         let pixfmt = pixfmt_from_int(pixfmt_i)
             .ok_or_else(|| anyhow::anyhow!("неверный пиксельный формат {pixfmt_i}"))?;
-        let spec = layout_for(pixfmt)
-            .ok_or_else(|| anyhow::anyhow!("формат {pixfmt_i} не поддержан"))?;
+        let spec =
+            layout_for(pixfmt).ok_or_else(|| anyhow::anyhow!("формат {pixfmt_i} не поддержан"))?;
 
         let (width, height) = (f.width.max(0) as u32, f.height.max(0) as u32);
         let is_yuv = !matches!(
@@ -2237,9 +2323,9 @@ impl VideoPass {
     fn build_params(&self) -> placebo::pl_render_params {
         let mut params: placebo::pl_render_params = match settings::global().quality() {
             Quality::Fast => unsafe { core::ptr::read(std::ptr::addr_of!(pl_render_fast_params)) },
-            Quality::Default => {
-                unsafe { core::ptr::read(std::ptr::addr_of!(pl_render_default_params)) }
-            }
+            Quality::Default => unsafe {
+                core::ptr::read(std::ptr::addr_of!(pl_render_default_params))
+            },
             Quality::High => unsafe {
                 core::ptr::read(std::ptr::addr_of!(pl_render_high_quality_params))
             },
@@ -2354,16 +2440,7 @@ impl VideoPass {
                         (o.overlays.as_ptr(), o.overlays.len() as c_int)
                     });
                 return Self::draw_plain(
-                    renderer,
-                    gpu,
-                    &image,
-                    params,
-                    vp_w,
-                    vp_h,
-                    screen_fbo,
-                    dest,
-                    self.icc,
-                    ovl_ptr,
+                    renderer, gpu, &image, params, vp_w, vp_h, screen_fbo, dest, self.icc, ovl_ptr,
                     ovl_num,
                 );
             }
@@ -2424,7 +2501,9 @@ impl VideoPass {
                 // Pre-пасс резкости: rt_a -> rt_b (u_sharpen = 0 — копия).
                 gl.bind_framebuffer(
                     glow::DRAW_FRAMEBUFFER,
-                    Some(glow::NativeFramebuffer(gfx.rt_b.as_ref().expect("rt_b").fbo)),
+                    Some(glow::NativeFramebuffer(
+                        gfx.rt_b.as_ref().expect("rt_b").fbo,
+                    )),
                 );
                 gl.viewport(0, 0, vp_w, vp_h);
                 gl.enable(glow::SCISSOR_TEST);
@@ -2536,12 +2615,8 @@ impl VideoPass {
                 ov_params.skip_target_clearing = true;
                 // SAFETY: renderer валиден; GL current; оверлеи живы.
                 unsafe {
-                    let ok = placebo::pl_render_image(
-                        renderer,
-                        core::ptr::null(),
-                        &target,
-                        &ov_params,
-                    );
+                    let ok =
+                        placebo::pl_render_image(renderer, core::ptr::null(), &target, &ov_params);
                     let mut w = ov_tex_wrap;
                     placebo::pl_tex_destroy(gpu, &mut w);
                     if !ok {
@@ -2556,7 +2631,9 @@ impl VideoPass {
         unsafe {
             // FBO 0 — дефолтный фреймбуфер (None в glow): на композиторах
             // без offscreen-сцены текущий FBO именно нулевой.
-            let screen = u32::try_from(screen_fbo.max(0)).ok().and_then(NonZeroU32::new);
+            let screen = u32::try_from(screen_fbo.max(0))
+                .ok()
+                .and_then(NonZeroU32::new);
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, screen.map(glow::NativeFramebuffer));
             gl.viewport(0, 0, vp_w, vp_h);
             gl.disable(glow::SCISSOR_TEST);
@@ -2606,7 +2683,9 @@ impl VideoPass {
 
     /// Разобрать (или снять) ICC-профиль монитора. Требует `pl_log` контекста.
     fn update_icc(&mut self, log: placebo::pl_log) {
-        let Some(update) = settings::global().take_dirty_icc() else { return };
+        let Some(update) = settings::global().take_dirty_icc() else {
+            return;
+        };
         if let Some(old) = self.icc.take() {
             let mut old: placebo::pl_icc_object = old;
             // SAFETY: единственная ссылка на объект ICC.

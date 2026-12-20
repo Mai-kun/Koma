@@ -8,11 +8,11 @@
 //! операции и декодирование — только в воркерах (инвариант №3).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::render::image_edit::{
-    export_pixels, resize_pixels, ColorAdjustment, ExportFormat, Pixels, ResizeMethod,
+    ColorAdjustment, ExportFormat, Pixels, ResizeMethod, export_pixels, resize_pixels,
 };
 
 /// Правило ресайза пакета.
@@ -61,7 +61,11 @@ pub enum BatchEvent {
     /// Один файл обработан (счётчик прогресса уже увеличен).
     FileDone,
     /// Пакет завершён (в т.ч. по отмене): обработано успешно/с ошибками.
-    Finished { ok: usize, failed: usize, cancelled: bool },
+    Finished {
+        ok: usize,
+        failed: usize,
+        cancelled: bool,
+    },
 }
 
 /// Общий для воркеров счётчик прогресса и флаг отмены.
@@ -197,7 +201,12 @@ fn process_one_inner(options: &BatchOptions, path: &Path) -> anyhow::Result<()> 
     let mut resized: Option<Pixels> = None;
     if (resize_w, resize_h) != (w, h) {
         resized = Some(resize_pixels(
-            &img.pixels, w, h, resize_w, resize_h, ResizeMethod::Lanczos3,
+            &img.pixels,
+            w,
+            h,
+            resize_w,
+            resize_h,
+            ResizeMethod::Lanczos3,
         )?);
         w = resize_w;
         h = resize_h;
@@ -209,7 +218,9 @@ fn process_one_inner(options: &BatchOptions, path: &Path) -> anyhow::Result<()> 
         None => (ColorAdjustment::default(), 0.0, true),
     };
     let bytes = export_pixels(
-        pixels, w, h,
+        pixels,
+        w,
+        h,
         crate::render::image_edit::Orientation::default(),
         None, // кроп в пакете не применяется (только коррекция/ресайз)
         color,
@@ -230,17 +241,16 @@ fn process_one_inner(options: &BatchOptions, path: &Path) -> anyhow::Result<()> 
 /// считается коллизией.
 fn unique_target(options: &BatchOptions, src: &Path) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(&options.out_dir)?;
-    let stem = src
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("image");
+    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
     let ext = options.format.extension();
     let base = format!("{stem}{}.{ext}", options.suffix);
     let mut target = options.out_dir.join(&base);
     let mut n = 1;
     while target.exists() {
         n += 1;
-        target = options.out_dir.join(format!("{stem}{} ({n}).{ext}", options.suffix));
+        target = options
+            .out_dir
+            .join(format!("{stem}{} ({n}).{ext}", options.suffix));
     }
     Ok(target)
 }
@@ -266,7 +276,9 @@ mod tests {
         let path = dir.join(name);
         // 2×2 красный PNG, собран zune-image (кодер включён через export).
         let png = crate::render::image_edit::export_pixels(
-            &Pixels::U8(vec![255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255]),
+            &Pixels::U8(vec![
+                255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+            ]),
             2,
             2,
             crate::render::image_edit::Orientation::default(),
@@ -315,7 +327,10 @@ mod tests {
                     if (scale - 1.0).abs() < f32::EPSILON || scale > 1.0 {
                         (w, h)
                     } else {
-                        (((w as f32 * scale).round() as u32).max(1), ((h as f32 * scale).round() as u32).max(1))
+                        (
+                            ((w as f32 * scale).round() as u32).max(1),
+                            ((h as f32 * scale).round() as u32).max(1),
+                        )
                     }
                 }
                 BatchResize::Fixed(fw, fh) => (fw.max(1), fh.max(1)),
@@ -347,7 +362,11 @@ mod tests {
 
         let progress = Arc::new(BatchProgress::new(2));
         let (tx, rx) = crossbeam_channel::bounded::<BatchEvent>(16);
-        run(opts(vec![a.clone(), b.clone()], out.clone()), Arc::clone(&progress), tx);
+        run(
+            opts(vec![a.clone(), b.clone()], out.clone()),
+            Arc::clone(&progress),
+            tx,
+        );
 
         let mut finished = None;
         while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(10)) {
@@ -363,7 +382,8 @@ mod tests {
         // Исходники не тронуты.
         assert!(a.exists() && b.exists());
         // Экспорт — валидный PNG с размером источника.
-        let decoded = crate::render::image_pass::decode_image_file(&out.join("a_edited.png")).unwrap();
+        let decoded =
+            crate::render::image_pass::decode_image_file(&out.join("a_edited.png")).unwrap();
         assert_eq!((decoded.width, decoded.height), (2, 2));
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -385,7 +405,10 @@ mod tests {
                 assert!(cancelled);
             }
         }
-        assert!(!out.join("a_edited.png").exists(), "отменённый файл не экспортирован");
+        assert!(
+            !out.join("a_edited.png").exists(),
+            "отменённый файл не экспортирован"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -422,8 +445,13 @@ mod tests {
                 assert_eq!(ok, 1);
             }
         }
-        let decoded = crate::render::image_pass::decode_image_file(&out.join("big_edited.png")).unwrap();
-        assert_eq!((decoded.width, decoded.height), (4, 2), "пропорции сохранены");
+        let decoded =
+            crate::render::image_pass::decode_image_file(&out.join("big_edited.png")).unwrap();
+        assert_eq!(
+            (decoded.width, decoded.height),
+            (4, 2),
+            "пропорции сохранены"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

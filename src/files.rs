@@ -30,9 +30,8 @@ pub fn trash_file(path: &Path) -> anyhow::Result<PathBuf> {
             {
                 return Ok(moved);
             }
-            gio_trash(path).map_err(|gio_err| {
-                anyhow::anyhow!("корзина: {home_err:#}; gio: {gio_err:#}")
-            })
+            gio_trash(path)
+                .map_err(|gio_err| anyhow::anyhow!("корзина: {home_err:#}; gio: {gio_err:#}"))
         }
     }
 }
@@ -86,7 +85,10 @@ fn trash_into(trash_dir: &Path, path: &Path) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(&info)?;
 
     // Свободное имя: files/a.jpg занят → a.2.jpg (расширение сохраняется).
-    let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
     let ext = Path::new(name).extension().and_then(|s| s.to_str());
     let mut target = files.join(name);
     let mut n = 1;
@@ -118,7 +120,13 @@ fn trash_into(trash_dir: &Path, path: &Path) -> anyhow::Result<PathBuf> {
 
     let trashinfo = format!(
         "[Trash Info]\nPath={}\nDeletionDate={}\n",
-        percent_encode(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()).display().to_string()),
+        percent_encode(
+            &path
+                .canonicalize()
+                .unwrap_or_else(|_| path.to_path_buf())
+                .display()
+                .to_string()
+        ),
         deletion_date(),
     );
     std::fs::write(info.join(format!("{target_name}.trashinfo")), trashinfo)?;
@@ -138,7 +146,11 @@ fn gio_trash(path: &Path) -> anyhow::Result<PathBuf> {
     if status.success() {
         Ok(path.to_path_buf())
     } else {
-        anyhow::bail!("gio trash завершился с ошибкой ({}) для {}", status, path.display())
+        anyhow::bail!(
+            "gio trash завершился с ошибкой ({}) для {}",
+            status,
+            path.display()
+        )
     }
 }
 
@@ -159,7 +171,11 @@ fn deletion_date() -> String {
 fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
-    let (h, mi, s) = ((rem / 3600) as u32, ((rem % 3600) / 60) as u32, (rem % 60) as u32);
+    let (h, mi, s) = (
+        (rem / 3600) as u32,
+        ((rem % 3600) / 60) as u32,
+        (rem % 60) as u32,
+    );
     // days с 1970-01-01; сдвиг в эру Хиннанта.
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -296,7 +312,10 @@ mod tests {
         assert!(info.starts_with("[Trash Info]\n"), "{info}");
         assert!(info.contains("Path="), "{info}");
         // Дата в формате ISO 8601.
-        let date_line = info.lines().find(|l| l.starts_with("DeletionDate=")).unwrap();
+        let date_line = info
+            .lines()
+            .find(|l| l.starts_with("DeletionDate="))
+            .unwrap();
         let date = &date_line["DeletionDate=".len()..];
         assert_eq!(date.len(), 19, "YYYY-MM-DDTHH:MM:SS: {date}");
         assert_eq!(&date[4..5], "-");
@@ -318,17 +337,34 @@ mod tests {
 
         assert_ne!(first, second, "имена в files/ различаются");
         assert!(first.exists() && second.exists());
-        assert!(second.file_name().unwrap().to_string_lossy().contains(".2."));
+        assert!(
+            second
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(".2.")
+        );
         // У каждого — свой trashinfo.
         assert!(trash.join("info/img.png.trashinfo").exists());
-        assert!(trash.join("info").join(format!("{}.trashinfo", second.file_name().unwrap().to_string_lossy())).exists());
+        assert!(
+            trash
+                .join("info")
+                .join(format!(
+                    "{}.trashinfo",
+                    second.file_name().unwrap().to_string_lossy()
+                ))
+                .exists()
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Path в .trashinfo percent-кодирует пробелы и не-ASCII.
     #[test]
     fn percent_encode_escapes_specials() {
-        assert_eq!(percent_encode("/home/user/фото 1.jpg"), "/home/user/%D1%84%D0%BE%D1%82%D0%BE%201.jpg");
+        assert_eq!(
+            percent_encode("/home/user/фото 1.jpg"),
+            "/home/user/%D1%84%D0%BE%D1%82%D0%BE%201.jpg"
+        );
         assert_eq!(percent_encode("plain/path.png"), "plain/path.png");
         assert_eq!(percent_encode("a&b#c"), "a%26b%23c");
     }
