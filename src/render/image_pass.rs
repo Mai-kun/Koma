@@ -141,6 +141,8 @@ pub struct ImageMeta {
 }
 
 pub struct DecodedImage {
+    pub(crate) file_version: Option<crate::files::FileVersion>,
+    pub(crate) baked: bool,
     pub path: String,
     pub width: u32,
     pub height: u32,
@@ -179,6 +181,8 @@ pub struct DecodedImage {
 impl Default for DecodedImage {
     fn default() -> Self {
         Self {
+            file_version: None,
+            baked: false,
             path: String::new(),
             width: 0,
             height: 0,
@@ -203,6 +207,8 @@ impl Default for DecodedImage {
 impl Clone for DecodedImage {
     fn clone(&self) -> Self {
         Self {
+            file_version: self.file_version,
+            baked: self.baked,
             path: self.path.clone(),
             width: self.width,
             height: self.height,
@@ -228,6 +234,8 @@ impl DecodedImage {
     /// Быстрый предпросмотр из миниатюры ленты при кэш-промахе.
     pub fn preview_from_thumb(path: &str, width: u32, height: u32, pixels: Arc<Pixels>) -> Self {
         Self {
+            file_version: None,
+            baked: false,
             path: path.to_string(),
             width,
             height,
@@ -248,9 +256,13 @@ impl DecodedImage {
         }
     }
 
-    /// Освободить CPU-пиксели (буфер Vec<u8> в RAM) после загрузки на GPU.
-    pub fn release_cpu_pixels(&mut self) {
-        self.pixels = Arc::new(Pixels::U8(Vec::new()));
+    pub fn same_pixels(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.pixels, &other.pixels)
+            || (!self.baked
+                && !other.baked
+                && self.path == other.path
+                && self.file_version.is_some()
+                && self.file_version == other.file_version)
     }
 
     /// Проверить, есть ли CPU-пиксели в памяти.
@@ -268,6 +280,13 @@ impl DecodedImage {
             anyhow::bail!("нет пути к файлу для повторного декодирования");
         }
         let redecoded = decode_image_file(std::path::Path::new(&self.path))?;
+        anyhow::ensure!(
+            !self.baked
+                && self.width == redecoded.width
+                && self.height == redecoded.height
+                && self.file_version == redecoded.file_version,
+            "Исходное изображение изменилось"
+        );
         self.pixels = redecoded.pixels;
         self.is_proxy = false;
         self.proxy_width = 0;
@@ -310,7 +329,11 @@ pub fn decode_image_file(path: &Path) -> anyhow::Result<DecodedImage> {
     // Файл читается целиком в рабочем потоке: размер и EXIF снимаются из
     // уже прочитанных байт (без повторных обращений к диску), декод - из
     // памяти. Исходная глубина фиксируется ДО конверсии (панель «ⓘ»).
+    let version = crate::files::FileVersion::read(path).ok();
     let bytes = std::fs::read(path)?;
+    if let Some(v) = version {
+        v.verify(path)?;
+    }
     let file_size = bytes.len() as u64;
     let ext = path
         .extension()
@@ -329,6 +352,7 @@ pub fn decode_image_file(path: &Path) -> anyhow::Result<DecodedImage> {
     let img = zune_image::image::Image::read(zune_core::bytestream::ZCursor::new(bytes), options)?;
     let bit_depth = source_depth_bits(img.depth());
     let mut decoded = image_to_decoded(img, &path.display().to_string())?;
+    decoded.file_version = version;
     decoded.file_size = file_size;
     decoded.format = format_name(&ext);
     decoded.bit_depth = bit_depth;
@@ -509,6 +533,8 @@ fn image_to_decoded(
         .and_then(|icc| crate::media::exif::icc_profile_name(icc));
 
     Ok(DecodedImage {
+        file_version: None,
+        baked: false,
         path: label.to_string(),
         width,
         height,
@@ -928,6 +954,12 @@ impl ImagePass {
 
     /// Файл переименован на диске: обновить путь у активного/ожидающего
     /// буфера (пиксели не трогаются - Arc, рендер не прерывается).
+    pub fn update_file_version(&mut self, version: crate::files::FileVersion) {
+        if let Some(img) = self.active_or_pending_mut() {
+            img.file_version = Some(version);
+        }
+    }
+
     pub fn update_path(&mut self, path: &str) {
         if let Some(a) = self.active.as_mut() {
             a.path = path.to_string();
@@ -963,7 +995,9 @@ impl ImagePass {
     /// Бесшовное обновление экранного прокси до полного разрешения.
     /// Не сбрасывает зум, панорамирование, кроп и цветокоррекцию.
     pub fn upgrade_to_full(&mut self, mut full: DecodedImage) {
-        let is_same = self.active_path().map(|p| p == full.path).unwrap_or(false);
+        let is_same = self.active_or_pending().is_some_and(|a| {
+            a.is_proxy && a.same_pixels(&full) && a.width == full.width && a.height == full.height
+        });
         if is_same {
             if self.bg_thumb.is_none() {
                 self.set_bg_thumb(full.bg_thumb.take());
@@ -1120,7 +1154,10 @@ impl ImagePass {
         let (ix, iy) = self.window_to_image(win_x, win_y)?;
         let color = self.color;
         let a = self.active_or_pending_mut()?;
-        let pixels = a.ensure_full_resolution().ok()?;
+        if a.is_proxy || !a.has_cpu_pixels() {
+            return None;
+        }
+        let pixels = Arc::clone(&a.pixels);
         super::image_edit::sample_pixel(&pixels, a.width, a.height, ix, iy, &color)
     }
 
@@ -1136,7 +1173,10 @@ impl ImagePass {
         let (ix, iy) = self.window_to_image(win_x, win_y)?;
         let color = self.color;
         let a = self.active_or_pending_mut()?;
-        let pixels = a.ensure_full_resolution().ok()?;
+        if a.is_proxy || !a.has_cpu_pixels() {
+            return None;
+        }
+        let pixels = Arc::clone(&a.pixels);
         let (w, h) = (a.width, a.height);
         let mut buf = slint::SharedPixelBuffer::new(SIDE as u32, SIDE as u32);
         let cells = buf.make_mut_slice();
@@ -1255,6 +1295,9 @@ impl ImagePass {
     /// Берётся active либо pending (кадр может быть ещё не отрисован).
     pub fn edit_snapshot(&self) -> Option<EditSnapshot> {
         let img = self.active_or_pending()?;
+        if img.format == "PREVIEW" || img.path == "cover-art" {
+            return None;
+        }
         Some(EditSnapshot {
             img: img.clone(),
             crop: self.crop,
@@ -1269,13 +1312,9 @@ impl ImagePass {
 
     /// Восстановить состояние редактора из снапшота (undo / сброс правок / До-После).
     pub fn restore_edit(&mut self, snap: EditSnapshot) {
-        let current = self.active.as_ref().or(self.pending.as_ref());
-        let same_img = current.is_some_and(|a| {
-            a.path == snap.img.path
-                && a.width == snap.img.width
-                && a.height == snap.img.height
-                && a.bit_depth == snap.img.bit_depth
-        });
+        let same_img = self
+            .active_or_pending()
+            .is_some_and(|a| a.same_pixels(&snap.img));
         if !same_img {
             self.set_edited(snap.img);
         }
@@ -2052,25 +2091,21 @@ impl ImagePass {
         let t_upload_start = Instant::now();
         let max_tex = self.effective_max_tex(gpu).max(1);
 
-        // Гарантируем наличие CPU-пикселей перед загрузкой на GPU:
-        if let Some(a) = self.active.as_mut()
-            && !a.has_cpu_pixels()
-        {
-            let _ = a.ensure_cpu_pixels();
-        }
-
+        // Keep the native revision intact even when the GPU needs RGBA8.
+        let mut fallback_pixels = None;
         // Загрузка с одним возможным ретраем: GPU без фильтруемых 16/32-бит
         // форматов получает весь кадр, даунгрейженный в RGBA8.
         'upload: loop {
             self.destroy_tex();
-            let native = !matches!(
-                self.active
-                    .as_ref()
-                    .expect("проверено выше")
-                    .pixels
-                    .as_ref(),
-                Pixels::U8(_)
-            );
+            let native = fallback_pixels.is_none()
+                && !matches!(
+                    self.active
+                        .as_ref()
+                        .expect("проверено выше")
+                        .pixels
+                        .as_ref(),
+                    Pixels::U8(_)
+                );
 
             if is_proxy {
                 // Экранный прокси (≤2560px) всегда укладывается в один тайл.
@@ -2094,7 +2129,12 @@ impl ImagePass {
                     // пушится в self.tiles после его завершения.
                     let uploaded = {
                         let a = self.active.as_ref().expect("проверено выше");
-                        Self::upload_tile(gpu, a.width, &a.pixels, rect)
+                        Self::upload_tile(
+                            gpu,
+                            a.width,
+                            fallback_pixels.as_ref().unwrap_or(&a.pixels),
+                            rect,
+                        )
                     };
                     match uploaded {
                         Ok(tex) => self.tiles.push(Tile { tex, rect: *rect }),
@@ -2113,9 +2153,7 @@ impl ImagePass {
                                 .expect("проверено выше")
                                 .pixels
                                 .to_rgba8();
-                            if let Some(a) = self.active.as_mut() {
-                                a.pixels = Arc::new(Pixels::U8(fallback));
-                            }
+                            fallback_pixels = Some(Pixels::U8(fallback));
                             continue 'upload;
                         }
                     }
@@ -2125,11 +2163,6 @@ impl ImagePass {
         }
 
         self.uploaded_key = Some(key);
-        // Освобождаем CPU-пиксели после успешной загрузки на GPU:
-        // при обычном просмотре полноразмерный массив пикселей не удерживается в RAM.
-        if let Some(a) = self.active.as_mut() {
-            a.release_cpu_pixels();
-        }
         self.last_upload_duration = Some(t_upload_start.elapsed());
         Ok(())
     }
@@ -2560,15 +2593,7 @@ mod tests {
             ..DecodedImage::default()
         };
         pass.set_decoded(orig);
-        let mut snap_orig = pass.edit_snapshot().unwrap();
-        // Симулируем release_cpu_pixels после GPU upload:
-        if let Some(act) = pass.active.as_mut() {
-            act.release_cpu_pixels();
-        } else if let Some(pen) = pass.pending.as_mut() {
-            pen.release_cpu_pixels();
-        }
-        snap_orig.img.release_cpu_pixels();
-
+        let snap_orig = pass.edit_snapshot().unwrap();
         // Применяем кроп и цветокоррекцию:
         pass.set_crop(Some(Rect::new(1, 1, 6, 6)));
         let col = ColorAdjustment {
@@ -2577,9 +2602,9 @@ mod tests {
         };
         pass.set_color(col);
 
-        let mut snap_edited = pass.edit_snapshot().unwrap();
-        snap_edited.img.release_cpu_pixels();
-
+        let snap_edited = pass.edit_snapshot().unwrap();
+        assert!(snap_edited.img.same_pixels(&snap_orig.img));
+        assert_eq!(snap_edited.img.pixels.pixel_count(), 80);
         // Включение До/После (восстановление оригинала):
         pass.restore_edit(snap_orig);
         assert_eq!(pass.crop, None);
@@ -2589,6 +2614,38 @@ mod tests {
         pass.restore_edit(snap_edited);
         assert_eq!(pass.crop, Some(Rect::new(1, 1, 6, 6)));
         assert_eq!(pass.color.brightness, 0.2);
+    }
+
+    #[test]
+    fn preview_is_not_an_editable_revision() {
+        let mut pass = ImagePass::new();
+        pass.set_decoded(DecodedImage::preview_from_thumb(
+            "thumb.png",
+            1,
+            1,
+            Arc::new(Pixels::U8(vec![0; 4])),
+        ));
+        assert!(pass.edit_snapshot().is_none());
+    }
+
+    #[test]
+    fn restore_same_size_baked_revision() {
+        let mut pass = ImagePass::new();
+        let image = |value| DecodedImage {
+            width: 2,
+            height: 1,
+            baked: true,
+            pixels: Arc::new(Pixels::U16(vec![value; 8])),
+            ..Default::default()
+        };
+        pass.set_edited(image(100));
+        let first = pass.edit_snapshot().unwrap();
+        pass.set_edited(image(200));
+        assert!(!first.img.same_pixels(pass.active_image().unwrap()));
+        pass.restore_edit(first.clone());
+        assert!(first.img.same_pixels(pass.active_image().unwrap()));
+        pass.upgrade_to_full(image(300));
+        assert!(first.img.same_pixels(pass.active_image().unwrap()));
     }
 
     #[test]

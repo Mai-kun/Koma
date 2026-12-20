@@ -6078,7 +6078,11 @@ fn main() -> anyhow::Result<()> {
         let current_media = Rc::clone(&current_media);
         let editor = Rc::clone(&editor);
         let weak = ui.as_weak();
+        let busy = Rc::clone(&fs_busy);
         ui.on_save_direct_requested(move || {
+            if busy.get() || editor.borrow().is_busy() {
+                return;
+            }
             let Some(ui) = weak.upgrade() else { return };
             let Some((path, kind)) = current_media.borrow().clone() else {
                 return;
@@ -6087,7 +6091,7 @@ fn main() -> anyhow::Result<()> {
                 return;
             }
             if ui.get_overwrite_dont_ask() {
-                editor.borrow_mut().save_direct();
+                ui.invoke_overwrite_confirm(true);
             } else {
                 ui.set_overwrite_name(
                     path.file_name()

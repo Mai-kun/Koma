@@ -103,7 +103,7 @@ pub struct ImageEditor {
     renderer: Rc<RefCell<Renderer>>,
     ui: slint::Weak<crate::MainWindow>,
     weak_self: Weak<RefCell<ImageEditor>>,
-    /// Состояния ПЕРЕД каждой операцией (undo[0] - исходное изображение).
+    /// Состояния ПЕРЕД каждой операцией в пределах бюджета памяти.
     undo: Vec<EditSnapshot>,
     /// Отменённые состояния для повтора (Redo, Ctrl+Y / Ctrl+Shift+Z).
     redo: Vec<EditSnapshot>,
@@ -146,9 +146,9 @@ pub struct ImageEditor {
     preset_index: i32,
     /// Буфер коррекций между фото (Ctrl+Shift+C / V); переживает смену файла.
     clipboard_edit: Option<CorrectionClipboard>,
-    /// «Сохранить» (Ctrl+S) в полёте: после успешного экспорта сбросить
-    /// признак несохранённых изменений (`edited`).
-    save_in_place: bool,
+    /// Only successful in-place publication moves this checkpoint.
+    saved: Option<EditSnapshot>,
+    saving: Option<EditSnapshot>,
 }
 
 impl ImageEditor {
@@ -180,9 +180,10 @@ impl ImageEditor {
             save_format_touched: false,
             preset_index: 0,
             clipboard_edit: None,
-            save_in_place: false,
+            saved: None,
+            saving: None,
         }));
-        // Poll-таймер запускается в start_task() и останавливается в
+        // Poll-таймер запускается в spawn_task() и останавливается в
         // poll_results(), когда задачи кончились (энергосбережение).
         let weak = Rc::downgrade(&editor);
         editor.borrow_mut().weak_self = weak;
@@ -194,6 +195,12 @@ impl ImageEditor {
         self.undo.clear();
         self.redo.clear();
         self.original = None;
+        self.saved = None;
+        self.saving = None;
+        // A late worker from the old document cannot mutate the next one.
+        self.poll_timer.stop();
+        (self.result_tx, self.result_rx) = crossbeam_channel::bounded(8);
+        self.tasks = 0;
         self.crop_undo = None;
         self.compare_saved = None;
         self.pending_orient = None;
@@ -232,13 +239,6 @@ impl ImageEditor {
             .map(|b| Ref::map(b, |r| r.image_pass()))
     }
 
-    fn pass_mut(&self) -> Option<RefMut<'_, crate::render::image_pass::ImagePass>> {
-        self.renderer
-            .try_borrow_mut()
-            .ok()
-            .map(|b| RefMut::map(b, |r| r.image_pass_mut()))
-    }
-
     fn ui(&self) -> Option<crate::MainWindow> {
         self.ui.upgrade()
     }
@@ -255,21 +255,14 @@ impl ImageEditor {
 
     /// Положить снапшот в undo-историю (состояние ДО операции).
     fn push_snapshot(&mut self, mut snap: EditSnapshot) {
-        // Снапшоты не должны удерживать полные CPU-буферы в памяти
-        snap.img.release_cpu_pixels();
-        // Исходное состояние файла - для «До/После» (undo-стек вытесняет
-        // старые записи лимитом, original держится отдельно).
+        snap.buffer_orient = self.buffer_orient;
         if self.original.is_none() {
-            let mut orig = snap.clone();
-            orig.img.release_cpu_pixels();
-            self.original = Some(orig);
+            self.original = Some(snap.clone());
         }
         self.undo.push(snap);
         // Новая операция обрывает redo-ветку (стандартное поведение).
         self.redo.clear();
-        if self.undo.len() > MAX_UNDO {
-            self.undo.remove(0);
-        }
+        trim_history(&mut self.undo, HISTORY_BYTES);
         if let Some(ui) = self.ui() {
             ui.set_can_undo(true);
             ui.set_can_redo(false);
@@ -289,16 +282,19 @@ impl ImageEditor {
     /// Undo последней операции (буферы - Arc: без копирования пикселей).
     /// Текущее состояние уходит в redo-стек.
     pub fn undo(&mut self) {
+        if self.is_busy() || self.compare_saved.is_some() {
+            return;
+        }
         let Some(snap) = self.undo.pop() else { return };
         // Снапшот в отдельную переменную: временный заём пасса не должен
         // жить до мутации self.redo (pass() занимает self на время RefMut).
         let cur = self.pass().edit_snapshot();
-        if let Some(cur) = cur {
+        if let Some(mut cur) = cur {
+            cur.buffer_orient = self.buffer_orient;
             self.redo.push(cur);
-            if self.redo.len() > MAX_UNDO {
-                self.redo.remove(0);
-            }
+            trim_history(&mut self.redo, HISTORY_BYTES);
         }
+        self.crop_cancel();
         self.buffer_orient = snap.buffer_orient;
         self.pass().restore_edit(snap);
         self.after_state_change();
@@ -310,15 +306,18 @@ impl ImageEditor {
 
     /// Redo (Ctrl+Y / Ctrl+Shift+Z): повтор последней отменённой операции.
     pub fn redo(&mut self) {
+        if self.is_busy() || self.compare_saved.is_some() {
+            return;
+        }
         let Some(snap) = self.redo.pop() else { return };
         // Снапшот отдельно (см. undo): RefMut пасса не пересекается с мутацией.
         let cur = self.pass().edit_snapshot();
-        if let Some(cur) = cur {
+        if let Some(mut cur) = cur {
+            cur.buffer_orient = self.buffer_orient;
             self.undo.push(cur);
-            if self.undo.len() > MAX_UNDO {
-                self.undo.remove(0);
-            }
+            trim_history(&mut self.undo, HISTORY_BYTES);
         }
+        self.crop_cancel();
         self.buffer_orient = snap.buffer_orient;
         self.pass().restore_edit(snap);
         self.after_state_change();
@@ -333,6 +332,9 @@ impl ImageEditor {
     /// кропа/поворота/цвета), на отпускание - правки возвращаются.
     /// Возвращает фактическое состояние режима (без правок сравнивать нечего).
     pub fn set_compare(&mut self, on: bool) -> bool {
+        if on && self.is_busy() {
+            return false;
+        }
         if on {
             if self.compare_saved.is_some() {
                 return true; // уже включено (повторное нажатие клавиши)
@@ -343,7 +345,10 @@ impl ImageEditor {
             let Some(orig) = self.original.clone() else {
                 return false;
             };
+            let mut cur = cur;
+            cur.buffer_orient = self.buffer_orient;
             self.compare_saved = Some(cur);
+            self.crop_cancel();
             self.buffer_orient = orig.buffer_orient;
             self.pass().restore_edit(orig);
             if let Some(ui) = self.ui() {
@@ -378,22 +383,27 @@ impl ImageEditor {
     /// Полный сброс к исходному изображению (кроп + поворот + ресайз + цвет).
     /// Текущее состояние уходит в redo - сброс сам обратим через Ctrl+Y.
     pub fn reset_all(&mut self) {
-        let Some(first) = self.undo.first().cloned() else {
+        if self.is_busy() || self.compare_saved.is_some() {
+            return;
+        }
+        let Some(first) = self.original.clone() else {
             return;
         };
         // Снапшот отдельно (см. undo): RefMut пасса не пересекается с мутацией.
         let cur = self.pass().edit_snapshot();
-        if let Some(cur) = cur {
+        if let Some(mut cur) = cur {
+            cur.buffer_orient = self.buffer_orient;
             self.redo.push(cur);
+            trim_history(&mut self.redo, HISTORY_BYTES);
         }
         self.undo.clear();
+        self.crop_cancel();
         self.buffer_orient = first.buffer_orient;
         self.pass().restore_edit(first);
         self.after_state_change();
         if let Some(ui) = self.ui() {
             ui.set_can_undo(false);
             ui.set_can_redo(!self.redo.is_empty());
-            ui.set_edited(false);
         }
     }
 
@@ -436,6 +446,7 @@ impl ImageEditor {
         if target == cur {
             return;
         }
+        self.crop_cancel();
         self.pending_orient = Some(target);
         if self.tasks == 0 && self.in_flight_target.is_none() {
             self.flush_pending_orient();
@@ -452,6 +463,9 @@ impl ImageEditor {
         let delta = target.compose(self.buffer_orient.inverse());
         if delta.is_neutral() {
             self.buffer_orient = target;
+            return;
+        }
+        if self.pass().edit_snapshot().is_none() {
             return;
         }
         self.push_undo();
@@ -909,6 +923,7 @@ impl ImageEditor {
     /// Шкалы линейные: t = (v − lo) / (hi − lo), нейтраль - по таблице.
     fn sync_color_sliders(&mut self) {
         let Some(ui) = self.ui() else { return };
+        ui.set_edited(self.is_dirty());
         let c = self.pass().color();
         let lin_pos = |v: f32, lo: f32, hi: f32| -> f32 {
             ((v.clamp(lo, hi) - lo) / (hi - lo)).clamp(0.0, 1.0)
@@ -1003,7 +1018,13 @@ impl ImageEditor {
     /// только по «Применить» / Enter.
     pub fn crop_begin(&mut self) {
         let Some(ui) = self.ui() else { return };
-        if ui.get_crop_open() {
+        if ui.get_crop_open() || self.is_busy() || self.compare_saved.is_some() {
+            return;
+        }
+        let Some(snap) = self.pass().edit_snapshot() else {
+            return;
+        };
+        if snap.img.is_proxy && snap.img.file_version.is_none() {
             return;
         }
         ui.set_color_open(false);
@@ -1013,9 +1034,7 @@ impl ImageEditor {
         ui.set_crop_open(true);
         ui.set_crop_ratio_index(0);
         self.crop_ratio = None;
-        // Снапшот для «Отмена»: вернуть кроп как до входа в режим.
-        let snap = self.pass().edit_snapshot();
-        self.crop_undo = snap;
+        self.crop_undo = Some(snap);
         self.drag = CropDrag::None;
         self.drag_rect = None;
         self.sync_crop_ui();
@@ -1062,51 +1081,57 @@ impl ImageEditor {
 
     /// Выйти из режима кропа без изменений.
     pub fn crop_cancel(&mut self) {
-        self.sync_timer.stop();
-        let Some(ui) = self.ui() else { return };
-        ui.set_crop_open(false);
+        // The overlay never changes the applied crop. Restoring an old
+        // snapshot here could overwrite a later rotation, resize or undo.
+        self.crop_undo = None;
         self.drag = CropDrag::None;
         self.drag_rect = None;
-        if let Some(snap) = self.crop_undo.take()
-            && let Some(mut pass) = self.pass_mut()
+        self.crop_ratio = None;
+        if let Some(ui) = self.ui()
+            && ui.get_crop_open()
         {
-            pass.set_crop(snap.crop);
+            self.sync_timer.stop();
+            ui.set_crop_open(false);
+            self.request_redraw();
         }
-        self.request_redraw();
     }
 
-    /// Применить кроп: рамка (drag_rect либо прежняя) становится отображаемой
-    /// областью буфера - единственный момент касания GPU-кропа.
     pub fn crop_apply(&mut self) {
-        self.sync_timer.stop();
-        let Some(ui) = self.ui() else { return };
-        ui.set_crop_open(false);
-        self.drag = CropDrag::None;
-        let (dw, dh) = self.pass_ref().map(|p| p.display_dims()).unwrap_or((1, 1));
-        // Рамка: тянущаяся, либо прежний кроп, либо всё изображение.
-        let frame = self.current_drag_rect(dw, dh);
-        self.drag_rect = None;
-        let rect_u = Rect {
-            x: frame.0.round() as u32,
-            y: frame.1.round() as u32,
-            w: ((frame.2 - frame.0).round() as u32).max(1),
-            h: ((frame.3 - frame.1).round() as u32).max(1),
+        let Some(before) = self.crop_undo.take() else {
+            return;
         };
-        // Рамка на всё изображение - кропа нет.
-        let effective = if rect_u.x == 0 && rect_u.y == 0 && rect_u.w >= dw && rect_u.h >= dh {
-            None
-        } else {
-            Some(rect_u)
+        let frame = self.current_drag_rect(before.img.width, before.img.height);
+        self.crop_cancel();
+        let Some(current) = self.pass().edit_snapshot() else {
+            return;
         };
-        let changed = effective != self.crop_undo.as_ref().and_then(|s| s.crop);
-        if let Some(mut pass) = self.pass_mut() {
-            pass.set_crop(effective);
+        let (w, h) = (current.img.width, current.img.height);
+        if self.is_busy()
+            || !current.img.same_pixels(&before.img)
+            || (w, h) != (before.img.width, before.img.height)
+            || current.crop != before.crop
+        {
+            return;
         }
-        if changed && let Some(snap) = self.crop_undo.take() {
-            self.push_snapshot(snap);
+        let rect = Rect::new(
+            frame.0.round() as u32,
+            frame.1.round() as u32,
+            (frame.2 - frame.0).round().max(1.0) as u32,
+            (frame.3 - frame.1).round().max(1.0) as u32,
+        );
+        if let Err(err) = validate_crop(rect, w, h) {
+            self.report_error("Обрезка", err);
+            return;
         }
-        self.crop_undo = None;
-        self.request_redraw();
+        let effective = (rect != Rect::new(0, 0, w, h)).then_some(rect);
+        if current.crop != effective {
+            self.push_snapshot(current);
+            self.pass().set_crop(effective);
+            if let Some(ui) = self.ui() {
+                ui.set_edited(self.is_dirty());
+            }
+            self.request_redraw();
+        }
     }
 
     /// Пресет пропорций: 0 - свободно, 1 - 1:1, 2 - 16:9, 3 - 4:3, 4 - 3:2.
@@ -1449,7 +1474,7 @@ impl ImageEditor {
         if ui.get_resize_open() {
             return;
         }
-        ui.set_crop_open(false);
+        self.crop_cancel();
         ui.set_save_open(false);
         let (dw, dh) = self.pass().display_dims();
         ui.set_resize_w_text(dw.to_string().into());
@@ -1519,6 +1544,9 @@ impl ImageEditor {
     /// Применить ресайз: кроп выпекается в буфер, пиксели масштабируются
     /// выбранным методом в рабочем потоке.
     pub fn resize_apply(&mut self) {
+        if self.is_busy() || self.compare_saved.is_some() {
+            return;
+        }
         let Some(ui) = self.ui() else { return };
         ui.set_resize_open(false);
         let Ok(dst_w) = ui.get_resize_w_text().trim().parse::<u32>() else {
@@ -1535,6 +1563,7 @@ impl ImageEditor {
             _ => ResizeMethod::Lanczos3,
         };
         self.push_undo();
+        self.crop_cancel();
         self.spawn_resize(dst_w, dst_h, method);
     }
 
@@ -1554,7 +1583,7 @@ impl ImageEditor {
         if ui.get_save_open() {
             return;
         }
-        ui.set_crop_open(false);
+        self.crop_cancel();
         ui.set_resize_open(false);
         ui.set_save_quality(90);
         ui.set_save_open(true);
@@ -1618,7 +1647,7 @@ impl ImageEditor {
                     .and_then(|n| n.to_str().map(str::to_string))
             })
             .unwrap_or_else(|| "image".into());
-        format!("{base}.{}", format.extension())
+        format!("{base}_edited.{}", format.extension())
     }
 
     /// «Сохранить» (Ctrl+S): записать правки в ТЕКУЩИЙ файл в его исходном
@@ -1629,89 +1658,100 @@ impl ImageEditor {
             return;
         };
         let path = std::path::PathBuf::from(&snap.img.path);
-        if !path.is_absolute() {
-            return; // обложка/тестовый декод - некуда сохранять
+        let Some(format) = direct_format(&path, &snap.img.meta.signature) else {
+            self.report_error(
+                "Сохранение",
+                anyhow::anyhow!("Для этого формата используйте «Сохранить как…»"),
+            );
+            return;
+        };
+        if snap.img.file_version.is_none() {
+            self.report_error(
+                "Сохранение",
+                anyhow::anyhow!("Невозможно проверить исходный файл"),
+            );
+            return;
         }
-        // Исходный формат: по расширению файла; неизвестное - PNG.
-        let format = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .and_then(ExportFormat::from_extension)
-            .unwrap_or_default();
-        let quality = 92u8;
-        self.save_in_place = true;
-        self.export_to(path, format, quality);
+        self.export_to(path, format, 92, true);
     }
 
     /// Копировать текущее изображение (с применёнными правками) в буфер
     /// обмена как PNG (Ctrl+C). Экспорт - в рабочем потоке; результат -
     /// через poll_results (тост «Изображение скопировано»).
     pub fn copy_image_to_clipboard(&mut self) {
+        if self.is_busy() {
+            return;
+        }
         let Some(mut snap) = self.pass().edit_snapshot() else {
             return;
         };
-        let (crop, color) = (snap.crop, snap.color);
-        let (straighten, straighten_auto) = (snap.straighten, snap.straighten_auto);
-        let tx = self.result_tx.clone();
-        self.start_task();
-        std::thread::spawn(move || {
-            let pixels = match snap.img.ensure_cpu_pixels() {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::error!(target: "app", error = %e, "не удалось получить пиксели для буфера обмена");
-                    return;
-                }
-            };
-            let (w, h) = (snap.img.width, snap.img.height);
-            let img = export_pixels(
+        self.spawn_task(EditTask::CopyImage, move || {
+            let pixels = checked_pixels(&mut snap)?;
+            let png = export_pixels(
                 &pixels,
-                w,
-                h,
+                snap.img.width,
+                snap.img.height,
                 Orientation::default(),
-                crop,
-                color,
+                snap.crop,
+                snap.color,
                 ExportFormat::Png,
                 90,
-                straighten,
-                straighten_auto,
-            )
-            .and_then(|png| {
-                if crate::clipboard::copy_image_png(&png) {
-                    Ok(DecodedImage {
-                        path: String::new(),
-                        width: 0,
-                        height: 0,
-                        pixels: Arc::new(Pixels::U8(Vec::new())),
-                        hdr: false,
-                        file_size: 0,
-                        format: String::new(),
-                        bit_depth: 0,
-                        exif: Vec::new(),
-                        meta: Default::default(),
-                        bg_thumb: None,
-                        hist_thumb: None,
-                        decode_duration: None,
-                        bg_thumb_duration: None,
-                        ..DecodedImage::default()
-                    })
-                } else {
-                    Err(anyhow::anyhow!("нет wl-copy/xclip в PATH"))
-                }
-            });
-            let _ = tx.send(EditResult {
-                task: EditTask::CopyImage,
-                img,
-                crop: None,
-            });
+                snap.straighten,
+                snap.straighten_auto,
+            )?;
+            anyhow::ensure!(
+                crate::clipboard::copy_image_png(&png),
+                "не удалось записать изображение в буфер обмена"
+            );
+            Ok((DecodedImage::default(), None))
         });
     }
 
-    /// Сброс признака несохранённых изменений (`*` у имени в шапке) -
-    /// вызывается после успешного «Сохранить» (Ctrl+S).
-    pub fn clear_edited(&mut self) {
-        if let Some(ui) = self.ui() {
-            ui.set_edited(false);
+    pub fn is_dirty(&self) -> bool {
+        let Some(base) = self.saved.as_ref().or(self.original.as_ref()) else {
+            return false;
+        };
+        let current = self
+            .compare_saved
+            .clone()
+            .or_else(|| self.pass_ref()?.edit_snapshot());
+        current.as_ref().is_none_or(|snap| !same_edit(base, snap))
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.tasks > 0 || self.pending_orient.is_some() || self.in_flight_target.is_some()
+    }
+
+    pub fn file_version(&self) -> Option<crate::files::FileVersion> {
+        self.pass_ref()?.edit_snapshot()?.img.file_version
+    }
+
+    fn record_saved(&mut self, output: &DecodedImage) {
+        let (Some(saved), Some(version)) = (self.saving.take(), output.file_version) else {
+            return; // Save As is a copy. The source remains unchanged.
+        };
+        self.saved = Some(saved);
+        self.pass().update_file_version(version);
+        if output.has_cpu_pixels() && self.pass().edit_snapshot().is_some_and(|s| s.img.is_proxy) {
+            self.pass().upgrade_to_full(output.clone());
+            self.request_redraw();
         }
+        for snap in self.history_mut() {
+            if snap.img.is_proxy && output.has_cpu_pixels() {
+                snap.img = output.clone();
+            }
+            snap.img.file_version = Some(version);
+        }
+    }
+
+    fn history_mut(&mut self) -> impl Iterator<Item = &mut EditSnapshot> {
+        self.undo
+            .iter_mut()
+            .chain(&mut self.redo)
+            .chain(&mut self.original)
+            .chain(&mut self.saved)
+            .chain(&mut self.crop_undo)
+            .chain(&mut self.compare_saved)
     }
 
     /// Снимок коррекции для пакетной обработки: текущие правки, а при их
@@ -1736,17 +1776,8 @@ impl ImageEditor {
     pub fn rename_current_display(&mut self, new_path: &std::path::Path) {
         let s = new_path.display().to_string();
         self.pass().update_path(&s);
-        for snap in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+        for snap in self.history_mut() {
             snap.img.path = s.clone();
-        }
-        if let Some(o) = self.original.as_mut() {
-            o.img.path = s.clone();
-        }
-        if let Some(c) = self.crop_undo.as_mut() {
-            c.img.path = s.clone();
-        }
-        if let Some(c) = self.compare_saved.as_mut() {
-            c.img.path = s.clone();
         }
     }
 
@@ -1776,83 +1807,97 @@ impl ImageEditor {
         let default_name = self.default_save_name(format);
         let Some(path) = crate::dialog::save_file(
             "Сохранить изображение как…",
-            &[
-                ("PNG", &["png"]),
-                ("JPEG", &["jpg", "jpeg"]),
-                ("WebP", &["webp"]),
-                ("BMP", &["bmp"]),
-            ],
+            match format {
+                ExportFormat::Png => &[("PNG", &["png"])],
+                ExportFormat::Jpeg => &[("JPEG", &["jpg", "jpeg"])],
+                ExportFormat::Webp => &[("WebP", &["webp"])],
+                ExportFormat::Bmp => &[("BMP", &["bmp"])],
+            },
             &default_name,
         ) else {
             tracing::info!(target: "app", "диалог сохранения отменён");
             return;
         };
-        // Выбранный формат важнее расширения в имени файла.
-        let path = with_extension(path, format.extension());
-        self.export_to(path, format, quality);
+        self.export_to(path, format, quality, false);
     }
 
-    /// Экспорт в указанный путь (общий путь save_apply и диагностики).
-    fn export_to(&mut self, path: std::path::PathBuf, format: ExportFormat, quality: u8) {
+    fn export_to(
+        &mut self,
+        path: std::path::PathBuf,
+        format: ExportFormat,
+        quality: u8,
+        replace: bool,
+    ) {
+        if self.is_busy() || self.compare_saved.is_some() {
+            self.report_error(
+                "Сохранение",
+                anyhow::anyhow!("Дождитесь окончания операции и закройте сравнение"),
+            );
+            return;
+        }
+        if image_format(&path) != Some(format) {
+            self.report_error(
+                "Сохранение",
+                anyhow::anyhow!("Укажите расширение .{}", format.extension()),
+            );
+            return;
+        }
         let Some(mut snap) = self.pass().edit_snapshot() else {
             return;
         };
-        tracing::info!(target: "app", path = %path.display(), format = ?format, quality, "экспорт изображения");
-
-        let (crop, color) = (snap.crop, snap.color);
-        // Поворот/резкость применяются тем же конвейером, что и GPU-просмотр.
-        let (straighten, straighten_auto) = (snap.straighten, snap.straighten_auto);
-        let tx = self.result_tx.clone();
-        self.start_task();
-        std::thread::spawn(move || {
-            let pixels = match snap.img.ensure_cpu_pixels() {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = tx.send(EditResult {
-                        task: EditTask::Export,
-                        img: Err(e),
-                        crop: None,
-                    });
-                    return;
-                }
+        snap.buffer_orient = self.buffer_orient;
+        self.saving = replace.then(|| snap.clone());
+        // Before replacing a source that backs proxy history, pin its real
+        // samples. Later undo must never decode the edited file as the original.
+        let original = self
+            .original
+            .as_ref()
+            .filter(|s| replace && s.img.is_proxy)
+            .map(|s| s.img.clone());
+        self.spawn_task(EditTask::Export, move || {
+            let pixels = checked_pixels(&mut snap)?;
+            let data = export_pixels(
+                &pixels,
+                snap.img.width,
+                snap.img.height,
+                Orientation::default(),
+                snap.crop,
+                snap.color,
+                format,
+                quality,
+                snap.straighten,
+                snap.straighten_auto,
+            )?;
+            let mut stage = crate::files::StagedFile::bytes(&path, &data)?;
+            let mut output = DecodedImage {
+                path: path.display().to_string(),
+                ..Default::default()
             };
-            let (w, h) = (snap.img.width, snap.img.height);
-            let img = export_pixels(
-                &pixels, w, h, Orientation::default(), crop, color, format, quality,
-                straighten, straighten_auto,
-            )
-                .and_then(|data| {
-                    std::fs::write(&path, &data)?;
-                    tracing::info!(target: "app", path = %path.display(), bytes = data.len(), "изображение сохранено");
-                    Ok(DecodedImage {
-                        path: path.display().to_string(),
-                        width: 0,
-                        height: 0,
-                        pixels: Arc::new(Pixels::U8(Vec::new())),
-                        hdr: false,
-                        file_size: 0,
-                        format: String::new(),
-                        bit_depth: 0,
-                        exif: Vec::new(),
-                        meta: Default::default(),
-                        bg_thumb: None,
-                        hist_thumb: None,
-                        decode_duration: None,
-                        bg_thumb_duration: None,
-                        ..DecodedImage::default()
-                    })
-                });
-            let _ = tx.send(EditResult {
-                task: EditTask::Export,
-                img,
-                crop: None,
-            });
+            if replace {
+                let expected = snap
+                    .img
+                    .file_version
+                    .ok_or_else(|| anyhow::anyhow!("неизвестная версия файла"))?;
+                if !snap.img.baked {
+                    output = snap.img;
+                } else if let Some(mut source) = original {
+                    source.ensure_cpu_pixels()?;
+                    output = source;
+                }
+                output.file_version = Some(stage.replace(&path, expected)?);
+            } else {
+                stage.publish_new(&path).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        anyhow::anyhow!("Файл уже существует. Выберите новое имя")
+                    } else {
+                        e.into()
+                    }
+                })?;
+            }
+            tracing::info!(target: "app", path = %path.display(), bytes = data.len(), "изображение сохранено");
+            Ok((output, None))
         });
     }
-
-    // ------------------------------------------------------------------
-    // Диагностика (env-хуки, как KOMA_PANEL/KOMA_SUB_MODE)
-    // ------------------------------------------------------------------
 
     /// Применить цепочку правок по спецификации KOMA_EDIT:
     /// `rot90|rot180|rot270|fliph|flipv|crop=x,y,w,h|color=b,c,s,g`,
@@ -1887,9 +1932,17 @@ impl ImageEditor {
                         .split(',')
                         .filter_map(|s| s.trim().parse().ok())
                         .collect();
-                    if nums.len() == 4 && nums[2] > 0 && nums[3] > 0 {
-                        self.pass()
-                            .set_crop(Some(Rect::new(nums[0], nums[1], nums[2], nums[3])));
+                    if let [x, y, w, h] = nums[..] {
+                        let rect = Rect::new(x, y, w, h);
+                        let Some(snap) = self.pass().edit_snapshot() else {
+                            return;
+                        };
+                        if let Err(err) = validate_crop(rect, snap.img.width, snap.img.height) {
+                            self.report_error("Обрезка", err);
+                            return;
+                        }
+                        self.crop_cancel();
+                        self.pass().set_crop(Some(rect));
                         self.sync_crop_ui();
                         self.request_redraw();
                     }
@@ -1999,18 +2052,33 @@ impl ImageEditor {
     }
 
     pub fn export_diag(&mut self, path: std::path::PathBuf, format: ExportFormat, quality: u8) {
-        self.export_to(path, format, quality);
+        self.export_to(path, format, quality, false);
     }
 
     // ------------------------------------------------------------------
     // Воркеры и результаты
     // ------------------------------------------------------------------
 
-    fn start_task(&mut self) {
-        self.tasks += 1;
-        if let Some(ui) = self.ui() {
-            ui.set_edit_busy(true);
+    fn spawn_task(
+        &mut self,
+        task: EditTask,
+        work: impl FnOnce() -> anyhow::Result<(DecodedImage, Option<Rect>)> + Send + 'static,
+    ) {
+        let tx = self.result_tx.clone();
+        if let Err(err) = std::thread::Builder::new().spawn(move || {
+            let _ = tx.send(run_edit(task, work));
+        }) {
+            match task {
+                EditTask::BakeOrientation(_) => self.in_flight_target = None,
+                EditTask::Export => self.saving = None,
+                _ => {}
+            }
+            self.report_error("Редактор", err.into());
+            return;
         }
+        self.tasks += 1;
+        let Some(ui) = self.ui() else { return };
+        ui.set_edit_busy(true);
         // Poll-таймер результатов воркеров: Repeating 60 мс, останавливается
         // в poll_results() при отсутствии задач.
         let weak = self.weak_self.clone();
@@ -2033,56 +2101,17 @@ impl ImageEditor {
         let Some(mut snap) = self.pass().edit_snapshot() else {
             return;
         };
-        let crop = snap.crop;
-        let (hdr, path, format, bit_depth, meta) = (
-            snap.img.hdr,
-            snap.img.path.clone(),
-            snap.img.format.clone(),
-            snap.img.bit_depth,
-            snap.img.meta.clone(),
-        );
-        // Буфер всегда хранится в отображаемом пространстве (ориентация
-        // выпекается при каждом повороте) - целевые размеры 1:1.
-        let (bw, bh) = (dst_w, dst_h);
-        let tx = self.result_tx.clone();
-        self.start_task();
-        std::thread::spawn(move || {
-            let pixels = match snap.img.ensure_cpu_pixels() {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = tx.send(EditResult {
-                        task: EditTask::Resize,
-                        img: Err(e),
-                        crop: None,
-                    });
-                    return;
-                }
-            };
+        self.spawn_task(EditTask::Resize, move || {
+            let pixels = checked_pixels(&mut snap)?;
             let (w, h) = (snap.img.width, snap.img.height);
-            let img = make_decoded(
-                || {
-                    let resized = match crop {
-                        Some(rect) => {
-                            let cropped = crop_pixels(&pixels, w, rect);
-                            resize_pixels(&cropped, rect.w, rect.h, bw, bh, method)?
-                        }
-                        None => resize_pixels(&pixels, w, h, bw, bh, method)?,
-                    };
-                    Ok((resized, bw, bh))
-                },
-                path,
-                hdr,
-                0,
-                format,
-                bit_depth,
-                Vec::new(),
-                meta,
-            );
-            let _ = tx.send(EditResult {
-                task: EditTask::Resize,
-                img,
-                crop: None,
-            });
+            let resized = match snap.crop {
+                Some(rect) => {
+                    let cropped = crop_pixels(&pixels, w, rect);
+                    resize_pixels(&cropped, rect.w, rect.h, dst_w, dst_h, method)?
+                }
+                None => resize_pixels(&pixels, w, h, dst_w, dst_h, method)?,
+            };
+            Ok((baked_image(snap.img, resized, dst_w, dst_h), None))
         });
     }
 
@@ -2092,51 +2121,16 @@ impl ImageEditor {
         let Some(mut snap) = self.pass().edit_snapshot() else {
             return;
         };
-        let crop = snap.crop;
-        let (hdr, path, format, bit_depth, file_size, exif, meta) = (
-            snap.img.hdr,
-            snap.img.path.clone(),
-            snap.img.format.clone(),
-            snap.img.bit_depth,
-            snap.img.file_size,
-            snap.img.exif.clone(),
-            snap.img.meta.clone(),
-        );
-        let tx = self.result_tx.clone();
-        self.start_task();
-        std::thread::spawn(move || {
-            let pixels = match snap.img.ensure_cpu_pixels() {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = tx.send(EditResult {
-                        task: EditTask::BakeOrientation(target),
-                        img: Err(e),
-                        crop: None,
-                    });
-                    return;
-                }
-            };
+        self.spawn_task(EditTask::BakeOrientation(target), move || {
+            let pixels = checked_pixels(&mut snap)?;
             let (w, h) = (snap.img.width, snap.img.height);
-            let crop_new = crop.map(|r| target.map_rect(r, w, h));
-            let img = make_decoded(
-                || {
-                    let baked = target.bake_pixels(&pixels, w, h);
-                    let (bw, bh) = target.dims(w, h);
-                    Ok((baked, bw, bh))
-                },
-                path,
-                hdr,
-                file_size,
-                format,
-                bit_depth,
-                exif,
-                meta,
-            );
-            let _ = tx.send(EditResult {
-                task: EditTask::BakeOrientation(target),
-                img,
-                crop: crop_new,
-            });
+            let crop_new = snap.crop.map(|r| target.map_rect(r, w, h));
+            let (bw, bh) = target.dims(w, h);
+            if let Some(rect) = crop_new {
+                validate_crop(rect, bw, bh)?;
+            }
+            let baked = target.bake_pixels(&pixels, w, h);
+            Ok((baked_image(snap.img, baked, bw, bh), crop_new))
         });
     }
 
@@ -2182,25 +2176,21 @@ impl ImageEditor {
                     }
                     Err(err) => {
                         tracing::error!(target: "app", error = %err, "выпекание ориентации не удалось");
+                        self.in_flight_target = None;
                         self.report_error("Поворот", err);
                         false
                     }
                 },
                 EditTask::Export => match res.img {
                     Ok(img) => {
-                        // «Сохранить» (Ctrl+S): перезапись текущего файла
-                        // удалась - признак несохранённых изменений снят.
-                        if self.save_in_place {
-                            self.save_in_place = false;
-                            self.clear_edited();
-                        }
+                        self.record_saved(&img);
                         if let Some(ui) = self.ui() {
                             ui.set_status_text(format!("Сохранено: {}", img.path).into());
                         }
                         false
                     }
                     Err(err) => {
-                        self.save_in_place = false;
+                        self.saving = None;
                         tracing::error!(target: "app", error = %err, "экспорт не удался");
                         self.report_error("Сохранение", err);
                         false
@@ -2233,6 +2223,7 @@ impl ImageEditor {
         }
         if let Some(ui) = self.ui() {
             ui.set_edit_busy(self.tasks > 0);
+            ui.set_edited(self.is_dirty());
             if self.tasks == 0 {
                 timer.stop();
             }
@@ -2248,6 +2239,44 @@ impl ImageEditor {
             ui.set_status_text(format!("{what}: {err}").into());
         }
     }
+}
+
+fn validate_crop(rect: Rect, w: u32, h: u32) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !rect.is_empty()
+            && rect.x.checked_add(rect.w).is_some_and(|x| x <= w)
+            && rect.y.checked_add(rect.h).is_some_and(|y| y <= h),
+        "рамка выходит за границы изображения"
+    );
+    Ok(())
+}
+
+fn checked_pixels(snap: &mut EditSnapshot) -> anyhow::Result<Arc<Pixels>> {
+    let (w, h) = (snap.img.width, snap.img.height);
+    if let Some(rect) = snap.crop {
+        validate_crop(rect, w, h)?;
+    }
+    let pixels = snap.img.ensure_cpu_pixels()?;
+    anyhow::ensure!(
+        w > 0 && h > 0 && (w as usize).checked_mul(h as usize) == Some(pixels.pixel_count()),
+        "размер буфера не соответствует изображению"
+    );
+    Ok(pixels)
+}
+
+// Every accepted task must deliver one terminal result, even if an image
+// library unwinds. Otherwise the navigation guard remains busy indefinitely.
+fn run_edit(
+    task: EditTask,
+    work: impl FnOnce() -> anyhow::Result<(DecodedImage, Option<Rect>)>,
+) -> EditResult {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("сбой обработки изображения")));
+    let (img, crop) = match result {
+        Ok((img, crop)) => (Ok(img), crop),
+        Err(err) => (Err(err), None),
+    };
+    EditResult { task, img, crop }
 }
 
 /// Максимальный прямоугольник пропорции `ratio`, вписанный в `w × h`.
@@ -2316,17 +2345,40 @@ fn enforce_ratio(
     (ax.min(x1c), ay.min(y1c), ax.max(x1c), ay.max(y1c))
 }
 
-/// Приведение пути к расширению выбранного формата экспорта.
-fn with_extension(path: std::path::PathBuf, ext: &str) -> std::path::PathBuf {
-    let matches = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case(ext));
-    if matches {
-        path
-    } else {
-        path.with_extension(ext)
+fn image_format(path: &std::path::Path) -> Option<ExportFormat> {
+    ExportFormat::from_extension(path.extension()?.to_str()?)
+}
+
+fn direct_format(path: &std::path::Path, signature: &str) -> Option<ExportFormat> {
+    let format = image_format(path)?;
+    (ExportFormat::from_extension(signature) == Some(format)).then_some(format)
+}
+
+fn same_edit(a: &EditSnapshot, b: &EditSnapshot) -> bool {
+    a.img.same_pixels(&b.img)
+        && a.crop == b.crop
+        && a.color == b.color
+        && a.straighten == b.straighten
+        && a.straighten_auto == b.straighten_auto
+}
+
+const HISTORY_BYTES: usize = 256 * 1024 * 1024;
+
+fn trim_history(history: &mut Vec<EditSnapshot>, budget: usize) {
+    let mut seen = std::collections::HashSet::new();
+    let mut bytes = 0usize;
+    let mut keep = 0;
+    for snap in history.iter().rev().take(MAX_UNDO) {
+        let pixels = &snap.img.pixels;
+        if seen.insert(Arc::as_ptr(pixels)) {
+            bytes = bytes.saturating_add(pixels.pixel_count() * pixels.bytes_per_pixel());
+        }
+        if keep > 0 && bytes > budget {
+            break;
+        }
+        keep += 1;
     }
+    history.drain(..history.len() - keep);
 }
 
 /// RGB (0..255) → HSL: h в градусах 0..360, s/l в процентах 0..100.
@@ -2375,38 +2427,20 @@ pub(crate) fn parse_hex_color(text: &str) -> Option<(f32, f32, f32)> {
     ))
 }
 
-/// Результат воркера: пиксельная операция (`make`) + метаданные исходника.
-#[allow(clippy::too_many_arguments)]
-fn make_decoded(
-    make: impl FnOnce() -> anyhow::Result<(Pixels, u32, u32)>,
-    path: String,
-    hdr: bool,
-    file_size: u64,
-    format: String,
-    bit_depth: u32,
-    exif: Vec<(String, String)>,
-    meta: crate::render::image_pass::ImageMeta,
-) -> anyhow::Result<DecodedImage> {
-    let (pixels, width, height) = make()?;
-    Ok(DecodedImage {
-        path,
+/// Keep the source identity across pixel edits. Only the worker's new
+/// buffer represents this revision, even if its dimensions did not change.
+fn baked_image(source: DecodedImage, pixels: Pixels, width: u32, height: u32) -> DecodedImage {
+    DecodedImage {
+        baked: true,
         width,
         height,
         pixels: Arc::new(pixels),
-        hdr,
-        file_size,
-        format,
-        bit_depth,
-        exif,
-        meta,
-        // Воркеры правок не пересчитывают миниатюру фона - она живёт
-        // отдельно в ImagePass (bg_thumb) и переживает операции.
         bg_thumb: None,
         hist_thumb: None,
         decode_duration: None,
         bg_thumb_duration: None,
-        ..DecodedImage::default()
-    })
+        ..source
+    }
 }
 
 #[cfg(test)]
@@ -2549,20 +2583,253 @@ mod tests {
         assert_eq!(ImageEditor::color_range(12), (-45.0, 45.0, 0.0));
     }
 
+    fn test_edit() -> EditSnapshot {
+        EditSnapshot {
+            img: DecodedImage {
+                width: 3,
+                height: 2,
+                pixels: Arc::new(Pixels::U8((0..24).collect())),
+                ..Default::default()
+            },
+            crop: None,
+            color: ColorAdjustment::default(),
+            straighten: 0.0,
+            straighten_auto: true,
+            fit_mode: FitMode::Fit,
+            buffer_orient: Orientation::default(),
+        }
+    }
+
     #[test]
-    fn with_extension_appends_and_keeps() {
-        use std::path::PathBuf;
-        assert_eq!(
-            with_extension(PathBuf::from("/tmp/photo"), "png"),
-            PathBuf::from("/tmp/photo.png")
+    fn dirty_checkpoint_tracks_baked_pixels_and_live_edits() {
+        let saved = test_edit();
+        let mut current = saved.clone();
+        assert!(same_edit(&saved, &current));
+        current.color.brightness = 0.2;
+        assert!(!same_edit(&saved, &current));
+        current.color = saved.color;
+        assert!(same_edit(&saved, &current));
+        current.img.pixels = Arc::new(Orientation::default().rotated_180().bake_pixels(
+            &saved.img.pixels,
+            3,
+            2,
+        ));
+        current.img.baked = true;
+        assert!(!same_edit(&saved, &current));
+        let redo = current.clone();
+        assert!(same_edit(&current, &redo));
+        assert!(!same_edit(&saved, &redo));
+    }
+
+    fn finish_worker(ed: &mut ImageEditor, success: bool) {
+        let result = ed
+            .result_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(result.img.is_ok(), success);
+        ed.result_tx.send(result).unwrap();
+        let timer = Rc::clone(&ed.poll_timer);
+        ed.poll_results(&timer);
+        assert!(!ed.is_busy());
+    }
+
+    #[test]
+    fn rotation_invalidates_portrait_crop_before_resize() {
+        let renderer = Rc::new(RefCell::new(Renderer::new()));
+        let editor = ImageEditor::new(renderer, slint::Weak::default());
+        let mut ed = editor.borrow_mut();
+        ed.pass().set_decoded(DecodedImage {
+            width: 600,
+            height: 1200,
+            pixels: Arc::new(Pixels::U8(vec![0; 600 * 1200 * 4])),
+            ..Default::default()
+        });
+        let initial = ed.pass().edit_snapshot();
+        ed.crop_undo = initial;
+        ed.crop_preset(1);
+        assert_eq!(ed.drag_rect, Some((0.0, 300.0, 600.0, 900.0)));
+        ed.transform(Orientation::rotated_cw);
+        finish_worker(&mut ed, true);
+        assert!(ed.drag_rect.is_none() && ed.crop_undo.is_none());
+        ed.crop_apply();
+        assert_eq!(ed.pass().display_dims(), (1200, 600));
+        assert!(ed.pass().crop().is_none());
+
+        // Simulate stale state reaching the worker independently of the overlay.
+        ed.pass().set_crop(Some(Rect::new(0, 300, 600, 600)));
+        ed.spawn_resize(120, 60, ResizeMethod::Bilinear);
+        finish_worker(&mut ed, false);
+        ed.pass().set_crop(None);
+        ed.spawn_resize(120, 60, ResizeMethod::Bilinear);
+        finish_worker(&mut ed, true);
+        assert_eq!(ed.pass().display_dims(), (120, 60));
+        assert!(validate_crop(Rect::new(u32::MAX, 0, 2, 1), 120, 60).is_err());
+    }
+
+    #[test]
+    fn missing_proxy_source_releases_copy_guard() {
+        let renderer = Rc::new(RefCell::new(Renderer::new()));
+        let editor = ImageEditor::new(renderer, slint::Weak::default());
+        let mut ed = editor.borrow_mut();
+        let dir = crate::files::test_dir();
+        ed.pass().set_decoded(DecodedImage {
+            path: dir.join("missing.png").display().to_string(),
+            width: 600,
+            height: 1200,
+            is_proxy: true,
+            ..Default::default()
+        });
+        ed.copy_image_to_clipboard();
+        ed.copy_image_to_clipboard();
+        assert_eq!(ed.tasks, 1);
+        finish_worker(&mut ed, false);
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn undo_redo_restore_same_size_bakes_and_saved_revision() {
+        let renderer = Rc::new(RefCell::new(Renderer::new()));
+        let editor = ImageEditor::new(renderer, slint::Weak::default());
+        let mut ed = editor.borrow_mut();
+        let original = test_edit().img;
+        ed.pass().set_decoded(original.clone());
+        ed.push_undo();
+        let pixels = Orientation::default()
+            .rotated_180()
+            .bake_pixels(&original.pixels, 3, 2);
+        let baked = baked_image(original.clone(), pixels, 3, 2);
+        ed.pass().set_edited(baked.clone());
+        assert!(ed.is_dirty());
+        let saved = ed.pass().edit_snapshot();
+        ed.saved = saved;
+        ed.undo();
+        assert!(ed.is_dirty());
+        assert!(
+            ed.pass()
+                .edit_snapshot()
+                .unwrap()
+                .img
+                .same_pixels(&original)
         );
+        ed.redo();
+        assert!(!ed.is_dirty());
+        assert!(ed.pass().edit_snapshot().unwrap().img.same_pixels(&baked));
+    }
+
+    #[test]
+    fn save_and_export_only_checkpoint_a_successful_replacement() {
+        use crate::render::image_pass::decode_image_file;
+        use std::fs;
+
+        let dir = crate::files::test_dir();
+        let source = dir.join("фото.png");
+        let copy = dir.join("copy.png");
+        let renderer = Rc::new(RefCell::new(Renderer::new()));
+        let editor = ImageEditor::new(renderer, slint::Weak::default());
+        let mut ed = editor.borrow_mut();
+        ed.pass().set_decoded(test_edit().img);
+        ed.export_to(source.clone(), ExportFormat::Png, 90, false);
+        finish_worker(&mut ed, true);
+        let before = fs::read(&source).unwrap();
+        ed.pass().set_decoded(decode_image_file(&source).unwrap());
+        ed.transform(Orientation::rotated_cw);
+        finish_worker(&mut ed, true);
+        ed.export_to(copy.clone(), ExportFormat::Png, 90, false);
+        finish_worker(&mut ed, true);
+        assert!(ed.is_dirty());
+        let exported = fs::read(&copy).unwrap();
+        let decoded = decode_image_file(&copy).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 3));
+        ed.export_to(copy.clone(), ExportFormat::Png, 90, false);
+        finish_worker(&mut ed, false);
+        assert!(ed.is_dirty());
+        assert_eq!(fs::read(&copy).unwrap(), exported);
+        assert_eq!(fs::read(&source).unwrap(), before);
+
+        ed.save_direct();
+        finish_worker(&mut ed, true);
+        assert!(!ed.is_dirty());
+        assert_eq!(fs::read(&source).unwrap(), exported);
+        ed.undo();
+        assert!(ed.is_dirty());
+        fs::write(&source, b"external edit").unwrap();
+        ed.save_direct();
+        finish_worker(&mut ed, false);
+        assert!(ed.is_dirty());
+        assert_eq!(fs::read(&source).unwrap(), b"external edit");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saving_proxy_preserves_original_and_later_edits() {
+        let dir = crate::files::test_dir();
+        let path = dir.join("photo.png");
+        std::fs::write(&path, b"old").unwrap();
+        let mut full = test_edit().img;
+        full.path = path.display().to_string();
+        full.file_version = Some(crate::files::FileVersion::read(&path).unwrap());
+        let mut proxy = full.clone();
+        proxy.is_proxy = true;
+        proxy.proxy_width = 1;
+        proxy.proxy_height = 1;
+        proxy.pixels = Arc::new(Pixels::U8(vec![0; 4]));
+        let renderer = Rc::new(RefCell::new(Renderer::new()));
+        let editor = ImageEditor::new(renderer, slint::Weak::default());
+        let mut ed = editor.borrow_mut();
+        ed.pass().set_decoded(proxy);
+        ed.push_undo();
+        ed.pass().set_color(ColorAdjustment {
+            brightness: 0.1,
+            ..Default::default()
+        });
+        let saved = ed.pass().edit_snapshot();
+        ed.saving = saved;
+        ed.push_undo();
+        ed.pass().set_color(ColorAdjustment {
+            brightness: 0.3,
+            ..Default::default()
+        });
+        std::fs::write(&path, b"replacement").unwrap();
+        full.file_version = Some(crate::files::FileVersion::read(&path).unwrap());
+        ed.record_saved(&full);
+        assert!(ed.is_dirty());
+        assert!(!ed.pass().edit_snapshot().unwrap().img.is_proxy);
+        ed.undo();
+        assert!(!ed.is_dirty());
+        ed.undo();
+        let restored = ed.pass().edit_snapshot().unwrap().img;
+        assert!(Arc::ptr_eq(&restored.pixels, &full.pixels));
+        assert_eq!(restored.file_version, full.file_version);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn history_counts_shared_pixels_once_and_keeps_latest_step() {
+        let snap = test_edit();
+        let mut history = vec![test_edit(), snap.clone(), snap.clone()];
+        trim_history(&mut history, 24);
+        assert_eq!(history.len(), 2);
+        assert!(Arc::ptr_eq(&history[0].img.pixels, &snap.img.pixels));
+        trim_history(&mut history, 1);
+        assert_eq!(history.len(), 1);
+        assert!(Arc::ptr_eq(&history[0].img.pixels, &snap.img.pixels));
+    }
+
+    #[test]
+    fn save_requires_exact_path_format_and_matching_source() {
+        use std::path::Path;
+        assert_eq!(image_format(Path::new("photo")), None);
+        assert_eq!(image_format(Path::new("photo.qoi")), None);
         assert_eq!(
-            with_extension(PathBuf::from("/tmp/photo.jpg"), "png"),
-            PathBuf::from("/tmp/photo.png")
+            image_format(Path::new("photo.JPEG")),
+            Some(ExportFormat::Jpeg)
         );
+        assert_eq!(direct_format(Path::new("photo.qoi"), "QOI"), None);
+        assert_eq!(direct_format(Path::new("photo.png"), "QOI"), None);
         assert_eq!(
-            with_extension(PathBuf::from("/tmp/photo.PNG"), "png"),
-            PathBuf::from("/tmp/photo.PNG")
+            direct_format(Path::new("photo.PNG"), "PNG"),
+            Some(ExportFormat::Png)
         );
     }
 }
