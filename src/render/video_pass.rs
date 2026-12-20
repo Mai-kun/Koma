@@ -719,7 +719,7 @@ fn color_transfer(trc: av::AVColorTransferCharacteristic) -> placebo::pl_color_t
 
 /// FFmpeg-структуры HDR-метаданных не попадают в биндинги ffmpeg-sys-next —
 /// объявляем локально по системным заголовкам (`libavutil/
-/// mastering_display_metadata.h`): layout фиксирован публичным ABI FFmpeg.
+/// mastering_display_metadata.h`): читаем проверенный префикс, размер структуры не входит в ABI.
 #[repr(C)]
 struct AvMasteringDisplayMetadata {
     display_primaries: [[av::AVRational; 2]; 3],
@@ -747,6 +747,10 @@ unsafe fn map_hdr_metadata(frame: *const av::AVFrame, hdr: &mut placebo::pl_hdr_
         );
         if !mdm.is_null()
             && (*mdm).size as usize >= core::mem::size_of::<AvMasteringDisplayMetadata>()
+            && (*mdm)
+                .data
+                .cast::<AvMasteringDisplayMetadata>()
+                .is_aligned()
             && let Some(m) = ((*mdm).data as *const AvMasteringDisplayMetadata).as_ref()
         {
             if m.has_luminance != 0 && m.max_luminance.den > 0 {
@@ -2829,6 +2833,39 @@ mod tests {
             i64::from(rotation_for(3)),
             i64::from(placebo::PL_ROTATION_270)
         );
+    }
+
+    #[test]
+    fn hdr_transfers_and_mastering_luminance() {
+        use av::AVColorTransferCharacteristic as T;
+        assert_eq!(
+            color_transfer(T::AVCOL_TRC_SMPTE2084),
+            placebo::pl_color_transfer_PL_COLOR_TRC_PQ
+        );
+        assert_eq!(
+            color_transfer(T::AVCOL_TRC_ARIB_STD_B67),
+            placebo::pl_color_transfer_PL_COLOR_TRC_HLG
+        );
+        crate::media::ffmpeg_lazy::FfmpegRuntime::get().unwrap();
+        let mut frame = ffi::AvFrame::new();
+        // SAFETY: av_frame_new_side_data owns a zeroed, aligned allocation for this frame.
+        unsafe {
+            let side = av::av_frame_new_side_data(
+                frame.as_mut_ptr(),
+                av::AVFrameSideDataType::AV_FRAME_DATA_MASTERING_DISPLAY_METADATA,
+                core::mem::size_of::<AvMasteringDisplayMetadata>() as _,
+            );
+            assert!(!side.is_null());
+            let md = (*side).data.cast::<AvMasteringDisplayMetadata>();
+            md.write(zeroed());
+            (*md).has_luminance = 1;
+            (*md).min_luminance = av::AVRational { num: 1, den: 200 };
+            (*md).max_luminance = av::AVRational { num: 1000, den: 1 };
+            let mut hdr = zeroed();
+            map_hdr_metadata(frame.as_ptr(), &mut hdr);
+            assert_eq!(hdr.min_luma, 0.005);
+            assert_eq!(hdr.max_luma, 1000.0);
+        }
     }
 
     #[test]
