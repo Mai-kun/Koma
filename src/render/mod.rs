@@ -210,6 +210,7 @@ impl Renderer {
             slint::RenderingState::RenderingTeardown => self.teardown(),
             // Завершённый кадр (включая UI-слой FemtoVG поверх underlay).
             slint::RenderingState::AfterRendering => {
+                self.video_pass.after_rendering();
                 let first = !self.first_frame_done;
                 if first {
                     self.first_frame_done = true;

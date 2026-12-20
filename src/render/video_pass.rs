@@ -50,6 +50,23 @@ const GL_RGBA8: c_int = 0x8058;
 const EARLY_SLACK_US: u64 = 1_000;
 /// Опоздание, при котором кадр отбрасывается при наличии следующего.
 const LATE_DROP_US: u64 = 20_000;
+/// Keep the oldest due frame inside the sync budget. A single audio
+/// callback can make two frames due at once. Never discard the only due
+/// frame, even after a stall or across a long VFR interval.
+fn due_index(pts: impl Iterator<Item = u64>, clock_us: u64) -> Option<usize> {
+    let mut due = None;
+    for (index, pts_us) in pts.enumerate() {
+        if pts_us > clock_us.saturating_add(EARLY_SLACK_US) {
+            break;
+        }
+        due = Some(index);
+        if clock_us.saturating_sub(pts_us) <= LATE_DROP_US {
+            break;
+        }
+    }
+    due
+}
+
 /// Опоздание головы очереди, при котором пауза рендера считается сбоем
 /// (больше порога вмешиваются штатные паузы VFR-видео: голова ждёт своего
 /// PTS, часы идут — опоздание исчисляется миллисекундами).
@@ -1085,6 +1102,19 @@ impl VideoPass {
         self.wall_last = None;
     }
 
+    /// Keep the clock stopped through first-frame upload, shader compilation
+    /// and UI composition. AfterRendering still precedes physical scanout.
+    pub fn after_rendering(&mut self) {
+        if self.first_displayed
+            && self.gate.take().is_some()
+            && !self.user_pause
+            && let Some(src) = &self.source
+        {
+            src.clock.set_paused(false);
+            self.advance_wall();
+        }
+    }
+
     /// Подключить субтитровый слой: вшитые шрифты, заголовок ASS-дорожки
     /// (CodecPrivate), внешний файл и канал событий.
     pub fn set_sub_context(
@@ -1447,6 +1477,7 @@ impl VideoPass {
         }
 
         let mut paused = clock.is_paused();
+        let mut upload_us = None;
         let clock_us = clock.position_us();
 
         // ---- Pull: очередь сессии -> буфер показа ----
@@ -1472,6 +1503,7 @@ impl VideoPass {
                         if f.serial != cur_serial {
                             // Устаревшее поколение (после seek) — дроп.
                             self.dropped += 1;
+                            tracing::trace!(target: "koma_frame", serial = f.serial, pts_us = f.pts_us, "stale generation");
                             continue;
                         }
                         self.queue.push_back(f);
@@ -1492,7 +1524,18 @@ impl VideoPass {
                 .is_some_and(|c| c.frame.serial == cur_serial)
                 || self.queue.front().is_some_and(|f| f.serial == cur_serial);
             let expired = t0.elapsed() >= GATE_TIMEOUT;
-            if ready || expired {
+            if ready
+                && !expired
+                && self
+                    .queue
+                    .front()
+                    .is_some_and(|frame| frame.pts_us <= clock_us.saturating_add(EARLY_SLACK_US))
+            {
+                // Select and upload without starting the audio callback yet.
+                paused = self.user_pause;
+            } else if ready || expired {
+                // A stream with a positive start offset needs a running clock
+                // before its first frame can become due.
                 if expired && !ready {
                     tracing::warn!(
                         target: "video",
@@ -1554,8 +1597,11 @@ impl VideoPass {
                     self.queue.drain(0..i);
                     if let Some(f) = self.queue.pop_front() {
                         let pts = f.pts_us;
+                        let upload = tracing::enabled!(target: "koma_frame", tracing::Level::TRACE)
+                            .then(Instant::now);
                         match self.display(gpu, f) {
                             Ok(()) => {
+                                upload_us = upload.map(|start| start.elapsed().as_micros() as u64);
                                 self.last_shown_pts = self.current.as_ref().map(|c| c.frame.pts_us);
                                 // Часы — на позицию показанного кадра:
                                 // снятие с паузы продолжит с этой точки.
@@ -1580,23 +1626,14 @@ impl VideoPass {
             }
         }
 
-        // ---- Выкладка: показываем новейший кадр, «наступивший» по часам ----
+        // A redraw can arrive between timer ticks (especially on video-only input).
         if !paused && self.pending_step.is_none() {
+            self.advance_wall();
             let clock_us = clock.position_us();
-            // Индекс новейшего кадра с pts <= clock + slack (ранние — ждут).
-            let mut due = None;
-            for (i, f) in self.queue.iter().enumerate() {
-                if f.pts_us <= clock_us.saturating_add(EARLY_SLACK_US) {
-                    due = Some(i);
-                } else {
-                    break;
-                }
-            }
-            if let Some(idx) = due {
-                // Все кадры до показанного — опоздавшие: дроп (лог по
-                // порогу LATE_DROP_US).
+            if let Some(idx) = due_index(self.queue.iter().map(|f| f.pts_us), clock_us) {
                 for old in self.queue.drain(0..idx) {
                     self.dropped += 1;
+                    tracing::trace!(target: "koma_frame", serial = old.serial, pts_us = old.pts_us, clock_us, "late replacement");
                     if self.dropped.is_multiple_of(DROP_LOG_EVERY) {
                         tracing::debug!(
                             target: "video",
@@ -1618,8 +1655,11 @@ impl VideoPass {
                             "видео: кадр с регрессией pts отброшен (защита от отмотки)"
                         );
                     } else {
+                        let upload = tracing::enabled!(target: "koma_frame", tracing::Level::TRACE)
+                            .then(Instant::now);
                         match self.display(gpu, f) {
                             Ok(()) => {
+                                upload_us = upload.map(|start| start.elapsed().as_micros() as u64);
                                 self.last_shown_pts = self.current.as_ref().map(|c| c.frame.pts_us);
                             }
                             Err(err) => {
@@ -1627,20 +1667,6 @@ impl VideoPass {
                             }
                         }
                     }
-                }
-            } else if let (Some(head), Some(cur)) = (self.queue.front(), self.current.as_ref()) {
-                // Голова ранняя — текущий кадр остаётся на экране; если голова
-                // опоздала, а следующего нет — оставить кадр (без фриза).
-                let late = clock_us.saturating_sub(head.pts_us);
-                if late > LATE_DROP_US && self.queue.len() >= 2 {
-                    // Обработается в следующем проходе (due найдёт idx>0).
-                } else if late > LATE_DROP_US {
-                    tracing::trace!(
-                        target: "video",
-                        late_by_us = late,
-                        shown_pts_us = cur.frame.pts_us,
-                        "видео: кадр опоздал, но следующий ещё не готов"
-                    );
                 }
             }
         }
@@ -1743,7 +1769,10 @@ impl VideoPass {
             self.first_displayed = true;
             tracing::info!(target: "video", pts_us, elapsed_ms = crate::prof::elapsed_ms(), "видео: первый кадр показан");
         }
-        tracing::trace!(target: "koma_frame", pts_us, clock_us = clock.position_us(), dropped = self.dropped, "video underlay");
+        tracing::trace!(target: "koma_frame", pts_us, clock_us = clock.position_us(), dropped = self.dropped,
+            serial = cur_serial, queue = self.queue.len(), pending = frame_rx.len(),
+            upload_us, render_us = t_render.elapsed().as_micros() as u64,
+            elapsed_us = crate::prof::elapsed_us(), "video underlay");
         self.rendered += 1;
         self.maybe_capture(&guard);
 
@@ -2765,6 +2794,24 @@ impl Drop for VideoPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quantized_audio_clock_keeps_both_due_frames() {
+        let pts = [1_133_000, 1_150_000];
+        assert_eq!(due_index(pts.into_iter(), 1_130_000), None);
+        assert_eq!(due_index(pts.into_iter(), 1_150_000), Some(0));
+        assert_eq!(due_index(pts.into_iter(), 1_154_000), Some(1));
+    }
+
+    #[test]
+    fn stall_skips_only_late_frames_with_due_replacements() {
+        let pts = [0, 17_000, 33_000, 50_000, 320_000];
+        assert_eq!(due_index(pts.into_iter(), 53_000), Some(2));
+        assert_eq!(due_index(pts.into_iter(), 310_000), Some(3));
+        assert_eq!(due_index(pts.into_iter(), 319_000), Some(4));
+        assert_eq!(due_index(std::iter::empty(), 200), None);
+        assert_eq!(due_index([u64::MAX].into_iter(), u64::MAX), Some(0));
+    }
 
     #[test]
     fn shot_ppm_is_top_down_rgb() {

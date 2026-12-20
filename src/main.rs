@@ -1402,6 +1402,17 @@ fn video_tick(
     let delay = renderer.borrow_mut().video_pass_mut().redraw_delay();
     match delay {
         Some(d) if d.is_zero() => {
+            // Slint 1.18 on Windows adds a refresh-period timer. Playback
+            // already has a deadline. Enqueue only due frames directly,
+            // keeping Slint's normal draw path and swap interval.
+            #[cfg(windows)]
+            if ui
+                .window()
+                .with_winit_window(|w| w.request_redraw())
+                .is_some()
+            {
+                return;
+            }
             ui.window().request_redraw();
         }
         None if !ui.get_playing() && !ui.get_video_crop_open() => {

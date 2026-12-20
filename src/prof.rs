@@ -32,6 +32,10 @@ pub fn elapsed_ms() -> u64 {
     START.get().map_or(0, |s| s.elapsed().as_millis() as u64)
 }
 
+pub fn elapsed_us() -> u64 {
+    START.get().map_or(0, |s| s.elapsed().as_micros() as u64)
+}
+
 /// Именованная метка времени старта (мс от нуля). Потокобезопасно.
 ///
 /// Повторные метки с тем же именем записываются как есть (полезно для
