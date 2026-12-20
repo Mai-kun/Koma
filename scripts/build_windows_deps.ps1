@@ -90,7 +90,7 @@ cd ffmpeg-$FfmpegVersion
     --enable-parser=h264,hevc,aac,opus,vorbis,vp9,av1,dts,ac3,mpegaudio,mpeg4video \
     --enable-hwaccel=h264_d3d11va,hevc_d3d11va,vp9_d3d11va,av1_d3d11va,mpeg2_d3d11va,mpeg4_d3d11va,vc1_d3d11va \
     --disable-encoders --disable-muxers --disable-devices --disable-filters --disable-postproc
-make -j"$(nproc)" install
+make -j"`$(nproc)" install
 "@
 }
 
