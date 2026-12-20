@@ -91,7 +91,7 @@ RUST_LOG=info ./target/release/media-player photo.jpg
 
 ## Windows x64, MSVC и динамические библиотеки
 
-Для проверки Wave 01.1 используйте Rust x86_64-pc-windows-msvc, Visual Studio 2022 Build Tools (C++ x64, Windows SDK), Python 3.14+ с поддержкой zstd и встроенные заголовки Clang 18. Нужен каталог lib/clang/18/include, содержащий stddef.h. На этой машине заголовки уже были в WSL. На другой машине можно использовать соответствующий каталог LLVM 18 для Windows. Файлы остаются в локальном префиксе проекта. Не смешивайте библиотеки x64, ARM64 и MinGW .a в одной сборке MSVC.
+Для проверки Windows x64 используйте Rust x86_64-pc-windows-msvc, Visual Studio 2022 Build Tools (C++ x64, Windows SDK), Python 3.14+ с поддержкой zstd и встроенные заголовки Clang 18. Нужен каталог lib/clang/18/include, содержащий stddef.h. На этой машине заголовки уже были в WSL. На другой машине можно использовать соответствующий каталог LLVM 18 для Windows. Файлы остаются в локальном префиксе проекта. Не смешивайте библиотеки x64, ARM64 и MinGW .a в одной сборке MSVC.
 
 [Манифест](scripts/msvc-packages.json) фиксирует SHA-256 для [FFmpeg 8.1.4 shared LGPL](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-12-19-13-21), [libclang 18](https://pypi.org/project/libclang/18.1.1/) и пакетов MSYS2 UCRT64, включая [libplacebo](https://packages.msys2.org/package/mingw-w64-ucrt-x86_64-libplacebo) и [libass](https://packages.msys2.org/package/mingw-w64-ucrt-x86_64-libass). Сохраните кэш packages для повторной сборки. При исчезновении архива из репозитория понадобится копия с тем же хэшем. Сценарий не вызывает pacman, vcpkg или системный установщик. Это префикс разработки. Лицензии и состав дистрибутива ещё требуют проверки.
 
@@ -218,6 +218,8 @@ if ($LASTEXITCODE) { throw 'Release build failed' }
 ---
 
 ## Профилирование холодного старта
+
+Для Wave 01.2 сначала выполните [проверки](docs/TESTING.md). Затем в окружении MSVC запустите [замеры готовой release-сборки](docs/PERFORMANCE.md) без BuildMgr. Сценарий `scripts/bench_startup.py` оставляет системные кэши прогретыми. Время до появления изображения в окне измеряется отдельно от меток в логе. Условия и результаты приведены в [отчёте](docs/WAVE-01.2.md).
 
 Breakdown печатается автоматически после первого кадра (target `startup`).
 Метрики для сравнения — 15–25 мс (фото/аудио), 35–50 мс (видео). Скан плейлиста выполняется в фоне и может начаться до первого кадра. Первый AfterRendering не гарантирует показ декодированного видео. Чтобы увидеть фазы, которых не было (FFmpeg, обложки), откройте

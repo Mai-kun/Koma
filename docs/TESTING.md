@@ -1,8 +1,8 @@
 # Testing Koma
 
-## Wave 01.1 application checks
+## Wave 01.2 application checks
 
-Use [the recovery report](WAVE-01.1.md) for results, [color verification](COLOR_PIPELINE.md) for the capture contract and [performance](PERFORMANCE.md) for timing definitions. Wave 01 results below are historical. The locked package has no selectable project features. The local winit patch stays enabled.
+Use [the current verification record](WAVE-01.2.md) for results, [color verification](COLOR_PIPELINE.md) for the capture contract and [performance](PERFORMANCE.md) for the startup benchmark. The [Wave 01.1 report](WAVE-01.1.md) and Wave 01 results below are historical. The locked package has no selectable project features. The local winit patch stays enabled.
 
 ### Windows reproduction
 
@@ -50,6 +50,21 @@ Use a prebuilt test executable from the same locked test run and set KOMA_REPRO_
 - For a seek, generate a 12 s 640×360 testsrc2 clip at 24 fps with libx264, GOP 96, two or three B frames, AAC 48 kHz and an embedded SubRip cue spanning 0–10 s. Repeat koma_repro_pipeline with KOMA_REPRO_NOSEEK absent. The harness seeks to 7 s after 2 s and requires short clips to drain. Run snapshot_first_frame on this detailed clip for crop, rotation and PNG size.
 - Generate FLAC, MP3, Vorbis Ogg and AAC M4A from a 12 s stereo 48 kHz sine. Set KOMA_TEST_AUDIO_DIR and run real_formats_decode_and_seek. The checked-in 472-byte tests/fixtures/cover.flac contains 100 ms of silence and one 16×16 test pattern. The cover test runs unconditionally.
 - Use disposable media for PageDown/PageUp switching, F11, resize, Space, arrow seeks, rapid F12 and teardown. Check the content of subtitle captures. Check the first new frame after seek against the target, including backward and paused seeks. Log distinct PTS with `RUST_LOG=info,koma_frame=trace`. Compare KOMA_VIDEO_EDITS=br=0.7,sat=0.5,sharp=0.2 with neutral and KOMA_PANEL=video_color. Repeat image navigation with KOMA_NAV=12, KOMA_NAV_MS=400 and KOMA_NAV_EXIT=1. KOMA_MAX_TEX=256 forces tiling on a 1280×720 image.
+
+### Regression cases
+
+The [fixture runner](../scripts/media_regression.py) builds disposable media and invokes the prebuilt test executable. In WSL use FFmpeg with x264, x265, MP3 and Vorbis encoders and ffprobe on PATH. Use a new directory. In the staged Windows shell take the executable path from the latest successful `cargo test --locked` output. Omit `--hardware` for software-only coverage. The hardware pass requires actual Main 10 transfers. Keep the two interactive Wayland clipboard tests separate.
+
+```powershell
+wsl.exe -- python3 scripts/media_regression.py generate target/new-cases
+python scripts/media_regression.py run target/new-cases $testExe --hardware
+```
+
+- Check the 15 s and 30 s clips with only one second of AAC. The session must deliver all 360 and 720 video frames respectively and reach EOF. Separately run the 30 s clip in the player and observe clock progression past the end of the audio.
+- Apply a crop, hold Compare, press R and release Compare. The crop and undo history must survive. The ordinary suite exercises this sequence and checks direct save, Save As, collisions, undo and a changed source on disposable Unicode paths.
+- On the 12 s H.264/AAC/SubRip fixture above, run the ignored `koma_seek_generations` test in both modes. Repeat with a nonzero start. It fills paused queues, submits 17 seeks, then checks drain at 7, 2.5 and 11.5 s. PCM duration tolerance is 80 ms. Check actual first displayed PTS, cue visibility and device output independently. With a paused session, seek near EOF and back, resume, switch tracks and close.
+- Check the ordinary suite for late or cancelled device opens, ten failed transfers with software replay, stale EOF, paused ring drain and speed changes. Simulated failures cover control flow. Require real transfers and separate [underlay and F12 checks](COLOR_PIPELINE.md) for hardware acceptance.
+- Use disposable copies with recorded hashes. Bake a same-size flip, rotate and resize, force tiling, undo and redo, then compare exported pixels. Exercise Cancel, Save As and Discard on navigation and close. Delay a selection, request Delete, Rename or Save and verify the prior file remains unchanged. Test a changed source, unsupported direct-save suffix, existing output, duplicate batch stems, two F12 presses and write failure. Inspect source hashes, final names, decodability, temporary files and trash restoration metadata against the [publication rules](DESIGN.md#image-revisions-and-file-publication).
 
 ## Wave 01 evidence
 
