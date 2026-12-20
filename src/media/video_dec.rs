@@ -551,7 +551,10 @@ impl VideoSession {
         // открываются быстро; сетевые протоколы сознательно не в приоритете).
         let init = ready_rx
             .recv_timeout(OPEN_TIMEOUT)
-            .map_err(|_| anyhow::anyhow!("demux-поток не ответил (таймаут {OPEN_TIMEOUT:?})"))?
+            .map_err(|_| {
+                quit.store(true, Ordering::Relaxed);
+                anyhow::anyhow!("demux-поток не ответил (таймаут {OPEN_TIMEOUT:?})")
+            })?
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
         let mut threads = vec![demux_join, init.video_join];
@@ -1426,16 +1429,21 @@ fn demux_thread(
                 .then(|| std::slice::from_raw_parts(data, size as usize).to_vec())
         }
     });
-    let _ = ready_tx.send(Ok(SessionInit {
-        video_join,
-        info,
-        audio,
-        streams,
-        fonts,
-        external,
-        sub_extradata,
-        sub_rx,
-    }));
+    if ready_tx
+        .send(Ok(SessionInit {
+            video_join,
+            info,
+            audio,
+            streams,
+            fonts,
+            external,
+            sub_extradata,
+            sub_rx,
+        }))
+        .is_err()
+    {
+        return;
+    }
 
     // Декодер субтитров (текстовых) выбранный дорожки: пакеты обрабатываются
     // здесь же — лёгкое декодирование текста допустимо в demux-потоке.
