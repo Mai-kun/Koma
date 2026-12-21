@@ -115,6 +115,22 @@ impl AssTrack {
     fn ptr(&self) -> *mut ffi::ASS_Track {
         self.0
     }
+
+    fn process_line(&self, line: String) {
+        let Ok(line) = CString::new(line) else {
+            tracing::warn!(target: "video", "субтитры: строка с NUL пропущена");
+            return;
+        };
+        let Ok(len) = c_int::try_from(line.as_bytes().len()) else {
+            tracing::warn!(target: "video", "субтитры: слишком длинная строка");
+            return;
+        };
+        // libass 0.17.1 takes char*, 0.17.5 const char*. Never cast away
+        // CString's read-only pointer or expose the stored cues to mutation.
+        let mut data = line.into_bytes_with_nul();
+        // SAFETY: the live track parses this writable copy synchronously.
+        unsafe { ffi::ass_process_data(self.ptr(), data.as_mut_ptr().cast::<c_char>(), len) };
+    }
 }
 
 impl Drop for AssTrack {
@@ -265,15 +281,7 @@ impl SubtitleEngine {
         } else {
             line
         };
-        match CString::new(fed) {
-            Ok(c) => {
-                // SAFETY: track валиден; c — валидная C-строка на время вызова.
-                unsafe {
-                    ffi::ass_process_data(track.ptr(), c.as_ptr(), c.as_bytes().len() as c_int)
-                };
-            }
-            Err(_) => tracing::warn!(target: "video", "субтитры: строка с NUL пропущена"),
-        }
+        track.process_line(fed);
     }
 
     /// Размер кадра для рендера (разрешение видео). libass масштабирует
@@ -307,11 +315,17 @@ impl SubtitleEngine {
             SubSource::Container { extradata, lines } => {
                 let track = AssTrack::new(&self.library);
                 if let Some(ed) = extradata
-                    && let Ok(c) = CString::new(ed.as_slice().to_vec())
+                    && let Ok(len) = c_int::try_from(ed.len())
+                    && let Ok(c) = CString::new(ed.as_slice())
                 {
+                    let mut data = c.into_bytes_with_nul();
                     // SAFETY: track/library валидны; extradata копируется libass.
                     unsafe {
-                        ffi::ass_process_codec_private(track.ptr(), c.as_ptr(), ed.len() as c_int)
+                        ffi::ass_process_codec_private(
+                            track.ptr(),
+                            data.as_mut_ptr().cast::<c_char>(),
+                            len,
+                        )
                     };
                 }
                 for line in lines {
@@ -320,16 +334,7 @@ impl SubtitleEngine {
                     } else {
                         line.clone()
                     };
-                    if let Ok(c) = CString::new(fed) {
-                        // SAFETY: track валиден; строка на время вызова.
-                        unsafe {
-                            ffi::ass_process_data(
-                                track.ptr(),
-                                c.as_ptr(),
-                                c.as_bytes().len() as c_int,
-                            )
-                        };
-                    }
+                    track.process_line(fed);
                 }
                 track
             }
@@ -348,7 +353,7 @@ impl SubtitleEngine {
                         self.library.ptr(),
                         data.as_mut_ptr().cast::<c_char>(),
                         data.len(),
-                        core::ptr::null(),
+                        core::ptr::null_mut(),
                     )
                 };
                 if parsed.is_null() {
@@ -780,6 +785,25 @@ mod render_tests {
         engine.feed_event(srt_to_ass_dialogue(0, 2_000_000, "Test"));
         assert!(!engine.render(1_000_000).unwrap().is_empty());
         assert!(engine.render(3_000_000).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rebuilding_ass_track_preserves_original_header_and_cues() {
+        let mut engine = SubtitleEngine::new().expect("init");
+        let header = build_ass_from_events(&[]).into_bytes();
+        let cue = srt_to_ass_dialogue(0, 2_000_000, "Тест");
+        engine.set_container_track(Some(header.clone()));
+        engine.set_frame_size(640, 360);
+        engine.feed_event(cue.clone());
+        for mode in [SubMode::SimplifiedAss, SubMode::FullAss] {
+            engine.set_mode(mode);
+            assert!(!engine.render(1_000_000).unwrap().is_empty());
+        }
+        let Some(SubSource::Container { extradata, lines }) = engine.source else {
+            panic!("container source lost");
+        };
+        assert_eq!(extradata, Some(header));
+        assert_eq!(lines, [cue]);
     }
 
     /// Изолированный прогон libass: заголовок + Dialogue -> render -> битмапы.
