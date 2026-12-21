@@ -198,6 +198,12 @@ fn attach(ctx: *mut av::AVCodecContext) -> bool {
 static DEVICE_OPEN: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 const DEVICE_BUDGET: Duration = Duration::from_millis(1500);
 
+/// Called by the shutdown reaper after the last demux worker has exited.
+pub(super) fn finish_device_open() -> bool {
+    let worker = DEVICE_OPEN.lock().unwrap_or_else(|e| e.into_inner()).take();
+    worker.is_none_or(|handle| handle.join().is_ok())
+}
+
 fn try_hardware<T: Send + 'static>(
     slot: &Mutex<Option<JoinHandle<()>>>,
     quit: &AtomicBool,

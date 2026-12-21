@@ -597,11 +597,14 @@ pub struct VideoSession {
     pub hw_flag: Arc<AtomicBool>,
 }
 
+pub type VideoOpen = JoinHandle<anyhow::Result<VideoSession>>;
+
+static WORKERS: std::sync::Mutex<Vec<JoinHandle<()>>> = std::sync::Mutex::new(Vec::new());
+
 // Keep ownership even when a native read, decode or teardown ignores
 // cancellation. Reap completed threads before opening more. Bound the total
 // across rapid switches, with headroom for retiring sessions.
 fn spawn_worker(name: &str, run: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
-    static WORKERS: std::sync::Mutex<Vec<JoinHandle<()>>> = std::sync::Mutex::new(Vec::new());
     let mut workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
     for i in (0..workers.len()).rev() {
         if workers[i].is_finished() {
@@ -615,6 +618,63 @@ fn spawn_worker(name: &str, run: impl FnOnce() + Send + 'static) -> std::io::Res
     }
     workers.push(std::thread::Builder::new().name(name.into()).spawn(run)?);
     Ok(())
+}
+
+/// Only after event-loop exit and session cancellation. During normal file
+/// switches cleanup stays asynchronous. At process exit the native loader
+/// can unload the VA driver while FFmpeg is still using its worker threads.
+pub fn finish_workers(unused: Option<VideoOpen>) -> anyhow::Result<()> {
+    // On window setup failure, allow the CLI opener to reach its own
+    // cancellation deadline before counting the worker shutdown budget.
+    let budget = Duration::from_secs(5)
+        + if unused.is_some() {
+            OPEN_TIMEOUT
+        } else {
+            Duration::ZERO
+        };
+    let (done, completion) = bounded(1);
+    let reaper = std::thread::Builder::new()
+        .name("video-shutdown".into())
+        .spawn(move || {
+            // Drop the unopened session before waiting for its workers.
+            let mut ok = unused.is_none_or(|opener| opener.join().is_ok());
+            loop {
+                // A finishing demux can still register its decoder. Never hold
+                // the registry lock across join, and check again after each one.
+                let worker = WORKERS.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                let Some(worker) = worker else { break };
+                ok &= worker.join().is_ok();
+            }
+            ok &= hwaccel::finish_device_open();
+            let _ = done.send(ok);
+        })?;
+    // A native driver can ignore cancellation. Report the failure instead
+    // of waiting forever or forcibly destroying another thread's objects.
+    let ok = completion
+        .recv_timeout(budget)
+        .map_err(|e| anyhow::anyhow!("video shutdown incomplete: {e}"))?;
+    anyhow::ensure!(reaper.join().is_ok() && ok, "video worker panicked");
+    Ok(())
+}
+
+/// Fixture tests share the same process-wide native worker registry.
+#[cfg(test)]
+pub(super) fn fixture_workers() -> impl Drop {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct Fixture {
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let result = finish_workers(None);
+            if !std::thread::panicking() {
+                result.expect("native video shutdown");
+            }
+        }
+    }
+    Fixture {
+        _guard: SERIAL.lock().unwrap_or_else(|e| e.into_inner()),
+    }
 }
 
 impl VideoSession {
@@ -2556,6 +2616,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shutdown_waits_for_unadopted_cli_and_nested_workers() {
+        let _workers = fixture_workers();
+        let (sent, received) = bounded(1);
+        let opener = std::thread::spawn(move || {
+            spawn_worker("test-demux", move || {
+                spawn_worker("test-decode", move || sent.send(()).unwrap()).unwrap();
+            })?;
+            anyhow::bail!("window setup failed")
+        });
+        finish_workers(Some(opener)).unwrap();
+        received.try_recv().expect("decoder joined");
+        assert!(WORKERS.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn terminal_error_stops_both_workers_and_reports_only_once() {
         let quit = AtomicBool::new(false);
         let (tx, rx) = bounded(1);
@@ -2569,6 +2644,7 @@ mod tests {
     #[test]
     #[ignore = "KOMA_REPRO_FILE: 15 or 30 s 24 fps video with only 1 s of audio"]
     fn koma_short_audio_tail() {
+        let _workers = fixture_workers();
         let path = std::env::var("KOMA_REPRO_FILE").expect("KOMA_REPRO_FILE");
         let mut session = VideoSession::open(
             Path::new(&path),
@@ -2670,6 +2746,7 @@ mod tests {
     }
 
     fn check_transfer_recovery(loss_at_us: u64) {
+        let _workers = fixture_workers();
         ffmpeg_lazy::FfmpegRuntime::get().expect("FFmpeg");
         let mut bytes = b"YUV4MPEG2 W16 H16 F25:1 Ip A1:1 C420jpeg\n".to_vec();
         for i in 0..12 {
@@ -2764,6 +2841,7 @@ mod tests {
     #[test]
     #[ignore = "KOMA_REPRO_FILE: 12 s 24 fps H.264, 48 kHz AAC and SubRip; optional nonzero start"]
     fn koma_seek_generations() {
+        let _workers = fixture_workers();
         let path = std::env::var("KOMA_REPRO_FILE").expect("KOMA_REPRO_FILE");
         let mut session = VideoSession::open(
             Path::new(&path),
@@ -2864,6 +2942,7 @@ mod tests {
     #[test]
     #[ignore = "KOMA_REPRO_FILE from scripts/color_fixture.py; KOMA_DECODER_SW=1 or real hardware"]
     fn koma_main10_session() {
+        let _workers = fixture_workers();
         let _ = tracing_subscriber::fmt().with_test_writer().try_init();
         let path = std::env::var("KOMA_REPRO_FILE").expect("KOMA_REPRO_FILE");
         let hwaccel = std::env::var_os("KOMA_DECODER_SW").is_none();
@@ -2927,6 +3006,7 @@ mod tests {
     #[test]
     #[ignore = "KOMA_REPRO_FILE: timestamped video, optional KOMA_REPRO_FRAMES for exact length"]
     fn koma_decoder_monotonic() {
+        let _workers = fixture_workers();
         use crate::media::ffmpeg_lazy::FfmpegRuntime;
         FfmpegRuntime::get().expect("ffmpeg");
         let path =
@@ -3028,6 +3108,7 @@ mod tests {
     #[test]
     #[ignore]
     fn koma_repro_pipeline() {
+        let _workers = fixture_workers();
         let _ = tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
             .with_test_writer()

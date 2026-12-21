@@ -1439,6 +1439,15 @@ fn main() -> anyhow::Result<()> {
     // старта фиксируются лёгкими метками prof::mark (breakdown печатается
     // после первого завершённого кадра - см. Renderer::notify).
     prof::init();
+    let early = Rc::new(RefCell::new(None));
+    let result = run(Rc::clone(&early));
+    // Keep ownership even when window or renderer setup fails before
+    // the CLI session is adopted by the player.
+    media::video_dec::finish_workers(early.take())?;
+    result
+}
+
+fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow::Result<()> {
     if std::env::var_os("KOMA_DECODER_SW").is_some() {
         settings::global().set_hwaccel(false);
     }
@@ -1477,11 +1486,9 @@ fn main() -> anyhow::Result<()> {
         initial_renderer.prepare_video();
     }
     let defer_device = video_cli && cfg!(windows) && settings::global().hwaccel();
-    let early_video = if video_cli && !defer_device {
-        open_video()
-    } else {
-        None
-    };
+    if video_cli && !defer_device {
+        early_video.replace(open_video());
+    }
     if early_decode {
         let path = cli_arg.clone().expect("проверено выше");
         let tx = decode_tx.clone();
@@ -1542,11 +1549,9 @@ fn main() -> anyhow::Result<()> {
     let ui = MainWindow::new()?;
     log_vm_rss("пустое окно");
     prof::mark("ui: окно Slint создано");
-    let early_video = RefCell::new(if defer_device {
-        open_video()
-    } else {
-        early_video
-    });
+    if defer_device {
+        early_video.replace(open_video());
+    }
 
     if tracing::enabled!(tracing::Level::DEBUG) {
         std::thread::spawn(
@@ -7358,6 +7363,8 @@ fn main() -> anyhow::Result<()> {
     }
 
     prof::mark("ui: entering event loop");
-    ui.run()?;
+    let result = ui.run();
+    player.borrow_mut().stop();
+    result?;
     Ok(())
 }

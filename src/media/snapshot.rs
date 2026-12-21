@@ -700,6 +700,7 @@ mod integration {
     #[test]
     #[ignore = "KOMA_REPRO_FILE: detailed video with even dimensions"]
     fn snapshot_first_frame() {
+        let _workers = crate::media::video_dec::fixture_workers();
         use crate::{
             media::video_dec::VideoSession, render::image_edit::ColorAdjustment, video_tools,
         };
