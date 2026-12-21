@@ -66,6 +66,8 @@ def run(root, binary, hardware):
         variables = dict(env, KOMA_REPRO_FILE=str(fixture))
         if not hw:
             variables["KOMA_DECODER_SW"] = "1"
+        elif os.environ.get("KOMA_VAAPI_DEVICE"):
+            variables["KOMA_VAAPI_DEVICE"] = os.environ["KOMA_VAAPI_DEVICE"]
         print(f"\n{'hw' if hw else 'sw'} {name} {fixture.name}", flush=True)
         result = subprocess.run(
             [binary, name, "--ignored", "--exact", "--nocapture"],

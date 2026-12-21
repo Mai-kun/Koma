@@ -157,16 +157,24 @@ fn attach(ctx: *mut av::AVCodecContext) -> bool {
         tracing::debug!(target: "video", backend = backend_name(), "hwaccel: конфигурация кодека не найдена");
         return false;
     };
-    // SAFETY: config валиден.
+    // FFmpeg can skip virtual DRM nodes during automatic probing (notably
+    // vgem under WSLg). Only override discovery for an explicit Linux device.
+    #[cfg(target_os = "linux")]
+    let node = std::env::var_os("KOMA_VAAPI_DEVICE")
+        .filter(|s| !s.is_empty())
+        .and_then(|s| std::ffi::CString::new(s.as_encoded_bytes()).ok());
+    #[cfg(target_os = "linux")]
+    let device = node.as_ref().map_or(core::ptr::null(), |s| s.as_ptr());
+    #[cfg(not(target_os = "linux"))]
+    let device = core::ptr::null();
     let mut device_ref: *mut av::AVBufferRef = core::ptr::null_mut();
     crate::prof::mark_once("video: native device creation started");
-    // SAFETY: device_ref — корректный out-параметр; без драйвера/пути (по
-    // умолчанию), без опций.
+    // SAFETY: valid out parameter. The optional CString outlives this call.
     let code = unsafe {
         av::av_hwdevice_ctx_create(
             &mut device_ref,
             preferred_device_type(),
-            core::ptr::null(),
+            device,
             core::ptr::null_mut(),
             0,
         )
