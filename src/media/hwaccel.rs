@@ -188,6 +188,13 @@ fn attach(ctx: *mut av::AVCodecContext) -> bool {
     unsafe {
         (*ctx).get_format = Some(hw_get_format);
         (*ctx).hw_device_ctx = device_ref;
+        // Mesa's D3D12 VA bridge crashed during concurrent H.264 frame
+        // submission, also with standalone FFmpeg. Serialize this bridge
+        // only. A software retry gets its own auto-threaded context.
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("LIBVA_DRIVER_NAME").as_deref() == Some(std::ffi::OsStr::new("d3d12")) {
+            (*ctx).thread_count = 1;
+        }
     }
     tracing::info!(target: "video", backend = backend_name(), "hwaccel: устройство настроено");
     true
