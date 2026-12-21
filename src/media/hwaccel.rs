@@ -198,6 +198,39 @@ fn attach(ctx: *mut av::AVCodecContext) -> bool {
 static DEVICE_OPEN: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 const DEVICE_BUDGET: Duration = Duration::from_millis(1500);
 
+/// Keep the VA display alive until the decode thread, including native
+/// thread-local destructors, has exited. Mesa D3D12 can otherwise unload
+/// libd3d12core on the last codec release and jump into unmapped code.
+pub(super) struct DeviceLease(*mut av::AVBufferRef);
+
+// SAFETY: owns a separate FFmpeg reference. Only unref is performed on
+// the joining thread. AVBuffer reference operations are thread-safe.
+unsafe impl Send for DeviceLease {}
+
+impl Drop for DeviceLease {
+    fn drop(&mut self) {
+        // SAFETY: unique reference wrapper returned by av_buffer_ref.
+        unsafe { av::av_buffer_unref(&mut self.0) };
+    }
+}
+
+pub(super) fn lease_device(codec: &ffi::AvCodecCtx) -> std::io::Result<Option<DeviceLease>> {
+    if detect_backend() != HwaccelBackend::VaApi {
+        return Ok(None);
+    }
+    // SAFETY: the demuxer still exclusively owns this open codec.
+    let device = unsafe { (*codec.as_ptr()).hw_device_ctx };
+    if device.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: the codec retains its reference throughout this call.
+    let reference = unsafe { av::av_buffer_ref(device) };
+    if reference.is_null() {
+        return Err(std::io::ErrorKind::OutOfMemory.into());
+    }
+    Ok(Some(DeviceLease(reference)))
+}
+
 /// Called by the shutdown reaper after the last demux worker has exited.
 pub(super) fn finish_device_open() -> bool {
     let worker = DEVICE_OPEN.lock().unwrap_or_else(|e| e.into_inner()).take();

@@ -599,24 +599,51 @@ pub struct VideoSession {
 
 pub type VideoOpen = JoinHandle<anyhow::Result<VideoSession>>;
 
-static WORKERS: std::sync::Mutex<Vec<JoinHandle<()>>> = std::sync::Mutex::new(Vec::new());
+struct Worker {
+    thread: JoinHandle<()>,
+    _device: Option<hwaccel::DeviceLease>,
+}
+
+static WORKERS: std::sync::Mutex<Vec<Worker>> = std::sync::Mutex::new(Vec::new());
 
 // Keep ownership even when a native read, decode or teardown ignores
 // cancellation. Reap completed threads before opening more. Bound the total
 // across rapid switches, with headroom for retiring sessions.
-fn spawn_worker(name: &str, run: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+fn spawn_worker(
+    name: &str,
+    device: Option<hwaccel::DeviceLease>,
+    run: impl FnOnce() + Send + 'static,
+) -> std::io::Result<()> {
     let mut workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
-    for i in (0..workers.len()).rev() {
-        if workers[i].is_finished() {
-            let _ = workers.swap_remove(i).join();
-        }
-    }
-    if workers.len() >= 8 {
+    if workers.len() >= 8 && !workers.iter().any(|worker| worker.thread.is_finished()) {
         return Err(std::io::Error::other(
             "предыдущие видеопотоки ещё завершаются",
         ));
     }
-    workers.push(std::thread::Builder::new().name(name.into()).spawn(run)?);
+    // is_finished can precede native TLS teardown. Leave handles and
+    // leases registered until the replacement thread exists.
+    let (tx, rx) = bounded::<Vec<Worker>>(1);
+    let thread = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            // No driver teardown under the registry lock or on the UI thread.
+            if let Ok(retired) = rx.recv() {
+                for worker in retired {
+                    let _ = worker.thread.join();
+                }
+            }
+            run();
+        })?;
+    let retired = workers
+        .extract_if(.., |worker| worker.thread.is_finished())
+        .collect();
+    workers.push(Worker {
+        thread,
+        _device: device,
+    });
+    drop(workers);
+    // The receiver's first action is waiting for this single handoff.
+    let _ = tx.send(retired);
     Ok(())
 }
 
@@ -643,7 +670,7 @@ pub fn finish_workers(unused: Option<VideoOpen>) -> anyhow::Result<()> {
                 // the registry lock across join, and check again after each one.
                 let worker = WORKERS.lock().unwrap_or_else(|e| e.into_inner()).pop();
                 let Some(worker) = worker else { break };
-                ok &= worker.join().is_ok();
+                ok &= worker.thread.join().is_ok();
             }
             ok &= hwaccel::finish_device_open();
             let _ = done.send(ok);
@@ -703,7 +730,7 @@ impl VideoSession {
             let eof = Arc::clone(&eof);
             let quit = Arc::clone(&quit);
             let hw_flag = Arc::clone(&hw_flag);
-            spawn_worker("video-demux", move || {
+            spawn_worker("video-demux", None, move || {
                 demux_thread(
                     &demux_path,
                     output_rate,
@@ -1693,7 +1720,14 @@ fn demux_thread(
     if quit.load(Ordering::Acquire) {
         return;
     }
-    if let Err(e) = spawn_worker("video-decode", {
+    let device = match hwaccel::lease_device(&video_codec) {
+        Ok(device) => device,
+        Err(e) => {
+            let _ = ready_tx.send(Err(format!("hardware device reference: {e}")));
+            return;
+        }
+    };
+    if let Err(e) = spawn_worker("video-decode", device, {
         let error_tx = error_tx.clone();
         let serial = Arc::clone(&serial);
         let eof = Arc::clone(&eof);
@@ -2620,8 +2654,8 @@ mod tests {
         let _workers = fixture_workers();
         let (sent, received) = bounded(1);
         let opener = std::thread::spawn(move || {
-            spawn_worker("test-demux", move || {
-                spawn_worker("test-decode", move || sent.send(()).unwrap()).unwrap();
+            spawn_worker("test-demux", None, move || {
+                spawn_worker("test-decode", None, move || sent.send(()).unwrap()).unwrap();
             })?;
             anyhow::bail!("window setup failed")
         });
