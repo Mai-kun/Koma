@@ -1,19 +1,56 @@
 # Performance measurements
 
-## Wave 01.2 Windows comparison
+## Wave 01.3 Windows protocol
 
-The [paired series and loaded repeat](WAVE-01.2.md) used 20 launches per mode per run. Main to media medians rose from 466 to 569.5 ms for PNG, 554.5 to 650.5 ms for software and 785 to 991 ms for D3D11VA. All three p95 values fell. The repeat ran at 98% median total CPU utilization and was slower. These data do not establish an overall startup improvement. Cached navigation met the median goal at 9.48 ms. At 24 fps the steady absolute clock delta p95 was 18 ms on both decoders. At 60 fps the software trace recorded 75 drops in about seven seconds.
+Record both builds' revisions, executable hashes, native prefix, hardware, driver, OS, display refresh rate, media, window size, renderer settings and logging in the [verification record](WAVE-01.3.md). Finish builds, encoding and stress runs before benchmarking. Leave unrelated processes alone. Record other load, including GPU and storage activity where available. Use a fresh output directory for each series.
 
-Track startup against 250 ms for PNG, 350 ms for software video and 500 ms for hardware video. Report both main to first media AfterRendering and launch to matching client pixels. Track cached navigation median ≤10 ms and steady playback absolute PTS–clock difference ≤20 ms. Separate startup stalls from steady playback and report dropped frames. See the [verification record](WAVE-01.2.md) for results.
+### Paired startup
+
+Compare median time from main to first media AfterRendering against 250 ms for PNG, 350 ms for software video and 500 ms for hardware video. Keep the cached navigation median goal of 10 ms. Recheck first use and cached use separately for any deferred work.
 
 Use the [staged MSVC environment](../BUILDING.md) and an unobstructed accelerated desktop. From the repository root, run the prebuilt release directly. The default fixture directory is `target/wave011`. To regenerate inputs use a fresh directory, create `fixture.mkv` with [the Main 10 generator](TESTING.md#repeatable-artifacts), then generate the PNG in its `images` subdirectory with `ffmpeg -n -f lavfi -i testsrc2=size=1280x720 -frames:v 1 -threads 1 images/test0.png` from that directory.
 
 ```powershell
 . ./scripts/enter_msvc.ps1 target/msvc
-python scripts/bench_startup.py target/wave012/new-run --fixtures target/wave011 --runs 20
+python -B -m unittest discover -s scripts -p test_bench_startup.py
+python scripts/bench_startup.py target/new-pairs --fixtures target/wave011 --baseline target/baseline/media-player.exe --exe target/release/media-player.exe --runs 20 --max-background-cpu 25 --extra-pairs 5 --admission-seconds 60
 ```
 
-Use a new output directory per series. The [harness](../scripts/bench_startup.py) cycles photo → software → D3D11VA, each in a new 800×600 process. It leaves caches intact, polls for a visible client every 40 ms and samples three pixels every 25 ms until a match. These times include polling delay and exclude physical scan-out. Keep the executable identity, driver, fixtures, desktop load and native prefix with each series. Check per-launch logs and `samples.jsonl` for failures before comparing the medians and nearest-rank p95 values in `summary.json`. The current harness requires the Wave 01.2 device-start marker after Slint component construction. A missing backend or incomplete run needs separate reporting. The historical ten-launch series below used different sampling conditions.
+Point `--baseline` to a preserved Wave 01.2 release. The [harness](../scripts/bench_startup.py) cycles photo → software → D3D11VA, alternating build order each round. Each launch uses a new 800×600 process with OS and driver caches left intact. Record the first observation separately if cache state is unknown. A launch requires complete marks, matching pixels and the expected decoder and format for video. Hardware open must begin after Slint component construction.
+
+Choose the CPU limit before running. The example requires both builds in each pair to pass a 25% host CPU cap over the preceding 500 ms and a 25% estimated background cap from launch through matching pixels. The latter subtracts process CPU from host CPU across all logical processors. `app_one_core_pct` uses one logical core as its denominator. The 60 s extra wait budget applies across the series. Loaded attempts remain visible after that budget expires. The default 100% limit alone provides no quiet-host guarantee.
+
+Keep logs, `samples.jsonl` and `summary.json`. Report counts, median, nearest-rank p95 and maximum for admitted pairs and all successful runs. Report rejected samples, failures and timeouts. Fewer than 20 valid pairs per mode leaves that comparison incomplete. A timeout ends the series after the current pair.
+
+- External timing covers process creation, window discovery every 40 ms and three client pixel checks every 25 ms until a match. These times include polling delay. `pre_main_estimate_ms` uses UTC across processes and includes logging error. It cannot isolate DLL load time.
+- Rust `Instant` markers start at main. Match each operation's start and end across overlapping workers using thread IDs and `elapsed_us`. Track Slint component construction, event-loop entry, GL setup, first decode, upload, underlay submission and media AfterRendering. The first UI frame may precede media. Physical presentation requires an independent measurement.
+
+### Playback and decode throughput
+
+For 60 fps traces, compare the correlation of changed-frame intervals three frames apart and count intervals below 10 ms and above 24 ms. Three frames span five 10 ms audio buffers. The correlation helps distinguish a repeating request pattern from occasional stalls. Compare the clock-error distribution alongside it. Baseline logs use UTC for interval estimates. Current logs record a monotonic timestamp at underlay completion.
+
+Generate media in a fresh directory with FFmpeg, libx264 and ffprobe. The example uses a configured WSL environment and the local [BuildMgr](../AGENTS.md) launcher for heavy encoding. Run the prebuilt Windows application directly in the staged shell.
+
+```powershell
+$mgr = Join-Path $env:LOCALAPPDATA 'BuildMgr\buildmgr.exe'
+& $mgr run --agent codex wsl.exe -- python3 scripts/playback_fixtures.py target/new-media
+$clips = Get-ChildItem target/new-media/*.mkv
+python -B scripts/bench_playback.py target/new-playback $clips.FullName
+$long = Get-ChildItem target/new-playback/*.log -Exclude '*480x270*'
+$short = Get-ChildItem target/new-playback/*480x270*.log
+python -B scripts/analyze_playback.py $long.FullName
+python -B scripts/analyze_playback.py --seconds 6 $short.FullName
+```
+
+The [generator](../scripts/playback_fixtures.py) writes H.264 YUV420P at CRF 20, veryfast, GOP 120, up to three B-frames, with silent 48 kHz stereo AAC. Save the ffprobe JSON for measured container bitrates. The two 66 s inputs are 720p60 and 1080p60. The 10 s 480×270 controls cover 24, 25, 30, 50 and 60 fps plus alternating 60/20 fps VFR. Check the actual backend and transfer format in every log. A requested hardware run can fall back to software.
+
+The [analyzer](../scripts/analyze_playback.py) takes a continuous 60 s media-clock interval beginning at 2 s for the long clips. Report startup drops separately. The ratio is the change in the cumulative drop counter divided by changed PTS draws plus drops. Repeated draws of the same PTS are separate. Check late replacement events and report unexplained drops. Preserve genuine late frames. Analyze seek generations, pause, resume and EOF separately. Aim for fewer than 0.1% steady drops on representative 60 fps clips, no sustained starvation or periodic stutter, and an absolute PTS–clock difference within 20 ms. Empty queues after a draw alone cannot establish starvation. CPU submission durations, draw timestamps and internal clock deltas cannot establish GPU completion, physical presentation or audible sync.
+
+For demux and decode alone, set `KOMA_REPRO_FILE` to the absolute path of each 66 s clip and `KOMA_REPRO_FRAMES=3960`. Run the [prebuilt test](TESTING.md#additional-media-checks) `koma_decoder_monotonic` in both modes. Record profile, threads, seconds, frames, hardware frames and fps. This excludes probing, codec setup, hardware download, audio decode and rendering. Clear both variables before other tests. For separate queue diagnostics, use `RUST_LOG=info,koma_decode=trace,koma_frame=trace` on a direct player launch and correlate serial and PTS.
+
+## Wave 01.2 Windows comparison
+
+The [paired series and loaded repeat](WAVE-01.2.md) used 20 launches per mode per run. Main to media medians rose from 466 to 569.5 ms for PNG, 554.5 to 650.5 ms for software and 785 to 991 ms for D3D11VA. All three p95 values fell. The repeat ran at 98% median total CPU utilization and was slower. These data do not establish an overall startup improvement. Cached navigation met the median goal at 9.48 ms. At 24 fps the steady absolute clock delta p95 was 18 ms on both decoders. At 60 fps the software trace recorded 75 drops in about seven seconds.
 
 ## Wave 01.1 performance observations
 

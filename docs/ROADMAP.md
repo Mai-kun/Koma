@@ -2,9 +2,17 @@
 
 Evidence refers to baseline `13b6302eb39e1620eedcbfcc29f15df7588b1c85` before local edits. Line numbers are for that revision. See [testing](TESTING.md) for what actually ran. The original top-level planning file and archive are untouched. P0 blocks release, P1 affects correctness or usability and P2 covers lower-priority robustness. Reproduction steps below are proposed checks unless linked to a measurement.
 
+## Wave 01.3 verification pending
+
+The [verification record](WAVE-01.3.md) compares recovered `8589fc0` with integrated `b91ad28`. The admitted PNG, software and D3D11VA pairs (20 / 23 / 21) measured **346 / 352 / 578 ms** on the integrated release. All three miss the unchanged 250 / 350 / 500 ms medians. Cached navigation passed at 8.93 ms. Preserve rejected launches and the [benchmark protocol](PERFORMANCE.md). The earlier pacing build `cb01671` passed the software startup goal in a different time window.
+
+The four 60-second primary traces at `cb01671` stayed below 0.1% steady drops with 17 ms p95 clock difference. Under contention the integrated build exceeded the drop target on both 720p paths. Check the [final traces](WAVE-01.3.md#integrated-playback) before drawing conclusions about presentation. Continue investigating WGL window setup and D3D device costs without overlapping the two driver calls.
+
+Retain the [file safeguards](DESIGN.md#image-revisions-and-file-publication), late transfer replay and bounded shutdown. WSLg app, isolated clipboard and Mesa D3D12 VA tests are separate from physical Linux, native Wayland and real device loss. Keep Wave 01 open and Wave 02 closed pending verification or explicit user decisions on the targets.
+
 ## Wave 01.2 verification pending
 
-Use the [current evidence](WAVE-01.2.md) for results. The following tables preserve earlier findings and reproductions. Keep Wave 02 closed until the P0 checks and [performance targets](PERFORMANCE.md) pass.
+Use the [Wave 01.2 evidence](WAVE-01.2.md) for results. The following tables preserve earlier findings and reproductions. Keep Wave 02 closed until the P0 checks and [performance targets](PERFORMANCE.md) pass.
 
 Windows x64 passed the locked gates, 253 ordinary tests and 18 fixture invocations. The final startup runs completed 120/120 launches, including 40 confirmed D3D11VA transfers after sequencing Slint component creation ahead of device open. Three intermediate launches stalled despite decoder fallback. Keep late native calls under review. All three startup targets were missed. Investigate 60 fps and variable-rate drops, output latency and the remaining file and edit transition risks in the [acceptance record](WAVE-01.2.md).
 

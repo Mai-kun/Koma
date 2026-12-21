@@ -1,8 +1,14 @@
 # Testing Koma
 
-## Wave 01.2 application checks
+## Wave 01.3 application checks
 
-Use [the current verification record](WAVE-01.2.md) for results, [color verification](COLOR_PIPELINE.md) for the capture contract and [performance](PERFORMANCE.md) for the startup benchmark. The [Wave 01.1 report](WAVE-01.1.md) and Wave 01 results below are historical. The locked package has no selectable project features. The local winit patch stays enabled.
+Use [the current verification record](WAVE-01.3.md) for results, [color verification](COLOR_PIPELINE.md) for the capture contract and [performance](PERFORMANCE.md) for paired startup runs, sustained playback and decoder throughput. The [Wave 01.2](WAVE-01.2.md) and [Wave 01.1](WAVE-01.1.md) reports and Wave 01 results below are historical. The locked package has no selectable project features. The local winit patch stays enabled.
+
+### Linux hardware and clipboard
+
+Use the Linux test binary printed by the locked build. The media runner forwards an explicit `KOMA_VAAPI_DEVICE` to hardware invocations only. Test auto-discovery separately. With an invalid node, exercise software fallback in the app. A successful hardware assertion requires transferred frames. Check the process exit code after the last PNG was saved. For H.264, include the full seek fixture and both short-audio tails. On the Mesa D3D12 VA bridge set `LIBVA_DRIVER_NAME=d3d12` to select the serialized codec path. See the [WSLg evidence and limitations](WAVE-01.3.md#linux-abi-hardware-and-shutdown).
+
+Run the two ignored clipboard tests in an isolated compositor session with wl-clipboard. They replace clipboard contents. Passing those tests alone says nothing about Slint's choice of window backend.
 
 ### Windows reproduction
 
@@ -23,7 +29,7 @@ Stop on a nonzero result and inspect diagnostics. Cargo 1.100.1 here writes gene
 ```powershell
 $dir = Join-Path $PWD 'target/wave011'
 New-Item -ItemType Directory -Force $dir | Out-Null
-wsl.exe -- python3 scripts/color_fixture.py target/wave011/fixture.mkv
+& $mgr run --agent codex wsl.exe -- python3 scripts/color_fixture.py target/wave011/fixture.mkv
 $env:KOMA_REPRO_FILE = Join-Path $dir 'fixture.mkv'
 $env:KOMA_WIN = '800x600'
 $env:KOMA_DUMP_FRAME = '0'
@@ -56,7 +62,7 @@ Use a prebuilt test executable from the same locked test run and set KOMA_REPRO_
 The [fixture runner](../scripts/media_regression.py) builds disposable media and invokes the prebuilt test executable. In WSL use FFmpeg with x264, x265, MP3 and Vorbis encoders and ffprobe on PATH. Use a new directory. In the staged Windows shell take the executable path from the latest successful `cargo test --locked` output. Omit `--hardware` for software-only coverage. The hardware pass requires actual Main 10 transfers. Keep the two interactive Wayland clipboard tests separate.
 
 ```powershell
-wsl.exe -- python3 scripts/media_regression.py generate target/new-cases
+& $mgr run --agent codex wsl.exe -- python3 scripts/media_regression.py generate target/new-cases
 python scripts/media_regression.py run target/new-cases $testExe --hardware
 ```
 
@@ -64,6 +70,8 @@ python scripts/media_regression.py run target/new-cases $testExe --hardware
 - Apply a crop, hold Compare, press R and release Compare. The crop and undo history must survive. The ordinary suite exercises this sequence and checks direct save, Save As, collisions, undo and a changed source on disposable Unicode paths.
 - On the 12 s H.264/AAC/SubRip fixture above, run the ignored `koma_seek_generations` test in both modes. Repeat with a nonzero start. It fills paused queues, submits 17 seeks, then checks drain at 7, 2.5 and 11.5 s. PCM duration tolerance is 80 ms. Check actual first displayed PTS, cue visibility and device output independently. With a paused session, seek near EOF and back, resume, switch tracks and close.
 - Check the ordinary suite for late or cancelled device opens, ten failed transfers with software replay, stale EOF, paused ring drain and speed changes. Simulated failures cover control flow. Require real transfers and separate [underlay and F12 checks](COLOR_PIPELINE.md) for hardware acceptance.
+- Check `device_loss_at_eof_replays_only_the_missing_tail` for exactly one copy of each frame after partial success. Check quantized audio timestamps and late replacements across a long VFR interval. Measure continuous playback separately from pause, seek and EOF recovery.
+- Exercise a staged file exchanged after sync, a Windows sharing violation, cancellation before batch publication and edits during a pending rename or trash operation. Check both file contents and session state. Keep device-loss simulation, OS file-operation probes and interactive application coverage separate.
 - Use disposable copies with recorded hashes. Bake a same-size flip, rotate and resize, force tiling, undo and redo, then compare exported pixels. Exercise Cancel, Save As and Discard on navigation and close. Delay a selection, request Delete, Rename or Save and verify the prior file remains unchanged. Test a changed source, unsupported direct-save suffix, existing output, duplicate batch stems, two F12 presses and write failure. Inspect source hashes, final names, decodability, temporary files and trash restoration metadata against the [publication rules](DESIGN.md#image-revisions-and-file-publication).
 
 ## Wave 01 evidence
@@ -158,7 +166,9 @@ Maximum absolute RGB error across the four patch centers, in eight-bit codes. Th
 
 The NVIDIA run used Mesa 25.2.8 over WSL D3D12. EGL warned that DRI3 was unavailable. GL_RENDERER identified D3D12 (NVIDIA GeForce GTX 1660 SUPER). Software GL used llvmpipe LLVM 20.1.2. Legacy planar white was (0,80,0) on both, corrected white (255,255,255). Default swscale's maximum error fell from 16 to 3 with explicit coefficients in all three formats. The NV12 control shows that incomplete upload metadata alone did not establish a visible NV12 defect on this host. These probes cannot verify Koma's Rust bindings or its Slint framebuffer.
 
-## Application acceptance checklist
+## Original Wave 01 application acceptance checklist
+
+The historical timing goals and sample counts below apply to the original audit. Use [the current performance protocol](PERFORMANCE.md) for Wave 01.3.
 
 1. Set `KOMA_REPRO_FILE` to the generated clip. Run `cargo test --locked koma_decoder_monotonic -- --ignored --nocapture` with `KOMA_DECODER_SW=1`, then with that variable removed. This override now applies to the app and the three decoder tests. Confirm actual decoder, surface type, transferred format and side data. Run `koma_repro_pipeline` and `snapshot_first_frame` as separate ignored tests. The snapshot test expects a detailed file with a large PNG, so use a non-uniform sample for that test.
 2. Start the app with the same clip and a clean, neutral configuration. Disable ICC, custom hooks and corrections. `KOMA_SHOT=N` defaults to `koma-shot-N.ppm` in the system temporary directory. Use a free path. Sample patch interiors at native scale and compare against the table with a three-code per-channel tolerance for output quantization and dither. Measure raw PNG separately. Record actual metadata and inspect chroma edges with left and centered variants. Do not equate constant-patch results with spatial alignment.
