@@ -34,9 +34,19 @@ Before leaving a dirty image, Cancel keeps the document, Save As starts a copy a
 
 `files::StagedFile` writes and syncs a unique sibling before publication. Image and audio exports refuse existing destinations. Batch and F12 retry name collisions with a suffix. Direct image saves and audio tag writes replace an existing source after rechecking its identity, length and modification time. The commit lock serializes cooperating workers within this process. External changes between verification and rename remain possible. A file sync alone cannot guarantee directory durability across power loss. See [test cases](TESTING.md).
 
+The staged file has its own identity from the reservation handle. Once the writer closes, publication and cleanup also check its recorded length and modification time. Leave an exchanged temporary file untouched. Batch cancellation is cooperative. Check after encoding and before each publication attempt, including collision retries. Already published files remain. The editor shares the pending file-operation flag so a slow rename or trash operation cannot accept new edits against the outgoing file.
+
 ## Timing and cancellation
 
+At startup, release the clock in `AfterRendering` when the initial frame was already due. A positive first timestamp needs the clock to run earlier. Keep the two-second escape for a missing frame and respect user pause. On Windows, request a due redraw through Winit to avoid a second timer in Slint 1.18. Rendering and swap still follow Slint's normal path.
+
+One audio callback may make multiple frames due. Select the oldest due frame within the 20 ms lateness budget, allowing 1 ms early. Skip a late frame only if a replacement is due. If all due frames are late, draw the newest of them. A repeated draw may composite UI over the same uploaded planes. Report [changes of PTS and late replacements](PERFORMANCE.md) separately from the total number of draws.
+
+For redraw requests, interpolate only within audio already submitted. Reserve the larger of one tick at the current speed and the last observed master increment within the lateness budget. Reset the estimate across generations, speed changes, pauses and new sources. Selection and drop accounting read the original clock. This reduces the three-frame rhythm seen at 60 fps with 10 ms output buffers without changing the real-time callback.
+
 The playback clock advances from consumed audio at the speed attached to each stereo pair. Silent video and the tail after audio ends use wall time. A seek invalidates old output immediately. The producer stops writing the old generation before requesting a drain. CPAL acknowledges after discarding queued audio. The producer waits for that generation's acknowledgement before republishing. Video seek serials separately invalidate local lookahead, pending cues and EOF. Check [open issues](ROADMAP.md) before relying on frame or sample accuracy.
+
+When hardware transfers fail at EOF, a short tail can end before the normal failure threshold. If the recovery queue still has packets, replay that bounded GOP in software and skip the already published prefix. Simulated transfer errors exercise this branch. Real device loss and recovery beyond the retained GOP need separate verification.
 
 ## Native sources checked
 

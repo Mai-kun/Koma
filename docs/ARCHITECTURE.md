@@ -14,12 +14,18 @@
 
 ## Ownership boundaries
 
+The Windows release imports multimedia DLLs at process load. Lazy `FfmpegRuntime::get` controls entry into FFmpeg. The [startup timeline](PERFORMANCE.md) begins at Rust `main`, after native loading. The per-thread marks can overlap. A video frame ready at time zero stays on a stopped playback clock through its first successful draw and UI composition. See [timing and cancellation](DESIGN.md#timing-and-cancellation).
+
+On CLI video startup, one CPU worker prepares libplacebo's default dither table on its dummy backend. Only bounded serialized cache bytes cross the channel. The GL owner checks once without waiting during setup and keeps an attached cache through GPU destruction. Cache misses use the selected rendering preset normally. No GL objects cross threads.
+
 `src/render/context.rs` bridges the Slint GL loader to libplacebo. Video and image passes own textures. A plane descriptor borrows its texture for rendering. Teardown must destroy pass resources while GL is current, before the renderer, GL wrapper and log. `src/media/ffmpeg_lazy.rs` owns one-time initialization and native handle wrappers. Hardware negotiation and frame transfers live in `hwaccel.rs`. A configured device is distinct from a frame actually transferred. The decoder publishes the latter in hw_flag. Pooled software storage follows the hardware allocation dimensions and exposes the visible frame dimensions. A retained F12 reference prevents writes to its storage on reuse. Image and video texture disposal after a UI change is deferred to a current-context callback. See [capture boundaries](COLOR_PIPELINE.md) and [the verification record](WAVE-01.1.md).
 
 `src/settings.rs` holds runtime preferences. Linux file dialogs load GTK on demand. Other targets use rfd. The local winit patch receives Wayland file offers. Clipboard and trash paths still have Linux-specific assumptions.
+
+The video worker registry keeps up to eight current and retiring handles. VA-API workers hold an independent device reference until native thread exit, including thread-local cleanup. File switching hands retiring workers to a successfully created successor. On event-loop exit the player cancels its video session. A bounded shutdown join handles an unused CLI opener, nested decoder registration and the device-open worker. No registry lock is held during join. A blocked native driver can outlast this deadline.
 
 ## Where implementation falls short
 
 Unknown extension sniffing can still perform synchronous I/O. Diagnostic capture reads the current framebuffer synchronously, then encodes and writes on a worker. The UI can wait for video session setup. The early 48 kHz session can require reopening for a different audio output rate. A hardware open has a 1.5 s budget. A late native call retains its worker and further opens can fall back to software. Session drop signals cancellation. FFmpeg I/O interruption is cooperative and retiring workers count against the worker limit. Verify actual frame transfers during rapid switches.
 
-Seek generations cover packets, frames, embedded subtitle events and EOF. Demux uses a shared timeline origin and discards stale staging. Verify audible alignment, cues crossing a seek, proxy wakeups and teardown separately. See the [audit](ROADMAP.md) and [current evidence](WAVE-01.2.md).
+Seek generations cover packets, frames, embedded subtitle events and EOF. Demux uses a shared timeline origin and discards stale staging. Verify audible alignment, cues crossing a seek, proxy wakeups and teardown separately. See the [audit](ROADMAP.md) and [current evidence](WAVE-01.3.md).
