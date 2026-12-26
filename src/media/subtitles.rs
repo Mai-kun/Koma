@@ -42,10 +42,9 @@ pub struct SubBitmap {
     /// Ширина/высота битмапа в пикселях (могут быть 0 — пропускать).
     pub w: u32,
     pub h: u32,
-    /// Страйд исходной строки libass (байты).
+    /// Bytes per packed row.
     pub stride: u32,
-    /// Плотнённые данные альфы (R8): `stride * (h-1) + w` значащих байт,
-    /// дополнены до `stride * h`.
+    /// Packed R8 alpha data.
     pub data: Vec<u8>,
     /// Цвет `0xAABBGGRR` libass.
     pub color: u32,
@@ -145,6 +144,7 @@ enum SubSource {
     Container {
         extradata: Option<Vec<u8>>,
         lines: Vec<String>,
+        bytes: usize,
     },
     /// Внешний файл (.ass/.ssa — байты целиком; .srt конвертируется до сюда).
     External { bytes: Vec<u8> },
@@ -252,6 +252,7 @@ impl SubtitleEngine {
         self.source = Some(SubSource::Container {
             extradata,
             lines: Vec::new(),
+            bytes: 0,
         });
         self.rebuild_track();
     }
@@ -267,9 +268,26 @@ impl SubtitleEngine {
     /// События сохраняются и в Off (включение субтитров «на лету» не даёт
     /// пропусков); экономия ресурсов — на этапе рендера.
     pub fn feed_event(&mut self, line: String) {
-        if let Some(SubSource::Container { lines, .. }) = &mut self.source {
-            lines.push(line.clone());
+        let Some(SubSource::Container { lines, bytes, .. }) = &mut self.source else {
+            return;
+        };
+        // Bound both the rebuild log and the libass track. Retain the newest
+        // half when compacting so recent overlapping captions survive.
+        if line.len() > 256 * 1024 {
+            return;
         }
+        if lines.len() >= 8192 || *bytes + line.len() > 4 * 1024 * 1024 {
+            while lines.len() >= 4096 || *bytes > 2 * 1024 * 1024 {
+                let count = lines.len().div_ceil(2);
+                *bytes -= lines.drain(..count).map(|s| s.len()).sum::<usize>();
+            }
+            *bytes += line.len();
+            lines.push(line);
+            self.rebuild_track();
+            return;
+        }
+        *bytes += line.len();
+        lines.push(line.clone());
         let Some(track) = &self.track else { return };
         let fed = if self.mode == SubMode::SimplifiedAss {
             simplify_ass_line(&line)
@@ -296,7 +314,8 @@ impl SubtitleEngine {
 
     /// Demux repopulates embedded cues for the new generation.
     pub fn reset_after_seek(&mut self) {
-        if let Some(SubSource::Container { lines, .. }) = &mut self.source {
+        if let Some(SubSource::Container { lines, bytes, .. }) = &mut self.source {
+            *bytes = 0;
             lines.clear();
             self.rebuild_track();
         }
@@ -307,7 +326,9 @@ impl SubtitleEngine {
         self.track = None;
         let Some(source) = &self.source else { return };
         let track = match source {
-            SubSource::Container { extradata, lines } => {
+            SubSource::Container {
+                extradata, lines, ..
+            } => {
                 let track = AssTrack::new(&self.library);
                 if let Some(ed) = extradata
                     && let Ok(len) = c_int::try_from(ed.len())
@@ -386,9 +407,14 @@ impl SubtitleEngine {
         // следующего ass_render_frame).
         unsafe {
             let mut img = image.cast::<ffi::ass_image>();
-            while !img.is_null() {
+            let mut budget = 4096 * 4096;
+            for _ in 0..4096 {
+                if img.is_null() {
+                    break;
+                }
                 let im = &*img;
-                if im.w > 0 && im.h > 0 && !im.bitmap.is_null() {
+                if !im.bitmap.is_null() && bitmap_fits(im.w, im.h, im.stride, budget) {
+                    budget -= im.w * im.h;
                     out.push(copy_bitmap(im));
                 }
                 img = im.next;
@@ -443,20 +469,39 @@ impl SubtitleEngine {
     }
 }
 
+fn bitmap_fits(w: i32, h: i32, stride: i32, budget: i32) -> bool {
+    (1..4096).contains(&w)
+        && (1..4096).contains(&h)
+        && stride >= w
+        && w * h <= budget
+        && (stride as usize)
+            .checked_mul(h as usize)
+            .is_some_and(|size| size <= isize::MAX as usize)
+}
+
+#[test]
+fn ass_bitmap_limits_before_copy() {
+    assert!(bitmap_fits(3, 2, 8, 6));
+    assert!(!bitmap_fits(3, 2, 2, 100));
+    assert!(!bitmap_fits(3, 2, 8, 5));
+    assert!(!bitmap_fits(4096, 1, 4096, i32::MAX));
+    assert!(!bitmap_fits(1, i32::MAX, 1, i32::MAX));
+}
+
 /// Копия битмапа libass в владеющий буфер (последняя строка не дополнена
 /// до страйда — гарантировано только `stride * (h-1) + w` байт).
 unsafe fn copy_bitmap(im: &ffi::ass_image) -> SubBitmap {
     unsafe {
         let (w, h, stride) = (im.w as usize, im.h as usize, im.stride as usize);
-        let mut data = vec![0u8; stride * h];
+        let mut data = vec![0u8; w * h];
         for row in 0..h {
             let src = im.bitmap.add(row * stride);
-            core::ptr::copy_nonoverlapping(src, data.as_mut_ptr().add(row * stride), w);
+            core::ptr::copy_nonoverlapping(src, data.as_mut_ptr().add(row * w), w);
         }
         SubBitmap {
             w: w as u32,
             h: h as u32,
-            stride: stride as u32,
+            stride: w as u32,
             data,
             color: im.color,
             x: im.dst_x,
@@ -799,7 +844,10 @@ mod render_tests {
             engine.set_mode(mode);
             assert!(!engine.render(1_000_000).unwrap().is_empty());
         }
-        let Some(SubSource::Container { extradata, lines }) = engine.source else {
+        let Some(SubSource::Container {
+            extradata, lines, ..
+        }) = engine.source
+        else {
             panic!("container source lost");
         };
         assert_eq!(extradata, Some(header));

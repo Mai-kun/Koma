@@ -1909,9 +1909,6 @@ impl VideoPass {
             }
         }
 
-        // ---- Субтитры: события, режим, атлас ----
-        self.update_subtitles(gpu, clock.position_us(), vp_w as f32, vp_h as f32)?;
-
         // ---- Рендер ----
         let Some(cur) = self.current.as_ref() else {
             drop(guard);
@@ -1954,6 +1951,17 @@ impl VideoPass {
         let mut image = unsafe { Self::build_image_frame(cur, q, frame_crop.as_ref())? };
         reflect_source(&mut image.crop, q, edits.flip_h, edits.flip_v);
 
+        // Place upright subtitles on the visible video area. Use the same
+        // destination as the image even when a zoom extends beyond the FBO.
+        let (x, y, w, h) = dest;
+        let left = x.max(0.);
+        let top = y.max(0.);
+        let width = ((x + w).min(vp_w as f32) - left).round().clamp(1., 4095.) as i32;
+        let height = ((y + h).min(vp_h as f32) - top).round().clamp(1., 4095.) as i32;
+        if let Some(subs) = &mut self.subs {
+            subs.engine.set_frame_size(width, height);
+        }
+        self.update_subtitles(gpu, clock.position_us(), left, top)?;
         let result = if color_active {
             // Цветокоррекция активна: кадр без субтитров -> RT, uniform-пассы,
             // субтитры поверх, копия на экран (draw_color_pipeline).
@@ -2182,8 +2190,8 @@ impl VideoPass {
         &mut self,
         gpu: placebo::pl_gpu,
         clock_us: u64,
-        vp_w: f32,
-        vp_h: f32,
+        dx: f32,
+        dy: f32,
     ) -> anyhow::Result<()> {
         let Some(subs) = &mut self.subs else {
             return Ok(());
@@ -2225,7 +2233,7 @@ impl VideoPass {
                 subs.plain_text = None;
                 let rendered = subs.engine.render(clock_us);
                 match rendered {
-                    Some(bitmaps) => self.build_sub_overlays(gpu, &bitmaps, vp_w, vp_h)?,
+                    Some(bitmaps) => self.build_sub_overlays(gpu, &bitmaps, dx, dy)?,
                     None => self.drop_sub_overlays(gpu),
                 }
             }
@@ -2251,8 +2259,8 @@ impl VideoPass {
         &mut self,
         gpu: placebo::pl_gpu,
         bitmaps: &[SubBitmap],
-        vp_w: f32,
-        vp_h: f32,
+        dx: f32,
+        dy: f32,
     ) -> anyhow::Result<()> {
         if bitmaps.is_empty() {
             self.drop_sub_overlays(gpu);
@@ -2266,9 +2274,9 @@ impl VideoPass {
             .map(|b| u64::from(b.w + 1) * u64::from(b.h + 1))
             .sum();
         let mut atlas_w = ((total as f64).sqrt().ceil() as i32)
-            .clamp(64, ATLAS_MAX)
             // +1 на зазор упаковки: битмап ширины W занимает W+1 колонку.
-            .max(bitmaps.iter().map(|b| b.w as i32 + 1).max().unwrap_or(2));
+            .max(bitmaps.iter().map(|b| b.w as i32 + 1).max().unwrap_or(2))
+            .clamp(64, ATLAS_MAX);
         let mut atlas_h = atlas_w;
         let fit = |bitmaps: &[SubBitmap], w: i32, h: i32| -> Option<Vec<(i32, i32)>> {
             let mut positions = Vec::with_capacity(bitmaps.len());
@@ -2312,7 +2320,7 @@ impl VideoPass {
             tracing::warn!(target: "video", "атлас субтитров переполнен — часть битмапов пропущена");
             // Плотно прижаться к максимуму: сверх лимита не влезают только
             // самые крупные битмапы — попробовать с меньшим числом.
-            return self.build_sub_overlays(gpu, &bitmaps[..bitmaps.len() / 2], vp_w, vp_h);
+            return self.build_sub_overlays(gpu, &bitmaps[..bitmaps.len() / 2], dx, dy);
         };
 
         let Some(subs) = self.subs.as_mut() else {
@@ -2400,49 +2408,13 @@ impl VideoPass {
         };
         anyhow::ensure!(ok, "pl_tex_upload атласа не удался");
 
-        // ---- pl_overlay: по одному на битмап ----
-        // Координаты — DST_FRAME (пиксели окна); масштаб от dest-прямоуголь-
-        // ника ОТОБРАЖАЕМОГО (кропнутого) региона: субтитры libass рендерит
-        // в координатах исходного кадра, на экране показан только кроп —
-        // смещение на его начало в кадре и масштаб по его размеру. Поворот
-        // видео (смена осей) оверлеями не отслеживается — редкий случай.
-        let (dx, dy, dw, dh, off_x, off_y, fw, fh) = match &self.source {
-            Some(src) => {
-                let info = &src.info;
-                let sar = if info.sar > 0.0 { info.sar } else { 1.0 };
-                let edits = if self.compare {
-                    VideoEdits::default()
-                } else {
-                    self.edits.clone()
-                };
-                let q = combined_quarters(info.rotation_deg, edits.quarter_turns);
-                let crop = edits.frame_crop(info.width, info.height);
-                let (fw, fh) = crop
-                    .as_ref()
-                    .map_or((info.width as f32, info.height as f32), |c| {
-                        (c.width(), c.height())
-                    });
-                let (dx, dy, dw, dh) = edits.view.apply(
-                    dest_rect_edits(fw, fh, sar, q, edits.aspect, vp_w, vp_h),
-                    vp_w,
-                    vp_h,
-                );
-                let (off_x, off_y) = crop.map_or((0.0, 0.0), |c| (c.x0, c.y0));
-                (dx, dy, dw, dh, off_x, off_y, fw, fh)
-            }
-            None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0),
-        };
-        let sx = if fw > 0.0 { dw / fw } else { 1.0 };
-        let sy = if fh > 0.0 { dh / fh } else { 1.0 };
-
         for (b, (x, y)) in bitmaps.iter().zip(&positions) {
             if b.w == 0 || b.h == 0 {
                 continue;
             }
             let [r, g, bl, a] = crate::media::subtitles::ass_color_to_rgba(b.color);
             // src — фрагмент атласа; dst — позиция битмапа в кадре (b.x/b.y
-            // от libass), смещённая на начало кропа и масштабированная
-            // dest-прямоугольником отображаемого региона.
+            // от libass) относительно видимой области видео.
             overlays.parts.push(placebo::pl_overlay_part {
                 src: placebo::pl_rect2df {
                     x0: *x as f32,
@@ -2451,10 +2423,10 @@ impl VideoPass {
                     y1: (*y + b.h as i32) as f32,
                 },
                 dst: placebo::pl_rect2df {
-                    x0: dx + (b.x as f32 - off_x) * sx,
-                    y0: dy + (b.y as f32 - off_y) * sy,
-                    x1: dx + ((b.x + b.w as i32) as f32 - off_x) * sx,
-                    y1: dy + ((b.y + b.h as i32) as f32 - off_y) * sy,
+                    x0: dx + b.x as f32,
+                    y0: dy + b.y as f32,
+                    x1: dx + b.x as f32 + b.w as f32,
+                    y1: dy + b.y as f32 + b.h as f32,
                 },
                 color: [r, g, bl, a],
             });

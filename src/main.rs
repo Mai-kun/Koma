@@ -6408,21 +6408,26 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     }
     {
         let weak = ui.as_weak();
-        ui.on_settings_sub_mode_changed(move |i| {
+        let renderer = renderer.clone();
+        let player = player.clone();
+        let project_mode = move |mode: settings::SubMode| {
             let Some(ui) = weak.upgrade() else { return };
-            settings::global().set_sub_mode(settings::SubMode::from_u8(i.clamp(0, 3) as u8));
-            ui.set_sub_mode_index(i.clamp(0, 3));
-            ui.window().request_redraw();
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        ui.on_cycle_sub_mode(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            let mode = settings::global().cycle_sub_mode();
             ui.set_sub_mode_index(mode as u8 as i32);
+            let pos = player.borrow().position_us().unwrap_or_default();
+            let text = renderer
+                .borrow_mut()
+                .video_pass_mut()
+                .paused_subtitle(pos, ui.get_subtitle_delay_ms());
+            ui.set_subtitle_text(text.unwrap_or_default().into());
             ui.window().request_redraw();
+        };
+        let apply = project_mode.clone();
+        ui.on_settings_sub_mode_changed(move |i| {
+            let mode = settings::SubMode::from_u8(i.clamp(0, 3) as u8);
+            settings::global().set_sub_mode(mode);
+            apply(mode);
         });
+        ui.on_cycle_sub_mode(move || project_mode(settings::global().cycle_sub_mode()));
     }
     {
         let player = Rc::clone(&player);
