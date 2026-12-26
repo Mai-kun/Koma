@@ -187,10 +187,10 @@ struct VideoColorGfx {
     rt_b: Option<ColorRt>,
 }
 
-/// uniform'ы цвет-пасса: 0 — текстура, 1..7 — параметры (порядок = запись).
-const COLOR_UNIS: usize = 8;
+/// Cached once on first use. The sampler uses texture unit zero.
+const COLOR_UNIS: usize = 12;
 const COLOR_UNI_NAMES: [&str; COLOR_UNIS] = [
-    "u_tex",
+    "u_dest",
     "u_exposure",
     "u_brightness",
     "u_contrast",
@@ -198,6 +198,10 @@ const COLOR_UNI_NAMES: [&str; COLOR_UNIS] = [
     "u_gamma",
     "u_temperature",
     "u_tint",
+    "u_shadows",
+    "u_highlights",
+    "u_vignette",
+    "u_filter",
 ];
 
 /// Вершинный шейдер фуллскрин-квада (как в gfx.rs).
@@ -246,11 +250,8 @@ void main() {
 }
 "#;
 
-/// Точечная цветокоррекция видеокадра: формулы точь-в-точь повторяют
-/// CPU-экспорт (`ColorAdjustment::transform_rgb`, src/render/image_edit.rs)
-/// в подмножестве слайдеров панели «Цвет видео» — предпросмотр и снимок
-/// кадра идентичны. Порядок: экспозиция → яркость/контраст → насыщенность →
-/// температура → тинт → гамма → кламп.
+/// Use the image editor's point operations on the SDR render target,
+/// after the optional sharpener and before subtitle composition.
 const FS_VCOLOR: &str = r#"
 uniform sampler2D u_tex;
 uniform float u_exposure;
@@ -260,22 +261,45 @@ uniform float u_saturation;
 uniform float u_gamma;
 uniform float u_temperature;
 uniform float u_tint;
+uniform float u_shadows;
+uniform float u_highlights;
+uniform float u_vignette;
+uniform float u_filter;
+uniform vec4 u_dest; // center and half-size in framebuffer coordinates
 in vec2 v_uv;
 out vec4 o_color;
 
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 
 void main() {
+    vec2 offset = gl_FragCoord.xy - u_dest.xy;
+    // The destination may be smaller than the previous frame. Reusing the
+    // target must not expose pixels from the previous crop in the bars.
+    if (any(greaterThan(abs(offset), u_dest.zw))) {
+        o_color = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
     vec4 s = texture(u_tex, v_uv);
     vec3 c = s.rgb;
     c *= exp2(u_exposure);
     c = u_contrast * c + u_brightness;
     float luma = dot(c, LUMA);
     c = mix(vec3(luma), c, u_saturation);
+    float dark = max(1.0 - luma, 0.0);
+    float bright = max(luma, 0.0);
+    c *= 1.0 + 0.75 * u_shadows * dark * dark;
+    c *= 1.0 + 0.75 * u_highlights * bright * bright;
     c.r *= 1.0 + 0.25 * u_temperature;
     c.b *= 1.0 - 0.25 * u_temperature;
     c.g *= 1.0 - 0.25 * u_tint;
-    c = pow(max(c, vec3(0.0)), vec3(1.0 / u_gamma));
+    if (u_gamma != 1.0)
+        c = pow(max(c, vec3(0.0)), vec3(1.0 / u_gamma));
+    vec3 sepia = vec3(
+        dot(c, vec3(0.393, 0.769, 0.189)),
+        dot(c, vec3(0.349, 0.686, 0.168)),
+        dot(c, vec3(0.272, 0.534, 0.131)));
+    c = mix(c, sepia, u_filter);
+    c *= 1.0 + u_vignette * dot(offset, offset) / max(dot(u_dest.zw, u_dest.zw), 1e-6);
     o_color = vec4(clamp(c, 0.0, 1.0), s.a);
 }
 "#;
@@ -328,7 +352,7 @@ impl VideoColorGfx {
                 self.copy = Some(copy);
             }
             let recreate = self.rt_a.as_ref().is_none_or(|rt| rt.w != w || rt.h != h);
-            if recreate {
+            if recreate || self.rt_b.is_none() {
                 if let Some(mut rt) = self.rt_a.take() {
                     Self::drop_rt(gl, &mut rt);
                 }
@@ -2789,12 +2813,17 @@ impl VideoPass {
                 Some(glow::NativeFramebuffer(dst_rt.fbo)),
             );
             gl.viewport(0, 0, vp_w, vp_h);
-            gl.enable(glow::SCISSOR_TEST);
-            gl.scissor(sc_x, sc_y, sc_w, sc_h);
+            gl.disable(glow::SCISSOR_TEST);
             let prog = gfx.color.expect("программа цвета");
             gl.use_program(Some(prog));
-            for (i, val) in [
-                0.0_f32,
+            gl.uniform_4_f32(
+                gfx.u_color[0].as_ref(),
+                dx + dw * 0.5,
+                vp_h as f32 - dy - dh * 0.5,
+                dw * 0.5,
+                dh * 0.5,
+            );
+            let values: [f32; COLOR_UNIS - 1] = [
                 color.exposure,
                 color.brightness,
                 color.contrast,
@@ -2802,16 +2831,13 @@ impl VideoPass {
                 color.gamma,
                 color.temperature,
                 color.tint,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if i == 0 {
-                    continue; // сэмплер — TEXTURE0 по умолчанию
-                }
-                if let Some(loc) = &gfx.u_color[i] {
-                    gl.uniform_1_f32(Some(loc), val);
-                }
+                color.shadows,
+                color.highlights,
+                color.vignette,
+                color.filter,
+            ];
+            for (loc, value) in gfx.u_color[1..].iter().zip(values) {
+                gl.uniform_1_f32(loc.as_ref(), value);
             }
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(glow::NativeTexture(src_tex)));

@@ -7606,6 +7606,18 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 "sharp" => {
                     video_tools::set_color_field(&mut edits.color, 7, val.parse().unwrap_or(0.0))
                 }
+                "shadows" => {
+                    video_tools::set_color_field(&mut edits.color, 8, val.parse().unwrap_or(0.5))
+                }
+                "highlights" => {
+                    video_tools::set_color_field(&mut edits.color, 9, val.parse().unwrap_or(0.5))
+                }
+                "vignette" => {
+                    video_tools::set_color_field(&mut edits.color, 10, val.parse().unwrap_or(0.5))
+                }
+                "sepia" => {
+                    video_tools::set_color_field(&mut edits.color, 11, val.parse().unwrap_or(0.0))
+                }
                 _ => {}
             }
         }

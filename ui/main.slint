@@ -1586,6 +1586,7 @@ export component MainWindow inherits Window {
     video-color-panel := VideoColorPanel {
         open: root.is-video && root.video-color-open && !root.settings-open && !root.info-open;
         width: Math.min(420px, parent.width - 24px);
+        height: Math.min(528px, Math.max(168px, video-toolbar.y - 20px));
         x: (parent.width - self.width) / 2;
         y: Math.max(12px, video-toolbar.y - self.height - 8px);
         values: root.video-color-values;

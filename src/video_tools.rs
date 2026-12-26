@@ -534,19 +534,21 @@ pub fn wall_delay_us(pts_us: u64, clock_us: u64, speed: f32) -> u64 {
 // ---------------------------------------------------------------------------
 
 /// Порядок слайдеров панели «Цвет видео» (подписи — в VideoColorPanel).
-pub const COLOR_FIELDS: usize = 8;
+pub const COLOR_FIELDS: usize = 12;
 
 /// Диапазоны параметров (min, max): позиция слайдера 0..1 масштабируется.
 fn color_range(field: usize) -> (f32, f32) {
     match field {
-        0 => (-1.0, 1.0), // brightness
-        1 => (0.25, 3.0), // contrast
-        2 => (0.0, 3.0),  // saturation
-        3 => (0.25, 4.0), // gamma
-        4 => (-3.0, 3.0), // exposure (EV)
-        5 => (-1.0, 1.0), // temperature
-        6 => (-1.0, 1.0), // tint
-        _ => (0.0, 2.0),  // sharpen
+        0 => (-1.0, 1.0),      // brightness
+        1 => (0.25, 3.0),      // contrast
+        2 => (0.0, 3.0),       // saturation
+        3 => (0.25, 4.0),      // gamma
+        4 => (-3.0, 3.0),      // exposure (EV)
+        5 => (-1.0, 1.0),      // temperature
+        6 => (-1.0, 1.0),      // tint
+        7 => (0.0, 2.0),       // sharpen
+        8..=10 => (-1.0, 1.0), // shadows, highlights, vignette
+        _ => (0.0, 1.0),       // sepia
     }
 }
 
@@ -569,7 +571,11 @@ pub fn color_field_value(color: &ColorAdjustment, field: usize) -> f32 {
         4 => color.exposure,
         5 => color.temperature,
         6 => color.tint,
-        _ => color.sharpen,
+        7 => color.sharpen,
+        8 => color.shadows,
+        9 => color.highlights,
+        10 => color.vignette,
+        _ => color.filter,
     }
 }
 
@@ -586,7 +592,11 @@ pub fn set_color_field(color: &mut ColorAdjustment, field: usize, pos: f32) {
         4 => color.exposure = v,
         5 => color.temperature = v,
         6 => color.tint = v,
-        _ => color.sharpen = v,
+        7 => color.sharpen = v,
+        8 => color.shadows = v,
+        9 => color.highlights = v,
+        10 => color.vignette = v,
+        _ => color.filter = v,
     }
 }
 
@@ -612,7 +622,7 @@ pub fn color_field_text(color: &ColorAdjustment, field: usize) -> String {
     let v = color_field_value(color, field);
     match field {
         // Кратные 1.0 (нейтрал ≠ 0) — без знака, два знака после точки.
-        1 | 2 | 3 | 7 => format!("{v:.2}"),
+        1..=3 | 7 | 11 => format!("{v:.2}"),
         _ => format!("{v:+.2}"),
     }
 }
@@ -620,7 +630,7 @@ pub fn color_field_text(color: &ColorAdjustment, field: usize) -> String {
 /// Ручной ввод значения: parse → позиция слайдера. `false` — не число.
 pub fn set_color_value_text(color: &mut ColorAdjustment, field: usize, text: &str) -> bool {
     let text = text.trim().replace(',', ".");
-    let Ok(v) = text.parse::<f32>() else {
+    let Some(v) = text.parse::<f32>().ok().filter(|v| v.is_finite()) else {
         return false;
     };
     let (lo, hi) = color_range(field);
@@ -1011,6 +1021,25 @@ mod tests {
         assert!((c.exposure - 3.0).abs() < 1e-4);
         // Мусор — false, состояние не изменено.
         assert!(!set_color_value_text(&mut c, 1, "abc"));
+    }
+
+    #[test]
+    fn video_tone_controls_reach_snapshot_pixels_and_reset() {
+        let mut c = ColorAdjustment::default();
+        assert!(!set_color_value_text(&mut c, 8, "NaN"));
+        assert!(!set_color_value_text(&mut c, 9, "Inf"));
+        for (i, text) in [(8, "0.5"), (9, "-0.5"), (10, "-1"), (11, "1")] {
+            assert!(set_color_value_text(&mut c, i, text));
+        }
+        let mut pixels = [128, 128, 128, 255].repeat(9);
+        c.apply_u8(&mut pixels, 3, 3);
+        assert!(pixels[0] < pixels[16]);
+        assert!(pixels[16] > pixels[17] && pixels[17] > pixels[18]);
+        assert_eq!(pixels[19], 255);
+        for i in 8..COLOR_FIELDS {
+            reset_color_field(&mut c, i);
+        }
+        assert!(c.is_neutral());
     }
 
     #[test]

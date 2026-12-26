@@ -7,12 +7,12 @@
 //
 // Состав: тулбар (пошагово / петля A-B / скорость / геометрия / кроп / цвет /
 // undo-redo-сброс-«До-После» / снимок кадра), поповер скорости (0.25x..4x),
-// поповер геометрии (поворот/отражение/аспект), панель цвета (8 слайдеров с
+// поповер геометрии (поворот/отражение/аспект), панель цвета (12 слайдеров с
 // риской дефолта, двойным кликом сброса, редактируемыми числами и строкой-
 // подсказкой 13px) и интерактивный кроп-оверлей (рамка + 8 ручек + пресеты).
 
 import { GlassRect } from "image_tools.slint";
-import { CheckBox, LineEdit } from "std-widgets.slint";
+import { CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
 
 // Кнопка тулбара: SVG-иконка + тултип.
 component VideoToolButton inherits Rectangle {
@@ -880,7 +880,7 @@ export component VideoGeoPopover inherits Rectangle {
 }
 
 // ---------------------------------------------------------------------------
-// Панель цвета видео: 8 слайдеров (зона клика 28px, риска дефолта, двойной
+// Панель цвета видео: 12 слайдеров (зона клика 28px, риска дефолта, двойной
 // клик — сброс параметра, редактируемые числа) + строка-подсказка 13px.
 // ---------------------------------------------------------------------------
 export component VideoColorPanel inherits Rectangle {
@@ -900,7 +900,8 @@ export component VideoColorPanel inherits Rectangle {
 
     out property <bool> ui-hover: panel-ta.has-hover
         || r0.hovered || r1.hovered || r2.hovered || r3.hovered
-        || r4.hovered || r5.hovered || r6.hovered || r7.hovered;
+        || r4.hovered || r5.hovered || r6.hovered || r7.hovered
+        || r8.hovered || r9.hovered || r10.hovered || r11.hovered;
     out property <GlassRect> panel-rect: root.visible ? {
         x: root.absolute-position.x / 1px,
         y: root.absolute-position.y / 1px,
@@ -909,7 +910,7 @@ export component VideoColorPanel inherits Rectangle {
         radius: 14,
     } : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
 
-    height: 392px;
+    preferred-height: 528px;
     width: 420px;
     border-radius: 14px;
     background: #0f1118f5;
@@ -937,6 +938,10 @@ export component VideoColorPanel inherits Rectangle {
         r5.hovered ? "Температура: −1 холодный..+1 тёплый, 0 — нейтрально" :
         r6.hovered ? "Тинт: −1 зелёный..+1 маджента, 0 — нейтрально" :
         r7.hovered ? "Резкость: 0..2, 0 — нейтрально (Unsharp Mask 3×3)" :
+        r8.hovered ? "Тени · от −1 до +1" :
+        r9.hovered ? "Света · от −1 до +1" :
+        r10.hovered ? "Виньетка · тёмные или светлые края" :
+        r11.hovered ? "Сепия · от 0 до 1" :
         root.edited ? "Правки применяются на GPU без пересоздания сессии — «До/После»: удерживать \\" :
         "Цвет видео: наведите на слайдер для описания, двойной клик — сброс";
 
@@ -1015,94 +1020,144 @@ export component VideoColorPanel inherits Rectangle {
             }
         }
 
-        // 8 слайдеров (индексы = порядок в video_tools::COLOR_NAMES).
-        r0 := VideoColorRow {
-            label: "Яркость";
-            value: root.values[0];
-            value-text: root.texts[0];
-            center-x: 0.5;
-            changed(v) => root.changed(0, v);
-            reset-requested => root.reset-param(0);
-            value-committed(t) => root.value-entered(0, t);
-            drag-start => root.drag-start(0);
-            drag-end => root.drag-end(0);
-        }
-        r1 := VideoColorRow {
-            label: "Контраст";
-            value: root.values[1];
-            value-text: root.texts[1];
-            center-x: (1.0 - 0.25) / 2.75;
-            changed(v) => root.changed(1, v);
-            reset-requested => root.reset-param(1);
-            value-committed(t) => root.value-entered(1, t);
-            drag-start => root.drag-start(1);
-            drag-end => root.drag-end(1);
-        }
-        r2 := VideoColorRow {
-            label: "Насыщенность";
-            value: root.values[2];
-            value-text: root.texts[2];
-            center-x: 1.0 / 3.0;
-            changed(v) => root.changed(2, v);
-            reset-requested => root.reset-param(2);
-            value-committed(t) => root.value-entered(2, t);
-            drag-start => root.drag-start(2);
-            drag-end => root.drag-end(2);
-        }
-        r3 := VideoColorRow {
-            label: "Гамма";
-            value: root.values[3];
-            value-text: root.texts[3];
-            center-x: (1.0 - 0.25) / 3.75;
-            changed(v) => root.changed(3, v);
-            reset-requested => root.reset-param(3);
-            value-committed(t) => root.value-entered(3, t);
-            drag-start => root.drag-start(3);
-            drag-end => root.drag-end(3);
-        }
-        r4 := VideoColorRow {
-            label: "Экспозиция";
-            value: root.values[4];
-            value-text: root.texts[4];
-            center-x: 0.5;
-            changed(v) => root.changed(4, v);
-            reset-requested => root.reset-param(4);
-            value-committed(t) => root.value-entered(4, t);
-            drag-start => root.drag-start(4);
-            drag-end => root.drag-end(4);
-        }
-        r5 := VideoColorRow {
-            label: "Температура";
-            value: root.values[5];
-            value-text: root.texts[5];
-            center-x: 0.5;
-            changed(v) => root.changed(5, v);
-            reset-requested => root.reset-param(5);
-            value-committed(t) => root.value-entered(5, t);
-            drag-start => root.drag-start(5);
-            drag-end => root.drag-end(5);
-        }
-        r6 := VideoColorRow {
-            label: "Тинт";
-            value: root.values[6];
-            value-text: root.texts[6];
-            center-x: 0.5;
-            changed(v) => root.changed(6, v);
-            reset-requested => root.reset-param(6);
-            value-committed(t) => root.value-entered(6, t);
-            drag-start => root.drag-start(6);
-            drag-end => root.drag-end(6);
-        }
-        r7 := VideoColorRow {
-            label: "Резкость";
-            value: root.values[7];
-            value-text: root.texts[7];
-            center-x: 0.0;
-            changed(v) => root.changed(7, v);
-            reset-requested => root.reset-param(7);
-            value-committed(t) => root.value-entered(7, t);
-            drag-start => root.drag-start(7);
-            drag-end => root.drag-end(7);
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: 7px;
+                padding-right: 14px;
+                r0 := VideoColorRow {
+                    label: "Яркость";
+                    value: root.values[0];
+                    value-text: root.texts[0];
+                    center-x: 0.5;
+                    changed(v) => root.changed(0, v);
+                    reset-requested => root.reset-param(0);
+                    value-committed(t) => root.value-entered(0, t);
+                    drag-start => root.drag-start(0);
+                    drag-end => root.drag-end(0);
+                }
+                r1 := VideoColorRow {
+                    label: "Контраст";
+                    value: root.values[1];
+                    value-text: root.texts[1];
+                    center-x: (1.0 - 0.25) / 2.75;
+                    changed(v) => root.changed(1, v);
+                    reset-requested => root.reset-param(1);
+                    value-committed(t) => root.value-entered(1, t);
+                    drag-start => root.drag-start(1);
+                    drag-end => root.drag-end(1);
+                }
+                r2 := VideoColorRow {
+                    label: "Насыщенность";
+                    value: root.values[2];
+                    value-text: root.texts[2];
+                    center-x: 1.0 / 3.0;
+                    changed(v) => root.changed(2, v);
+                    reset-requested => root.reset-param(2);
+                    value-committed(t) => root.value-entered(2, t);
+                    drag-start => root.drag-start(2);
+                    drag-end => root.drag-end(2);
+                }
+                r3 := VideoColorRow {
+                    label: "Гамма";
+                    value: root.values[3];
+                    value-text: root.texts[3];
+                    center-x: (1.0 - 0.25) / 3.75;
+                    changed(v) => root.changed(3, v);
+                    reset-requested => root.reset-param(3);
+                    value-committed(t) => root.value-entered(3, t);
+                    drag-start => root.drag-start(3);
+                    drag-end => root.drag-end(3);
+                }
+                r4 := VideoColorRow {
+                    label: "Экспозиция";
+                    value: root.values[4];
+                    value-text: root.texts[4];
+                    center-x: 0.5;
+                    changed(v) => root.changed(4, v);
+                    reset-requested => root.reset-param(4);
+                    value-committed(t) => root.value-entered(4, t);
+                    drag-start => root.drag-start(4);
+                    drag-end => root.drag-end(4);
+                }
+                r5 := VideoColorRow {
+                    label: "Температура";
+                    value: root.values[5];
+                    value-text: root.texts[5];
+                    center-x: 0.5;
+                    changed(v) => root.changed(5, v);
+                    reset-requested => root.reset-param(5);
+                    value-committed(t) => root.value-entered(5, t);
+                    drag-start => root.drag-start(5);
+                    drag-end => root.drag-end(5);
+                }
+                r6 := VideoColorRow {
+                    label: "Тинт";
+                    value: root.values[6];
+                    value-text: root.texts[6];
+                    center-x: 0.5;
+                    changed(v) => root.changed(6, v);
+                    reset-requested => root.reset-param(6);
+                    value-committed(t) => root.value-entered(6, t);
+                    drag-start => root.drag-start(6);
+                    drag-end => root.drag-end(6);
+                }
+                r7 := VideoColorRow {
+                    label: "Резкость";
+                    value: root.values[7];
+                    value-text: root.texts[7];
+                    center-x: 0.0;
+                    changed(v) => root.changed(7, v);
+                    reset-requested => root.reset-param(7);
+                    value-committed(t) => root.value-entered(7, t);
+                    drag-start => root.drag-start(7);
+                    drag-end => root.drag-end(7);
+                }
+                r8 := VideoColorRow {
+                    label: "Тени";
+                    value: root.values[8];
+                    value-text: root.texts[8];
+                    center-x: 0.5;
+                    changed(v) => root.changed(8, v);
+                    reset-requested => root.reset-param(8);
+                    value-committed(t) => root.value-entered(8, t);
+                    drag-start => root.drag-start(8);
+                    drag-end => root.drag-end(8);
+                }
+                r9 := VideoColorRow {
+                    label: "Света";
+                    value: root.values[9];
+                    value-text: root.texts[9];
+                    center-x: 0.5;
+                    changed(v) => root.changed(9, v);
+                    reset-requested => root.reset-param(9);
+                    value-committed(t) => root.value-entered(9, t);
+                    drag-start => root.drag-start(9);
+                    drag-end => root.drag-end(9);
+                }
+                r10 := VideoColorRow {
+                    label: "Виньетка";
+                    value: root.values[10];
+                    value-text: root.texts[10];
+                    center-x: 0.5;
+                    changed(v) => root.changed(10, v);
+                    reset-requested => root.reset-param(10);
+                    value-committed(t) => root.value-entered(10, t);
+                    drag-start => root.drag-start(10);
+                    drag-end => root.drag-end(10);
+                }
+                r11 := VideoColorRow {
+                    label: "Сепия";
+                    value: root.values[11];
+                    value-text: root.texts[11];
+                    center-x: 0.0;
+                    changed(v) => root.changed(11, v);
+                    reset-requested => root.reset-param(11);
+                    value-committed(t) => root.value-entered(11, t);
+                    drag-start => root.drag-start(11);
+                    drag-end => root.drag-end(11);
+                }
+            }
         }
     }
 }

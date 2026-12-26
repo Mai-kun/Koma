@@ -192,21 +192,9 @@ pub unsafe fn render_snapshot_png(job: &SnapshotJob) -> anyhow::Result<Vec<u8>> 
             (dst_w, dst_h)
         };
 
-        // Цветокоррекция — та же математика, что у предпросмотра и
-        // экспорта изображений (без виньетки).
-        if job.color != ColorAdjustment::default() {
-            for px in rgba.as_chunks_mut::<4>().0 {
-                let c = [
-                    px[0] as f32 / 255.0,
-                    px[1] as f32 / 255.0,
-                    px[2] as f32 / 255.0,
-                ];
-                let t = job.color.transform_rgb(c, 1.0);
-                px[0] = (t[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-                px[1] = (t[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-                px[2] = (t[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-            }
-        }
+        // Apply the shared point operations in oriented output coordinates.
+        // Display-space sharpening remains specific to the GPU preview.
+        job.color.apply_u8(&mut rgba, out_w, out_h_u);
 
         // PNG (zune-image — как у диагностических дамп).
         let img = zune_image::image::Image::from_u8(
