@@ -2718,6 +2718,8 @@ dependencies = [
  "pkg-config",
  "rfd",
  "rtrb",
+ "serde",
+ "serde_json",
  "slint",
  "slint-build",
  "symphonia",

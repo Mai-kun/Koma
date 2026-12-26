@@ -32,10 +32,12 @@ use inspector::{info_rows_to_text, refresh_info_panel};
 mod media;
 mod paths;
 mod player;
+mod preferences;
 mod prof;
 mod render;
 mod router;
 mod settings;
+mod storage;
 mod video_tools;
 
 use slint::{Model, SharedString};
@@ -1219,10 +1221,6 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow::Result<()> {
-    if std::env::var_os("KOMA_DECODER_SW").is_some() {
-        settings::global().set_hwaccel(false);
-    }
-
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1230,6 +1228,12 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         )
         .init();
     prof::mark("main: трассировка инициализирована");
+    let load_start = Instant::now();
+    let (mut prefs_file, mut prefs, prefs_warning) =
+        storage::Store::<preferences::Preferences>::load(false);
+    prefs.validate();
+    tracing::info!(target:"app", load_us = load_start.elapsed().as_micros() as u64, "preferences loaded");
+    prefs.apply_video();
 
     // ---- Ранний декод CLI-изображения (t = 0) и 1-слотовый mailbox декодера ----
     // Канал декодирования создаётся до окна: если в CLI передано изображение,
@@ -1318,6 +1322,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
 
     prof::mark("ui: begin Slint window");
     let ui = MainWindow::new()?;
+    if let Some(message) = prefs_warning {
+        ui.set_status_text(message.into());
+    }
     log_vm_rss("пустое окно");
     prof::mark("ui: окно Slint создано");
     if defer_device {
@@ -7914,6 +7921,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     prof::mark("ui: entering event loop");
     let result = ui.run();
     player.borrow_mut().stop();
+    if let Err(error) = prefs_file.save(&prefs) {
+        tracing::warn!(%error, "saving preferences");
+    }
     result?;
     Ok(())
 }

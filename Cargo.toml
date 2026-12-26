@@ -11,6 +11,8 @@ ffmpeg-sys-next = "9.0.0"
 glow = "0.18.0"
 libc = "0.2"
 rtrb = "0.4.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # Компактный бинарник: отключаем default-features Slint (accessibility тянет
 # zbus/zvariant/accesskit/ksni ~4 МБ .text, software-renderer ~0.3 МБ).
 # Нужны только: std, femtovg-рендер + winit-бэкенд, winit-хуки 0.30.

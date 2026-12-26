@@ -1,0 +1,278 @@
+//! Durable choices only. Playback clocks, edit state, native handles and
+//! diagnostic overrides belong to their respective runtime owners.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub const MAX_PRESETS: usize = 32;
+pub const MAX_SHADERS: usize = 16;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EqPreset {
+    pub bands: [f32; 10],
+    pub preamp: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub version: u32,
+    pub overlay: bool,
+    pub frameless: bool,
+    pub remember_window: bool,
+    pub history: bool,
+    pub resume: bool,
+    pub shortcuts: BTreeMap<String, String>,
+
+    pub background: u8,
+    pub bg_color: String,
+    pub slideshow: u8,
+    pub filmstrip: bool,
+
+    pub volume: f32,
+    pub output: Option<String>,
+    pub repeat: u8,
+    pub shuffle: bool,
+    pub speed: f32,
+    pub eq_enabled: bool,
+    pub bands: [f32; 10],
+    pub preamp: f32,
+    pub presets: BTreeMap<String, EqPreset>,
+
+    pub quality: u8,
+    pub deband: bool,
+    pub dither: bool,
+    pub hwaccel: bool,
+    pub sub_mode: u8,
+    pub shaders: Vec<PathBuf>,
+    pub icc: Option<PathBuf>,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            overlay: true,
+            frameless: false,
+            remember_window: true,
+            history: false,
+            resume: false,
+            shortcuts: BTreeMap::new(),
+            background: 0,
+            bg_color: "#12121a".into(),
+            slideshow: 1,
+            filmstrip: false,
+            volume: 1.0,
+            output: None,
+            repeat: 0,
+            shuffle: false,
+            speed: 1.0,
+            eq_enabled: true,
+            bands: [0.0; 10],
+            preamp: 0.0,
+            presets: BTreeMap::new(),
+            quality: 1,
+            deband: true,
+            dither: true,
+            hwaccel: true,
+            sub_mode: 0,
+            shaders: Vec::new(),
+            icc: None,
+        }
+    }
+}
+
+fn finite(value: f32, low: f32, high: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(low, high)
+    } else {
+        fallback
+    }
+}
+
+fn validate_eq(preamp: &mut f32, bands: &mut [f32; 10]) {
+    for db in std::iter::once(preamp).chain(bands) {
+        *db = finite(*db, -12.0, 12.0, 0.0);
+    }
+}
+
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.trim() == name
+        && name.chars().count() <= 64
+        && !name.contains(char::is_control)
+}
+
+// Keep validation independent of the filesystem, CPAL and graphics drivers.
+fn valid_resource(path: &Path) -> bool {
+    path.is_absolute()
+        && path.file_name().is_some()
+        && path
+            .to_str()
+            .is_some_and(|s| s.len() <= 4096 && !s.contains(char::is_control))
+}
+
+impl Preferences {
+    pub fn apply_video(&self) {
+        use crate::settings::{self, Quality, SubMode};
+        let hot = settings::global();
+        hot.set_hwaccel(self.hwaccel && std::env::var_os("KOMA_DECODER_SW").is_none());
+        hot.set_quality(Quality::from_u8(self.quality));
+        hot.set_deband(self.deband);
+        hot.set_dither(self.dither);
+        hot.set_sub_mode(SubMode::from_u8(self.sub_mode));
+    }
+
+    /// Validate supported versions only. The storage layer handles version
+    /// migration and read-only recovery before applying these bounds.
+    pub fn validate(&mut self) {
+        let defaults = Self::default();
+        for (index, max, fallback) in [
+            (&mut self.quality, 2, defaults.quality),
+            (&mut self.sub_mode, 3, defaults.sub_mode),
+            (&mut self.background, 3, defaults.background),
+            (&mut self.slideshow, 3, defaults.slideshow),
+            (&mut self.repeat, 2, defaults.repeat),
+        ] {
+            if *index > max {
+                *index = fallback;
+            }
+        }
+        let hex = self.bg_color.strip_prefix('#').unwrap_or(&self.bg_color);
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            self.bg_color = defaults.bg_color;
+        } else if !self.bg_color.starts_with('#') {
+            self.bg_color.insert(0, '#');
+        }
+        self.volume = finite(self.volume, 0.0, 1.0, defaults.volume);
+        self.speed = finite(self.speed, 0.25, 4.0, defaults.speed);
+        validate_eq(&mut self.preamp, &mut self.bands);
+        if self.output.as_ref().is_some_and(|id| {
+            id.trim().is_empty() || id.len() > 1024 || id.contains(char::is_control)
+        }) {
+            self.output = None;
+        }
+        self.shaders.retain(|p| valid_resource(p));
+        self.shaders.truncate(MAX_SHADERS);
+        if self.icc.as_deref().is_some_and(|p| !valid_resource(p)) {
+            self.icc = None;
+        }
+        self.presets.retain(|name, preset| {
+            validate_eq(&mut preset.preamp, &mut preset.bands);
+            valid_name(name)
+        });
+        while self.presets.len() > MAX_PRESETS {
+            self.presets.pop_last();
+        }
+        // An empty binding explicitly unassigns an action. Action-specific
+        // syntax and conflicts require knowledge of the dispatcher's scopes.
+        self.shortcuts.retain(|id, binding| {
+            valid_name(id) && binding.len() <= 64 && !binding.contains(char::is_control)
+        });
+        while self.shortcuts.len() > 128 {
+            self.shortcuts.pop_last();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_explicit_unassignments_survive_round_trip() {
+        let mut prefs: Preferences =
+            serde_json::from_str(r#"{"shortcuts":{"future.action":"F8","open":""},"unknown":7}"#)
+                .unwrap();
+        prefs.validate();
+        assert_eq!(
+            prefs,
+            Preferences {
+                shortcuts: BTreeMap::from([
+                    ("future.action".into(), "F8".into()),
+                    ("open".into(), String::new()),
+                ]),
+                ..Preferences::default()
+            }
+        );
+        let json = serde_json::to_string(&prefs).unwrap();
+        assert_eq!(serde_json::from_str::<Preferences>(&json).unwrap(), prefs);
+    }
+
+    #[test]
+    fn invalid_numeric_values_cannot_reach_the_dsp() {
+        for json in [
+            r#"{"speed":1e999}"#,
+            r#"{"volume":NaN}"#,
+            r#"{"quality":300}"#,
+        ] {
+            assert!(serde_json::from_str::<Preferences>(json).is_err());
+        }
+        let mut prefs = Preferences {
+            volume: f32::NAN,
+            speed: f32::INFINITY,
+            bands: [f32::NEG_INFINITY; 10],
+            preamp: -20.0,
+            quality: 4,
+            sub_mode: 255,
+            background: 8,
+            slideshow: 4,
+            repeat: 3,
+            bg_color: "#12éffa".into(),
+            output: Some("bad\0id".into()),
+            ..Preferences::default()
+        };
+        prefs.validate();
+        assert_eq!(
+            prefs,
+            Preferences {
+                preamp: -12.0,
+                ..Preferences::default()
+            }
+        );
+    }
+
+    #[test]
+    fn collections_are_bounded_and_paths_do_not_depend_on_the_working_directory() {
+        let shader = std::env::temp_dir().join("shader.glsl");
+        let mut prefs = Preferences {
+            output: Some("device#1".into()),
+            bg_color: "ffaAbb".into(),
+            shaders: vec![shader.clone(); MAX_SHADERS + 1],
+            icc: Some("profile.icc".into()),
+            shortcuts: (0..160).map(|i| (i.to_string(), "F6".into())).collect(),
+            presets: (0..40)
+                .map(|i| {
+                    (
+                        format!("Музыка {i}"),
+                        EqPreset {
+                            preamp: 20.0,
+                            bands: [-14.0; 10],
+                        },
+                    )
+                })
+                .collect(),
+            ..Preferences::default()
+        };
+        prefs.shaders.insert(0, "relative.glsl".into());
+        prefs.presets.insert(" ".into(), EqPreset::default());
+        prefs.validate();
+        assert_eq!(prefs.shaders, vec![shader; MAX_SHADERS]);
+        assert!(prefs.icc.is_none());
+        assert_eq!(prefs.bg_color, "#ffaAbb");
+        assert_eq!(prefs.output.as_deref(), Some("device#1"));
+        assert_eq!(prefs.shortcuts.len(), 128);
+        assert_eq!(prefs.presets.len(), MAX_PRESETS);
+        assert!(
+            prefs
+                .presets
+                .values()
+                .all(|p| p.preamp == 12.0 && p.bands == [-12.0; 10])
+        );
+        let once = prefs.clone();
+        prefs.validate();
+        assert_eq!(once, prefs);
+    }
+}
