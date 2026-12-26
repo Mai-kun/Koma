@@ -1,5 +1,9 @@
 # Koma development roadmap
 
+## Wave 03 authorized
+
+The owner authorized [image and audio development](WAVE-03.md) following Wave 02 functional acceptance for its tested scope. Wave 01 correctness passed. Startup, navigation and playback performance remain outstanding at the original targets. Wave 06 owns controlled acceptance and extended reliability tests. Wave 04 architecture and persistence require separate authorization.
+
 ## Wave 02 authorized
 
 The owner authorized advanced video playback and presentation tools after [Wave 01.4](WAVE-01.4.md). Wave 01 implementation correctness passed. Performance acceptance remains outstanding. This sequencing decision supersedes the earlier pending decisions below. There is no Wave 01.5.
