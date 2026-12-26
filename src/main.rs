@@ -1981,11 +1981,16 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     let playlist_generation = Rc::new(Cell::new(0_u64));
     let playlist_pending = Rc::new(Cell::new(false));
     let poll_scan_id = Rc::clone(&playlist_generation);
+    let removed_tracks = Rc::new(RefCell::new(HashSet::<PathBuf>::new()));
     let spawn_playlist_scan = {
+        let removed = Rc::clone(&removed_tracks);
         let tx = playlist_tx.clone();
         let generation = Rc::clone(&playlist_generation);
         let pending = Rc::clone(&playlist_pending);
         Rc::new(move |path: PathBuf| {
+            removed
+                .borrow_mut()
+                .retain(|p| p.parent() == path.parent() && *p != path);
             let tx = tx.clone();
             let id = generation.get().wrapping_add(1);
             generation.set(id);
@@ -2121,7 +2126,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
 
     // Функция синхронного применения декодированного кадра: переиспользуется
     // и при попадании в LRU-кэш предзагрузки, и при приходе результата из воркера.
+    // Keep at most one clean, shared revision until a replacement decodes.
+    let previous_image = Rc::new(RefCell::new(None::<render::image_pass::EditSnapshot>));
     let apply_image = {
+        let previous = previous_image.clone();
         let ui = ui.as_weak();
         let renderer = Rc::clone(&renderer);
         let editor = Rc::clone(&editor);
@@ -2149,6 +2157,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 prof.bg_thumb_ms = img.bg_thumb_duration.map(|d| d.as_secs_f64() * 1000.0);
             }
             let Some(ui) = ui.upgrade() else { return };
+            previous.borrow_mut().take();
             let is_cover = img.path == "cover-art";
             let is_proxy = img.is_proxy;
             if is_cover {
@@ -2202,10 +2211,13 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     };
 
     let poll = {
+        let removed = Rc::clone(&removed_tracks);
         let playlist_pending = Rc::clone(&playlist_pending);
         let pending = Rc::clone(&decode_pending);
         let timer = Rc::clone(&poll_timer);
         let apply = Rc::clone(&apply_image);
+        let previous = previous_image.clone();
+        let scan = spawn_playlist_scan.clone();
         let editor = Rc::clone(&editor);
         let upgrade_rx = upgrade_rx.clone();
         move || {
@@ -2213,14 +2225,18 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
 
             // Готовые плейлисты из фонового скана (см. spawn_playlist_scan):
             // пересборка ленты + заявки на миниатюры видимого окна.
-            while let Ok((id, mut pl)) = poll_playlist_rx.try_recv() {
+            while ui.get_media_mode() != 2
+                && let Ok((id, mut pl)) = poll_playlist_rx.try_recv()
+            {
                 if id != poll_scan_id.get() {
                     continue;
                 }
                 playlist_pending.set(false);
                 let old = poll_playlist.borrow();
-                pl.set_repeat_mode(old.repeat_mode());
-                pl.set_shuffle(old.is_shuffle());
+                for path in removed.borrow().iter() {
+                    pl.remove(path);
+                }
+                pl.inherit_playback(&old);
                 drop(old);
                 *poll_playlist.borrow_mut() = pl;
                 sync_filmstrip(&ui, &poll_playlist, &poll_thumbs);
@@ -2253,6 +2269,27 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         apply(gen_id, img);
                     }
                     Err(err) => {
+                        ui.set_rename_open(false);
+                        ui.set_overwrite_open(false);
+                        if let Some(snapshot) = previous.borrow_mut().take() {
+                            let path = PathBuf::from(&snapshot.img.path);
+                            ui.set_file_title(snapshot.img.path.as_str().into());
+                            *poll_current_media.borrow_mut() =
+                                Some((path.clone(), router::MediaKind::Image));
+                            poll_renderer
+                                .borrow_mut()
+                                .image_pass_mut()
+                                .restore_edit(snapshot);
+                            editor.borrow_mut().on_image_loaded();
+                            scan(path);
+                            ui.window().request_redraw();
+                        } else if ui.get_media_mode() == 1 {
+                            poll_renderer.borrow_mut().clear_image();
+                            *poll_current_media.borrow_mut() = None;
+                            ui.set_media_mode(0);
+                            ui.set_file_title(Default::default());
+                            ui.set_has_image(false);
+                        }
                         ui.set_status_text(format!("Ошибка: {err}").into());
                     }
                 }
@@ -2299,7 +2336,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             if pending.get() != Some(poll_generation.load(Ordering::Acquire))
                 && decode_rx.is_empty()
                 && upgrade_rx.is_empty()
-                && !playlist_pending.get()
+                && (!playlist_pending.get() || ui.get_media_mode() == 2)
             {
                 timer.stop();
             }
@@ -2371,6 +2408,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     //    разрешения для прокси 4K/7K+.
     let repeat_timer = Rc::new(slint::Timer::default());
     let switch_image: Rc<dyn Fn(PathBuf, bool)> = {
+        let previous = previous_image.clone();
         let editor = Rc::clone(&editor);
         let current_media = Rc::clone(&current_media);
         let upgrade = Rc::clone(&upgrade_timer);
@@ -2394,6 +2432,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let t_ui0 = Instant::now();
             image_generation.fetch_add(1, Ordering::SeqCst);
             upgrade.stop();
+            if previous.borrow().is_none() && !editor.borrow().is_dirty() {
+                *previous.borrow_mut() = renderer.borrow().image_pass().edit_snapshot();
+            }
             editor.borrow_mut().reset_for_new_file();
             renderer.borrow_mut().clear_image();
             *current_media.borrow_mut() = None;
@@ -2879,7 +2920,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             renderer.borrow_mut().clear_image();
             editor.borrow_mut().reset_for_new_file();
             // Панель «ⓘ»: источник - изображение, аудио-характеристик нет.
-            *current_media.borrow_mut() = Some((path.to_path_buf(), router::MediaKind::Image));
+            // Only a successful decode can establish a target for F2 or Ctrl+S.
+            *current_media.borrow_mut() = None;
+            ui.set_rename_open(false);
+            ui.set_overwrite_open(false);
             *audio_info.borrow_mut() = None;
             spawn_playlist_scan(path.to_path_buf());
             wake_hud();
@@ -2888,6 +2932,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
 
     // Открытие медиафайла: классификация, плейлист, декод/воспроизведение.
     let open_path: Rc<dyn Fn(PathBuf)> = {
+        let pause_show = pause_slideshow.clone();
         let early_video = Rc::clone(&early_video);
         let first = Cell::new(true);
         let can_leave = Rc::clone(&can_leave);
@@ -2935,7 +2980,28 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 return;
             }
             generation.fetch_add(1, Ordering::SeqCst);
+            audio::waveform::cancel_waveform();
             *history.borrow_mut() = Default::default();
+            ui.set_settings_open(false);
+            ui.set_audio_eq_open(false);
+            ui.set_audio_speed_open(false);
+            ui.set_audio_vol_open(false);
+            ui.set_video_speed_open(false);
+            ui.set_video_geo_open(false);
+            ui.set_video_color_open(false);
+            ui.set_video_crop_open(false);
+            if kind != Some(router::MediaKind::Audio) {
+                player.borrow().set_visualizer_enabled(false);
+            }
+            if kind != Some(router::MediaKind::Image) {
+                pause_show();
+                previous_image.borrow_mut().take();
+            } else if ui.get_media_mode() == 1
+                && previous_image.borrow().is_none()
+                && !editor.borrow().is_dirty()
+            {
+                *previous_image.borrow_mut() = renderer.borrow().image_pass().edit_snapshot();
+            }
             repeat.stop();
             upgrade.stop();
             editor.borrow_mut().reset_for_new_file();
@@ -2955,6 +3021,15 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 }
                 Some(router::MediaKind::Audio) => {
                     // Скрыть старое изображение: обложка придёт из метаданных.
+                    ui.set_audio_track_title(Default::default());
+                    ui.set_audio_artist(Default::default());
+                    ui.set_audio_album(Default::default());
+                    ui.set_audio_year(Default::default());
+                    ui.set_audio_format_badge(Default::default());
+                    ui.set_position_sec(0.);
+                    ui.set_duration_sec(0.);
+                    ui.set_position_text("0:00".into());
+                    ui.set_duration_text("0:00".into());
                     ui.set_media_mode(2);
                     ui.set_has_image(false);
                     ui.set_has_audio(true);
@@ -2995,7 +3070,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         .and_then(|n| n.to_str())
                         .unwrap_or("аудио")
                         .to_string();
-                    match player.borrow_mut().play(&path) {
+                    let opened = player.borrow_mut().play(&path);
+                    match opened {
                         Ok(()) => {
                             ui.set_has_audio(true);
                             ui.set_playing(true);
@@ -3057,6 +3133,14 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                             ui.window().request_redraw();
                         }
                         Err(err) => {
+                            player.borrow_mut().stop();
+                            ui.set_playing(false);
+                            ui.set_has_audio(false);
+                            ui.set_media_mode(0);
+                            ui.set_file_title(Default::default());
+                            ui.set_track_title(Default::default());
+                            *current_media.borrow_mut() = None;
+                            audio_timer.stop();
                             tracing::error!(target: "app", error = %err, "не удалось запустить воспроизведение");
                             ui.set_status_text(format!("Аудио: {err}").into());
                         }
@@ -3083,10 +3167,6 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     // Панели видео-инструментов закрыты, правки сброшены
                     // (новый файл — нейтральный стек; VideoPass.clear также
                     // сбрасывает свои правки при подключении источника).
-                    ui.set_video_speed_open(false);
-                    ui.set_video_geo_open(false);
-                    ui.set_video_color_open(false);
-                    ui.set_video_crop_open(false);
                     ui.set_video_compare_active(false);
                     *video_crop_editing.borrow_mut() = None;
                     *video_crop_drag.borrow_mut() = None;
