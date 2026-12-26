@@ -1086,6 +1086,7 @@ pub struct VideoPass {
     compare: bool,
     /// Активный покадровый шаг (ожидание кадров нового поколения).
     pending_step: Option<StepRequest>,
+    pub(crate) caption_limit: f32,
     // While stepping CPAL stays paused. Re-anchor its decoded PCM on resume.
     step_resume: Option<u64>,
     /// GL-инфраструктура цветокоррекции (создаётся лениво при первой правке
@@ -1128,6 +1129,7 @@ impl VideoPass {
             edits: VideoEdits::default(),
             compare: false,
             pending_step: None,
+            caption_limit: 1.0,
             step_resume: None,
             color_gfx: VideoColorGfx::default(),
         }
@@ -1970,7 +1972,9 @@ impl VideoPass {
         let left = x.max(0.);
         let top = y.max(0.);
         let width = ((x + w).min(vp_w as f32) - left).round().clamp(1., 4095.) as i32;
-        let height = ((y + h).min(vp_h as f32) - top).round().clamp(1., 4095.) as i32;
+        let height = ((y + h).min(vp_h as f32 * self.caption_limit) - top)
+            .round()
+            .clamp(1., 4095.) as i32;
         if let Some(subs) = &mut self.subs {
             subs.engine.set_frame_size(width, height);
         }

@@ -118,6 +118,7 @@ component DelayControl inherits HorizontalLayout {
     }
     entry := LineEdit {
         text: root.display;
+        min-width: 72px;
         horizontal-stretch: 1;
         accepted => {
             root.commit(self.text);

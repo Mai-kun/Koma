@@ -979,9 +979,9 @@ export component MainWindow inherits Window {
         y: 58px;
         width: min(root.width - 28px, 342px);
         height: 130px;
-        background: #e6151820;
+        background: rgba(21, 24, 32, 0.94);
         border-width: 1px;
-        border-color: #34ffffff;
+        border-color: rgba(255, 255, 255, 0.2);
         border-radius: 12px;
         clip: true;
         Text {
@@ -1000,14 +1000,19 @@ export component MainWindow inherits Window {
         }
     }
 
+    // Reserve room only while transport controls cover the picture.
+    property <length> caption-bottom: video-toolbar.visible ? video-toolbar.y - 6px
+        : root.hud-visible ? root.height - 70px : root.height;
+    out property <float> caption-limit: Math.clamp(root.caption-bottom / Math.max(1px, root.height), 0.25, 1);
+
     // Чистый текст субтитров (Plain Text): снизу по центру, над HUD.
     if root.has-video && root.subtitle-text != "" && !root.settings-open && !root.info-open: Rectangle {
         x: (parent.width - sub-text.width) / 2;
-        y: parent.height - self.height - 84px;
+        y: Math.max(0px, root.caption-bottom - self.height - 12px);
         width: min(parent.width - 48px, sub-text.preferred-width + 28px);
         height: sub-text.preferred-height + 16px;
         border-radius: 8px;
-        background: #aa000000;
+        background: rgba(0, 0, 0, 0.72);
 
         sub-text := Text {
             x: 14px;

@@ -1895,7 +1895,14 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     ui.window().set_rendering_notifier({
         let renderer = Rc::clone(&renderer);
         let nav_prof = Rc::clone(&nav_profile);
+        let window = ui.as_weak();
         move |state, api| {
+            if matches!(state, slint::RenderingState::BeforeRendering)
+                && let Some(ui) = window.upgrade()
+                && ui.get_has_video()
+            {
+                renderer.borrow_mut().video_pass_mut().caption_limit = ui.get_caption_limit();
+            }
             let is_after_rendering = matches!(state, slint::RenderingState::AfterRendering);
             renderer.borrow_mut().notify(state, api);
             if is_after_rendering
