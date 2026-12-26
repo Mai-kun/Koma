@@ -25,6 +25,7 @@
 //! hw-acceleration — см. [`crate::media::video_dec::video_thread`].
 
 use core::ffi::c_int;
+use std::cell::Cell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -147,7 +148,7 @@ unsafe fn select_format(
 /// `get_format` + `hw_device_ctx`. Возвращает `false`, если конфигурация
 /// недоступна (нет hw-конфига у кодека или устройство не создаётся) —
 /// вызывающий бесшовно открывает программный декодер.
-fn attach(ctx: *mut av::AVCodecContext) -> bool {
+fn attach(ctx: *mut av::AVCodecContext, keep: &Cell<Option<DeviceLease>>) -> bool {
     if detect_backend() == HwaccelBackend::None {
         return false;
     }
@@ -190,6 +191,19 @@ fn attach(ctx: *mut av::AVCodecContext) -> bool {
         return false;
     }
 
+    // A cancelled or failed codec open can drop its last context on this
+    // thread. Retain the VA driver through the opener's native TLS teardown,
+    // just as for decode workers. The joiner drops this independent reference.
+    if detect_backend() == HwaccelBackend::VaApi {
+        // SAFETY: av_hwdevice_ctx_create returned an owned reference above.
+        let codec_ref = unsafe { av::av_buffer_ref(device_ref) };
+        keep.set(Some(DeviceLease(device_ref)));
+        if codec_ref.is_null() {
+            return false;
+        }
+        device_ref = codec_ref;
+    }
+
     // SAFETY: свежий контекст до avcodec_open2. По контракту avcodec.h
     // libavcodec принимает владение исходной ссылкой. AvCodecCtx освобождает
     // контекст также при ошибке avcodec_open2.
@@ -210,7 +224,8 @@ fn attach(ctx: *mut av::AVCodecContext) -> bool {
 
 // Driver calls cannot be forcibly interrupted. Retain the single in-flight
 // worker (including a late destructor) until it exits. Other opens use SW.
-static DEVICE_OPEN: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+type DeviceWorker<L> = Mutex<Option<JoinHandle<Option<L>>>>;
+static DEVICE_OPEN: DeviceWorker<DeviceLease> = Mutex::new(None);
 const DEVICE_BUDGET: Duration = Duration::from_millis(1500);
 
 /// Keep the VA display alive until the decode thread, including native
@@ -224,7 +239,7 @@ unsafe impl Send for DeviceLease {}
 
 impl Drop for DeviceLease {
     fn drop(&mut self) {
-        // SAFETY: unique reference wrapper returned by av_buffer_ref.
+        // SAFETY: unique reference from av_hwdevice_ctx_create or av_buffer_ref.
         unsafe { av::av_buffer_unref(&mut self.0) };
     }
 }
@@ -252,11 +267,11 @@ pub(super) fn finish_device_open() -> bool {
     worker.is_none_or(|handle| handle.join().is_ok())
 }
 
-fn try_hardware<T: Send + 'static>(
-    slot: &Mutex<Option<JoinHandle<()>>>,
+fn try_hardware<T: Send + 'static, L: Send + 'static>(
+    slot: &DeviceWorker<L>,
     quit: &AtomicBool,
     budget: Duration,
-    open: impl FnOnce() -> Result<T, AvError> + Send + 'static,
+    open: impl FnOnce(&Cell<Option<L>>) -> Result<T, AvError> + Send + 'static,
 ) -> Result<T, AvError> {
     let start = Instant::now();
     let mut worker = slot
@@ -265,22 +280,29 @@ fn try_hardware<T: Send + 'static>(
     if worker.as_ref().is_some_and(|h| !h.is_finished()) {
         return Err(AvError::new(-1, "previous hw open still running"));
     }
-    if let Some(done) = worker.take() {
-        let _ = done.join();
-    }
     if quit.load(Ordering::Acquire) {
         return Err(AvError::new(-1, "hw open cancelled"));
     }
+    // Join and release any prior lease on the new worker, inside the open
+    // deadline. Even a finished Rust thread may still be running native TLS.
+    // Keep ownership in the slot if spawning the successor fails.
+    let (release, retired) = crossbeam_channel::bounded::<Option<JoinHandle<Option<L>>>>(1);
     // Rendezvous: after timeout the worker itself drops any late context.
     let (tx, rx) = crossbeam_channel::bounded(0);
-    *worker = Some(std::thread::Builder::new()
+    let successor = std::thread::Builder::new()
         .name("video-device".into())
         .spawn(move || {
-            if tx.send(open()).is_err() {
+            if let Ok(Some(done)) = retired.recv() {
+                let _ = done.join();
+            }
+            let keep = Cell::new(None);
+            if tx.send(open(&keep)).is_err() {
                 tracing::debug!(target: "video", elapsed_ms = start.elapsed().as_millis() as u64, "discarded late hw open");
             }
+            keep.into_inner()
         })
-        .map_err(|e| AvError::new(-1, &e.to_string()))?);
+        .map_err(|e| AvError::new(-1, &e.to_string()))?;
+    let _ = release.send(worker.replace(successor));
     loop {
         if quit.load(Ordering::Acquire) {
             return Err(AvError::new(-1, "hw open cancelled"));
@@ -309,8 +331,8 @@ pub fn open_decoder(
     // worker. The original remains exclusive to the demux/SW path.
     let mut owned = unsafe { ffi::AvCodecParams::copy_from_stream(params.as_mut_ptr()) }?;
     let start = Instant::now();
-    let result = try_hardware(&DEVICE_OPEN, quit, DEVICE_BUDGET, move || {
-        ffi::AvCodecCtx::open_decoder_par(owned.as_mut_ptr(), Some(&attach))
+    let result = try_hardware(&DEVICE_OPEN, quit, DEVICE_BUDGET, move |keep| {
+        ffi::AvCodecCtx::open_decoder_par(owned.as_mut_ptr(), Some(&|ctx| attach(ctx, keep)))
     });
     if quit.load(Ordering::Acquire) {
         return Err(AvError::new(-1, "video open cancelled"));
@@ -579,7 +601,7 @@ mod tests {
 
     #[test]
     fn late_device_is_owned_until_return_and_switches_skip_busy_driver() {
-        let worker = Mutex::new(None);
+        let worker: DeviceWorker<()> = Mutex::new(None);
         let quit = AtomicBool::new(false);
         let (release, gate) = crossbeam_channel::bounded(1);
         let (finished, observed) = crossbeam_channel::bounded(1);
@@ -589,13 +611,13 @@ mod tests {
                 self.0.send(()).expect("late device destroyed");
             }
         }
-        let late = try_hardware(&worker, &quit, Duration::from_millis(10), move || {
+        let late = try_hardware(&worker, &quit, Duration::from_millis(10), move |_| {
             gate.recv().expect("release simulated driver");
             Ok(Device(finished))
         });
         assert!(late.err().expect("deadline").message.contains("timeout"));
         for _ in 0..10 {
-            let busy = try_hardware(&worker, &quit, DEVICE_BUDGET, || Ok(()));
+            let busy = try_hardware(&worker, &quit, DEVICE_BUDGET, |_| Ok(()));
             assert!(busy.unwrap_err().message.contains("still running"));
         }
         assert!(observed.try_recv().is_err());
@@ -605,19 +627,41 @@ mod tests {
             .expect("late result dropped");
         worker.lock().unwrap().take().unwrap().join().unwrap();
         assert_eq!(
-            try_hardware(&worker, &quit, DEVICE_BUDGET, || Ok(42)).unwrap(),
+            try_hardware(&worker, &quit, DEVICE_BUDGET, |_| Ok(42)).unwrap(),
             42
         );
         worker.lock().unwrap().take().unwrap().join().unwrap();
     }
 
     #[test]
-    fn cancelled_device_does_not_wait_for_native_call_or_publish_it() {
+    fn cancelled_opener_keeps_lease_until_join() {
         let worker = Mutex::new(None);
         let quit = std::sync::Arc::new(AtomicBool::new(false));
         let cancel = quit.clone();
+        let lease = std::sync::Arc::new(());
+        let probe = std::sync::Arc::downgrade(&lease);
         let (release, gate) = crossbeam_channel::bounded(1);
-        let result = try_hardware(&worker, &quit, DEVICE_BUDGET, move || {
+        let result = try_hardware(&worker, &quit, DEVICE_BUDGET, move |keep| {
+            keep.set(Some(lease));
+            cancel.store(true, Ordering::Release);
+            gate.recv().unwrap();
+            Ok(())
+        });
+        assert!(result.unwrap_err().message.contains("cancelled"));
+        release.send(()).unwrap();
+        let retired = worker.lock().unwrap().take().unwrap().join().unwrap();
+        assert!(probe.upgrade().is_some());
+        drop(retired);
+        assert!(probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn cancelled_device_does_not_wait_for_native_call_or_publish_it() {
+        let worker: DeviceWorker<()> = Mutex::new(None);
+        let quit = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel = quit.clone();
+        let (release, gate) = crossbeam_channel::bounded(1);
+        let result = try_hardware(&worker, &quit, DEVICE_BUDGET, move |_| {
             cancel.store(true, Ordering::Release);
             gate.recv().expect("release simulated driver");
             Ok(())
@@ -625,15 +669,15 @@ mod tests {
         assert!(result.unwrap_err().message.contains("cancelled"));
         release.send(()).unwrap();
         worker.lock().unwrap().take().unwrap().join().unwrap();
-        assert!(try_hardware(&worker, &quit, DEVICE_BUDGET, || Ok(())).is_err());
+        assert!(try_hardware(&worker, &quit, DEVICE_BUDGET, |_| Ok(())).is_err());
         assert!(worker.lock().unwrap().is_none());
     }
 
     #[test]
     fn device_and_codec_open_failures_preserve_error() {
         for stage in ["av_hwdevice_ctx_create", "avcodec_open2"] {
-            let worker = Mutex::new(None);
-            let fail = try_hardware(&worker, &AtomicBool::new(false), DEVICE_BUDGET, move || {
+            let worker: DeviceWorker<()> = Mutex::new(None);
+            let fail = try_hardware(&worker, &AtomicBool::new(false), DEVICE_BUDGET, move |_| {
                 Err::<(), _>(AvError::new(-22, stage))
             })
             .unwrap_err();
