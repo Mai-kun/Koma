@@ -2,7 +2,7 @@
 //!
 //! Чистая логика без FFI/GL: соотношение сторон, поворот/отражение, кроп
 //! (нормированный прямоугольник + драг «start_rect + delta»), отображение
-//! слайдеров цвета на [`ColorAdjustment`], покадровый шаг и планирование
+//! слайдеров цвета на [`ColorAdjustment`], планирование
 //! перерисовки при скорости. Используется `video_pass.rs` (GPU-предпросмотр),
 //! `snapshot` (экспорт кадра) и `main.rs` (UI/undo). Все функции покрыты
 //! тестами — та же дисциплина, что у редактора изображений.
@@ -529,24 +529,6 @@ pub fn wall_delay_us(pts_us: u64, clock_us: u64, speed: f32) -> u64 {
     ((delta as f64 / f64::from(speed)).round() as u64).max(1)
 }
 
-/// Медиа-интервал кадра в мкс по FPS (0/бесконечность → 40 мс = 25 FPS).
-pub fn frame_interval_us(fps: f64) -> u64 {
-    if fps.is_finite() && fps > 0.1 && fps < 1000.0 {
-        ((1.0e6 / fps).round() as u64).max(1)
-    } else {
-        40_000
-    }
-}
-
-/// Цель покадрового шага: соседний кадр (`dir` = +1/−1) от текущего PTS.
-pub fn step_target_us(cur_pts: u64, dir: i8, interval_us: u64) -> u64 {
-    if dir >= 0 {
-        cur_pts.saturating_add(interval_us)
-    } else {
-        cur_pts.saturating_sub(interval_us)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Цвет: слайдеры ↔ ColorAdjustment
 // ---------------------------------------------------------------------------
@@ -797,22 +779,6 @@ mod tests {
         assert_eq!(wall_delay_us(1_000_000, 1_100_000, 2.0), 1);
         // Некорректная скорость не делит на ноль.
         assert_eq!(wall_delay_us(1_100_000, 1_000_000, 0.0), 100_000);
-    }
-
-    #[test]
-    fn frame_interval_from_fps() {
-        assert_eq!(frame_interval_us(25.0), 40_000);
-        assert_eq!(frame_interval_us(50.0), 20_000);
-        assert_eq!(frame_interval_us(0.0), 40_000, "неизвестный FPS → 25 FPS");
-        assert_eq!(frame_interval_us(f64::NAN), 40_000);
-    }
-
-    #[test]
-    fn step_targets_are_saturating() {
-        assert_eq!(step_target_us(1_000_000, 1, 40_000), 1_040_000);
-        assert_eq!(step_target_us(1_000_000, -1, 40_000), 960_000);
-        assert_eq!(step_target_us(0, -1, 40_000), 0, "без перемотки в минус");
-        assert_eq!(step_target_us(u64::MAX, 1, 40_000), u64::MAX);
     }
 
     // ---- Кроп: хит-тест и драг ----

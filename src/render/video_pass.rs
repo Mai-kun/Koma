@@ -883,11 +883,40 @@ fn rotation_for(quarters: u8) -> c_int {
     rotation_of(f64::from(quarters % 4) * 90.0)
 }
 
-/// Заявка покадрового шага: показать новейший декодированный кадр с
-/// `pts_us <= target` (после seek конвейера).
+/// FFmpeg emits decoded frames in presentation order. Keep the two
+/// candidates bracketing the boundary, even during long GOP preroll.
 #[derive(Debug, Clone, Copy)]
-struct StepRequest {
-    target_pts: u64,
+enum StepRequest {
+    Seek(u64),
+    Previous(u64),
+    Next(u64),
+}
+
+impl StepRequest {
+    fn boundary(self) -> u64 {
+        match self {
+            Self::Seek(t) => t,
+            Self::Previous(t) => t.saturating_sub(1),
+            Self::Next(t) => t.saturating_add(1),
+        }
+    }
+
+    fn candidate(self, pts: impl Iterator<Item = u64>) -> Option<usize> {
+        let boundary = self.boundary();
+        let mut last = None;
+        for (i, t) in pts.enumerate() {
+            if matches!(self, Self::Next(_)) {
+                if t >= boundary {
+                    return Some(i);
+                }
+            } else if t > boundary {
+                // A stream with a positive origin can start after a seek.
+                return last.or(Some(0));
+            }
+            last = Some(i);
+        }
+        last // stay on the last frame at EOF
+    }
 }
 
 /// Снимок кадра для экспорта (передаётся в `media::snapshot`).
@@ -982,6 +1011,8 @@ pub struct VideoPass {
     compare: bool,
     /// Активный покадровый шаг (ожидание кадров нового поколения).
     pending_step: Option<StepRequest>,
+    // While stepping CPAL stays paused. Re-anchor its decoded PCM on resume.
+    step_resume: Option<u64>,
     /// GL-инфраструктура цветокоррекции (создаётся лениво при первой правке
     /// цвета; программы компилируются один раз).
     color_gfx: VideoColorGfx,
@@ -1020,6 +1051,7 @@ impl VideoPass {
             edits: VideoEdits::default(),
             compare: false,
             pending_step: None,
+            step_resume: None,
             color_gfx: VideoColorGfx::default(),
         }
     }
@@ -1036,10 +1068,28 @@ impl VideoPass {
         self.compare = on;
     }
 
-    /// Заявка покадрового шага: после seek конвейера показать новейший
-    /// декодированный кадр с `pts <= target`. Работает на паузе.
-    pub fn begin_step(&mut self, target_pts: u64) {
-        self.pending_step = Some(StepRequest { target_pts });
+    pub fn step_anchor(&self) -> Option<u64> {
+        // Coalesce key repeats until there is another real frame to step from.
+        self.last_shown_pts.filter(|_| self.pending_step.is_none())
+    }
+
+    pub fn begin_step(&mut self, anchor: u64, forward: bool) {
+        self.on_seek();
+        self.on_sub_seek();
+        self.pending_step = Some(if forward {
+            StepRequest::Next(anchor)
+        } else {
+            StepRequest::Previous(anchor)
+        });
+        self.step_resume = Some(anchor);
+        // Keep relative commands tied to the frame, never to demux preroll.
+        if let Some(src) = &self.source {
+            src.clock.set_position_us(anchor);
+        }
+    }
+
+    pub fn step_resume_pts(&self) -> Option<u64> {
+        self.step_resume
     }
 
     /// Захват показанного кадра для снимка: `av_frame_ref` (дёшево, без
@@ -1240,6 +1290,12 @@ impl VideoPass {
             .is_some_and(|s| s.ended.load(Ordering::Acquire) == s.serial.load(Ordering::Acquire))
     }
 
+    pub fn playback_drained(&self) -> bool {
+        self.pending_step.is_none()
+            && self.queue.is_empty()
+            && self.source.as_ref().is_some_and(|s| s.frame_rx.is_empty())
+    }
+
     /// Информация о видео (для UI).
     #[allow(dead_code)]
     pub fn info(&self) -> Option<&VideoInfo> {
@@ -1259,10 +1315,11 @@ impl VideoPass {
         self.audio_deadline = None;
         self.queue.clear();
         self.current = None;
-        self.pending_step = None;
-        if let Some(source) = &self.source {
-            self.begin_step(source.clock.position_us());
-        }
+        self.step_resume = None;
+        self.pending_step = self
+            .source
+            .as_ref()
+            .map(|source| StepRequest::Seek(source.clock.position_us()));
         self.wall_last = None;
         self.last_shown_pts = None;
     }
@@ -1295,6 +1352,7 @@ impl VideoPass {
         self.edits = VideoEdits::default();
         self.compare = false;
         self.pending_step = None;
+        self.step_resume = None;
     }
 
     fn clear_subtitles(&mut self) {
@@ -1611,12 +1669,8 @@ impl VideoPass {
             }
         }
 
-        // ---- Покадровый шаг: новейший декодированный кадр <= target ----
-        // Шаг выполняется на паузе: seek конвейера (player.seek) инкременти-
-        // рует serial, аудиокольцо осушается и аудиодекодер перематывается —
-        // снятие с паузы стартует ровно с показанного кадра (без старых
-        // остатков PCM из rtrb). Здесь остаётся добрать кадры нового
-        // поколения и показать нужный.
+        // An ordinary seek preserves its requested clock even between frames.
+        // Stepping instead adopts the adjacent decoded PTS while paused.
         if let Some(step) = self.pending_step {
             // Дренаж конвейера без LOOKAHEAD-границ: очереди конечны
             // (обратное давление демультиплексора); устаревшие поколения — дроп.
@@ -1625,10 +1679,10 @@ impl VideoPass {
                     FrameMsg::Frame(f) if f.serial == cur_serial => {
                         // Only the last frame before the target and the first
                         // at/after it are needed, even for long GOPs.
-                        if f.pts_us <= step.target_pts {
+                        if f.pts_us <= step.boundary() {
                             self.queue.clear();
                         }
-                        let reached = f.pts_us >= step.target_pts;
+                        let reached = f.pts_us >= step.boundary();
                         self.queue.push_back(f);
                         if reached {
                             break;
@@ -1638,19 +1692,9 @@ impl VideoPass {
                     _ => self.dropped += 1,
                 }
             }
-            let have_target = self.queue.iter().any(|f| f.pts_us >= step.target_pts);
+            let have_target = self.queue.iter().any(|f| f.pts_us >= step.boundary());
             if have_target || (self.is_ended() && frame_rx.is_empty()) {
-                // Новейший кадр с pts <= target (порядок показа): предыдущие —
-                // дроп (быстрый показ, без размножения шага).
-                let mut idx = None;
-                for (i, f) in self.queue.iter().enumerate() {
-                    if f.pts_us <= step.target_pts {
-                        idx = Some(i);
-                    } else {
-                        break;
-                    }
-                }
-                if let Some(i) = idx.or_else(|| (!self.queue.is_empty()).then_some(0)) {
+                if let Some(i) = step.candidate(self.queue.iter().map(|f| f.pts_us)) {
                     self.dropped += i as u64;
                     self.queue.drain(0..i);
                     if let Some(f) = self.queue.pop_front() {
@@ -1661,15 +1705,15 @@ impl VideoPass {
                             Ok(()) => {
                                 upload_us = upload.map(|start| start.elapsed().as_micros() as u64);
                                 self.last_shown_pts = self.current.as_ref().map(|c| c.frame.pts_us);
-                                // Часы — на позицию показанного кадра:
-                                // снятие с паузы продолжит с этой точки.
-                                if paused {
+                                if paused && !matches!(step, StepRequest::Seek(_)) {
+                                    self.step_resume = Some(pts);
                                     clock.set_position_us(pts);
+                                    tracing::info!(target: "video", pts_us = pts, serial = cur_serial, "frame step");
                                 }
                                 tracing::debug!(
                                     target: "video",
                                     pts_us = pts,
-                                    target_us = step.target_pts,
+                                    target_us = step.boundary(),
                                     at_end = !have_target,
                                     "видео: покадровый шаг"
                                 );
@@ -2852,6 +2896,37 @@ impl Drop for VideoPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vfr_step_uses_adjacent_decoded_timestamps() {
+        let pts = [0, 17_000, 18_000, 207_000, 240_000, 700_000];
+        for (index, anchor) in pts.into_iter().enumerate() {
+            for (step, expected) in [
+                (StepRequest::Previous(anchor), index.saturating_sub(1)),
+                (StepRequest::Next(anchor), (index + 1).min(pts.len() - 1)),
+            ] {
+                assert_eq!(step.candidate(pts.into_iter()), Some(expected));
+            }
+        }
+        assert_eq!(
+            StepRequest::Seek(200_000).candidate(pts.into_iter()),
+            Some(2)
+        );
+        assert_eq!(StepRequest::Next(0).candidate([].into_iter()), None);
+    }
+
+    #[test]
+    fn stepping_skips_duplicate_timestamps_in_both_directions() {
+        let pts = [0, 10_000, 10_000, 100_000];
+        assert_eq!(
+            StepRequest::Next(10_000).candidate(pts.into_iter()),
+            Some(3)
+        );
+        assert_eq!(
+            StepRequest::Previous(10_000).candidate(pts.into_iter()),
+            Some(0)
+        );
+    }
 
     #[test]
     fn audio_deadline_smooths_buffer_steps_and_stops_at_underrun() {

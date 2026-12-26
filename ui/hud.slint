@@ -49,6 +49,10 @@ export component Hud inherits Rectangle {
     in property <string> position-text: "";
     in property <string> duration-text: "";
     in property <string> track-title: "";
+    property <bool> scrubbing: false;
+    changed track-title => { root.scrubbing = false; }
+    changed duration-sec => { root.scrubbing = false; }
+    changed has-playback => { root.scrubbing = false; }
     in property <float> volume: 1.0;
     in property <bool> muted: false;
     in property <bool> hud-visible: true;
@@ -243,6 +247,9 @@ export component Hud inherits Rectangle {
                     height: 36px;
                     horizontal-stretch: 1;
                     min-width: 48px;
+                    property <float> pointer-ratio: Math.clamp(timeline-ta.mouse-x / Math.max(timeline-ta.width, 1px), 0, 1);
+                    property <float> progress: root.scrubbing ? self.pointer-ratio :
+                        (root.duration-sec > 0.0 ? Math.clamp(root.position-sec / root.duration-sec, 0, 1) : 0.0);
 
                     timeline-track := Rectangle {
                         x: 0px;
@@ -264,7 +271,7 @@ export component Hud inherits Rectangle {
                             y: (parent.height - 22px) / 2;
                             height: 22px;
                             width: 100%;
-                            property <float> progress-ratio: root.duration-sec > 0.0 ? Math.clamp(root.position-sec / root.duration-sec, 0, 1) : 0.0;
+                            property <float> progress-ratio: timeline.progress;
                             for p[idx] in root.waveform-peaks: Rectangle {
                                 x: parent.width * idx / Math.max(1, root.waveform-peaks.length);
                                 width: Math.max(1.5px, parent.width / Math.max(1, root.waveform-peaks.length) - 0.5px);
@@ -291,9 +298,7 @@ export component Hud inherits Rectangle {
                         Rectangle {
                             x: 0px;
                             y: (parent.height - 6px) / 2;
-                            width: root.duration-sec > 0.0
-                                ? parent.width * Math.clamp(root.position-sec / root.duration-sec, 0, 1)
-                                : 0px;
+                            width: parent.width * timeline.progress;
                             height: 6px;
                             border-radius: 3px;
                             background: timeline-ta.has-hover ? #9cbcff : #7aa2ff;
@@ -301,7 +306,7 @@ export component Hud inherits Rectangle {
 
                         // Ползунок текущей позиции (thumb)
                         if root.duration-sec > 0.0: Rectangle {
-                            x: parent.width * Math.clamp(root.position-sec / root.duration-sec, 0, 1) - 6px;
+                            x: parent.width * timeline.progress - 6px;
                             y: (parent.height - 14px) / 2;
                             width: 12px;
                             height: 14px;
@@ -339,21 +344,23 @@ export component Hud inherits Rectangle {
                         height: 100%;
                         mouse-cursor: pointer;
 
-                        moved => {
-                            if self.pressed && root.duration-sec > 0.0 {
-                                root.seek-to(root.duration-sec * Math.clamp(self.mouse-x / Math.max(self.width, 1px), 0, 1));
-                            }
-                        }
-
-                        clicked => {
-                            if root.duration-sec > 0.0 {
-                                root.seek-to(root.duration-sec * Math.clamp(self.mouse-x / Math.max(self.width, 1px), 0, 1));
+                        // Предпросмотр без перемотки декодера на каждое движение.
+                        pointer-event(ev) => {
+                            if ev.kind == PointerEventKind.cancel {
+                                root.scrubbing = false;
+                            } else if ev.button == PointerEventButton.left {
+                                if ev.kind == PointerEventKind.down {
+                                    root.scrubbing = root.duration-sec > 0.0;
+                                } else if ev.kind == PointerEventKind.up && root.scrubbing {
+                                    root.scrubbing = false;
+                                    root.seek-to(root.duration-sec * timeline.pointer-ratio);
+                                }
                             }
                         }
                     }
 
                     // Всплывающее время при наведении на таймлайн
-                    if timeline-ta.has-hover && root.duration-sec > 0.0: Rectangle {
+                    if (timeline-ta.has-hover || root.scrubbing) && root.duration-sec > 0.0: Rectangle {
                         x: Math.clamp(timeline-ta.mouse-x - self.width / 2, 0px, parent.width - self.width);
                         y: -self.height - 6px;
                         width: hover-time-txt.preferred-width + 12px;
@@ -363,7 +370,7 @@ export component Hud inherits Rectangle {
                         border-width: 1px;
                         border-color: #ffffff26;
 
-                        property <float> hover-ratio: Math.clamp(timeline-ta.mouse-x / Math.max(parent.width, 1px), 0, 1);
+                        property <float> hover-ratio: timeline.pointer-ratio;
                         property <int> total-s: Math.round(root.duration-sec * self.hover-ratio);
                         property <int> mins: Math.floor(self.total-s / 60);
                         property <int> secs: self.total-s - self.mins * 60;

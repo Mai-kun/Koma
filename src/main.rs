@@ -82,6 +82,23 @@ fn pick_file() -> Option<PathBuf> {
     path
 }
 
+fn seek_target_us(seconds: f32, duration_us: u64) -> u64 {
+    let target = (f64::from(seconds.max(0.0)) * 1.0e6).round() as u64;
+    if duration_us == 0 {
+        target
+    } else {
+        target.min(duration_us - 1)
+    }
+}
+
+#[test]
+fn timeline_seek_clamps_before_exact_video_end() {
+    assert_eq!(seek_target_us(-0.2, 1_000), 0);
+    assert_eq!(seek_target_us(2.5, 0), 2_500_000);
+    assert_eq!(seek_target_us(36_000.0, 35_999_999_999), 35_999_999_998);
+    assert_eq!(seek_target_us(1.0, 1), 0);
+}
+
 /// Формат времени «M:SS» / «H:MM:SS» из микросекунд.
 fn fmt_time(us: u64) -> String {
     let total = us / 1_000_000;
@@ -1312,6 +1329,39 @@ fn arm_hud_hide(timer: &Rc<slint::Timer>, weak: &slint::Weak<MainWindow>) {
     );
 }
 
+// A failed Video -> Video transition never enters another renderer mode.
+// Drop the retained frame and session together before another command can run.
+fn fail_video(
+    player: &RefCell<player::Player>,
+    renderer: &RefCell<render::Renderer>,
+    ui: &MainWindow,
+    error: impl std::fmt::Display,
+) {
+    player.borrow_mut().stop();
+    renderer
+        .borrow_mut()
+        .set_media_mode(render::ActiveMediaMode::Empty);
+    ui.set_media_mode(0);
+    ui.set_has_video(false);
+    ui.set_has_audio(false);
+    ui.set_playing(false);
+    ui.set_subtitle_text(Default::default());
+    ui.set_track_title(Default::default());
+    ui.set_file_title(Default::default());
+    ui.set_position_sec(0.0);
+    ui.set_position_text("0:00".into());
+    ui.set_duration_sec(0.0);
+    ui.set_duration_text("0:00".into());
+    ui.set_video_crop_open(false);
+    ui.set_video_speed_open(false);
+    ui.set_video_geo_open(false);
+    ui.set_video_color_open(false);
+    ui.set_video_compare_active(false);
+    ui.set_info_open(false);
+    ui.set_status_text(format!("Видео: {error}").into());
+    ui.window().request_redraw();
+}
+
 fn report_video_error(
     player: &RefCell<player::Player>,
     renderer: &RefCell<render::Renderer>,
@@ -1322,15 +1372,32 @@ fn report_video_error(
         .video_session()
         .and_then(|session| session.take_error());
     if let Some(error) = error {
-        player.borrow_mut().stop();
-        renderer.borrow_mut().clear_video();
-        ui.set_playing(false);
-        ui.set_status_text(format!("Видео: {error}").into());
-        ui.window().request_redraw();
+        fail_video(player, renderer, ui, error);
         true
     } else {
         false
     }
+}
+
+// Incomplete pairs are inert. Reject sub-tick loops that would repeatedly
+// invalidate queued audio and video before the decoder can make progress.
+fn video_loop_target(a: Option<u64>, b: Option<u64>, position: u64) -> Option<u64> {
+    let (a, b) = (a?, b?);
+    (b.saturating_sub(a) >= 100_000 && position >= b).then_some(a)
+}
+
+#[test]
+fn segment_restarts_at_exact_media_time_only_after_valid_b() {
+    let a = Some(8_000_000_001);
+    let b = Some(8_000_100_001);
+    assert_eq!(video_loop_target(a, None, u64::MAX), None);
+    assert_eq!(video_loop_target(None, b, u64::MAX), None);
+    assert_eq!(video_loop_target(b, a, u64::MAX), None);
+    assert_eq!(video_loop_target(a, a, u64::MAX), None);
+    assert_eq!(video_loop_target(a, Some(8_000_100_000), u64::MAX), None);
+    assert_eq!(video_loop_target(a, b, 8_000_100_000), None);
+    assert_eq!(video_loop_target(a, b, 8_000_100_001), a);
+    assert_eq!(video_loop_target(a, b, u64::MAX), a);
 }
 
 /// Один тик таймера видео (Repeating, 8 мс): субтитры, петля A <-> B,
@@ -1346,8 +1413,8 @@ fn video_tick(
     player: &Rc<RefCell<player::Player>>,
     weak: &slint::Weak<MainWindow>,
     hud_last: &Rc<Cell<Option<Instant>>>,
-    vloop_a: &Rc<Cell<Option<f32>>>,
-    vloop_b: &Rc<Cell<Option<f32>>>,
+    vloop_a: &Rc<Cell<Option<u64>>>,
+    vloop_b: &Rc<Cell<Option<u64>>>,
     timer: &Rc<slint::Timer>,
 ) {
     let Some(ui) = weak.upgrade() else { return };
@@ -1369,15 +1436,20 @@ fn video_tick(
     // за тем же seek'ом (единый demux-поток), кольцо осушается.
     if ui.get_has_video()
         && ui.get_playing()
-        && let (Some(a_sec), Some(b_sec)) = (vloop_a.get(), vloop_b.get())
-        && a_sec < b_sec
-        && player
-            .borrow()
-            .position_us()
-            .is_some_and(|p| p >= (b_sec as f64 * 1.0e6) as u64)
+        && vloop_a.get().is_some()
+        && vloop_b.get().is_some()
+        && let Some(a_us) = video_loop_target(vloop_a.get(), vloop_b.get(), {
+            let pos = player.borrow().position_us();
+            pos.unwrap_or_default()
+        })
     {
-        let a_us = (a_sec as f64 * 1.0e6) as u64;
-        let _ = player.borrow_mut().seek(a_us);
+        tracing::debug!(target: "video", a_us, "A/B loop");
+        let a_sec = a_us as f32 / 1.0e6;
+        if let Err(error) = player.borrow_mut().seek(a_us) {
+            ui.set_status_text(format!("A/B: {error}").into());
+            ui.invoke_video_reset_loop();
+            return;
+        }
         renderer.borrow_mut().video_pass_mut().on_seek();
         renderer.borrow_mut().video_pass_mut().on_sub_seek();
         ui.set_position_sec(a_sec);
@@ -1416,6 +1488,10 @@ fn video_tick(
             ui.window().request_redraw();
         }
         None if !ui.get_playing() && !ui.get_video_crop_open() => {
+            if let Some(pts) = renderer.borrow().video_pass().step_resume_pts() {
+                ui.set_position_sec(pts as f32 / 1.0e6);
+                ui.set_position_text(fmt_time(pts).into());
+            }
             // Пауза/конец и шаг не активен: таймер больше не нужен
             // (0% CPU на паузе — инвариант энергосбережения).
             timer.stop();
@@ -2256,8 +2332,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     let audio_edit_history = Rc::new(RefCell::new(audio::edit::AudioEditHistory::default()));
     let export_formats = Rc::new(RefCell::new(Vec::<audio::export::AudioExportFormat>::new()));
     let export_cancel_flag = Rc::new(RefCell::new(None::<Arc<AtomicBool>>));
-    let loop_a: Rc<Cell<Option<f32>>> = Rc::new(Cell::new(None));
-    let loop_b: Rc<Cell<Option<f32>>> = Rc::new(Cell::new(None));
+    let loop_a: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
+    let loop_b: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
     let hud_hide_timer = Rc::new(slint::Timer::default());
     // Таймер перерисовки видео: живёт только пока видео играет (энергия -
     // AGENT.md, инвариант про постоянные таймеры). Стабильный Repeating-тик
@@ -2832,8 +2908,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         }
                         Err(err) => {
                             tracing::error!(target: "app", error = %err, "не удалось открыть видео");
-                            ui.set_status_text(format!("Видео: {err}").into());
-                            ui.set_playing(false);
+                            *current_media.borrow_mut() = None;
+                            *video_prefs.borrow_mut() = VideoPrefs::default();
+                            refresh_settings_panel(&ui, &video_prefs.borrow());
+                            fail_video(&player, &renderer, &ui, err);
                         }
                     }
                 }
@@ -2910,6 +2988,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
 
     // Окончание трека: авто-переключение с учётом RepeatMode и Shuffle.
     let track_ended: Rc<dyn Fn()> = {
+        let start_video_timer = Rc::clone(&start_video_timer);
         let playlist = Rc::clone(&playlist);
         let player = Rc::clone(&player);
         let renderer = Rc::clone(&renderer);
@@ -2939,6 +3018,30 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 Some(path) => {
                     open_path(path);
                 }
+                None if player.borrow().has_video() => {
+                    // No next item. Keep the session and its edits, parked at
+                    // the start so Space replays even with unknown duration.
+                    let mut player = player.borrow_mut();
+                    player.pause();
+                    ui.set_playing(false);
+                    if let Err(error) = player.seek(0) {
+                        ui.set_status_text(format!("Видео: {error}").into());
+                        return;
+                    }
+                    drop(player);
+                    {
+                        let mut renderer = renderer.borrow_mut();
+                        let pass = renderer.video_pass_mut();
+                        pass.on_pause_changed(true);
+                        pass.on_seek();
+                        pass.on_sub_seek();
+                    }
+                    ui.set_subtitle_text(Default::default());
+                    ui.set_position_sec(0.0);
+                    ui.set_position_text("0:00".into());
+                    start_video_timer();
+                    ui.window().request_redraw();
+                }
                 None => {
                     player.borrow_mut().stop();
                     // Видео кончилось: последний кадр больше не нужен (экран - фон).
@@ -2958,6 +3061,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     // таймлайна обновляются только при видимом HUD (~12 Гц).
     let audio_underruns_last = Rc::new(Cell::new(0u64));
     let audio_poll = {
+        let loop_a = Rc::clone(&loop_a);
+        let loop_b = Rc::clone(&loop_b);
         let ui = ui.as_weak();
         let player = Rc::clone(&player);
         let timer = Rc::clone(&audio_timer);
@@ -3008,12 +3113,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 timer.stop();
                 return;
             }
-            // Видео без аудиопотока: конец по EOF + близости позиции к концу
-            // (с аудио конец приходит через AudioEvent::Ended). EOF demux
-            // означает «файл прочитан»: короткий файл целиком влезает в
-            // очереди пакетов, и флаг взводится за секунды до конца показа -
-            // авто-переключение только когда часы почти дошли до конца
-            // (приостановленный рендер не переключает трек).
+            // Decoder EOF can precede the last visible frame. An active
+            // segment takes precedence over playlist repeat, even at EOF.
             {
                 let p = player.borrow();
                 if p.has_video()
@@ -3021,10 +3122,12 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     && p.video_ended()
                     && ui.get_playing()
                 {
-                    let dur_us = (ui.get_duration_sec() * 1.0e6) as u64;
+                    let duration = p.video_session().and_then(|s| s.info.duration_us);
                     let pos_us = p.position_us().unwrap_or(0);
-                    let near_end = dur_us == 0 || pos_us.saturating_add(20_000) >= dur_us;
-                    if near_end {
+                    if duration.is_none_or(|d| pos_us >= d)
+                        && renderer.borrow().video_pass().playback_drained()
+                        && video_loop_target(loop_a.get(), loop_b.get(), pos_us).is_none()
+                    {
                         drop(p);
                         ui.set_playing(false);
                         track_ended();
@@ -4053,6 +4156,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         ui.on_toggle_play(move || {
             let Some(ui) = weak.upgrade() else { return };
             let mut player = player.borrow_mut();
+            if !player.has_video() && ui.get_media_mode() != 2 {
+                return;
+            }
             if ui.get_playing() {
                 player.pause();
                 // После остановки таймеров HUD может открыться уже на паузе.
@@ -4070,18 +4176,34 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         .borrow_mut()
                         .video_pass_mut()
                         .on_pause_changed(true);
-                    video_timer.stop();
+                    // A seek already in flight must still finish after Pause.
+                    if renderer
+                        .borrow_mut()
+                        .video_pass_mut()
+                        .redraw_delay()
+                        .is_none()
+                    {
+                        video_timer.stop();
+                    }
                 }
             } else {
                 // Трек на конце - начать с нуля.
                 let dur_us = (ui.get_duration_sec() * 1.0e6) as u64;
                 let pos = player.position_us().unwrap_or(0);
-                if dur_us > 0 && pos.saturating_add(500_000) >= dur_us {
-                    let _ = player.seek(0);
-                    if player.has_video() {
-                        renderer.borrow_mut().video_pass_mut().on_seek();
-                        renderer.borrow_mut().video_pass_mut().on_sub_seek();
+                let step = renderer.borrow().video_pass().step_resume_pts();
+                if let Some(pts) = step.filter(|_| player.has_video()) {
+                    // The search generation buffered PCM at its preroll point.
+                    // Invalidate it before CPAL can consume a sample.
+                    if let Err(err) = player.seek(pts) {
+                        ui.set_status_text(format!("Видео: {err}").into());
+                        return;
                     }
+                    let mut renderer = renderer.borrow_mut();
+                    renderer.video_pass_mut().on_seek();
+                    renderer.video_pass_mut().on_sub_seek();
+                } else if !player.has_video() && dur_us > 0 && pos.saturating_add(500_000) >= dur_us
+                {
+                    let _ = player.seek(0);
                     ui.set_position_sec(0.0);
                     ui.set_position_text("0:00".into());
                 }
@@ -4125,12 +4247,16 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             // границы (и Right-arrow до упора) давал pos_us > duration_us -
             // av_seek_frame/symphonia ругались в консоль и сыпали warn'ы
             // декодера. Точная граница = последняя микросекунда потока.
-            let dur_us = (ui.get_duration_sec() * 1.0e6) as u64;
-            let mut us = (sec.max(0.0) * 1.0e6) as u64;
-            if dur_us > 0 {
-                us = us.min(dur_us.saturating_sub(1));
+            let dur_us = player
+                .borrow()
+                .video_session()
+                .and_then(|session| session.info.duration_us)
+                .unwrap_or_else(|| (f64::from(ui.get_duration_sec()) * 1.0e6).round() as u64);
+            let us = seek_target_us(sec, dur_us);
+            if let Err(error) = player.borrow_mut().seek(us) {
+                ui.set_status_text(format!("Ошибка перемотки: {error}").into());
+                return;
             }
-            let _ = player.borrow_mut().seek(us);
             // Видео: сброс локальных Instant-часов (кадры нового поколения),
             // пересборка трека субтитров (дубли перемотанного диапазона).
             renderer.borrow_mut().video_pass_mut().on_seek();
@@ -4138,7 +4264,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             if player.borrow().has_video() {
                 start_video_timer();
             }
-            ui.set_position_sec(sec.max(0.0));
+            ui.set_position_sec(us as f32 / 1.0e6);
             ui.set_position_text(fmt_time(us).into());
             ui.window().request_redraw();
         });
@@ -4210,13 +4336,13 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             } else {
                 let us = player.borrow().position_us().unwrap_or(0);
                 let pos_sec = us as f32 / 1.0e6;
-                loop_a.set(Some(pos_sec));
+                loop_a.set(Some(us));
                 ui.set_audio_has_loop_a(true);
                 ui.set_audio_loop_a_sec(pos_sec);
                 ui.set_audio_loop_a_text(fmt_time(us).into());
             }
-            let a_us = loop_a.get().map(|s| (s * 1.0e6) as u64);
-            let b_us = loop_b.get().map(|s| (s * 1.0e6) as u64);
+            let a_us = loop_a.get();
+            let b_us = loop_b.get();
             // Video loops must seek the demuxer and the audio clock together.
             if !player.borrow().has_video() {
                 player.borrow().set_loop(a_us, b_us);
@@ -4238,13 +4364,13 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             } else {
                 let us = player.borrow().position_us().unwrap_or(0);
                 let pos_sec = us as f32 / 1.0e6;
-                loop_b.set(Some(pos_sec));
+                loop_b.set(Some(us));
                 ui.set_audio_has_loop_b(true);
                 ui.set_audio_loop_b_sec(pos_sec);
                 ui.set_audio_loop_b_text(fmt_time(us).into());
             }
-            let a_us = loop_a.get().map(|s| (s * 1.0e6) as u64);
-            let b_us = loop_b.get().map(|s| (s * 1.0e6) as u64);
+            let a_us = loop_a.get();
+            let b_us = loop_b.get();
             // Video loops must seek the demuxer and the audio clock together.
             if !player.borrow().has_video() {
                 player.borrow().set_loop(a_us, b_us);
@@ -4459,18 +4585,35 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let weak = ui.as_weak();
         ui.on_video_set_point_a(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if loop_a.get().is_some() && loop_b.get().is_none() {
+            if !player.borrow().has_video() {
+                return;
+            }
+            if loop_a.get().is_some() {
                 loop_a.set(None);
                 ui.set_audio_has_loop_a(false);
                 ui.set_audio_loop_a_sec(0.0);
                 ui.set_audio_loop_a_text("".into());
             } else {
-                let us = player.borrow().position_us().unwrap_or(0);
+                let p = player.borrow();
+                let Some(us) = p.position_us() else { return };
+                let us = us.min(
+                    p.video_session()
+                        .and_then(|s| s.info.duration_us)
+                        .unwrap_or(u64::MAX),
+                );
+                if loop_b.get().is_some()
+                    && video_loop_target(Some(us), loop_b.get(), u64::MAX).is_none()
+                {
+                    ui.set_status_text("Петля A–B должна длиться не менее 100 мс".into());
+                    return;
+                }
                 let pos_sec = us as f32 / 1.0e6;
-                loop_a.set(Some(pos_sec));
+                loop_a.set(Some(us));
                 ui.set_audio_has_loop_a(true);
                 ui.set_audio_loop_a_sec(pos_sec);
-                ui.set_audio_loop_a_text(fmt_time(us).into());
+                ui.set_audio_loop_a_text(
+                    format!("{}.{:03}", fmt_time(us), (us / 1000) % 1000).into(),
+                );
             }
         });
     }
@@ -4481,18 +4624,35 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let weak = ui.as_weak();
         ui.on_video_set_point_b(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if loop_b.get().is_some() && loop_a.get().is_none() {
+            if !player.borrow().has_video() {
+                return;
+            }
+            if loop_b.get().is_some() {
                 loop_b.set(None);
                 ui.set_audio_has_loop_b(false);
                 ui.set_audio_loop_b_sec(0.0);
                 ui.set_audio_loop_b_text("".into());
             } else {
-                let us = player.borrow().position_us().unwrap_or(0);
+                let p = player.borrow();
+                let Some(us) = p.position_us() else { return };
+                let us = us.min(
+                    p.video_session()
+                        .and_then(|s| s.info.duration_us)
+                        .unwrap_or(u64::MAX),
+                );
+                if loop_a.get().is_some()
+                    && video_loop_target(loop_a.get(), Some(us), u64::MAX).is_none()
+                {
+                    ui.set_status_text("Петля A–B должна длиться не менее 100 мс".into());
+                    return;
+                }
                 let pos_sec = us as f32 / 1.0e6;
-                loop_b.set(Some(pos_sec));
+                loop_b.set(Some(us));
                 ui.set_audio_has_loop_b(true);
                 ui.set_audio_loop_b_sec(pos_sec);
-                ui.set_audio_loop_b_text(fmt_time(us).into());
+                ui.set_audio_loop_b_text(
+                    format!("{}.{:03}", fmt_time(us), (us / 1000) % 1000).into(),
+                );
             }
         });
     }
@@ -4513,11 +4673,6 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         });
     }
     {
-        // Покадровый шаг (+1/-1 кадр): пауза, seek конвейера к соседнему
-        // кадру (аудиокольцо осушается, аудиодекодер перематывается) и
-        // показ новейшего кадра <= цели в VideoPass (begin_step). Снятие
-        // с паузы стартует ровно с показанного кадра — без старых остатков
-        // PCM из rtrb.
         let player = Rc::clone(&player);
         let renderer = Rc::clone(&renderer);
         let video_timer = Rc::clone(&video_timer);
@@ -4529,6 +4684,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             if !ui.get_has_video() {
                 return;
             }
+            let Some(anchor) = renderer.borrow().video_pass().step_anchor() else {
+                return;
+            };
             // Шаг ставит видео на паузу (та же ветка, что у toggle-play).
             if ui.get_playing() {
                 player.borrow_mut().pause();
@@ -4540,20 +4698,26 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     .on_pause_changed(true);
                 video_timer.stop();
             }
-            let fps = player.borrow().video_session().map_or(0.0, |s| s.info.fps);
-            let interval = video_tools::frame_interval_us(fps);
-            let cur = player.borrow().position_us().unwrap_or(0);
-            let dur_us = (ui.get_duration_sec() * 1.0e6) as u64;
-            let target = video_tools::step_target_us(cur, if dir < 0 { -1 } else { 1 }, interval);
-            if dir > 0 && dur_us > 0 && target >= dur_us {
-                return; // за концом потока кадров нет
+            let forward = dir > 0;
+            if !forward && anchor == 0 {
+                return;
             }
-            let _ = player.borrow_mut().seek(target);
-            renderer.borrow_mut().video_pass_mut().on_seek();
-            renderer.borrow_mut().video_pass_mut().on_sub_seek();
-            renderer.borrow_mut().video_pass_mut().begin_step(target);
-            ui.set_position_sec(target as f32 / 1.0e6);
-            ui.set_position_text(fmt_time(target).into());
+            // Some containers index keyframes by DTS. Give B-frame reordering
+            // and coarse time bases room before the previous-frame boundary.
+            // Only decoded PTS determines which frame is chosen.
+            let search = if forward {
+                anchor
+            } else {
+                anchor.saturating_sub(500_000)
+            };
+            if let Err(err) = player.borrow_mut().seek(search) {
+                ui.set_status_text(format!("Видео: {err}").into());
+                return;
+            }
+            renderer
+                .borrow_mut()
+                .video_pass_mut()
+                .begin_step(anchor, forward);
             // Тик держится, пока шаг добирает кадры (затем сам остановится).
             start_video_timer();
             ui.window().request_redraw();

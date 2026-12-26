@@ -328,6 +328,8 @@ export component VideoToolbar inherits Rectangle {
     callback set-point-a();
     callback set-point-b();
     callback reset-loop();
+    in property <int> repeat-mode;
+    callback toggle-repeat();
     callback toggle-speed();
     callback toggle-geo();
     callback toggle-color();
@@ -374,6 +376,7 @@ export component VideoToolbar inherits Rectangle {
         btn-fwd.has-hover ? btn-fwd.tooltip :
         btn-la.has-hover ? btn-la.tooltip :
         btn-lb.has-hover ? btn-lb.tooltip :
+        btn-repeat.has-hover ? btn-repeat.tooltip :
         btn-rst.has-hover ? btn-rst.tooltip :
         spd-ta.has-hover ? ("Скорость воспроизведения (" + root.speed-text + ")") :
         btn-geo.has-hover ? btn-geo.tooltip :
@@ -390,6 +393,7 @@ export component VideoToolbar inherits Rectangle {
         btn-fwd.has-hover ? (bar-flick.x + bar-flick.content-x + btn-fwd.x + btn-fwd.width / 2) :
         btn-la.has-hover ? (bar-flick.x + bar-flick.content-x + btn-la.x + btn-la.width / 2) :
         btn-lb.has-hover ? (bar-flick.x + bar-flick.content-x + btn-lb.x + btn-lb.width / 2) :
+        btn-repeat.has-hover ? (bar-flick.x + bar-flick.content-x + btn-repeat.x + btn-repeat.width / 2) :
         btn-rst.has-hover ? (bar-flick.x + bar-flick.content-x + btn-rst.x + btn-rst.width / 2) :
         spd-ta.has-hover ? (bar-flick.x + bar-flick.content-x + spd-btn.x + spd-btn.width / 2) :
         btn-geo.has-hover ? (bar-flick.x + bar-flick.content-x + btn-geo.x + btn-geo.width / 2) :
@@ -424,6 +428,13 @@ export component VideoToolbar inherits Rectangle {
             }
 
             VideoSep {}
+
+            btn-repeat := VideoToolButton {
+                icon: root.repeat-mode == 1 ? @image-url("icons/repeat-one.svg") : @image-url("icons/repeat.svg");
+                tooltip: root.repeat-mode == 0 ? "Повтор выключен" : root.repeat-mode == 1 ? "Повтор видео" : "Повтор списка";
+                active: root.repeat-mode > 0;
+                clicked => root.toggle-repeat();
+            }
 
             // Петля A <-> B: пилюли с отображением времени точки.
             btn-la := VideoPillButton {

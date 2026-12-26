@@ -1456,6 +1456,8 @@ export component MainWindow inherits Window {
 
         step-back => { root.video-step(-1); }
         step-fwd => { root.video-step(1); }
+        repeat-mode: root.audio-repeat-mode;
+        toggle-repeat => root.audio-toggle-repeat();
         set-point-a => root.video-set-point-a();
         set-point-b => root.video-set-point-b();
         reset-loop => root.video-reset-loop();
@@ -2275,6 +2277,10 @@ export component MainWindow inherits Window {
             if root.has-video && e.text == Key.F12 {
                 root.video-snapshot();
                 return accept;
+            }
+            if root.has-video && !root.video-crop-open && !e.modifiers.control && !e.modifiers.meta && !e.modifiers.alt {
+                if e.text == "[" { root.video-set-point-a(); return accept; }
+                if e.text == "]" { root.video-set-point-b(); return accept; }
             }
             // Покадровый шаг видео: `.` — +1 кадр, `,` — −1 кадр
             // (и русская раскладка: «ю»/«б»). Шаг ставит видео на паузу.
