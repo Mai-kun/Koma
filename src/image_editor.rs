@@ -483,7 +483,6 @@ impl ImageEditor {
         if self.pass().edit_snapshot().is_none() {
             return;
         }
-        self.push_undo();
         self.in_flight_target = Some(target);
         self.spawn_bake(delta);
     }
@@ -1196,19 +1195,12 @@ impl ImageEditor {
             // с этим отношением, вписанный в изображение, по центру рамки.
             // Неразрушающий режим: рамка меняется только в оверлее.
             let (dw, dh) = self.pass().display_dims();
+            let (ox, oy) = self.pass().crop_origin();
             let (w, h) = ratio_rect(dw, dh, ratio);
             let cur = self.current_drag_rect(dw, dh);
-            let cx = (cur.0 + cur.2) / 2.0;
-            let cy = (cur.1 + cur.3) / 2.0;
-            let rect = clamp_rect(
-                cx - w as f32 / 2.0,
-                cy - h as f32 / 2.0,
-                cx + w as f32 / 2.0,
-                cy + h as f32 / 2.0,
-                dw as f32,
-                dh as f32,
-            );
-            self.drag_rect = Some(rect);
+            let x = ((cur.0 + cur.2 - w as f32) / 2.0).clamp(ox, ox + (dw - w) as f32);
+            let y = ((cur.1 + cur.3 - h as f32) / 2.0).clamp(oy, oy + (dh - h) as f32);
+            self.drag_rect = Some((x, y, x + w as f32, y + h as f32));
         }
         self.sync_crop_ui();
     }
@@ -1269,134 +1261,100 @@ impl ImageEditor {
         let Some((ix, iy)) = self.image_pt(x, y) else {
             return;
         };
-        let (dw, dh) = self.pass().display_dims();
+        self.drag_crop_to(ix, iy);
+        self.sync_crop_ui();
+    }
+
+    fn drag_crop_to(&mut self, ix: f32, iy: f32) {
+        let pass = self.pass();
+        let (dw, dh) = pass.display_dims();
+        let (ox, oy) = pass.crop_origin();
+        drop(pass);
+        // The pointer and overlay use source pixels. Constrain the drag
+        // locally to the visible area when cropping an already cropped image.
+        let (ix, iy) = (ix - ox, iy - oy);
         let (max_w, max_h) = (dw as f32, dh as f32);
-
         const MIN_SIZE: f32 = 16.0;
-
-        match self.drag {
+        let (x0, y0, x1, y1) = match self.drag {
             CropDrag::Move {
                 start_rect,
                 start_pt,
             } => {
                 let (w, h) = (start_rect.2 - start_rect.0, start_rect.3 - start_rect.1);
-                let dx = ix - start_pt.0;
-                let dy = iy - start_pt.1;
-                let x0 = (start_rect.0 + dx).clamp(0.0, (max_w - w).max(0.0));
-                let y0 = (start_rect.1 + dy).clamp(0.0, (max_h - h).max(0.0));
-                self.drag_rect = Some((x0, y0, x0 + w, y0 + h));
+                let x0 = (start_rect.0 + ix - start_pt.0).clamp(0.0, (max_w - w).max(0.0));
+                let y0 = (start_rect.1 + iy - start_pt.1).clamp(0.0, (max_h - h).max(0.0));
+                (x0, y0, x0 + w, y0 + h)
             }
             CropDrag::Resize {
                 start_rect, handle, ..
             } => {
-                let (mut x0, mut y0, mut x1, mut y1) = start_rect;
+                let (mut x0, mut y0, mut x1, mut y1) = (
+                    start_rect.0 - ox,
+                    start_rect.1 - oy,
+                    start_rect.2 - ox,
+                    start_rect.3 - oy,
+                );
                 match handle {
-                    CropHandle::TL => {
-                        let ax = start_rect.2;
-                        let ay = start_rect.3;
-                        if let Some(r) = self.crop_ratio {
-                            let rect = enforce_ratio(ix, iy, ax, ay, Some(r), max_w, max_h);
-                            x0 = rect.0.min(ax - MIN_SIZE);
-                            y0 = rect.1.min(ay - MIN_SIZE);
-                            x1 = ax;
-                            y1 = ay;
+                    CropHandle::TL | CropHandle::TR | CropHandle::BL | CropHandle::BR => {
+                        let left = matches!(handle, CropHandle::TL | CropHandle::BL);
+                        let top = matches!(handle, CropHandle::TL | CropHandle::TR);
+                        let (ax, cx) = if left {
+                            (x1, ix.min(x1 - MIN_SIZE))
                         } else {
-                            x0 = ix.clamp(0.0, (ax - MIN_SIZE).max(0.0));
-                            y0 = iy.clamp(0.0, (ay - MIN_SIZE).max(0.0));
-                        }
-                    }
-                    CropHandle::TR => {
-                        let ax = start_rect.0;
-                        let ay = start_rect.3;
-                        if let Some(r) = self.crop_ratio {
-                            let rect = enforce_ratio(ix, iy, ax, ay, Some(r), max_w, max_h);
-                            x0 = ax;
-                            y0 = rect.1.min(ay - MIN_SIZE);
-                            x1 = rect.2.max(ax + MIN_SIZE);
-                            y1 = ay;
+                            (x0, ix.max(x0 + MIN_SIZE))
+                        };
+                        let (ay, cy) = if top {
+                            (y1, iy.min(y1 - MIN_SIZE))
                         } else {
-                            x1 = ix.clamp((ax + MIN_SIZE).min(max_w), max_w);
-                            y0 = iy.clamp(0.0, (ay - MIN_SIZE).max(0.0));
-                        }
+                            (y0, iy.max(y0 + MIN_SIZE))
+                        };
+                        enforce_ratio(cx, cy, ax, ay, self.crop_ratio, max_w, max_h)
                     }
-                    CropHandle::BL => {
-                        let ax = start_rect.2;
-                        let ay = start_rect.1;
-                        if let Some(r) = self.crop_ratio {
-                            let rect = enforce_ratio(ix, iy, ax, ay, Some(r), max_w, max_h);
-                            x0 = rect.0.min(ax - MIN_SIZE);
-                            y0 = ay;
-                            x1 = ax;
-                            y1 = rect.3.max(ay + MIN_SIZE);
+                    CropHandle::Top | CropHandle::Bottom => {
+                        let top = handle == CropHandle::Top;
+                        let mut h = if top {
+                            (y1 - iy).max(MIN_SIZE).min(y1)
                         } else {
-                            x0 = ix.clamp(0.0, (ax - MIN_SIZE).max(0.0));
-                            y1 = iy.clamp((ay + MIN_SIZE).min(max_h), max_h);
-                        }
-                    }
-                    CropHandle::BR => {
-                        let ax = start_rect.0;
-                        let ay = start_rect.1;
+                            (iy - y0).max(MIN_SIZE).min(max_h - y0)
+                        };
                         if let Some(r) = self.crop_ratio {
-                            let rect = enforce_ratio(ix, iy, ax, ay, Some(r), max_w, max_h);
-                            x0 = ax;
-                            y0 = ay;
-                            x1 = rect.2.max(ax + MIN_SIZE);
-                            y1 = rect.3.max(ay + MIN_SIZE);
-                        } else {
-                            x1 = ix.clamp((ax + MIN_SIZE).min(max_w), max_w);
-                            y1 = iy.clamp((ay + MIN_SIZE).min(max_h), max_h);
-                        }
-                    }
-                    CropHandle::Top => {
-                        let ay = start_rect.3;
-                        y0 = iy.clamp(0.0, (ay - MIN_SIZE).max(0.0));
-                        if let Some(r) = self.crop_ratio {
-                            let h = ay - y0;
+                            h = h.min(max_w / r);
                             let w = (h * r).min(max_w);
-                            let mx = (start_rect.0 + start_rect.2) / 2.0;
-                            x0 = (mx - w / 2.0).clamp(0.0, max_w - w);
+                            x0 = ((x0 + x1 - w) / 2.0).clamp(0.0, max_w - w);
                             x1 = x0 + w;
                         }
+                        if top {
+                            y0 = y1 - h;
+                        } else {
+                            y1 = y0 + h;
+                        }
+                        (x0, y0, x1, y1)
                     }
-                    CropHandle::Bottom => {
-                        let ay = start_rect.1;
-                        y1 = iy.clamp((ay + MIN_SIZE).min(max_h), max_h);
+                    CropHandle::Left | CropHandle::Right => {
+                        let left = handle == CropHandle::Left;
+                        let mut w = if left {
+                            (x1 - ix).max(MIN_SIZE).min(x1)
+                        } else {
+                            (ix - x0).max(MIN_SIZE).min(max_w - x0)
+                        };
                         if let Some(r) = self.crop_ratio {
-                            let h = y1 - ay;
-                            let w = (h * r).min(max_w);
-                            let mx = (start_rect.0 + start_rect.2) / 2.0;
-                            x0 = (mx - w / 2.0).clamp(0.0, max_w - w);
+                            w = w.min(max_h * r);
+                            let h = (w / r).min(max_h);
+                            y0 = ((y0 + y1 - h) / 2.0).clamp(0.0, max_h - h);
+                            y1 = y0 + h;
+                        }
+                        if left {
+                            x0 = x1 - w;
+                        } else {
                             x1 = x0 + w;
                         }
-                    }
-                    CropHandle::Left => {
-                        let ax = start_rect.2;
-                        x0 = ix.clamp(0.0, (ax - MIN_SIZE).max(0.0));
-                        if let Some(r) = self.crop_ratio {
-                            let w = ax - x0;
-                            let h = (w / r).min(max_h);
-                            let my = (start_rect.1 + start_rect.3) / 2.0;
-                            y0 = (my - h / 2.0).clamp(0.0, max_h - h);
-                            y1 = y0 + h;
-                        }
-                    }
-                    CropHandle::Right => {
-                        let ax = start_rect.0;
-                        x1 = ix.clamp((ax + MIN_SIZE).min(max_w), max_w);
-                        if let Some(r) = self.crop_ratio {
-                            let w = x1 - ax;
-                            let h = (w / r).min(max_h);
-                            let my = (start_rect.1 + start_rect.3) / 2.0;
-                            y0 = (my - h / 2.0).clamp(0.0, max_h - h);
-                            y1 = y0 + h;
-                        }
+                        (x0, y0, x1, y1)
                     }
                 }
-                self.drag_rect = Some((x0, y0, x1, y1));
             }
             CropDrag::None => return,
-        }
-        self.sync_crop_ui();
+        };
+        self.drag_rect = Some((x0 + ox, y0 + oy, x1 + ox, y1 + oy));
     }
 
     /// Конец перетаскивания (рамка остаётся в оверлее до «Применить»).
@@ -1606,7 +1564,6 @@ impl ImageEditor {
             1 => ResizeMethod::Bicubic,
             _ => ResizeMethod::Lanczos3,
         };
-        self.push_undo();
         self.crop_cancel();
         self.spawn_resize(dst_w, dst_h, method);
     }
@@ -1789,6 +1746,9 @@ impl ImageEditor {
             }
             snap.img.file_version = Some(version);
         }
+        // Pinning the original can replace a small proxy with a large buffer.
+        trim_history(&mut self.undo, HISTORY_BYTES);
+        trim_history(&mut self.redo, HISTORY_BYTES);
     }
 
     fn history_mut(&mut self) -> impl Iterator<Item = &mut EditSnapshot> {
@@ -2202,6 +2162,9 @@ impl ImageEditor {
             let redraw = match res.task {
                 EditTask::Resize => match res.img {
                     Ok(img) => {
+                        // Snapshot at commit so failures preserve redo and a
+                        // concurrent color edit remains a separate undo step.
+                        self.push_undo();
                         self.pass().set_crop(None);
                         self.pass().set_edited(img);
                         self.pass().set_fit_mode(FitMode::Fit);
@@ -2215,6 +2178,7 @@ impl ImageEditor {
                 },
                 EditTask::BakeOrientation(_) => match res.img {
                     Ok(img) => {
+                        self.push_undo();
                         // Буфер теперь содержит выпеченную цель.
                         if let Some(target) = self.in_flight_target.take() {
                             self.buffer_orient = target;
@@ -2681,6 +2645,77 @@ mod tests {
         let timer = Rc::clone(&ed.poll_timer);
         ed.poll_results(&timer);
         assert!(!ed.is_busy());
+    }
+
+    #[test]
+    fn constrained_edges_keep_ratio_and_anchor_inside_previous_crop() {
+        let renderer = Rc::new(RefCell::new(Renderer::new()));
+        let editor = ImageEditor::new(renderer, slint::Weak::default(), Rc::default());
+        let mut ed = editor.borrow_mut();
+        ed.pass().set_decoded(DecodedImage {
+            width: 200,
+            height: 200,
+            ..test_edit().img
+        });
+        ed.pass().set_crop(Some(Rect::new(40, 30, 100, 100)));
+        ed.crop_preset(2);
+        assert_eq!(ed.drag_rect, Some((40.0, 52.0, 140.0, 108.0)));
+        for (handle, x, y, expected) in [
+            (CropHandle::Bottom, 90., 130., (40., 40., 140., 96.25)),
+            (CropHandle::Top, 90., 30., (40., 63.75, 140., 120.)),
+            (CropHandle::Left, 40., 80., (73.75, 30., 130., 130.)),
+            (CropHandle::Right, 140., 80., (50., 30., 106.25, 130.)),
+        ] {
+            ed.crop_ratio = Some(if matches!(handle, CropHandle::Left | CropHandle::Right) {
+                9. / 16.
+            } else {
+                16. / 9.
+            });
+            ed.drag = CropDrag::Resize {
+                start_rect: (50., 40., 130., 120.),
+                handle,
+                start_pt: (90., 80.),
+            };
+            ed.drag_crop_to(x, y);
+            assert_eq!(ed.drag_rect, Some(expected));
+        }
+    }
+
+    #[test]
+    fn failed_proxy_bake_preserves_redo_and_clean_checkpoint() {
+        let renderer = Rc::new(RefCell::new(Renderer::new()));
+        let editor = ImageEditor::new(renderer, slint::Weak::default(), Rc::default());
+        let mut ed = editor.borrow_mut();
+        ed.pass().set_decoded(DecodedImage {
+            is_proxy: true,
+            ..test_edit().img
+        });
+        ed.apply_preset(1);
+        ed.undo();
+        ed.transform(Orientation::rotated_cw);
+        finish_worker(&mut ed, false);
+        assert!(ed.undo.is_empty() && !ed.is_dirty());
+        ed.redo();
+        assert!(ed.is_dirty());
+    }
+
+    #[test]
+    fn undo_bake_preserves_color_changed_during_worker() {
+        let renderer = Rc::new(RefCell::new(Renderer::new()));
+        let editor = ImageEditor::new(renderer, slint::Weak::default(), Rc::default());
+        let mut ed = editor.borrow_mut();
+        ed.pass().set_decoded(test_edit().img);
+        ed.transform(Orientation::rotated_cw);
+        ed.apply_preset(1);
+        finish_worker(&mut ed, true);
+        ed.undo();
+        assert_eq!(ed.pass().display_dims(), (3, 2));
+        assert!(ed.set_compare(true));
+        assert!(ed.is_dirty());
+        assert!(!ed.set_compare(false));
+        assert_eq!(ed.pass().color().saturation, 0.0);
+        ed.undo();
+        assert!(!ed.is_dirty());
     }
 
     #[test]
