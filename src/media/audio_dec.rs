@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use ffmpeg_sys_next as av;
-use symphonia::core::audio::AudioSpec;
+use symphonia::core::audio::{AudioSpec, ChannelLabel, Channels, Position};
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::codecs::audio::{AudioDecoder as SymphAudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymphError;
@@ -21,11 +21,14 @@ use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::{MetadataOptions, StandardVisualKey, Visual};
 use symphonia::core::units::{Time, TimeBase, Timestamp};
 
+// Yield to the worker's command queue during long prerolls or runs of other tracks.
+const DECODE_BUDGET: usize = 64;
+
 /// Статус декодирования одного пакета.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeStatus {
     /// Пакет декодирован: `out_pcm` содержит interleaved stereo f32 на целевой
-    /// частоте.
+    /// частоте. При пропуске пакетов буфер может остаться пустым.
     Progress,
     /// Конец потока.
     Eof,
@@ -49,7 +52,10 @@ impl From<super::ffmpeg_lazy::AvError> for AudioError {
 
 impl From<SymphError> for AudioError {
     fn from(err: SymphError) -> Self {
-        Self::Symphonia(err.to_string())
+        match err {
+            SymphError::Unsupported(reason) => Self::UnsupportedFormat(reason.into()),
+            _ => Self::Symphonia(err.to_string()),
+        }
     }
 }
 
@@ -57,6 +63,7 @@ impl From<SymphError> for AudioError {
 /// рабочем потоке при открытии трека.
 #[derive(Debug, Clone, Default)]
 pub struct TrackInfo {
+    pub source_version: Option<crate::files::FileVersion>,
     /// Человекочитаемое имя кодека («FLAC», «AAC», «PCM S16LE», …).
     pub codec: String,
     pub sample_rate: u32,
@@ -178,7 +185,7 @@ pub trait AudioDecoder: Send {
 pub fn open_decoder(path: &Path, target_rate: u32) -> Result<Box<dyn AudioDecoder>, AudioError> {
     match SymphoniaDecoder::open(path, target_rate) {
         Ok(d) => Ok(Box::new(d) as Box<dyn AudioDecoder>),
-        Err(err) => {
+        Err(err @ AudioError::UnsupportedFormat(_)) => {
             tracing::debug!(
                 target: "audio",
                 path = %path.display(),
@@ -188,6 +195,7 @@ pub fn open_decoder(path: &Path, target_rate: u32) -> Result<Box<dyn AudioDecode
             FfmpegAudioDecoder::open(path, target_rate)
                 .map(|d| Box::new(d) as Box<dyn AudioDecoder>)
         }
+        Err(err) => Err(err),
     }
 }
 
@@ -196,10 +204,8 @@ pub fn open_decoder(path: &Path, target_rate: u32) -> Result<Box<dyn AudioDecode
 /// стыках).
 #[derive(Debug)]
 struct LinearResampler {
-    /// Шаг продвижения позиции за выходной кадр, во входных кадрах.
-    step: f64,
-    /// Дробная позиция между prev и текущим входным кадром, [0..1).
-    t: f64,
+    /// Position relative to the previous input frame, in units of 1/dst_rate.
+    phase: u64,
     prev_l: f32,
     prev_r: f32,
     has_prev: bool,
@@ -210,8 +216,7 @@ struct LinearResampler {
 impl LinearResampler {
     fn new(src_rate: u32, dst_rate: u32) -> Self {
         Self {
-            step: f64::from(src_rate) / f64::from(dst_rate),
-            t: 0.0,
+            phase: 0,
             prev_l: 0.0,
             prev_r: 0.0,
             has_prev: false,
@@ -221,7 +226,7 @@ impl LinearResampler {
     }
 
     fn reset(&mut self) {
-        self.t = 0.0;
+        self.phase = 0;
         self.has_prev = false;
     }
 
@@ -240,44 +245,107 @@ impl LinearResampler {
                 self.has_prev = true;
                 continue;
             }
-            // Все выходные позиции между prev (t=0) и текущим кадром (t=1).
-            while self.t < 1.0 {
-                out.push(self.prev_l + (l - self.prev_l) * self.t as f32);
-                out.push(self.prev_r + (r - self.prev_r) * self.t as f32);
-                self.t += self.step;
+            while self.phase < u64::from(self.dst_rate) {
+                let t = self.phase as f32 / self.dst_rate as f32;
+                out.push(self.prev_l + (l - self.prev_l) * t);
+                out.push(self.prev_r + (r - self.prev_r) * t);
+                self.phase += u64::from(self.src_rate);
             }
-            self.t -= 1.0;
+            self.phase -= u64::from(self.dst_rate);
             self.prev_l = l;
             self.prev_r = r;
         }
     }
+
+    fn finish(&mut self, out: &mut Vec<f32>) {
+        // Extend just the final sample interval, holding its last known value.
+        if self.has_prev {
+            self.push(&[self.prev_l, self.prev_r], out);
+            self.reset();
+        }
+    }
 }
 
-/// Понижение любого числа каналов до стерео (L/R + половина усреднённых
-/// остаточных каналов; моно дублируется в оба канала).
-fn downmix_to_stereo(interleaved: &[f32], channels: usize, out: &mut Vec<f32>) {
+fn pcm_sample(s: f32) -> f32 {
+    if s.is_finite() {
+        s.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+// Keep fronts at unity, center at -3 dB, surrounds at -6 dB on their own
+// side. Omit the effects channel. For unlabeled streams retain the first
+// pair and add half the average of the remaining channels to both sides.
+fn speaker_gains(pos: Position) -> [f32; 2] {
+    match pos {
+        Position::FRONT_LEFT => [1.0, 0.0],
+        Position::FRONT_RIGHT => [0.0, 1.0],
+        Position::FRONT_CENTER => [std::f32::consts::FRAC_1_SQRT_2; 2],
+        Position::LFE1 | Position::LFE2 => [0.0; 2],
+        Position::REAR_LEFT
+        | Position::SIDE_LEFT
+        | Position::TOP_FRONT_LEFT
+        | Position::TOP_REAR_LEFT
+        | Position::TOP_SIDE_LEFT
+        | Position::FRONT_LEFT_CENTER
+        | Position::FRONT_LEFT_WIDE
+        | Position::BOTTOM_FRONT_LEFT => [0.5, 0.0],
+        Position::REAR_RIGHT
+        | Position::SIDE_RIGHT
+        | Position::TOP_FRONT_RIGHT
+        | Position::TOP_REAR_RIGHT
+        | Position::TOP_SIDE_RIGHT
+        | Position::FRONT_RIGHT_CENTER
+        | Position::FRONT_RIGHT_WIDE
+        | Position::BOTTOM_FRONT_RIGHT => [0.0, 0.5],
+        _ => [0.5; 2],
+    }
+}
+
+fn downmix_to_stereo(interleaved: &[f32], channels: &Channels, out: &mut Vec<f32>) {
     out.clear();
-    match channels {
-        0 => {}
-        1 => {
-            for s in interleaved {
-                out.push(*s);
-                out.push(*s);
-            }
+    let n = channels.count();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        for &s in interleaved {
+            out.extend_from_slice(&[pcm_sample(s); 2]);
         }
-        2 => out.extend_from_slice(interleaved),
-        n => {
-            for frame in interleaved.chunks_exact(n) {
-                let rest = &frame[2..];
-                let extra = if rest.is_empty() {
-                    0.0
-                } else {
-                    rest.iter().sum::<f32>() / rest.len() as f32 * 0.5
-                };
-                out.push((frame[0] + extra).clamp(-1.0, 1.0));
-                out.push((frame[1] + extra).clamp(-1.0, 1.0));
-            }
+        return;
+    }
+    if *channels == symphonia::core::audio::layouts::CHANNEL_LAYOUT_STEREO
+        || matches!(channels, Channels::Discrete(2))
+    {
+        out.extend(interleaved.iter().copied().map(pcm_sample));
+        return;
+    }
+    let discrete = |i| match i {
+        0 => [1.0, 0.0],
+        1 => [0.0, 1.0],
+        _ => [0.5 / (n - 2) as f32; 2],
+    };
+    let gains: Vec<_> = match channels {
+        Channels::Positioned(mask) => mask.iter().map(speaker_gains).collect(),
+        Channels::Custom(labels) => labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| match label {
+                ChannelLabel::Positioned(pos) => speaker_gains(*pos),
+                _ => discrete(i),
+            })
+            .collect(),
+        _ => (0..n).map(discrete).collect(),
+    };
+    for frame in interleaved.chunks_exact(n) {
+        let mut pair = [0.0; 2];
+        for (&s, &[l, r]) in frame.iter().zip(&gains) {
+            let s = pcm_sample(s);
+            pair[0] += s * l;
+            pair[1] += s * r;
         }
+        out.extend(pair.map(pcm_sample));
     }
 }
 
@@ -386,6 +454,10 @@ pub struct SymphoniaDecoder {
 
 impl SymphoniaDecoder {
     pub fn open(path: &Path, target_rate: u32) -> Result<Self, AudioError> {
+        if target_rate == 0 {
+            return Err(AudioError::Symphonia("нулевая частота устройства".into()));
+        }
+        let version = crate::files::FileVersion::read(path).ok();
         let src = std::fs::File::open(path).map_err(SymphError::IoError)?;
         // Размер файла — для оценки битрейта (панель «ⓘ»); диск читает
         // рабочий поток декодирования (инвариант №3), UI-поток не трогает.
@@ -430,6 +502,9 @@ impl SymphoniaDecoder {
 
         // Длительность: из time_base контейнера, фолбэк — num_frames/rate.
         let sample_rate = codec_params.sample_rate.unwrap_or(target_rate);
+        if sample_rate == 0 {
+            return Err(AudioError::Symphonia("нулевая частота дорожки".into()));
+        }
         let duration_us = track
             .time_base
             .zip(track.duration)
@@ -488,6 +563,7 @@ impl SymphoniaDecoder {
         });
 
         let info = TrackInfo {
+            source_version: version.filter(|v| v.verify(path).is_ok()),
             codec: codec_name(codec_params.codec).to_string(),
             sample_rate,
             channels: codec_params
@@ -520,7 +596,7 @@ impl SymphoniaDecoder {
             seek_target: None,
             codec_params,
             sample_rate,
-            channels: 0,
+            channels: info.channels,
             duration_us,
             target_rate,
             info,
@@ -631,12 +707,20 @@ impl AudioDecoder for SymphoniaDecoder {
 
     fn decode_next_packet(&mut self, out_pcm: &mut Vec<f32>) -> Result<DecodeStatus, AudioError> {
         out_pcm.clear();
-        loop {
+        if self.eof {
+            return Ok(DecodeStatus::Eof);
+        }
+        for _ in 0..DECODE_BUDGET {
             let packet = match self.reader.next_packet() {
                 Ok(Some(packet)) => packet,
                 Ok(None) => {
                     self.eof = true;
-                    return Ok(DecodeStatus::Eof);
+                    self.resampler.finish(out_pcm);
+                    return Ok(if out_pcm.is_empty() {
+                        DecodeStatus::Eof
+                    } else {
+                        DecodeStatus::Progress
+                    });
                 }
                 Err(SymphError::ResetRequired) => {
                     // Список дорожек мог измениться — пересоздаём декодер.
@@ -653,7 +737,7 @@ impl AudioDecoder for SymphoniaDecoder {
             let buf = match self.decoder.decode(&packet) {
                 Ok(buf) => buf,
                 // Повреждённый пакет — пропускаем, продолжаем декодирование.
-                Err(SymphError::DecodeError(_)) | Err(SymphError::LimitError(_)) => continue,
+                Err(SymphError::DecodeError(_)) => continue,
                 Err(SymphError::ResetRequired) => {
                     self.recreate_decoder()?;
                     continue;
@@ -666,7 +750,11 @@ impl AudioDecoder for SymphoniaDecoder {
             let spec: &AudioSpec = buf.spec();
             let rate = spec.rate();
             let channels = spec.channels().count();
+            if rate == 0 || channels == 0 {
+                return Err(AudioError::Symphonia("недопустимый формат PCM".into()));
+            }
             if rate != self.sample_rate || channels != self.channels as usize {
+                self.resampler.finish(out_pcm);
                 self.sample_rate = rate;
                 self.channels = u16::try_from(channels).unwrap_or(2);
                 self.resampler = LinearResampler::new(rate, self.target_rate);
@@ -676,7 +764,7 @@ impl AudioDecoder for SymphoniaDecoder {
             // даунмикс до стерео -> ресемплинг до частоты устройства.
             self.inter_buf.clear();
             buf.copy_to_vec_interleaved::<f32>(&mut self.inter_buf);
-            downmix_to_stereo(&self.inter_buf, channels.max(1), &mut self.stereo_buf);
+            downmix_to_stereo(&self.inter_buf, spec.channels(), &mut self.stereo_buf);
             // Accurate seeks land on a packet boundary at or before the target.
             // Decode for codec history, but exclude preroll from the resampler.
             let mut skip = 0;
@@ -702,6 +790,7 @@ impl AudioDecoder for SymphoniaDecoder {
             }
             return Ok(DecodeStatus::Progress);
         }
+        Ok(DecodeStatus::Progress)
     }
 
     fn seek(&mut self, pos_us: u64) -> Result<(), AudioError> {
@@ -763,6 +852,7 @@ pub struct FfmpegAudioDecoder {
     start_ts: i64,
     seek_target: Option<i64>,
     skip_frames: usize,
+    sample_fmt: av::AVSampleFormat,
     codec: super::ffmpeg_lazy::ffi::AvCodecCtx,
     swr: super::ffmpeg_lazy::ffi::Swr,
     pkt: super::ffmpeg_lazy::ffi::AvPacket,
@@ -785,6 +875,7 @@ impl FfmpegAudioDecoder {
     pub fn open(path: &Path, target_rate: u32) -> Result<Self, AudioError> {
         // Инвариант №2: инициализация строго здесь (фолбэк symphonia).
         super::ffmpeg_lazy::FfmpegRuntime::get().map_err(|e| AudioError::Ffmpeg(e.to_string()))?;
+        let version = crate::files::FileVersion::read(path).ok();
         let fmt = super::ffmpeg_lazy::ffi::AvFormat::open(path)?;
         let stream_index = fmt.best_stream(av::AVMediaType::AVMEDIA_TYPE_AUDIO)?;
         let stream = unsafe { fmt.stream(stream_index) };
@@ -890,6 +981,7 @@ impl FfmpegAudioDecoder {
             }
         }
         let info = TrackInfo {
+            source_version: version.filter(|v| v.verify(path).is_ok()),
             codec: codec_name,
             sample_rate: u32::try_from(sample_rate).unwrap_or(target_rate),
             channels: u16::try_from(channels).unwrap_or(2),
@@ -918,6 +1010,7 @@ impl FfmpegAudioDecoder {
             start_ts,
             seek_target: None,
             skip_frames: 0,
+            sample_fmt,
             codec,
             swr,
             pkt: super::ffmpeg_lazy::ffi::AvPacket::new(),
@@ -941,6 +1034,14 @@ impl FfmpegAudioDecoder {
         let n = frame.nb_samples;
         if n <= 0 {
             return Ok(());
+        }
+        // swr_convert trusts the input plane count and element width configured
+        // at open. Never pass a different layout of sample storage to it.
+        if frame.format != self.sample_fmt as i32
+            || frame.ch_layout.nb_channels != i32::from(self.channels)
+            || frame.sample_rate != self.sample_rate as i32
+        {
+            return Err(AudioError::Ffmpeg("изменился формат PCM".into()));
         }
         let pts = if frame.best_effort_timestamp != super::ffmpeg_lazy::AV_NOPTS_VALUE {
             frame.best_effort_timestamp
@@ -992,7 +1093,12 @@ impl FfmpegAudioDecoder {
         }
         let skip = self.skip_frames.min(converted as usize);
         self.skip_frames -= skip;
-        out.extend_from_slice(&self.scratch[skip * 2..converted as usize * 2]);
+        out.extend(
+            self.scratch[skip * 2..converted as usize * 2]
+                .iter()
+                .copied()
+                .map(pcm_sample),
+        );
         Ok(())
     }
 }
@@ -1016,7 +1122,7 @@ impl AudioDecoder for FfmpegAudioDecoder {
 
     fn decode_next_packet(&mut self, out_pcm: &mut Vec<f32>) -> Result<DecodeStatus, AudioError> {
         out_pcm.clear();
-        loop {
+        for _ in 0..DECODE_BUDGET {
             match super::ffmpeg_lazy::ffi::receive_frame(
                 self.codec.as_mut_ptr(),
                 self.frame.as_mut_ptr(),
@@ -1069,13 +1175,11 @@ impl AudioDecoder for FfmpegAudioDecoder {
                         av::avcodec_send_packet(self.codec.as_mut_ptr(), self.pkt.as_mut_ptr())
                     };
                     unsafe { av::av_packet_unref(self.pkt.as_mut_ptr()) };
-                    if code < 0 && code != super::ffmpeg_lazy::AVERROR_EAGAIN {
-                        // Повреждённый пакет — пропускаем, декодирование
-                        // продолжается (как в symphonia-пути).
-                        tracing::warn!(
-                            target: "audio",
-                            code,
-                            "ffmpeg: пакет пропущен (ошибка send_packet)"
+                    if code < 0 {
+                        // receive_frame already requested input. A second EAGAIN
+                        // here violates the codec contract and loses this packet.
+                        return Err(
+                            super::ffmpeg_lazy::AvError::new(code, "avcodec_send_packet").into(),
                         );
                     }
                 }
@@ -1102,11 +1206,13 @@ impl AudioDecoder for FfmpegAudioDecoder {
                     return Ok(DecodeStatus::Eof);
                 }
                 super::ffmpeg_lazy::ffi::Receive::Err(code) => {
-                    // Ошибка декодирования кадра — пропускаем и продолжаем.
-                    tracing::warn!(target: "audio", code, "ffmpeg: кадр пропущен (ошибка receive_frame)");
+                    return Err(
+                        super::ffmpeg_lazy::AvError::new(code, "avcodec_receive_frame").into(),
+                    );
                 }
             }
         }
+        Ok(DecodeStatus::Progress)
     }
 
     fn seek(&mut self, pos_us: u64) -> Result<(), AudioError> {
@@ -1197,6 +1303,41 @@ impl AudioDecoder for FfmpegAudioDecoder {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use symphonia::core::audio::layouts::{
+        CHANNEL_LAYOUT_5P1, CHANNEL_LAYOUT_MONO, CHANNEL_LAYOUT_STEREO,
+    };
+
+    #[test]
+    fn music_input_errors_do_not_fall_through_to_ffmpeg() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cover.flac");
+        assert!(matches!(
+            open_decoder(&fixture, 0),
+            Err(AudioError::Symphonia(_))
+        ));
+        assert!(matches!(
+            open_decoder(&fixture.join("missing.wav"), 48_000),
+            Err(AudioError::Symphonia(_))
+        ));
+        assert!(matches!(
+            AudioError::from(SymphError::Unsupported("codec")),
+            AudioError::UnsupportedFormat(_)
+        ));
+    }
+
+    #[test]
+    fn resampler_drains_last_interval_once_and_reset_discards_it() {
+        let mut rs = LinearResampler::new(24_000, 48_000);
+        let mut out = Vec::new();
+        rs.push(&[0.5, -0.5], &mut out);
+        rs.finish(&mut out);
+        rs.finish(&mut out);
+        assert_eq!(out, [0.5, -0.5, 0.5, -0.5]);
+        out.clear();
+        rs.push(&[1.0, 1.0], &mut out);
+        rs.reset();
+        rs.finish(&mut out);
+        assert!(out.is_empty());
+    }
 
     #[test]
     fn resampler_passthrough_same_rate() {
@@ -1244,6 +1385,7 @@ mod tests {
 
         let mut dec = SymphoniaDecoder::open(&path, 48_000).unwrap();
         assert_eq!(dec.sample_rate(), 48_000);
+        assert_eq!(dec.channels(), 2);
         let dur = dec.duration_us().expect("WAV даёт длительность");
         // ~3 секунды, допуск на выравнивание.
         assert!((2.9..=3.1).contains(&(dur as f64 / 1.0e6)), "dur={dur}");
@@ -1267,6 +1409,30 @@ mod tests {
             frames_after += (pcm.len() / 2) as u64;
         }
         assert_eq!(frames_after, 72_000, "packet preroll was replayed");
+
+        let mut resampled = open_decoder(&path, 44_100).unwrap();
+        for seek in [None, Some(1_500_000), Some(0)] {
+            if let Some(pos) = seek {
+                resampled.seek(pos).unwrap();
+            }
+            let mut frames = 0;
+            while resampled.decode_next_packet(&mut pcm).unwrap() == DecodeStatus::Progress {
+                frames += pcm.len() / 2;
+            }
+            assert_eq!(
+                frames,
+                if seek == Some(1_500_000) {
+                    66_150
+                } else {
+                    132_300
+                }
+            );
+            assert_eq!(
+                resampled.decode_next_packet(&mut pcm).unwrap(),
+                DecodeStatus::Eof
+            );
+            assert!(pcm.is_empty());
+        }
 
         // Обложки нет — None.
         assert_eq!(dec.extract_cover_art(), None);
@@ -1339,13 +1505,8 @@ mod tests {
         let frames = 44_100;
         let stereo: Vec<f32> = (0..frames).flat_map(|i| [i as f32, i as f32]).collect();
         rs.push(&stereo, &mut out);
-        // Ожидаем примерно 48000 стерео-кадров (96000 сэмплов), допуск на
-        // фазовый остаток < 2 кадров.
-        let out_frames = out.len() / 2;
-        assert!(
-            (48_000_i32 - out_frames as i32).abs() <= 2,
-            "получено кадров: {out_frames}"
-        );
+        rs.finish(&mut out);
+        assert_eq!(out.len() / 2, 48_000);
         // Значения монотонны и в пределах исходного диапазона.
         assert!(out.iter().all(|s| *s >= 0.0 && *s <= 44_100.0));
     }
@@ -1364,27 +1525,56 @@ mod tests {
     #[test]
     fn downmix_mono_duplicates() {
         let mut out = Vec::new();
-        downmix_to_stereo(&[0.5, 0.6], 1, &mut out);
+        downmix_to_stereo(&[0.5, 0.6], &CHANNEL_LAYOUT_MONO, &mut out);
         assert_eq!(out, vec![0.5, 0.5, 0.6, 0.6]);
     }
 
     #[test]
     fn downmix_stereo_passthrough() {
         let mut out = Vec::new();
-        downmix_to_stereo(&[0.1, 0.9, 0.2, 0.8], 2, &mut out);
+        downmix_to_stereo(&[0.1, 0.9, 0.2, 0.8], &CHANNEL_LAYOUT_STEREO, &mut out);
         assert_eq!(out, vec![0.1, 0.9, 0.2, 0.8]);
+        downmix_to_stereo(
+            &[f32::NAN, f32::INFINITY, 2.0, -2.0],
+            &CHANNEL_LAYOUT_STEREO,
+            &mut out,
+        );
+        assert_eq!(out, [0.0, 0.0, 1.0, -1.0]);
+    }
+
+    #[test]
+    fn downmix_uses_speaker_positions_and_omits_lfe() {
+        let mut out = Vec::new();
+        downmix_to_stereo(
+            &[0.0, 0.0, 0.0, 1.0, 0.5, -0.5],
+            &CHANNEL_LAYOUT_5P1,
+            &mut out,
+        );
+        assert_eq!(out, [0.25, -0.25]);
+        let reversed = Channels::from(vec![
+            ChannelLabel::Positioned(Position::FRONT_RIGHT),
+            ChannelLabel::Positioned(Position::FRONT_LEFT),
+        ]);
+        downmix_to_stereo(&[0.3, 0.8], &reversed, &mut out);
+        assert_eq!(out, [0.8, 0.3]);
+        downmix_to_stereo(
+            &[0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            &CHANNEL_LAYOUT_5P1,
+            &mut out,
+        );
+        assert_eq!(out, [std::f32::consts::FRAC_1_SQRT_2; 2]);
     }
 
     #[test]
     fn downmix_quad_folds_surrounds() {
         // FL=0.0, FR=0.0, RL=0.5, RR=0.5 -> +0.25 в каждый из фронтов.
         let mut out = Vec::new();
-        downmix_to_stereo(&[0.0, 0.0, 0.5, 0.5], 4, &mut out);
+        downmix_to_stereo(&[0.0, 0.0, 0.5, 0.5], &Channels::Discrete(4), &mut out);
         assert_eq!(out.len(), 2);
         assert!((out[0] - 0.25).abs() < 1e-6);
         assert!((out[1] - 0.25).abs() < 1e-6);
         // Ограничение по амплитуде.
-        downmix_to_stereo(&[1.0, 1.0, 1.0, 1.0], 4, &mut out);
+        downmix_to_stereo(&[1.0, 1.0, 1.0, 1.0], &Channels::Discrete(4), &mut out);
         assert_eq!(out, vec![1.0, 1.0]);
     }
 

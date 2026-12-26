@@ -430,6 +430,7 @@ impl ChannelAudioDecoder {
             duration_us: init.duration_us,
             target_rate,
             info: crate::media::audio_dec::TrackInfo {
+                source_version: None,
                 codec: init.codec_name,
                 sample_rate: init.sample_rate,
                 channels: init.channels,
