@@ -36,6 +36,31 @@ The VA device opener also owns an independent reference. The worker returns it t
 
 If terminal shutdown times out on Linux, normal loader teardown can conflict with a running native thread. After cancellation and the bounded join, the process reports failure to stderr and terminates with status 1 via `_exit`. This exceptional path skips user-space exit handlers. It does not repair the driver or guarantee completion of other pending work. Normal close and file switching retain their existing lifetimes.
 
+## Image selection and caches
+
+The folder scanner orders names naturally and breaks ties by path. In `src/main.rs`, the foreground image worker takes the latest pending request from a single slot. The UI checks the selection generation on completion. During a switch it clears the file target. A filmstrip thumbnail can fill the window but cannot become an editable revision. A failed decode can restore one retained clean snapshot and rescan its folder. This recovery does not preserve edits the user discarded.
+
+| Work | Bound and ownership |
+| --- | --- |
+| Filmstrip | A single worker handles a window of ±40 folder positions. Job and result queues hold 96 and 64 items. At 192 cached thumbnails the UI keeps nearby paths before inserting another. |
+| Neighbor decode | After first draw, `gallery::PrefetchCache` considers two images in each direction. Up to four decodes can run. Clearing the cache advances its generation while running jobs keep their slots until completion. The LRU holds up to five entries and budgets 160 MiB for pixels. |
+| Proxy replacement | An integer raster above 2,560 pixels on the long side can yield an 8-bit proxy after full decode. Float images skip this reduction. A proxy keeps the original dimensions. A separate worker can restore full resolution after the selection settles. The [revision checks](DESIGN.md#image-revisions-and-file-publication) also apply to edits that need full pixels. |
+| Batch | A queue of 16 source paths feeds up to four workers. Cumulative counters allow progress notifications to be dropped when full. The coordinator joins the workers before reporting the result. The UI retains the first error and the log identifies individual failures. |
+
+These are separate budgets. A proxy still costs a full decode, and the active image, undo history, renderer, previews and concurrent jobs can all retain memory. Path-based caches can show an earlier version after external edits. The application does not continuously watch the folder.
+
+## Music playback and output
+
+`src/media/audio_dec.rs` tries Symphonia first. An unsupported format at open can enter the lazy FFmpeg decoder. I/O errors and failures during playback propagate to the player. The Symphonia path duplicates mono, uses speaker positions for multichannel downmix, omits LFE and resamples stereo to the output rate with linear interpolation. The fallback uses libswresample. At EOF the worker drains the resampler and rate processor before reporting the end of playback.
+
+`Player` creates the first default CPAL stream on demand. This initial device open can block the caller. Music Settings enumerates outputs on a worker and binds selections by device ID. A separate opener prepares one replacement stream, decoder and worker at the new rate with a paused clock. Stop or navigation drops the request receiver. A mismatch with the known source version rejects the candidate. On adoption the player samples the latest position and pause intent, transfers volume, mute, visualization and loop state, and sends the previous output and worker back for retirement. A switch can have a gap.
+
+Only float32 output configurations qualify. Selection favors stereo and then proximity to 48 kHz. A failed explicit open tries the default once. If preparation fails, a working old output stays active. On detection of a lost music stream the player can try the default and then pause offline. This recovery depends on CPAL reporting the failure and the player polling it. Device selection is available in music mode and is not saved across launches.
+
+The CPAL data callback reads a bounded ring of stereo frames sized for about half a second, ramps volume, folds down to mono or fills the first two channels and leaves other channels silent. It exchanges clock and drain state through atomics. An optional second ring holds 4,096 mono samples after volume. The callback drops excess visualization samples. A UI timer performs a 512-point FFT for 32 bands and lets them decay on pause.
+
+The waveform worker streams Symphonia packets into a bounded min/max envelope, coalesces pending requests and checks cancellation between packets. Up to 64 results are keyed by canonical path, file version and bin count, capped at 4,096 bins each. The sidebar requests metadata near the current audio row from a separate worker. Its cache limits entries to 8,192 and cover pixels to 24 MiB. Cover decoding checks for at most 16 MiB of encoded data and 4,096 pixels per axis. Missing artwork or waveform data need not prevent playback.
+
 ## Video session changes
 
 The demux worker selects stream indices, extracts stream tags and chapters and lists related subtitle files. Decoder and packet channels belong to one `VideoSession`. Selecting a different audio or subtitle stream prepares a replacement session off the UI thread. The active source keeps playing during preparation. There is room for one open and one pending choice. A newer choice supersedes the pending one. The UI checks the identity of the original session's serial allocation before adopting any result. A seek changes its value, while a different session owns another allocation.

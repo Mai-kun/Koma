@@ -1,5 +1,31 @@
 # Color pipeline verification
 
+## Still images
+
+The [router](../src/router.rs) lists JPEG, PNG, BMP, WebP, QOI, PPM, PGM, PAM, PFM, JPEG XL, Radiance HDR and Farbfeld. The [decoder](../src/render/image_pass.rs) probes the bytes. A recognized extension alone gives no guarantee for a particular variant. TGA and PBM are outside the advertised list. This is a still-image path. Animation playback is unsupported. Encoded input and a single packed RGBA frame each have a 1 GiB limit. Decoder allocations, auxiliary buffers and concurrent jobs are additional.
+
+The decoder expands samples to straight RGBA at 8-bit, 16-bit or float32 precision. It applies the primary EXIF orientation in JPEG, PNG and WebP before computing thumbnails and dimensions. JPEG XL relies on its decoder's codestream orientation. The information panel can report an embedded ICC name when the decoder exposes the profile and a description can be parsed. The image pass assumes BT.709 primaries, sRGB for integer images and linear transfer for float. It does not apply the embedded ICC profile. A float raster marked HDR does not establish HDR display output.
+
+| Path | How to interpret the result |
+| --- | --- |
+| Preview | The renderer maps the applied crop into tile coordinates, accounting for proxy scale. Alpha-bearing images and adjustments use a transparent intermediate. The GPU can sharpen the premultiplied layer before straightening, applying point corrections and compositing over the chosen background. Upload can fall back to RGBA8 while the CPU revision retains native samples. |
+| Histogram | The editor applies sharpening and point adjustments to a whole-image RGBA8 thumbnail up to 256 pixels per side. The distribution is approximate and can include regions outside a live crop. |
+| Eyedropper and magnifier | Window coordinates map back to the full CPU raster. Sampling includes sharpening and corrections and returns RGBA8. A proxy alone cannot supply a reading. Scaling, crop boundaries, vignette coordinates, interpolation and background blending can change the displayed pixel. |
+| Export and image copy | A worker reads full-resolution pixels including baked edits, applies any remaining crop, straightens within those dimensions, sharpens and applies point adjustments. Fit, pan, view zoom and the window background are excluded. Copy uses the PNG encoder. |
+
+Both sharpening implementations weight the 3×3 neighborhood by alpha and retain center coverage. The point pass applies exposure, contrast and brightness, saturation, shadows, highlights, temperature, tint, gamma, sepia and vignette. Screen-space sharpening before straightening can differ from sharpening the straightened export at source resolution. Compare opaque patches at 1:1 first. Check alpha separately over contrasting backgrounds and by decoding saved samples.
+
+| Image output | Precision and transparency |
+| --- | --- |
+| PNG | RGBA16 for 16-bit integer revisions, otherwise RGBA8. Check low bytes and alpha on round trip. |
+| WebP | Lossless RGBA8. The JPEG quality setting has no effect. |
+| BMP | 32-bit top-down BGRA with explicit alpha mask. Reader support for alpha varies. |
+| JPEG | Lossy 8-bit color, no alpha. Direct Save uses quality 92. |
+
+The [image writer](../src/render/image_edit.rs) builds a fresh raster without copying EXIF, GPS or embedded profiles. Float export clamps to [0, 1] and rounds to 8 bits even for PNG. Other formats reduce 16-bit integer samples to their high byte. The encoder does not preserve HDR range. Follow the [publication safeguards](DESIGN.md#image-revisions-and-file-publication) for direct saves and batch copies.
+
+## Video reference paths
+
 [Design](DESIGN.md#video-input-contract) specifies the accepted layouts, depth triples, range and matrix defaults and the SDR target. [Testing](TESTING.md) separates the C reference mapper, FFmpeg CLI output and the Rust application. The comparison below assumes neutral adjustments, no ICC, no hooks, no subtitles, square pixels, BT.709 primaries, sRGB transfer and limited BT.709 YUV.
 
 | Stage | What can be compared |
@@ -23,6 +49,6 @@ ASS layout uses the visible intersection of the video destination and the viewpo
 
 ## Application checks
 
-Recheck the backend and output format for each launch. Hardware startup can fall back to software, and recovery can switch paths after transfer failures. Count only actual D3D11VA → P010 transfers toward the hardware Main 10 check. Run the four-center comparison on both the underlay and the [published F12 PNG](DESIGN.md#image-revisions-and-file-publication). The three client samples in the startup benchmark only detect when content appears. The H.264 playback fixtures use 8-bit 4:2:0. Repeat the Main 10 capture separately and compare the maximum error with the [Wave 01.2 baseline](WAVE-01.2.md) of one RGB code for the underlay and three for F12. Record both errors in [Wave 02](WAVE-02.md), even when the checker succeeds. Under WSLg distinguish VA-API P010 from automatic fallback to software YUV420P10LE. Confirm the application exits cleanly after each capture. A PNG alone cannot verify driver teardown.
+Recheck the backend and output format for each launch. Hardware startup can fall back to software, and recovery can switch paths after transfer failures. Count only actual D3D11VA → P010 transfers toward the hardware Main 10 check. Run the four-center comparison on both the underlay and the [published F12 PNG](DESIGN.md#image-revisions-and-file-publication). The three client samples in the startup benchmark only detect when content appears. The H.264 playback fixtures use 8-bit 4:2:0. Repeat the Main 10 capture separately and compare the maximum error with the [Wave 01.2 baseline](WAVE-01.2.md) of one RGB code for the underlay and three for F12. Record both errors in the [current wave](WAVE-03.md), even when the checker succeeds. Preserve [Wave 02](WAVE-02.md) results. Under WSLg distinguish VA-API P010 from automatic fallback to software YUV420P10LE. Confirm the application exits cleanly after each capture. A PNG alone cannot verify driver teardown.
 
 For the generated neutral clip run `python scripts/check_main10.py CAPTURE.png` and `python scripts/check_main10.py --snapshot F12.png`. Both check the four centers against RGB (0,0,0), (255,255,255), (128,128,128) and (205,45,0) with a maximum per-channel error of three. The second command also requires 256 × 192. Black bars are excluded using Auto aspect. The checker uses FFmpeg only to unpack the PNG. A constant stripe cannot detect chroma misregistration, time drift, or every wrong row order.

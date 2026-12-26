@@ -2,7 +2,7 @@
 
 Koma is a Rust desktop media player with a Slint interface. It displays images, plays audio and video, and includes image adjustments, audio tools, subtitles and PNG video snapshots. The executable is named `media-player`. Video export is planned.
 
-**Development status** — [Wave 02](docs/WAVE-02.md) covers the video player. The [roadmap](docs/ROADMAP.md) retains open performance and release checks. Use disposable copies for editing, saving, renaming or deleting. Keep backups. Codec availability depends on the native build.
+**Development status** — [Wave 03](docs/WAVE-03.md) covers images and music. [Wave 02](docs/WAVE-02.md) covers the video player. The [roadmap](docs/ROADMAP.md) retains open performance and release checks. Use disposable copies for editing, saving, renaming or deleting. Keep backups. Codec availability depends on the native build.
 
 ## Run
 
@@ -21,6 +21,8 @@ For the Windows MSVC DLL build, enter the [local prefix](BUILDING.md) in the lau
 | Open, information, settings, fullscreen | O, I, C, F or F11 |
 | Play or pause, mute, volume | Space, M, Up / Down |
 | Previous or next image, seek in playback | Left / Right |
+| Show the filmstrip or music queue | T |
+| Step through the mixed folder | PageUp / PageDown |
 | Seek by 5 or 30 seconds | Left / Right, Shift+Left / Shift+Right |
 | Step to the previous or next distinct video timestamp | Comma / period |
 | Set or clear loop start and end | [ / ] |
@@ -31,8 +33,28 @@ For the Windows MSVC DLL build, enter the [local prefix](BUILDING.md) in the lau
 | Adjusted video PNG, source raster PNG | F12, Shift+F12 |
 | Image rotation, flip, crop | R or Shift+R, H / V, X |
 | Undo or redo image edits | Ctrl+Z / Ctrl+Y |
+| Image eyedropper, copy image | K, Ctrl+C |
+| Copy or paste image corrections | Ctrl+Shift+C / Ctrl+Shift+V |
+| Save image over source, Save As | Ctrl+S, Ctrl+Shift+S |
+| Rename image, move image to trash | F2, Delete |
 
 These bindings come from `ui/main.slint`. Focus and active tools affect shortcut handling. Drag the timeline to preview a time, then release to seek. Frame stepping pauses playback. A/B repeat starts when both markers form a range of at least 100 ms. Use the repeat control for the current file or the playlist.
+
+### Images
+
+Press I for dimensions, detected format, channels and available camera, GPS and profile information. Use the image tools to straighten, crop, resize and adjust color. Enter applies a crop and Escape cancels the draft. Hold backslash to check the original.
+
+**Save replaces the file and drops source metadata**, including EXIF and embedded profiles. Save As creates a separate PNG, JPEG, WebP or BMP at an unused path and leaves the original document's edits pending. Choose PNG to retain 16-bit integer samples and transparency. JPEG loses alpha. Use Save As to change formats. Batch processing can resize and apply corrections to several files. Cancelling leaves completed files in place. See [image formats and precision](docs/COLOR_PIPELINE.md#still-images).
+
+### Music
+
+Music transport buttons and automatic advance skip pictures and video. Press T to play a row or remove another track from the queue. Removal leaves the file on disk. Press C during music playback to choose an output device. A failed selection can switch to the system default.
+
+Use the music toolbar for speed, pitch preservation, equalizer, spectrum, editing and tags. In the editor, drag the range handles or enter start and end times. Preview the selection, set fades and gain, then export to a new file. Closing the editor keeps the edits for this track. **Save tags changes the source file** independently of audio export.
+
+Playback supports more inputs than the waveform and export tools, which require Symphonia. WAV export offers 16-bit or 24-bit PCM and 32-bit float. FLAC, MP3, AAC in M4A and Ogg depend on an external `ffmpeg` executable on PATH. See [audio editing and export](docs/DESIGN.md#music-editing-and-export) for limits.
+
+### Video
 
 Open Settings to select tracks, turn audio or subtitles off, or change synchronization by up to two seconds. Positive values delay the selected stream in media time. Matching sidecars such as `clip.ass`, `clip.eng.srt` and `clip.pt-BR.ssa` belong beside `clip.mkv`. Bitmap subtitles are unsupported.
 

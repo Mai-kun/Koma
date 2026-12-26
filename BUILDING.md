@@ -220,3 +220,9 @@ if ($LASTEXITCODE) { throw 'Release build failed' }
 Сначала выполните [проверки](docs/TESTING.md). Затем в окружении MSVC запустите [замеры готовых release-сборок](docs/PERFORMANCE.md) без BuildMgr. Для сравнения сохраните предыдущий исполняемый файл **до** новой сборки. Сценарий запускает каждый раз новый процесс, оставляя системные кэши без изменений. См. [отчёт Wave 01.3](docs/WAVE-01.3.md) и [предыдущие результаты](docs/WAVE-01.2.md).
 
 Метки отсчитываются от входа в `main`. Фоновый декод и создание окна могут идти параллельно. Измеряйте длительность операции по её собственным границам. Сводка при первом `AfterRendering` интерфейса может предшествовать первому кадру медиа. Отдельно проверяйте метку медиа и появление нужных пикселей в окне.
+
+## Optional music export and media checks
+
+The WAV writer is built in. Compressed music export discovers a separate ffmpeg executable on PATH. The CLI must provide the selected encoder, muxer and seekable fd output protocol. Native playback alone does not establish CLI availability. See [the music format table](docs/DESIGN.md#music-editing-and-export). The [Wave 03 fixtures](docs/TESTING.md#wave-03-media-checks) also need ffprobe and a build with libjxl, libwebp, libvorbis and libopus. Keep executable lookup paths trusted.
+
+Use a single Cargo worker on memory-constrained systems, including inside the existing BuildMgr invocation. This limits concurrent rustc processes. A single link can still require several GiB.

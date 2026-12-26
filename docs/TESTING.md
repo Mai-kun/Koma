@@ -218,3 +218,20 @@ The historical timing goals and sample counts below apply to the original audit.
 3. Repeat with compare held, non-neutral edits, ICC and known HDR metadata separately. Use an independently color-managed reference for each transfer and tone map. Test BT.601 SD, untagged HD, full range, odd dimensions, padded and reversed rows, NV21, P016 and RGB. Check GL state before and after the underlay, including failed uploads.
 4. Record cold and warm runs separately on the same host, build profile, driver, clip and window size. With `RUST_LOG=info`, collect at least ten runs and report median and p95. `src/prof.rs` measures main entry to first AfterRendering. Record first presented media and audible output separately. Startup targets are 15–25 ms for photos/audio and 35–50 ms for video. Measure 60 seconds of idle CPU, wakeups and resident memory after background work settles, paused and empty. Compare to the same HEAD baseline with identical instrumentation.
 5. Exercise the [audit cases](ROADMAP.md) on disposable copies. Report each platform and backend separately, including VA-API, D3D11VA, native Windows, Wayland and X11.
+
+## Wave 03 media checks
+
+Use a fresh disposable directory per generation. Run generation under BuildMgr on the Windows workstation, with the staged environment active. Use the actual Python executable under the manager. Run independent checks and prebuilt test binaries directly.
+
+```text
+python -B scripts/wave03_fixtures.py generate target/wave03/fixtures
+python -B scripts/wave03_fixtures.py codecs target/wave03/codecs
+python -B scripts/wave03_fixtures.py check target/wave03/fixtures
+python -B scripts/wave03_fixtures.py check rotated.png --size 359x641 --reference target/wave03/fixtures/images/alpha.png --transform transpose=clock
+```
+
+Use the prebuilt test executable reported by Cargo. Set KOMA_TEST_AUDIO_DIR to the generated fixtures/audio directory and pass `real_formats_decode_and_seek music_output_switch_real_device export_all_advertised_formats --ignored --nocapture --test-threads=1`. The output test requires CPAL hardware or a virtual endpoint. It selects a device, then exercises default fallback with an invalid ID. Keep physical disconnect separate. The export test independently decodes each available format. Waveform and edit checks use synthetic PCM and temporary files. Leave real clipboard mutations to isolated sessions.
+
+Use KOMA_EDIT=rot90 and KOMA_EXPORT=rotated.png:png:90 with alpha.png. Compare the independent decode to the transposed reference. Test unchanged RGBA16 against all reference bytes. Compare KOMA_DUMP_FRAME=0 underlay RGB with CPU export at a one-to-one viewport, with and without KOMA_MAX_TEX=256. Compare opaque sources separately from alpha composition. Report maximum and mean absolute channel error. KOMA_DUMP_UI captures the composed window and is unsuitable for numeric pixel comparisons.
+
+For file safety, try navigation and close after a rotation or music edit. Cancel must retain edits. Discard must leave the source byte-identical. Use a malformed neighbor to test restoration, and verify pending rename and overwrite commands cannot transfer to the restored source. Keep all destructive actions on disposable copies.

@@ -38,11 +38,41 @@ Shift+F12 takes the decoded raster before any crop, metadata orientation, user t
 
 An edit snapshot shares its pixels through an Arc. Baking creates a distinct buffer even at unchanged dimensions. Undo and redo each count shared buffers once against a 256 MiB budget and keep the latest step even when oversized. This budget excludes the active image, saved checkpoint, caches and concurrent jobs. Proxy upgrades must match the source version and dimensions.
 
+The original is the decoded, [oriented image](COLOR_PIPELINE.md#still-images). A filmstrip preview cannot supply an edit snapshot. Rotation and reflection bake a new raster on a worker. A crop draft belongs to the revision and applied crop at the start of the drag. Cancel drops the draft, and a geometry change invalidates it. Fit, zoom and pan affect viewing only. Before a direct save replaces a source needed by proxy history, the worker obtains its full original pixels. Undo can then show the original without decoding the replacement file.
+
 Before leaving a dirty image, Cancel keeps the document, Save As starts a copy and Discard resumes the pending action. Only a successful direct save advances the saved checkpoint. Direct save requires a supported suffix matching the decoded signature. Save As requires the exact selected format and an unused destination. Rename stays within the directory and cannot convert formats.
 
 `files::StagedFile` writes and syncs a unique sibling before publication. Image and audio exports refuse existing destinations. Batch and F12 retry name collisions with a suffix. Direct image saves and audio tag writes replace an existing source after rechecking its identity, length and modification time. The commit lock serializes cooperating workers within this process. External changes between verification and rename remain possible. A file sync alone cannot guarantee directory durability across power loss. See [test cases](TESTING.md).
 
 The staged file has its own identity from the reservation handle. Once the writer closes, publication and cleanup also check its recorded length and modification time. Leave an exchanged temporary file untouched. Batch cancellation is cooperative. Check after encoding and before each publication attempt, including collision retries. Already published files remain. The editor shares the pending file-operation flag so a slow rename or trash operation cannot accept new edits against the outgoing file.
+
+Batch work decodes each source independently, optionally resizes with Lanczos3 and applies the selected color and straightening settings. A long-side limit only shrinks. Fixed dimensions can change aspect. The current document's crop and manual quarter turns are excluded. Workers recheck the source version before each publication attempt. A failed item leaves the rest of the batch eligible to run.
+
+F2 renames in place when the extension stays the same. A different supported extension opens Save As and preserves the source. Delete uses the freedesktop trash layout or `gio trash`. Native Windows Recycle Bin integration is absent. Image copy encodes the edited revision as PNG for `wl-copy` or `xclip` on Linux, or a PowerShell bitmap conversion on Windows. Delivery to a helper cannot establish what another application will paste.
+
+## Music queue and preview
+
+The folder playlist can contain images, audio and video. During music playback, Previous and Next wrap among audio files. PageUp and PageDown step through the mixed folder. At audio EOF, repeat Off stops at the end of the audio order, All wraps and Track repeats the current item. Shuffle retains one permutation across wrap so Previous can retrace Next. With the same current path, a rescan preserves surviving paths in order and appends new ones. Removing another track hides it for the current folder. Opening it explicitly or leaving that folder clears the corresponding exclusion. The queue lives in memory. M3U import and gapless transitions are unsupported.
+
+Speed and EQ apply to playback separately from the edit history. Preview applies gain and linear fades on the source timeline, then changes speed, then applies EQ. A new gain or EQ setting transitions over about 5 ms. EQ provides ten bands and a preamp, each within ±12 dB. The active bank soft-clips magnitudes above 0.75. Bypass skips the preamp and clamps to full scale. Output volume and mute follow DSP in the [device callback](ARCHITECTURE.md#music-playback-and-output).
+
+## Music editing and export
+
+The editor requires a known positive duration. Selection playback clears A/B, seeks to the start and uses the decode worker's loop. The preview silences source samples outside the selected interval before speed processing. Scheduling and seek latency can still produce gaps. Closing the panel ends the preview and retains the edit state. Undo keeps up to 128 prior states for the track. A successful export marks the submitted state as the checkpoint. Later changes stay dirty. Failure or cancellation leaves the checkpoint unchanged. When leaving with pending edits, Export opens the dialog, Cancel stays and Discard continues the requested action.
+
+The waveform, normalization and export readers use Symphonia separately from playback. A track playable through [FFmpeg fallback](ARCHITECTURE.md#music-playback-and-output) can lack these tools. Normalization and export require a declared sample rate and channel count. They round the time endpoints to source frames and decode the selection from the inclusive start to the exclusive end. The selected float PCM is limited to 256 MiB, about 11 min 39 s at 48 kHz stereo. The optional speed pass also rejects an estimated result above 256 MiB, so slow playback reduces the maximum selection length. Working buffers can require additional memory.
+
+Fade lengths range from 0 to 10 seconds. Overlapping fades multiply. Normalize measures the largest absolute sample across channels after fades, before EQ, and replaces gain with a value targeting −0.1 dBFS within ±24 dB. Silence yields 0 dB gain. This is sample peak normalization. Subsequent EQ, rate changes and lossy encoding can change peaks. Optional EQ and speed export requires stereo and uses a snapshot of EQ, speed and pitch settings. Playback volume, mute and preview gain are excluded from that snapshot. The export worker applies the edit gain once.
+
+| Output | Encoding contract |
+| --- | --- |
+| WAV | Rust writes RIFF PCM16 or PCM24 with full-scale clamping and rounding, or IEEE float32 which can retain values above full scale. Odd data lengths receive one pad byte. |
+| FLAC, MP3, AAC in M4A | An external `ffmpeg` on PATH must expose `flac` / `flac`, `libmp3lame` / `mp3` or `aac` / `ipod` as encoder / muxer. |
+| Ogg | The external encoder is `libopus` if available, otherwise `libvorbis`, with the `ogg` muxer. |
+
+Compressed export also requires the CLI's `fd` output protocol. The worker pipes float WAV into the child and directs output to a seekable staged handle. A format listing cannot guarantee a requested bitrate or channel layout. Cancellation is cooperative. The worker can terminate the encoder, checks for cancellation and verifies the source version before publishing to a new name with the selected extension. Source tags and artwork are not copied into exports.
+
+Saving tags is a separate source replacement. Lofty edits the primary tag on a staged copy, then reads it back and checks the editable fields and pictures before replacement. Empty fields remove values. Changed track and disc numbers must be positive integers up to 65,535. Unsupported fields can make the save fail. The check covers the displayed fields and primary artwork, leaving other metadata fidelity dependent on the format and library.
 
 ## Timing and cancellation
 
