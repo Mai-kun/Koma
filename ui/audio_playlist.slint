@@ -39,6 +39,7 @@ export component AudioPlaylistPanel inherits Rectangle {
     in-out property <int> view-mode: 0;
 
     callback close();
+    callback remove-item(string);
     callback item-clicked(string); // путь выбранного трека
 
     // Курсор над панелью (шапка + строки): Rust не скрывает HUD.
@@ -215,10 +216,20 @@ export component AudioPlaylistPanel inherits Rectangle {
                         background: #7aa2ff;
                     }
 
+                    if idx != root.current-index: Rectangle {
+                        x: parent.width - 26px;
+                        y: (parent.height - 24px) / 2;
+                        width: 24px;
+                        height: 24px;
+                        border-radius: 6px;
+                        background: remove-ta.has-hover ? #ffffff22 : transparent;
+                        Text { text: "×"; color: #b6bed0; font-size: 15px; horizontal-alignment: center; vertical-alignment: center; }
+                        remove-ta := TouchArea { mouse-cursor: pointer; clicked => { root.remove-item(it.path); } }
+                    }
                     // ---- Режим «Только названия» (~36 px) ----
                     if root.view-mode == 0: HorizontalLayout {
                         padding-left: 12px;
-                        padding-right: 8px;
+                        padding-right: 30px;
                         spacing: 8px;
 
                         Text {
@@ -252,7 +263,7 @@ export component AudioPlaylistPanel inherits Rectangle {
                     // ---- Режим «Название + обложка» (~56 px) ----
                     if root.view-mode == 1: HorizontalLayout {
                         padding-left: 8px;
-                        padding-right: 8px;
+                        padding-right: 30px;
                         spacing: 8px;
 
                         // Миниатюра обложки 40×40 или заглушка-нота в рамке.

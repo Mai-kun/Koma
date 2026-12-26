@@ -7258,6 +7258,26 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         });
     }
     {
+        let queue = playlist.clone();
+        let metas = track_metas.clone();
+        let weak = ui.as_weak();
+        ui.on_audio_list_remove(move |value| {
+            let Some(ui) = weak.upgrade() else { return };
+            let path = PathBuf::from(value.as_str());
+            let mut list = queue.borrow_mut();
+            if ui.get_media_mode() != 2
+                || list.current().is_some_and(|m| m.path == path)
+                || list.index_of(&path).is_none()
+            {
+                return;
+            }
+            removed_tracks.borrow_mut().insert(path.clone());
+            list.remove(&path);
+            drop(list);
+            sync_audio_list(&ui, &queue, &metas);
+        });
+    }
+    {
         // Клик по строке панели: мгновенный запуск выбранного трека
         // (прыжок курсора плейлиста + открытие через open_path).
         let playlist = Rc::clone(&playlist);

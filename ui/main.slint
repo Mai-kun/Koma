@@ -1520,6 +1520,7 @@ export component MainWindow inherits Window {
 
         close => { root.audio-list-open = false; }
         item-clicked(path) => { root.audio-list-item-clicked(path); }
+        remove-item(path) => { root.audio-list-remove(path); }
     }
 
     // ---- Видео-режим: стеклянный тулбар над HUD + панели инструментов ----
