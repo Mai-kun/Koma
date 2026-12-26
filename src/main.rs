@@ -29,6 +29,7 @@ mod files;
 mod gallery;
 mod history;
 mod image_editor;
+mod image_mailbox;
 mod image_preferences;
 mod input;
 mod inspector;
@@ -880,14 +881,6 @@ fn log_vm_rss(tag: &str) {
     }
 }
 
-/// 1-слотовый mailbox для фонового декодирования изображений.
-struct ImageMailbox {
-    request: std::sync::Mutex<Option<(PathBuf, u64)>>,
-    cond: std::sync::Condvar,
-    generation: Arc<AtomicU64>,
-    last_shown_gen: Arc<AtomicU64>,
-}
-
 /// URL карты OpenStreetMap по GPS-координатам.
 fn osm_url(gps: &media::exif::GpsCoords) -> String {
     format!(
@@ -1345,41 +1338,11 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     // Выделенный фоновый воркер с 1-слотовым mailbox и atomic generation.
     // При быстром листании новые запросы перезаписывают unstarted,
     // а результат отправляется, пока не показан более новый кадр.
-    let image_mailbox = Arc::new(ImageMailbox {
-        request: std::sync::Mutex::new(None),
-        cond: std::sync::Condvar::new(),
-        generation: Arc::clone(&image_generation),
-        last_shown_gen: Arc::clone(&last_shown_gen),
-    });
-    {
-        let mailbox = Arc::clone(&image_mailbox);
-        let tx = decode_tx.clone();
-        std::thread::Builder::new()
-            .name("image-decoder".into())
-            .spawn(move || {
-                loop {
-                    let (path, gen_id) = {
-                        let mut req = mailbox.request.lock().unwrap();
-                        while req.is_none() {
-                            req = mailbox.cond.wait(req).unwrap();
-                        }
-                        req.take().unwrap()
-                    };
-                    if gen_id <= mailbox.last_shown_gen.load(Ordering::SeqCst) {
-                        continue;
-                    }
-                    tracing::info!(target: "app", path = %path.display(), gen = gen_id, "декодирование изображения (mailbox)");
-                    let result = render::image_pass::decode_image_file(&path);
-                    prof::mark_once("decode: изображение декодировано (zune-image)");
-                    if gen_id <= mailbox.last_shown_gen.load(Ordering::SeqCst) {
-                        tracing::info!(target: "app", gen = gen_id, "кадр устарел во время декода, отбрасываем");
-                        continue;
-                    }
-                    let _ = tx.send((gen_id, result));
-                }
-            })
-            .expect("spawn image-decoder");
-    }
+    let image_mailbox = image_mailbox::ImageMailbox::start(
+        Arc::clone(&image_generation),
+        Arc::clone(&last_shown_gen),
+        decode_tx.clone(),
+    );
 
     prof::mark("ui: begin Slint window");
     let ui = MainWindow::new()?;
@@ -1894,12 +1857,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let mailbox = Arc::clone(&image_mailbox);
         let start_poll = start_poll.clone();
         Rc::new(move |path: PathBuf| {
-            let gen_id = mailbox.generation.fetch_add(1, Ordering::SeqCst) + 1;
-            {
-                let mut req = mailbox.request.lock().unwrap();
-                *req = Some((path, gen_id));
-                mailbox.cond.notify_one();
-            }
+            mailbox.submit(path);
             start_poll();
         })
     };
