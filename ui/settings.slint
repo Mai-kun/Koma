@@ -320,7 +320,7 @@ export component SettingsOverlay inherits Rectangle {
                             width: 100%;
                             model: root.audio-tracks;
                             current-index: root.audio-track-index;
-                            enabled: root.audio-tracks.length > 2;
+                            enabled: root.video && root.audio-tracks.length > 2;
                             selected(value) => {
                                 root.audio-track-changed(self.current-index);
                             }
@@ -332,7 +332,7 @@ export component SettingsOverlay inherits Rectangle {
                             width: 100%;
                             model: root.sub-tracks;
                             current-index: root.sub-track-index;
-                            enabled: root.sub-tracks.length > 0;
+                            enabled: root.video && root.sub-tracks.length > 2;
                             selected(value) => {
                                 root.sub-track-changed(self.current-index);
                             }
@@ -439,6 +439,11 @@ export component SettingsOverlay inherits Rectangle {
                             HotkeyRow { keys: "F · M"; action: "полный экран · звук"; }
                             HotkeyRow { keys: "I · O"; action: "характеристики · открыть файл"; }
                             HotkeyRow { keys: "C · S"; action: "настройки · режим субтитров"; }
+                            HotkeyRow { keys: "A · U"; action: "следующая дорожка звука · субтитров"; }
+                            HotkeyRow { keys: ", / ."; action: "предыдущий / следующий кадр"; }
+                            HotkeyRow { keys: "[ / ]"; action: "начало / конец петли A–B"; }
+                            HotkeyRow { keys: "D"; action: "статистика воспроизведения"; }
+                            HotkeyRow { keys: "F12 · Shift+F12"; action: "снимок с правками · исходный кадр"; }
                             HotkeyRow { keys: "PgUp / PgDn"; action: "предыдущий / следующий трек"; }
                             HotkeyRow { keys: "Ctrl+V"; action: "файл из буфера обмена"; }
                             HotkeyRow { keys: "Esc"; action: "закрыть панель"; }

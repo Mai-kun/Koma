@@ -413,7 +413,7 @@ export component VideoToolbar inherits Rectangle {
         interactive: bar-layout.preferred-width > self.width;
 
         bar-layout := HorizontalLayout {
-            spacing: 6px;
+            spacing: root.bar-max-width < 740px ? 3px : 6px;
 
             // Пошагово: −1 / +1 кадр (пауза включается автоматически).
             btn-back := VideoToolButton {
@@ -438,13 +438,13 @@ export component VideoToolbar inherits Rectangle {
 
             // Петля A <-> B: пилюли с отображением времени точки.
             btn-la := VideoPillButton {
-                label: root.loop-a-text != "" ? ("A " + root.loop-a-text) : "A";
+                label: root.bar-max-width > 860px && root.loop-a-text != "" ? ("A " + root.loop-a-text) : "A";
                 tooltip: root.has-a ? ("Начало петли A: " + root.loop-a-text + " (сбросить)") : "Начало петли A (поставить)";
                 active: root.has-a;
                 clicked => root.set-point-a();
             }
             btn-lb := VideoPillButton {
-                label: root.loop-b-text != "" ? ("B " + root.loop-b-text) : "B";
+                label: root.bar-max-width > 860px && root.loop-b-text != "" ? ("B " + root.loop-b-text) : "B";
                 tooltip: root.has-b ? ("Конец петли B: " + root.loop-b-text + " (сбросить)") : "Конец петли B (поставить)";
                 active: root.has-b;
                 clicked => root.set-point-b();
@@ -1304,7 +1304,7 @@ export component VideoCropOverlay inherits Rectangle {
         x: (root.width - self.width) / 2;
         y: root.height - self.height - (root.open ? 116px : 108px);
         animate y { duration: 150ms; easing: ease-out; }
-        width: crop-controls.preferred-width + 20px;
+        width: Math.min(root.width - 16px, crop-controls.preferred-width);
         height: 44px;
         border-radius: 12px;
         background: #0e1017c7;
@@ -1314,7 +1314,11 @@ export component VideoCropOverlay inherits Rectangle {
         // Перехват ввода фоном панели действий.
         TouchArea {}
 
-        crop-controls := HorizontalLayout {
+        Flickable {
+            content-width: crop-controls.preferred-width;
+            content-height: self.height;
+            interactive: self.content-width > self.width;
+            crop-controls := HorizontalLayout {
             padding: 8px;
             padding-left: 10px;
             padding-right: 10px;
@@ -1372,6 +1376,7 @@ export component VideoCropOverlay inherits Rectangle {
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
+            }
             }
         }
     }

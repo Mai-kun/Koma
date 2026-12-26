@@ -3212,6 +3212,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     // The CLI opener slot is free after initial adoption and is joined by
     // finish_workers even if the window closes during a switch.
     let reopen_video: Rc<dyn Fn()> = {
+        let toast = show_toast.clone();
         let player = Rc::clone(&player);
         let renderer = Rc::clone(&renderer);
         let prefs = Rc::clone(&video_prefs);
@@ -3242,6 +3243,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let next = next.clone();
             let active = active.clone();
             let opener = early_video.clone();
+            let toast = toast.clone();
             let poll_switch = move || {
                 let Some(ui) = weak.upgrade() else { return };
                 let reject = |msg: String| {
@@ -3316,6 +3318,16 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                                 sync_video_edits(&ui, &renderer, &history);
                                 tracing::info!(target: "video", pos, paused, audio = info.has_audio, stream = ?info.audio_index, sub = ?info.sub_index, "track switch");
                                 ui.set_status_text(Default::default());
+                                let track = |idx: Option<usize>| {
+                                    idx.map_or_else(|| "—".to_owned(), |i| format!("#{i}"))
+                                };
+                                toast(&format!(
+                                    "Аудио {} · Субтитры {}",
+                                    track(info.audio_index),
+                                    info.external_name
+                                        .clone()
+                                        .unwrap_or_else(|| track(info.sub_index))
+                                ));
                                 start();
                             }
                             Err(err) => reject(err.to_string()),
@@ -7581,6 +7593,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 tracing::info!(target: "app", "KOMA_PANEL=zoom: увеличенная обложка аудио");
             }
             // Панели видео-режима (проверка вёрстки поверх кадра; HUD видим).
+            "stats" if ui.get_has_video() => ui.set_video_stats_open(true),
             "chapters" if ui.get_has_video() && ui.get_chapter_labels().row_count() != 0 => {
                 ui.set_chapters_open(true)
             }

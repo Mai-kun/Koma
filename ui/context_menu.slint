@@ -113,6 +113,8 @@ export component ContextMenu inherits Rectangle {
     callback video-color();
     callback video-snapshot(bool);
     callback video-toggle-subs();
+    callback video-cycle-track(bool);
+    callback video-diagnostics();
 
     // Файловые и общие действия
     callback rename();
@@ -137,8 +139,8 @@ export component ContextMenu inherits Rectangle {
         }
     }
 
-    property <length> menu-w: 248px;
-    property <length> menu-h: menu-col.preferred-height + 16px;
+    property <length> menu-w: Math.min(248px, root.width - 16px);
+    property <length> menu-h: Math.min(root.height - 16px, menu-col.preferred-height);
 
     menu := Rectangle {
         x: Math.clamp(root.cursor-x * 1px, 8px, parent.width - self.width - 8px);
@@ -150,7 +152,11 @@ export component ContextMenu inherits Rectangle {
         border-width: 1px;
         border-color: #ffffff29;
 
-        menu-col := VerticalLayout {
+        Flickable {
+            content-width: self.width;
+            content-height: menu-col.preferred-height;
+            interactive: self.content-height > self.height;
+            menu-col := VerticalLayout {
             padding: 8px;
             spacing: 2px;
 
@@ -230,7 +236,11 @@ export component ContextMenu inherits Rectangle {
                 CtxItem { label: "Цвет видео"; active: root.video-color-open; clicked => { root.video-color(); root.close-requested(); } }
                 CtxItem { label: "Кадр с правками"; hint: "F12"; clicked => { root.video-snapshot(false); root.close-requested(); } }
                 CtxItem { label: "Исходный кадр"; hint: "Shift+F12"; clicked => { root.video-snapshot(true); root.close-requested(); } }
-                CtxItem { label: "Переключить субтитры"; hint: "S"; clicked => { root.video-toggle-subs(); root.close-requested(); } }
+                Rectangle { height: 1px; background: #ffffff24; }
+                CtxItem { label: "Следующая аудиодорожка"; hint: "A"; clicked => { root.video-cycle-track(true); root.close-requested(); } }
+                CtxItem { label: "Следующие субтитры"; hint: "U"; clicked => { root.video-cycle-track(false); root.close-requested(); } }
+                CtxItem { label: "Статистика"; hint: "D"; clicked => { root.video-diagnostics(); root.close-requested(); } }
+                CtxItem { label: "Режим субтитров"; hint: "S"; clicked => { root.video-toggle-subs(); root.close-requested(); } }
                 Rectangle { height: 1px; background: #ffffff24; }
                 CtxItem { label: "Показать в папке"; clicked => { root.show-folder(); root.close-requested(); } }
                 Rectangle { height: 1px; background: #ffffff24; }
@@ -263,6 +273,7 @@ export component ContextMenu inherits Rectangle {
                 Rectangle { height: 1px; background: #ffffff24; }
                 CtxItem { label: "Характеристики"; hint: "I"; clicked => { root.info(); root.close-requested(); } }
                 CtxItem { label: "Настройки"; hint: "C"; clicked => { root.settings(); root.close-requested(); } }
+            }
             }
         }
     }

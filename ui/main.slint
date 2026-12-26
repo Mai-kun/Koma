@@ -455,6 +455,16 @@ export component MainWindow inherits Window {
     callback settings-hwaccel-changed(bool);
     callback settings-sub-mode-changed(int);
     callback settings-audio-track-changed(int);
+
+    function cycle-video-track(audio: bool) {
+        if root.has-video {
+            if audio && root.audio-tracks.length > 2 {
+                root.settings-audio-track-changed(root.audio-track-index + 1 < root.audio-tracks.length ? root.audio-track-index + 1 : 0);
+            } else if !audio && root.sub-tracks.length > 2 {
+                root.settings-sub-track-changed(root.sub-track-index + 1 < root.sub-tracks.length ? root.sub-track-index + 1 : 0);
+            }
+        }
+    }
     callback settings-sub-track-changed(int);
     callback settings-load-shaders();
     callback settings-clear-shaders();
@@ -641,7 +651,7 @@ export component MainWindow inherits Window {
         property <length> last-x;
         property <length> last-y;
         property <bool> panning: false;
-        enabled: root.is-image;
+        enabled: root.is-image || (root.is-video && !root.video-crop-open && !root.settings-open && !root.info-open);
         // Пипетка - прицел; изображение - grab; остальное - системный.
         mouse-cursor: root.eyedropper-active && root.is-image ? MouseCursor.crosshair
             : root.is-image ? (self.panning ? MouseCursor.grabbing : MouseCursor.grab)
@@ -655,7 +665,7 @@ export component MainWindow inherits Window {
                 root.last-mouse-y = self.mouse-y / 1px;
                 // ПКМ в режиме просмотра: контекстное меню у курсора
                 // (не в кропе, пипетке и открытых модальных панелях).
-                if ev.button == PointerEventButton.right && root.has-image
+                if ev.button == PointerEventButton.right && (root.has-image || root.has-video)
                     && !root.crop-open && !root.eyedropper-active
                     && !root.eyedropper-picked
                     && !root.resize-open && !root.save-open && !root.rename-open
@@ -669,7 +679,7 @@ export component MainWindow inherits Window {
                 self.panning = root.has-image && !root.crop-open && !root.eyedropper-active
                     && ev.button == PointerEventButton.left;
                 // Пипетка: клик ЛКМ фиксирует пиксель и открывает окно форматов.
-                if root.eyedropper-active && ev.button == PointerEventButton.left {
+                if root.is-image && root.eyedropper-active && ev.button == PointerEventButton.left {
                     root.picked-x = self.mouse-x / 1px;
                     root.picked-y = self.mouse-y / 1px;
                     root.eyedropper-move(self.mouse-x / 1px, self.mouse-y / 1px);
@@ -690,7 +700,7 @@ export component MainWindow inherits Window {
         moved => {
             root.last-mouse-x = self.mouse-x / 1px;
             root.last-mouse-y = self.mouse-y / 1px;
-            if root.eyedropper-active {
+            if root.is-image && root.eyedropper-active {
                 root.eyedropper-move(self.mouse-x / 1px, self.mouse-y / 1px);
                 root.eyedropper-x = self.mouse-x / 1px;
                 root.eyedropper-y = self.mouse-y / 1px;
@@ -2184,6 +2194,8 @@ export component MainWindow inherits Window {
         video-color => { root.video-color-open = !root.video-color-open; }
         video-snapshot(source) => root.video-snapshot(source);
         video-toggle-subs => root.cycle-sub-mode();
+        video-cycle-track(audio) => root.cycle-video-track(audio);
+        video-diagnostics => { root.video-stats-open = !root.video-stats-open; }
 
         copy-image => root.copy-image();
         rotate-cw => root.rotate-image(true);
@@ -2236,6 +2248,10 @@ export component MainWindow inherits Window {
             if e.text == Key.Escape {
                 if root.ctx-open {
                     root.ctx-open = false;
+                } else if root.is-video && root.settings-open {
+                    root.settings-open = false;
+                } else if root.is-video && root.info-open {
+                    root.info-open = false;
                 } else if root.eyedropper-picked {
                     root.eyedropper-picker-close();
                 } else if root.trans-popover-open || root.view-popover-open
@@ -2292,6 +2308,30 @@ export component MainWindow inherits Window {
                     root.toggle-fullscreen();
                 }
                 return accept;
+            }
+            // Не отправлять команды скрытому плееру из модального слоя.
+            if root.is-video && (root.settings-open || root.info-open || root.ctx-open) {
+                if root.settings-open && (e.text == "c" || e.text == "C" || e.text == "с" || e.text == "С") {
+                    root.settings-open = false;
+                }
+                if root.info-open && (e.text == "i" || e.text == "I" || e.text == "ш" || e.text == "Ш") {
+                    root.info-open = false;
+                }
+                return accept;
+            }
+            if root.is-video && root.video-crop-open {
+                if e.text == Key.Return { root.video-crop-apply(); }
+                return accept;
+            }
+            if root.has-video && !e.modifiers.control && !e.modifiers.meta && !e.modifiers.alt {
+                if e.text == "a" || e.text == "A" || e.text == "ф" || e.text == "Ф" {
+                    if !e.repeat { root.cycle-video-track(true); }
+                    return accept;
+                }
+                if e.text == "u" || e.text == "U" || e.text == "г" || e.text == "Г" {
+                    if !e.repeat { root.cycle-video-track(false); }
+                    return accept;
+                }
             }
             // Ctrl+Shift+C: копировать коррекцию (до Ctrl+V/обычных клавиш).
             if root.has-image
@@ -2386,10 +2426,6 @@ export component MainWindow inherits Window {
                 return accept;
             }
             // Enter: применить кроп (неразрушающий предпросмотр).
-            if root.is-video && root.video-crop-open && e.text == Key.Return {
-                root.video-crop-apply();
-                return accept;
-            }
             if root.crop-open && e.text == Key.Return {
                 root.crop-apply();
                 return accept;
@@ -2420,8 +2456,8 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if root.has-video && !root.video-crop-open && !e.modifiers.control && !e.modifiers.meta && !e.modifiers.alt {
-                if e.text == "[" { root.video-set-point-a(); return accept; }
-                if e.text == "]" { root.video-set-point-b(); return accept; }
+                if e.text == "[" || e.text == "х" || e.text == "Х" { root.video-set-point-a(); return accept; }
+                if e.text == "]" || e.text == "ъ" || e.text == "Ъ" { root.video-set-point-b(); return accept; }
             }
             // Покадровый шаг видео: `.` — +1 кадр, `,` — −1 кадр
             // (и русская раскладка: «ю»/«б»). Шаг ставит видео на паузу.
@@ -2539,7 +2575,7 @@ export component MainWindow inherits Window {
                 root.toggle-mute();
                 return accept;
             }
-            if e.text == "s" || e.text == "S" || e.text == "ы" || e.text == "Ы" {
+            if root.has-video && (e.text == "s" || e.text == "S" || e.text == "ы" || e.text == "Ы") {
                 root.cycle-sub-mode();
                 return accept;
             }
