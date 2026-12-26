@@ -113,3 +113,26 @@ The paused trace held the clock at 1.120 s, final video PTS 1.083 s. It logged n
 One release process alternated the Main 10 and H.264 clips ten times using PageDown and PageUp, approximately 1.3 s apart. Eleven opens completed. Working set rose from 164.22 to 207.54 MiB. Windows GPU Process Memory counters for that PID changed from 46.46 to 52.12 MiB dedicated and held at 37.25 MiB shared. Growth merits a longer repeat-to-plateau test. This short run cannot distinguish retained caches, allocator high-water marks and leaks.
 
 Local measurements are in target/wave011/{perf1,phototimes1,smokefinal,switchfinal,meter1}.log and matching evidence subdirectories. Keep startup targets, cold-start measurements and comparisons on the same hardware separate from the WSL reference probe.
+
+## Wave 03 release comparison
+
+**Controlled acceptance is blocked.** Baseline is the preserved Wave 02 release (production 32d0291, documentation 6bc0d935). Candidate is 3c39436. Executable fingerprints are in the external review evidence. Both used the same staged native prefix, fixtures, viewport and default quality. No Koma build ran during these measurements. The OS and driver caches were left intact.
+
+| Diagnostic | Baseline | Candidate | Gate |
+|---|---:|---:|---|
+| Image from main to first media render | 627 ms | 634 ms | ≤250 ms, blocked |
+| Software video | 638 ms | 637 ms | ≤350 ms, blocked |
+| D3D11VA | 1,015 ms | 1,024 ms | ≤500 ms, blocked |
+| Cached navigation median | 10.51 ms | 10.64 ms | ≤10 ms, diagnostic miss |
+| Cached navigation p95 | 11.82 ms | 12.88 ms | descriptive |
+| Static image CPU | 0.000% | 0.000% | one logical core |
+| Paused music CPU | 0.391% | 0.976% | one logical core |
+| Playing with spectrum | 24.413% | 17.964% | one logical core |
+
+Startup values above are medians of **rejected** observations. The alternating harness completed 25 pairs per mode, 150 launches total, no launch failures or hardware timeouts. Zero pairs qualified. The 25% admission cap and 60 s extra wait were unchanged. Prelaunch CPU ranged from 35.68% to 100%, median 73.57%. Estimated background CPU through pixel match ranged from 57.19% to 97.10%, median 80.98%. Use the per-launch JSON lines for stage timings and rejection reasons. The last controlled medians remain 346, 352 and 578 ms.
+
+Four alternating runs per build each made twelve cached transitions at 400 ms intervals. Background CPU ranged from 70.16% to 90.30%. Total time includes upload and draw. The candidate exceeded target by 0.64 ms. This loaded comparison cannot attribute a regression to the changes or rule one out.
+
+Each CPU sample used an eight-second process-time interval after settling. Background utilization was 71–95%. Paused music used more CPU in this observation. Repeat on a quiet host before attributing the difference. Static working set was about 103 MiB. Candidate spectrum working set moved from 104.47 to 108.38 MiB. These short intervals cannot establish long-term memory behavior. A separate pause, resume and FLAC-to-MP3 switch produced no logged ring underrun increments. This does not measure real-time deadlines or prove continuous output.
+
+Video regression controls passed for frame order, loops and Main 10 color. Sustained 60 fps acceptance, isolated proxy promotion latency, maximum-image memory stress and physical audio latency were not tested in this wave. Wave 06 retains the strict steady-drop target below 0.1%, the 20 ms clock aim and the original startup and navigation gates.

@@ -4,6 +4,16 @@
 
 The owner authorized [image and audio development](WAVE-03.md) following Wave 02 functional acceptance for its tested scope. Wave 01 correctness passed. Startup, navigation and playback performance remain outstanding at the original targets. Wave 06 owns controlled acceptance and extended reliability tests. Wave 04 architecture and persistence require separate authorization.
 
+### Wave 03 result
+
+[Image and audio](WAVE-03.md) passed for the tested scope. Cross-mode Windows desktop checks passed. The repeat standalone Cargo check was blocked at admission after lint cleanup. Strict Clippy, tests and release build passed. WSL2 and WSLg/XWayland remain qualified by intermittent audio capture and native shutdown timeouts. Native Linux desktop, native Wayland application, physical hotplug, HDR and GPU loss remain open.
+
+[Performance](PERFORMANCE.md#wave-03-release-comparison) remains unaccepted. No startup pairs qualified and cached navigation measured 10.64 ms under load. Preserve the numerical gates below. Wave 06 should repeat on a quiet host, compare paused music and spectrum cost, exercise large-image memory and investigate Mesa startup and shutdown under pressure.
+
+For Wave 04, separate session-owned state from saved preferences, validate versioned defaults on load and publish updates transactionally. Keep transient edit history, pending workers, playback generations and dirty checkpoints out of global settings. Treat saved output IDs as preferences and revalidate them against current endpoints. Consider moving the file and output completion handlers behind focused session methods with tests. No authorization to start Wave 04 is implied.
+
+Gapless and local M3U remain separate proposals. Preserving queue order and duplicate paths requires a different ownership model from a sorted folder. Retain the Wave 02 hover and display-capture deferrals.
+
 ## Wave 02 authorized
 
 The owner authorized advanced video playback and presentation tools after [Wave 01.4](WAVE-01.4.md). Wave 01 implementation correctness passed. Performance acceptance remains outstanding. This sequencing decision supersedes the earlier pending decisions below. There is no Wave 01.5.
