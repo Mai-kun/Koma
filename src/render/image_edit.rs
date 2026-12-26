@@ -1315,7 +1315,7 @@ fn encode_rgba16_png(rgba: &[u16], width: u32, height: u32) -> anyhow::Result<Ve
 }
 
 /// Кодирование BMP (BITMAPV5HEADER + BI_BITFIELDS, 32 бит BGRA,
-/// строки снизу вверх — максимальная совместимость, альфа сохраняется).
+/// строки сверху вниз, альфа сохраняется).
 pub fn encode_bmp(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     const V5_HEADER_SIZE: u32 = 124;
     let row_size = (width as usize) * 4;
@@ -1344,9 +1344,10 @@ pub fn encode_bmp(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     out.extend_from_slice(&0x0000_FF00u32.to_le_bytes());
     out.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
     out.extend_from_slice(&0xFF00_0000u32.to_le_bytes());
-    // CSPN, endpoints, gammas — нули (V5-поля).
-    out.resize(14 + 76, 0);
-    out.extend_from_slice(&3u32.to_le_bytes()); // LCS_GM_IMAGES? intent
+    // BITMAPV5HEADER: bV5CSType на смещении 56, bV5Intent на 108.
+    out.extend_from_slice(&0x7352_4742u32.to_le_bytes()); // LCS_sRGB
+    out.resize(14 + 108, 0); // endpoints и gamma для sRGB не нужны
+    out.extend_from_slice(&4u32.to_le_bytes()); // LCS_GM_IMAGES
     out.resize(14 + V5_HEADER_SIZE as usize, 0);
 
     // Пиксели: RGBA → BGRA, строки top-down (высота отрицательная).
@@ -2222,19 +2223,14 @@ mod tests {
             false,
         )
         .unwrap();
-        let path = std::env::temp_dir().join(format!("koma-export-test.{0}", format.extension()));
-        std::fs::write(&path, &data).unwrap();
-
         // Декод обратно средствами zune (тот же путь, что и просмотр).
-        let bytes = std::fs::read(&path).unwrap();
         let img = zune_image::image::Image::read(
-            zune_core::bytestream::ZCursor::new(bytes),
+            zune_core::bytestream::ZCursor::new(data),
             zune_core::options::DecoderOptions::default(),
         )
         .unwrap();
         let (dw, dh) = img.metadata().dimensions();
         let name = format!("{format:?}").to_lowercase();
-        std::fs::remove_file(&path).ok();
         (dw as u32, dh as u32, name)
     }
 
@@ -2242,6 +2238,45 @@ mod tests {
     fn export_png_roundtrip() {
         let (w, h, name) = export_roundtrip_checks(ExportFormat::Png, 0);
         assert_eq!((w, h), (9, 7), "{name}");
+    }
+
+    #[test]
+    fn export_png_preserves_low_bytes_and_alpha() {
+        let rgba = vec![0x0102, 0x3456, 0xabcd, 0xfffe, 0xff00, 0x0011, 0, 0x8001];
+        let data = export_pixels(
+            &Pixels::U16(rgba.clone()),
+            2,
+            1,
+            Orientation::default(),
+            None,
+            ColorAdjustment::default(),
+            ExportFormat::Png,
+            0,
+            0.0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(&data[24..26], &[16, 6]); // IHDR: 16-bit RGBA
+        let img = zune_image::image::Image::read(
+            zune_core::bytestream::ZCursor::new(data),
+            zune_core::options::DecoderOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(img.flatten_frames::<u16>()[0], rgba);
+    }
+
+    #[test]
+    fn export_lossless_rgba8_preserves_transparency() {
+        let rgba = [11, 22, 33, 0, 44, 55, 66, 127, 77, 88, 99, 255];
+        for format in [ExportFormat::Png, ExportFormat::Webp] {
+            let data = encode_rgba8(&rgba, 3, 1, format, 75).unwrap();
+            let img = zune_image::image::Image::read(
+                zune_core::bytestream::ZCursor::new(data),
+                zune_core::options::DecoderOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(img.flatten_frames::<u8>()[0], rgba, "{format:?}");
+        }
     }
 
     #[test]
@@ -2324,6 +2359,9 @@ mod tests {
         let width = u32::from_le_bytes(data[18..22].try_into().unwrap());
         let height = i32::from_le_bytes(data[22..26].try_into().unwrap());
         assert_eq!((width, height), (4, -3), "top-down BMP");
+        assert_eq!(&data[70..74], b"BGRs"); // LCS_sRGB, little-endian
+        assert_eq!(&data[74..122], &[0; 48]);
+        assert_eq!(&data[122..126], &4u32.to_le_bytes());
 
         // Данные: BGRA, строки сверху вниз.
         let offset = u32::from_le_bytes(data[10..14].try_into().unwrap()) as usize;
