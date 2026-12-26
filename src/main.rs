@@ -4005,19 +4005,41 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                                 Ok(tags) => {
                                     ui.set_audio_tags_open(false);
                                     show_toast("Теги успешно сохранены");
-                                    if !tags.title.is_empty() {
-                                        ui.set_audio_track_title(tags.title.as_str().into());
-                                        ui.set_track_title(tags.title.as_str().into());
+                                    ui.set_audio_track_title(tags.title.as_str().into());
+                                    ui.set_track_title(if tags.title.is_empty() {
+                                        ui.get_file_title()
+                                    } else {
+                                        tags.title.as_str().into()
+                                    });
+                                    ui.set_audio_artist(tags.artist.as_str().into());
+                                    ui.set_audio_album(tags.album.as_str().into());
+                                    ui.set_audio_year(tags.year.as_str().into());
+                                    if let Some(info) = audio_info.borrow_mut().as_mut() {
+                                        info.source_version = tags.version;
+                                        player.borrow_mut().music_version = tags.version;
+                                        for (keys, value) in [
+                                            (&["Название", "Title"][..], &tags.title),
+                                            (&["Исполнитель", "Artist"][..], &tags.artist),
+                                            (&["Альбом", "Album"][..], &tags.album),
+                                            (&["Год", "Date", "Year"][..], &tags.year),
+                                        ] {
+                                            info.tags.retain(|(key, _)| {
+                                                !keys.iter().any(|k| key.eq_ignore_ascii_case(k))
+                                            });
+                                            if !value.is_empty() {
+                                                info.tags.push((keys[0].into(), value.clone()));
+                                            }
+                                        }
                                     }
-                                    if !tags.artist.is_empty() {
-                                        ui.set_audio_artist(tags.artist.as_str().into());
-                                    }
-                                    if !tags.album.is_empty() {
-                                        ui.set_audio_album(tags.album.as_str().into());
-                                    }
-                                    if !tags.year.is_empty() {
-                                        ui.set_audio_year(tags.year.as_str().into());
-                                    }
+                                    let mut meta = track_metas
+                                        .borrow()
+                                        .get(&path)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    meta.title.clone_from(&tags.title);
+                                    meta.artist.clone_from(&tags.artist);
+                                    track_metas.borrow_mut().insert(path, meta);
+                                    sync_audio_list(&ui, &playlist, &track_metas);
                                     refresh_info_panel(
                                         &ui,
                                         &renderer,
@@ -4034,6 +4056,12 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         } else {
                             match result {
                                 Ok(tags) => {
+                                    if let Some(expected) = player.borrow().music_version
+                                        && tags.version != Some(expected)
+                                    {
+                                        show_toast("Аудиофайл изменился. Откройте его заново");
+                                        continue;
+                                    }
                                     *tag_source.borrow_mut() = Some((path.clone(), tags.version));
                                     ui.set_audio_tags_title(tags.title.as_str().into());
                                     ui.set_audio_tags_artist(tags.artist.as_str().into());
@@ -4044,6 +4072,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                                     ui.set_audio_tags_year(tags.year.as_str().into());
                                     ui.set_audio_tags_track(tags.track_number.as_str().into());
                                     ui.set_audio_tags_genre(tags.genre.as_str().into());
+                                    ui.set_audio_tags_disc(tags.disc_number.as_str().into());
+                                    ui.set_audio_tags_comment(tags.comment.as_str().into());
                                     ui.set_audio_tags_open(true);
                                 }
                                 Err(e) => {
@@ -6678,6 +6708,18 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     }
     {
         let weak = ui.as_weak();
+        ui.on_audio_tags_disc_edited(move |s| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_audio_tags_disc(s);
+            }
+        });
+        let weak = ui.as_weak();
+        ui.on_audio_tags_comment_edited(move |s| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_audio_tags_comment(s);
+            }
+        });
+        let weak = ui.as_weak();
         ui.on_audio_tags_genre_edited(move |s| {
             if let Some(ui) = weak.upgrade() {
                 ui.set_audio_tags_genre(s);
@@ -6710,15 +6752,20 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 year: ui.get_audio_tags_year().trim().to_string(),
                 track_number: ui.get_audio_tags_track().trim().to_string(),
                 genre: ui.get_audio_tags_genre().trim().to_string(),
+                disc_number: ui.get_audio_tags_disc().trim().to_string(),
+                comment: ui.get_audio_tags_comment().to_string(),
             };
             if busy.replace(true) {
                 return;
             }
-            ui.set_audio_tags_open(false);
             let tx = tx.clone();
             start();
             std::thread::spawn(move || {
-                let result = tags.save_to_file(&path).map(|_| tags);
+                let result = tags.save_to_file(&path).map(|version| {
+                    let mut tags = tags;
+                    tags.version = Some(version);
+                    tags
+                });
                 let _ = tx.send(FsEvent::Tags {
                     path,
                     result,

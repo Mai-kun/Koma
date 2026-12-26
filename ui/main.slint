@@ -205,6 +205,8 @@ export component MainWindow inherits Window {
     in property <string> audio-tags-year: "";
     in property <string> audio-tags-track: "";
     in property <string> audio-tags-genre: "";
+    in property <string> audio-tags-disc: "";
+    in property <string> audio-tags-comment: "";
 
     // Панель «Треки» (боковая навигация по плейлисту, клавиша T):
     // список и текущий индекс - из Rust; режим отображения - локальный.
@@ -598,10 +600,13 @@ export component MainWindow inherits Window {
     callback audio-tags-year-edited(string);
     callback audio-tags-track-edited(string);
     callback audio-tags-genre-edited(string);
+    callback audio-tags-disc-edited(string);
+    callback audio-tags-comment-edited(string);
     callback audio-tags-save();
     // Панель «Треки»: тумблер (кнопка/клавиша T/пункт меню) и клик по строке.
     callback audio-list-toggle();
     callback audio-list-item-clicked(string);
+    callback audio-list-remove(string);
 
     // ---- Коллбэки видео-режима ----
     callback video-step(int);          // +1/-1 кадр (ставит на паузу)
@@ -1368,6 +1373,7 @@ export component MainWindow inherits Window {
     }
 
     audio-eq-panel := EqualizerPanel {
+        height: min(338px, parent.height - 24px);
         open: root.is-audio && root.audio-eq-open && !root.settings-open && !root.info-open;
         width: Math.min(560px, parent.width - 24px);
         x: (parent.width - self.width) / 2;
@@ -1390,6 +1396,7 @@ export component MainWindow inherits Window {
     }
 
     audio-edit-panel := AudioEditPanel {
+        height: min(460px, parent.height - 24px);
         open: root.is-audio && root.audio-edit-open && !root.settings-open && !root.info-open;
         width: Math.min(620px, parent.width - 24px);
         x: (parent.width - self.width) / 2;
@@ -1436,7 +1443,13 @@ export component MainWindow inherits Window {
         open-export => root.audio-edit-open-export();
     }
 
+    if root.is-audio && (root.audio-export-open || root.audio-tags-open): Rectangle {
+        background: #0006;
+        TouchArea {}
+    }
     audio-export-modal := AudioExportModal {
+        height: min(300px, parent.height - 24px);
+        lossy: root.audio-export-lossy;
         open: root.is-audio && root.audio-export-open;
         width: Math.min(480px, parent.width - 24px);
         x: (parent.width - self.width) / 2;
@@ -1458,6 +1471,7 @@ export component MainWindow inherits Window {
     }
 
     audio-tag-modal := AudioTagEditorModal {
+        height: min(410px, parent.height - 24px);
         open: root.is-audio && root.audio-tags-open;
         width: Math.min(560px, parent.width - 24px);
         x: (parent.width - self.width) / 2;
@@ -1469,6 +1483,8 @@ export component MainWindow inherits Window {
         year-text: root.audio-tags-year;
         track-text: root.audio-tags-track;
         genre-text: root.audio-tags-genre;
+        disc-text: root.audio-tags-disc;
+        comment-text: root.audio-tags-comment;
 
         close => { root.audio-tags-open = false; }
         title-edited(s) => root.audio-tags-title-edited(s);
@@ -1478,6 +1494,8 @@ export component MainWindow inherits Window {
         year-edited(s) => root.audio-tags-year-edited(s);
         track-edited(s) => root.audio-tags-track-edited(s);
         genre-edited(s) => root.audio-tags-genre-edited(s);
+        disc-edited(s) => root.audio-tags-disc-edited(s);
+        comment-edited(s) => root.audio-tags-comment-edited(s);
         save-tags => root.audio-tags-save();
     }
 

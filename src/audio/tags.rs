@@ -1,7 +1,7 @@
 //! Редактор тегов аудиофайлов на чистом Rust (lofty).
 //!
 //! Читает и записывает метаданные (Title, Artist, Album, Album Artist, Year,
-//! Track Number, Genre) напрямую в файл без перекодирования аудиопотока и без FFmpeg.
+//! Track Number, Disc Number, Genre, Comment) напрямую в файл без перекодирования аудиопотока и без FFmpeg.
 
 use crate::files::{FileVersion, StagedFile};
 use lofty::config::WriteOptions;
@@ -20,7 +20,9 @@ pub struct AudioMetadataTags {
     pub album_artist: String,
     pub year: String,
     pub track_number: String,
+    pub disc_number: String,
     pub genre: String,
+    pub comment: String,
 }
 
 impl AudioMetadataTags {
@@ -32,44 +34,37 @@ impl AudioMetadataTags {
         let tag = tagged_file
             .primary_tag()
             .or_else(|| tagged_file.first_tag());
-        let mut meta = Self {
-            version: Some(version),
-            ..Self::default()
+        Ok(Self::from_tag(version, tag))
+    }
+
+    fn from_tag(version: FileVersion, tag: Option<&Tag>) -> Self {
+        let text = |key| {
+            tag.and_then(|t| t.get_string(key))
+                .unwrap_or_default()
+                .to_owned()
         };
-        if let Some(tag) = tag {
-            if let Some(t) = tag.title() {
-                meta.title = t.to_string();
-            }
-            if let Some(a) = tag.artist() {
-                meta.artist = a.to_string();
-            }
-            if let Some(al) = tag.album() {
-                meta.album = al.to_string();
-            }
-            if let Some(aa) = tag.get_string(ItemKey::AlbumArtist) {
-                meta.album_artist = aa.to_string();
-            }
-            if let Some(y) = tag.get_string(ItemKey::Year) {
-                meta.year = y.to_string();
-            } else if let Some(d) = tag.get_string(ItemKey::RecordingDate) {
-                meta.year = d.to_string();
-            }
-            if let Some(tr) = tag.track() {
-                meta.track_number = tr.to_string();
-            } else if let Some(tr) = tag.get_string(ItemKey::TrackNumber) {
-                meta.track_number = tr.to_string();
-            }
-            if let Some(g) = tag.genre() {
-                meta.genre = g.to_string();
-            } else if let Some(g) = tag.get_string(ItemKey::Genre) {
-                meta.genre = g.to_string();
-            }
+        Self {
+            version: Some(version),
+            title: text(ItemKey::TrackTitle),
+            artist: text(ItemKey::TrackArtist),
+            album: text(ItemKey::AlbumTitle),
+            album_artist: text(ItemKey::AlbumArtist),
+            year: tag
+                .and_then(|t| {
+                    t.get_string(ItemKey::Year)
+                        .or_else(|| t.get_string(ItemKey::RecordingDate))
+                })
+                .unwrap_or_default()
+                .to_owned(),
+            track_number: text(ItemKey::TrackNumber),
+            disc_number: text(ItemKey::DiscNumber),
+            genre: text(ItemKey::Genre),
+            comment: text(ItemKey::Comment),
         }
-        Ok(meta)
     }
 
     /// Записать обновлённые теги в аудиофайл без перезаписи аудиодорожки.
-    pub fn save_to_file(&self, path: &Path) -> anyhow::Result<()> {
+    pub fn save_to_file(&self, path: &Path) -> anyhow::Result<FileVersion> {
         let version = self
             .version
             .ok_or_else(|| anyhow::anyhow!("заново откройте теги"))?;
@@ -86,67 +81,101 @@ impl AudioMetadataTags {
             }
         };
 
-        if self.title.is_empty() {
-            tag.remove_title();
-        } else {
-            tag.set_title(self.title.clone());
+        // Keep unrelated fields, additional artists, pictures and number totals intact.
+        for (key, value) in [
+            (ItemKey::TrackTitle, &self.title),
+            (ItemKey::TrackArtist, &self.artist),
+            (ItemKey::AlbumTitle, &self.album),
+            (ItemKey::AlbumArtist, &self.album_artist),
+            (ItemKey::TrackNumber, &self.track_number),
+            (ItemKey::DiscNumber, &self.disc_number),
+            (ItemKey::Genre, &self.genre),
+            (ItemKey::Comment, &self.comment),
+        ] {
+            if tag.get_string(key).unwrap_or_default() == value {
+                continue;
+            }
+            if value.is_empty() {
+                tag.remove_key(key);
+                continue;
+            }
+            if matches!(key, ItemKey::DiscNumber | ItemKey::TrackNumber) {
+                anyhow::ensure!(
+                    value.parse::<u16>().is_ok_and(|n| n > 0),
+                    "Номер диска и трека должен быть от 1 до 65535"
+                );
+            }
+            anyhow::ensure!(
+                !value.contains('\0') && tag.insert_text(key, value.clone()),
+                "Не удалось записать поле {key:?}"
+            );
         }
-
-        if self.artist.is_empty() {
-            tag.remove_artist();
-        } else {
-            tag.set_artist(self.artist.clone());
-        }
-
-        if self.album.is_empty() {
-            tag.remove_album();
-        } else {
-            tag.set_album(self.album.clone());
-        }
-
-        if self.album_artist.is_empty() {
-            tag.remove_key(ItemKey::AlbumArtist);
-        } else {
-            tag.insert_text(ItemKey::AlbumArtist, self.album_artist.clone());
-        }
-
-        if self.year.is_empty() {
+        let old_date = tag
+            .get_string(ItemKey::Year)
+            .or_else(|| tag.get_string(ItemKey::RecordingDate));
+        if old_date.unwrap_or_default() != self.year {
             tag.remove_key(ItemKey::Year);
             tag.remove_key(ItemKey::RecordingDate);
-        } else {
-            tag.insert_text(ItemKey::Year, self.year.clone());
-        }
-
-        if self.track_number.is_empty() {
-            tag.remove_track();
-            tag.remove_key(ItemKey::TrackNumber);
-        } else if let Ok(tr) = self.track_number.trim().parse::<u32>() {
-            tag.set_track(tr);
-        } else {
-            tag.insert_text(ItemKey::TrackNumber, self.track_number.clone());
-        }
-
-        if self.genre.is_empty() {
-            tag.remove_genre();
-            tag.remove_key(ItemKey::Genre);
-        } else {
-            tag.set_genre(self.genre.clone());
+            if !self.year.is_empty() {
+                anyhow::ensure!(
+                    !self.year.contains('\0')
+                        && tag.insert_text(ItemKey::RecordingDate, self.year.clone()),
+                    "Некорректная дата"
+                );
+            }
         }
 
         StagedFile::write(path, |file, _| {
             std::io::copy(&mut std::fs::File::open(path)?, file)?;
             file.rewind()?;
             tag.save_to(file, WriteOptions::default())?;
+            file.rewind()?;
+            let saved = lofty::read_from(file)?;
+            let primary = saved.primary_tag().or_else(|| saved.first_tag());
+            anyhow::ensure!(
+                &Self::from_tag(version, primary) == self,
+                "Формат файла не сохранил все поля. Исходный файл не изменён"
+            );
+            anyhow::ensure!(
+                primary.map(Tag::pictures).unwrap_or_default() == tag.pictures(),
+                "Не удалось сохранить обложку"
+            );
             Ok(())
         })?
-        .replace(path, version)?;
-        Ok(())
+        .replace(path, version)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_disc_and_comment_preserves_flac_cover() {
+        let dir = crate::files::test_dir();
+        let path = dir.join("диск.flac");
+        let fixture = include_bytes!("../../tests/fixtures/cover.flac");
+        std::fs::write(&path, fixture).unwrap();
+        let cover = || {
+            let file = Probe::open(&path).unwrap().read().unwrap();
+            file.primary_tag().unwrap().pictures()[0].data().to_vec()
+        };
+        let original = cover();
+        let mut tags = AudioMetadataTags::read_from_file(&path).unwrap();
+        tags.disc_number = "bad".into();
+        assert!(tags.save_to_file(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), fixture.as_slice());
+        for (disc, comment) in [("2", "Пример"), ("", "")] {
+            tags.disc_number = disc.into();
+            tags.comment = comment.into();
+            tags.save_to_file(&path).unwrap();
+            tags = AudioMetadataTags::read_from_file(&path).unwrap();
+            assert_eq!(tags.disc_number, disc);
+            assert_eq!(tags.comment, comment);
+            assert_eq!(cover(), original);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn test_tags_roundtrip() {
@@ -172,7 +201,9 @@ mod tests {
             album_artist: "Test Album Artist".into(),
             year: "2026".into(),
             track_number: "7".into(),
+            disc_number: "3".into(),
             genre: "Electronic".into(),
+            comment: "Заметка ★".into(),
         };
 
         initial_tags
@@ -183,6 +214,9 @@ mod tests {
         assert_eq!(read_tags.title, "Test Track");
         assert_eq!(read_tags.artist, "Test Artist");
         assert_eq!(read_tags.album, "Test Album");
+        assert_eq!(read_tags.disc_number, "3");
+        assert_eq!(read_tags.comment, "Заметка ★");
+        assert_eq!(read_tags.year, "2026");
 
         let edited = std::fs::read(&test_file).unwrap();
         assert!(initial_tags.save_to_file(&test_file).is_err());
