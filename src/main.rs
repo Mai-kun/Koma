@@ -39,6 +39,7 @@ mod player;
 mod preferences;
 mod prof;
 mod render;
+mod resources;
 mod router;
 mod settings;
 mod storage;
@@ -2438,7 +2439,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     };
 
     // Открытие медиафайла: классификация, плейлист, декод/воспроизведение.
+    let reload_resources = resources::install(&ui, &profile);
     let open_path: Rc<dyn Fn(PathBuf)> = {
+        let reload = reload_resources.clone();
         let pause_show = pause_slideshow.clone();
         let early_video = Rc::clone(&early_video);
         let first = Cell::new(true);
@@ -2714,6 +2717,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                             ..Default::default()
                         };
                     }
+                    reload();
                     let opts = video_prefs.borrow().to_options();
                     let opened = player.borrow_mut().play_video(
                         &path,
@@ -6145,10 +6149,22 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let weak = ui.as_weak();
         let player = Rc::clone(&player);
         let poll = Rc::clone(&start_audio_poll);
+        let profile = profile.clone();
         ui.on_settings_toggle(move || {
             let Some(ui) = weak.upgrade() else { return };
             if !ui.get_settings_open() {
                 refresh_settings_panel(&ui, &video_prefs.borrow());
+                if !ui.get_has_video() {
+                    let p = profile.read();
+                    ui.set_shader_count(p.shaders.len() as i32);
+                    ui.set_icc_path(
+                        p.icc
+                            .as_deref()
+                            .map(|path| path.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                            .into(),
+                    );
+                }
                 ui.global::<Options>().set_audio_summary(
                     format!(
                         "Громкость {:.0}% · Скорость {:.2}× · Эквалайзер {}",
@@ -6358,101 +6374,6 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             reopen();
         });
     }
-    {
-        let weak = ui.as_weak();
-        ui.on_settings_load_shaders(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            let paths = dialog::pick_files(
-                "Пользовательские шейдеры libplacebo",
-                &[("Шейдеры (Anime4K, FSRCNNX и др.)", &["glsl", "hook", "ash"])],
-            );
-            if paths.is_empty() {
-                tracing::info!(target: "app", "выбор шейдеров отменён");
-                return;
-            }
-            let picked = paths.len();
-            let g = settings::global();
-            let base = g.shader_paths().len();
-            ui.set_shader_count((base + picked) as i32);
-            // Чтение файлов в рабочем потоке (UI-поток не читает диск).
-            // `settings::global()` - &'static, живёт весь процесс.
-            std::thread::spawn(move || {
-                let mut loaded = 0;
-                for p in paths {
-                    match std::fs::read(&p) {
-                        Ok(data) => {
-                            let name = p
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("shader")
-                                .to_string();
-                            g.push_shader(p, Some(settings::ShaderSource { name, data }));
-                            loaded += 1;
-                        }
-                        Err(err) => {
-                            tracing::warn!(target: "app", error = %err, path = %p.display(), "шейдер не читается");
-                        }
-                    }
-                }
-                g.mark_shaders_dirty();
-                tracing::info!(target: "app", loaded, "шейдеры прочитаны (будут разобраны на ближайшем кадре)");
-            });
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        ui.on_settings_clear_shaders(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            settings::global().clear_shaders();
-            ui.set_shader_count(0);
-            tracing::info!(target: "app", "шейдеры сброшены");
-        });
-    }
-    let icc_generation = Arc::new(AtomicU64::new(0));
-    {
-        let generation = Arc::clone(&icc_generation);
-        let weak = ui.as_weak();
-        ui.on_settings_load_icc(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            let Some(path) =
-                dialog::pick_file("ICC-профиль монитора", &[("ICC-профиль", &["icc", "icm"])])
-            else {
-                tracing::info!(target: "app", "выбор ICC-профиля отменён");
-                return;
-            };
-            let generation = Arc::clone(&generation);
-            let request = generation.fetch_add(1, Ordering::Relaxed) + 1;
-            let weak = ui.as_weak();
-            std::thread::spawn(move || {
-                let profile = std::fs::read(&path);
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(ui) = weak.upgrade() else { return };
-                    if request != generation.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    match profile {
-                        Ok(bytes) if !bytes.is_empty() => {
-                            ui.set_icc_path(path.display().to_string().into());
-                            settings::global().set_icc(Some(path), Some(bytes));
-                            ui.window().request_redraw();
-                        }
-                        _ => ui.set_status_text("Ошибка чтения ICC-профиля".into()),
-                    }
-                });
-            });
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        ui.on_settings_remove_icc(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            icc_generation.fetch_add(1, Ordering::Relaxed);
-            settings::global().set_icc(None, None);
-            ui.window().request_redraw();
-            ui.set_icc_path(String::new().into());
-        });
-    }
-
     // ---- Панель «Характеристики медиа» (клавиша I / ⓘ в HUD) ----
     {
         let renderer = Rc::clone(&renderer);
@@ -7224,38 +7145,6 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         ui.set_overlay_hud(false);
         tracing::info!(target: "app", "KOMA_HUD=fixed: закреплённый титлбар");
     }
-    if let Ok(list) = std::env::var("KOMA_SHADERS") {
-        let paths: Vec<PathBuf> = list
-            .split(':')
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .collect();
-        let count = paths.len();
-        if count > 0 {
-            ui.set_shader_count(count as i32);
-            let g = settings::global();
-            std::thread::spawn(move || {
-                for p in paths {
-                    match std::fs::read(&p) {
-                        Ok(data) => {
-                            let name = p
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("shader")
-                                .to_string();
-                            g.push_shader(p, Some(settings::ShaderSource { name, data }));
-                        }
-                        Err(err) => {
-                            tracing::warn!(target: "app", error = %err, "KOMA_SHADERS: файл не читается");
-                        }
-                    }
-                }
-                g.mark_shaders_dirty();
-            });
-            tracing::info!(target: "app", count, "KOMA_SHADERS");
-        }
-    }
-
     // ---- CLI-аргумент: путь к медиафайлу ----
     if let Some(path) = cli_arg.clone() {
         if early_decode {
