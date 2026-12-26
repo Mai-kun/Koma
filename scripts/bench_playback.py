@@ -10,6 +10,26 @@ from bench_startup import Desktop, cpu_load
 from analyze_playback import validate_backend
 
 
+def measure_cpu(desktop, process, duration):
+    # Keep whole-interval accounting. Shorter windows expose bursts of load.
+    start = time.perf_counter()
+    before = previous = desktop.host_times()
+    ticks = last_ticks = desktop.cpu_ticks(process)
+    periods = []
+    for offset in [*range(4, duration, 4), duration]:
+        time.sleep(max(0, start + offset - time.perf_counter()))
+        after, current = desktop.host_times(), desktop.cpu_ticks(process)
+        seconds = time.perf_counter() - start
+        if after[1] > previous[1]:
+            periods.append(dict(end_s=seconds, host_pct=cpu_load(previous, after),
+                                background_pct=cpu_load(previous, after, current - last_ticks)))
+            previous, last_ticks = after, current
+    cpu = current - ticks
+    return dict(seconds=seconds, host_pct=cpu_load(before, after),
+                background_pct=cpu_load(before, after, cpu), cpu_ms=cpu / 10000,
+                periods=periods)
+
+
 def play(desktop, path, mode, args):
     env = {k: v for k, v in os.environ.items() if not k.startswith("KOMA_")}
     env.update(RUST_LOG="info,koma_frame=trace", NO_COLOR="1",
@@ -28,13 +48,8 @@ def play(desktop, path, mode, args):
                 time.sleep(.04)
             if desktop.size(hwnd) != (800, 600):
                 raise RuntimeError(f"Unexpected window size for {log}")
-            start = time.perf_counter()
-            before, ticks = desktop.host_times(), desktop.cpu_ticks(p)
             duration = 64 if path.stem.startswith(("1280x", "1920x")) else 9
-            time.sleep(duration)
-            after, cpu = desktop.host_times(), desktop.cpu_ticks(p) - ticks
-            row = dict(seconds=time.perf_counter() - start, host_pct=cpu_load(before, after),
-                       background_pct=cpu_load(before, after, cpu), cpu_ms=cpu / 10000)
+            row = measure_cpu(desktop, p, duration)
             if desktop.owner(hwnd) != p.pid or not desktop.user.PostMessageW(hwnd, 16, 0, 0):
                 raise RuntimeError(f"Cannot close {log}")
             row["exit"] = p.wait(timeout=45)

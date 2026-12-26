@@ -1,0 +1,62 @@
+import io
+import json
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import bench_sustained as bench
+from bench_playback import measure_cpu
+
+
+class SustainedTest(unittest.TestCase):
+    def test_cpu_uses_total_ticks_across_unequal_windows(self):
+        samples = iter([(0, 0), (60, 100), (150, 200), (150, 225)])
+        ticks = iter([15, 25, 30, 30])
+        desktop = SimpleNamespace(host_times=samples.__next__, cpu_ticks=lambda _: next(ticks))
+        with patch("bench_playback.time") as clock:
+            clock.perf_counter.side_effect = [0, 0, 4, 4, 8, 8, 9]
+            row = measure_cpu(desktop, None, 9)
+        self.assertEqual(row["seconds"], 9)
+        self.assertAlmostEqual(row["background_pct"], 100 * 60 / 225)
+        self.assertEqual([p["background_pct"] for p in row["periods"]], [30, 5, 100])
+
+    def simulate(self, loads, budget):
+        samples = [(0, 0)]
+        for load in loads:
+            idle, total = samples[-1]
+            samples.append((idle + 100 - load, total + 100))
+        desktop = SimpleNamespace(host_times=iter(samples).__next__)
+        log = io.StringIO()
+        with patch.object(bench, "time") as clock:
+            clock.monotonic.side_effect = lambda: clock.sleep.call_count * 5
+            clock.time.return_value = 0
+            guard = bench.preflight(desktop, "sw", budget, log)
+        return guard, [json.loads(line) for line in log.getvalue().splitlines()]
+
+    def test_hot_sample_resets_streak(self):
+        guard, records = self.simulate([10, 23] + [22] * 6, 50)
+        self.assertTrue(guard["quiet"])
+        self.assertEqual([r["streak"] for r in records], [1, 0, 1, 2, 3, 4, 5, 6])
+
+    def test_timeout_keeps_rejected_samples(self):
+        guard, records = self.simulate([10] * 5, 29)
+        self.assertFalse(guard["quiet"])
+        self.assertEqual(len(records), 5)
+
+    def test_admission_is_independent_of_drop_rate(self):
+        row = dict(guard=dict(quiet=True), runner=dict(exit=0), cpu=dict(background_pct=25),
+                   metrics=dict(changed_pts=999, drops=1))
+        bench.classify(row)
+        self.assertTrue(row["admitted"])
+        self.assertFalse(row["below_drop_limit"])
+        row["cpu"]["background_pct"] = 25.1
+        row["metrics"]["changed_pts"] = 1000
+        bench.classify(row)
+        self.assertTrue(row["below_drop_limit"])
+        self.assertEqual(row["reasons"], ["background_over_limit"])
+        row["guard"]["quiet"] = False
+        row["runner"]["exit"] = 1
+        bench.classify(row)
+        self.assertFalse(row["admitted"])
+        self.assertEqual(row["reasons"], ["validation_failed", "no_quiet_preflight",
+                                          "background_over_limit"])
