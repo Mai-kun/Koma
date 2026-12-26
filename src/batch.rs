@@ -8,9 +8,10 @@
 //! операции и декодирование — только в воркерах (инвариант №3).
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
+use crate::files::FileVersion;
 use crate::render::image_edit::{
     ColorAdjustment, ExportFormat, Pixels, ResizeMethod, export_pixels, resize_pixels,
 };
@@ -74,6 +75,8 @@ pub struct BatchProgress {
     /// Обработано успешно / с ошибками (для итога Finished).
     pub ok_count: AtomicUsize,
     pub failed_count: AtomicUsize,
+    /// Keep a bounded UI summary. The worker log records every result.
+    pub first_error: OnceLock<String>,
     pub total: usize,
     pub cancel: AtomicBool,
 }
@@ -84,6 +87,7 @@ impl BatchProgress {
             done: AtomicUsize::new(0),
             ok_count: AtomicUsize::new(0),
             failed_count: AtomicUsize::new(0),
+            first_error: OnceLock::new(),
             total,
             cancel: AtomicBool::new(false),
         }
@@ -97,15 +101,16 @@ impl BatchProgress {
 /// Запустить пакет: события — через канал (UI опрашивает), итог `Finished`
 /// отправляется после присоединения воркеров.
 pub fn run(
-    options: BatchOptions,
+    mut options: BatchOptions,
     progress: Arc<BatchProgress>,
     tx: crossbeam_channel::Sender<BatchEvent>,
 ) {
-    let files = options.files.clone();
+    let files = std::mem::take(&mut options.files);
     let n_workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2)
-        .clamp(1, 4);
+        .clamp(1, 4)
+        .min(files.len());
     let (job_tx, job_rx) = crossbeam_channel::bounded::<PathBuf>(16);
     let options = Arc::new(options);
 
@@ -128,12 +133,20 @@ pub fn run(
                         progress.ok_count.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(err) => {
-                        tracing::warn!(target: "app", path = %path.display(), error = %err, "пакет: файл пропущен");
+                        tracing::warn!(target: "app", path = %path.display(), error = %format_args!("{err:#}"), "пакет: файл пропущен");
+                        progress.first_error.get_or_init(|| {
+                            let name = path.file_name().unwrap_or(path.as_os_str());
+                            format!("{}: {err:#}", name.to_string_lossy())
+                        });
                         progress.failed_count.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 progress.done.fetch_add(1, Ordering::Relaxed);
-                if tx.send(BatchEvent::FileDone).is_err() {
+                // Progress is cumulative. A stalled UI must not hold workers
+                // in send() when cancellation arrives with a full channel.
+                if let Err(crossbeam_channel::TrySendError::Disconnected(_)) =
+                    tx.try_send(BatchEvent::FileDone)
+                {
                     break;
                 }
             }
@@ -153,8 +166,7 @@ pub fn run(
     }
     drop(job_tx);
 
-    // Итог — после завершения всех воркеров (канал переполнения не боится:
-    // ёмкость 16 ≥ файлов в очереди, отмена прекращает раздачу).
+    // Итог, в отличие от уведомлений о прогрессе, пропускать нельзя.
     for h in handles {
         let _ = h.join();
     }
@@ -180,6 +192,12 @@ fn process_one(
     progress: &BatchProgress,
 ) -> anyhow::Result<Option<PathBuf>> {
     let img = crate::render::image_pass::decode_image_file(path)?;
+    let version = img
+        .file_version
+        .ok_or_else(|| anyhow::anyhow!("не удалось проверить версию исходника"))?;
+    if progress.cancelled() {
+        return Ok(None);
+    }
     let (mut w, mut h) = (img.width, img.height);
 
     // Ресайз (если нужен) возвращает собственный буфер; без ресайза
@@ -236,7 +254,7 @@ fn process_one(
     if progress.cancelled() {
         return Ok(None);
     }
-    publish_unique(options, path, &bytes, progress)
+    publish_unique(options, path, version, &bytes, progress)
 }
 
 /// Целевой путь: out_dir/<stem><suffix>.<ext>, коллизии — « (2)», « (3)».
@@ -245,6 +263,7 @@ fn process_one(
 fn publish_unique(
     options: &BatchOptions,
     src: &Path,
+    version: FileVersion,
     bytes: &[u8],
     progress: &BatchProgress,
 ) -> anyhow::Result<Option<PathBuf>> {
@@ -260,6 +279,10 @@ fn publish_unique(
     let mut stage = crate::files::StagedFile::bytes(&target, bytes)?;
     for n in 2u64.. {
         // Cancellation can arrive during write/sync or a run of name collisions.
+        if progress.cancelled() {
+            return Ok(None);
+        }
+        version.verify(src)?;
         if progress.cancelled() {
             return Ok(None);
         }
@@ -326,8 +349,9 @@ mod tests {
         std::fs::write(&src, b"x").unwrap();
 
         let progress = BatchProgress::new(3);
+        let version = FileVersion::read(&src).unwrap();
         let publish = || {
-            publish_unique(&options, &src, b"data", &progress)
+            publish_unique(&options, &src, version, b"data", &progress)
                 .unwrap()
                 .unwrap()
         };
@@ -349,12 +373,80 @@ mod tests {
         let progress = BatchProgress::new(1);
         progress.cancel.store(true, Ordering::Relaxed);
         assert!(
-            publish_unique(&options, &src, b"encoded", &progress)
-                .unwrap()
-                .is_none()
+            publish_unique(
+                &options,
+                &src,
+                FileVersion::read(&src).unwrap(),
+                b"encoded",
+                &progress
+            )
+            .unwrap()
+            .is_none()
         );
         assert_eq!(std::fs::read(&src).unwrap(), before);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn changed_source_discards_staged_output() {
+        let dir = crate::files::test_dir();
+        let src = tiny_png(&dir, "фото.png");
+        let version = FileVersion::read(&src).unwrap();
+        let options = opts(vec![], dir.clone());
+        std::fs::write(&src, b"changed").unwrap();
+        let progress = BatchProgress::new(1);
+        assert!(publish_unique(&options, &src, version, b"old", &progress).is_err());
+        assert_eq!(std::fs::read(&src).unwrap(), b"changed");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn full_progress_channel_does_not_block_workers() {
+        let dir = crate::files::test_dir();
+        let options = opts(vec![dir.join("missing.png"); 32], dir.clone());
+        let progress = Arc::new(BatchProgress::new(32));
+        let worker_progress = Arc::clone(&progress);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let batch = std::thread::spawn(move || run(options, worker_progress, tx));
+        // Leave the only slot occupied until all files have been processed.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while progress.done.load(Ordering::Relaxed) < 32 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let done = progress.done.load(Ordering::Relaxed);
+        let last = rx.iter().last();
+        batch.join().unwrap();
+        assert_eq!(done, 32);
+        assert!(matches!(
+            last,
+            Some(BatchEvent::Finished { failed: 32, .. })
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_source_reports_name_and_continues() {
+        let dir = crate::files::test_dir();
+        let good = tiny_png(&dir, "фото.png");
+        let progress = Arc::new(BatchProgress::new(2));
+        let (tx, rx) = crossbeam_channel::bounded(3);
+        run(
+            opts(vec![dir.join("нет.png"), good], dir.clone()),
+            Arc::clone(&progress),
+            tx,
+        );
+        assert!(matches!(
+            rx.try_iter().last(),
+            Some(BatchEvent::Finished {
+                ok: 1,
+                failed: 1,
+                cancelled: false
+            })
+        ));
+        assert!(progress.first_error.get().unwrap().starts_with("нет.png: "));
+        assert!(dir.join("фото_edited.png").is_file());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -366,6 +458,7 @@ mod tests {
         let src = dir.join("a.png");
         std::fs::write(&src, b"original").unwrap();
         let progress = &BatchProgress::new(8);
+        let version = FileVersion::read(&src).unwrap();
         std::thread::scope(|scope| {
             let jobs: Vec<_> = (0u8..8)
                 .map(|id| {
@@ -374,7 +467,7 @@ mod tests {
                     scope.spawn(move || {
                         (
                             id,
-                            publish_unique(opts, path, &[id], progress)
+                            publish_unique(opts, path, version, &[id], progress)
                                 .unwrap()
                                 .unwrap(),
                         )
@@ -389,7 +482,7 @@ mod tests {
         assert_eq!(std::fs::read(&src).unwrap(), b"original");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 9);
         options.suffix = "/../outside".into();
-        assert!(publish_unique(&options, &src, b"bad", progress).is_err());
+        assert!(publish_unique(&options, &src, version, b"bad", progress).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

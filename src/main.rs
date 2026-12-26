@@ -4000,6 +4000,13 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         };
                         ui.set_batch_result(text.clone().into());
                         show_toast(&format!("Пакет: {text}"));
+                        if let Some(error) = batch_progress
+                            .borrow()
+                            .as_ref()
+                            .and_then(|p| p.first_error.get())
+                        {
+                            ui.set_status_text(error.as_str().into());
+                        }
                         *batch_progress.borrow_mut() = None;
                     }
                 }
