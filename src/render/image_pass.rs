@@ -106,19 +106,32 @@ fn frame_color_space(hdr: bool) -> placebo::pl_color_space {
     }
 }
 
-/// Интерливинг планарных каналов zune в packed RGBA (`fill` - альфа при её
-/// отсутствии, обычно «непрозрачно»: 255 / 65535 / 1.0).
-fn interleave_rgba<T: Copy>(planes: &[Vec<T>], fill: T) -> Vec<T> {
-    let n = planes.len().min(4);
-    let count = planes[0].len();
-    let mut out = Vec::with_capacity(count * 4);
+/// Bound encoded input and a single packed frame independently. This is
+/// not a process-wide memory limit (planes and previews also need storage).
+const MAX_IMAGE_BYTES: usize = 1 << 30;
+
+fn interleave_rgba<T: Copy + Default + 'static>(
+    img: &zune_image::image::Image,
+    count: usize,
+) -> anyhow::Result<Vec<T>> {
+    let planes: Vec<_> = img
+        .channels_ref(false)
+        .into_iter()
+        .map(|c| {
+            c.reinterpret_as::<T>()
+                .map_err(|e| anyhow::anyhow!("{e:?}"))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    anyhow::ensure!(
+        planes.len() == 4 && planes.iter().all(|plane| plane.len() == count),
+        "Некорректные размеры каналов RGBA"
+    );
+    let mut out = Vec::new();
+    out.try_reserve_exact(count * 4)?;
     for px in 0..count {
-        for plane in &planes[..n] {
-            out.push(plane[px]);
-        }
-        out.extend(core::iter::repeat_n(fill, 4 - n));
+        out.extend_from_slice(&[planes[0][px], planes[1][px], planes[2][px], planes[3][px]]);
     }
-    out
+    Ok(out)
 }
 
 /// Готовое к загрузке в GPU изображение (транспорт UI-поток ↔ воркер).
@@ -330,7 +343,21 @@ pub fn decode_image_file(path: &Path) -> anyhow::Result<DecodedImage> {
     // уже прочитанных байт (без повторных обращений к диску), декод - из
     // памяти. Исходная глубина фиксируется ДО конверсии (панель «ⓘ»).
     let version = crate::files::FileVersion::read(path).ok();
-    let bytes = std::fs::read(path)?;
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    anyhow::ensure!(
+        len <= MAX_IMAGE_BYTES as u64,
+        "Файл изображения превышает 1 ГиБ"
+    );
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len as usize)?;
+    file.take(MAX_IMAGE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() <= MAX_IMAGE_BYTES,
+        "Файл изображения превышает 1 ГиБ"
+    );
     if let Some(v) = version {
         v.verify(path)?;
     }
@@ -348,14 +375,11 @@ pub fn decode_image_file(path: &Path) -> anyhow::Result<DecodedImage> {
         .and_then(|m| m.modified())
         .map(format_mtime)
         .unwrap_or_default();
-    let options = decode_options();
-    let img = zune_image::image::Image::read(zune_core::bytestream::ZCursor::new(bytes), options)?;
-    let bit_depth = source_depth_bits(img.depth());
-    let mut decoded = image_to_decoded(img, &path.display().to_string())?;
+    let mut decoded = decode_raster(&bytes, &path.display().to_string())?;
+    drop(bytes);
     decoded.file_version = version;
     decoded.file_size = file_size;
     decoded.format = format_name(&ext);
-    decoded.bit_depth = bit_depth;
     decoded.exif = exif;
     decoded.meta.signature = signature;
     decoded.meta.mtime = mtime;
@@ -377,11 +401,7 @@ pub fn decode_image_file(path: &Path) -> anyhow::Result<DecodedImage> {
 /// Декод изображения из памяти (обложка аудиофайла из метаданных).
 /// Вызывается ТОЛЬКО из рабочего потока.
 pub fn decode_image_bytes(bytes: &[u8]) -> anyhow::Result<DecodedImage> {
-    let options = decode_options();
-    let img = zune_image::image::Image::read(zune_core::bytestream::ZCursor::new(bytes), options)?;
-    let bit_depth = source_depth_bits(img.depth());
-    let mut decoded = image_to_decoded(img, "cover-art")?;
-    decoded.bit_depth = bit_depth;
+    let mut decoded = decode_raster(bytes, "cover-art")?;
     decoded.bg_thumb = make_bg_thumb(decoded.pixels.as_ref(), decoded.width, decoded.height);
     Ok(decoded)
 }
@@ -436,7 +456,7 @@ fn format_name(ext: &str) -> String {
         "bmp" => "BMP",
         "hdr" => "Radiance HDR",
         "exr" => "OpenEXR",
-        "ppm" | "pgm" | "pam" => "Netpbm",
+        "ppm" | "pgm" | "pam" | "pfm" => "Netpbm",
         "qoi" => "QOI",
         "ff" | "farbfeld" => "Farbfeld",
         "" => "неизвестен",
@@ -454,12 +474,99 @@ fn source_depth_bits(depth: zune_core::bit_depth::BitDepth) -> u32 {
     }
 }
 
-/// Общие опции декодера: снимаем дефолтные ограничения zune-png (16384 px) -
-/// большие изображения легитимны, их нарезает на тайлы сам рендерер.
-fn decode_options() -> zune_core::options::DecoderOptions {
-    zune_core::options::DecoderOptions::default()
+fn check_frame_size(
+    width: usize,
+    height: usize,
+    depth: zune_core::bit_depth::BitDepth,
+) -> anyhow::Result<()> {
+    let bytes_per_pixel = source_depth_bits(depth) as usize / 8 * 4;
+    anyhow::ensure!(
+        width > 0
+            && height > 0
+            && width
+                .checked_mul(height)
+                .is_some_and(|pixels| pixels <= MAX_IMAGE_BYTES / bytes_per_pixel),
+        "Недопустимый размер изображения {width}×{height} (лимит RGBA — 1 ГиБ)"
+    );
+    Ok(())
+}
+
+fn decode_raster(bytes: &[u8], label: &str) -> anyhow::Result<DecodedImage> {
+    use zune_core::bytestream::ZCursor;
+    use zune_image::codecs::ImageFormat;
+
+    anyhow::ensure!(
+        bytes.len() <= MAX_IMAGE_BYTES,
+        "Файл изображения превышает 1 ГиБ"
+    );
+    let options = zune_core::options::DecoderOptions::default()
         .set_max_width(1 << 24)
         .set_max_height(1 << 24)
+        .png_set_decode_animated(false)
+        .jxl_set_decode_animated(false);
+    let (format, source) = ImageFormat::guess_format(ZCursor::new(bytes))
+        .ok_or_else(|| anyhow::anyhow!("{label}: неизвестный формат изображения"))?;
+    let mut decoder = format.decoder_with_options(source, options)?;
+    let header = decoder
+        .read_headers()?
+        .ok_or_else(|| anyhow::anyhow!("{label}: нет заголовка изображения"))?;
+    let (width, height) = header.dimensions();
+    check_frame_size(width, height, header.depth())?;
+    // zune-farbfeld 0.5.2 compares the u16 sample count to a byte count.
+    // The payload is already packed RGBA, in big-endian order.
+    let img = if format == ImageFormat::Farbfeld {
+        let payload = bytes
+            .get(16..)
+            .filter(|data| data.len() == width * height * 8)
+            .ok_or_else(|| anyhow::anyhow!("{label}: неверная длина Farbfeld"))?;
+        let rgba: Vec<_> = payload
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_be_bytes(*b))
+            .collect();
+        zune_image::image::Image::from_u16(
+            &rgba,
+            width,
+            height,
+            zune_core::colorspace::ColorSpace::RGBA,
+        )
+    } else {
+        decoder.decode()?
+    };
+    drop(decoder);
+    anyhow::ensure!(
+        img.dimensions() == (width, height),
+        "{label}: размеры изображения не совпадают с заголовком"
+    );
+    let depth = img.depth();
+    let mut decoded = image_to_decoded(img, label)?;
+    decoded.bit_depth = source_depth_bits(depth);
+    if let Some(value) = crate::media::exif::orientation(bytes) {
+        apply_exif_orientation(&mut decoded, value);
+    }
+    Ok(decoded)
+}
+
+fn apply_exif_orientation(decoded: &mut DecodedImage, value: u16) {
+    // Orientation applies vertical reflection before clockwise quarter turns.
+    let (quarter_turns, flip_v) = match value {
+        2 => (2, true),
+        3 => (2, false),
+        4 => (0, true),
+        5 => (1, true),
+        6 => (1, false),
+        7 => (3, true),
+        8 => (3, false),
+        _ => return,
+    };
+    let orient = Orientation {
+        quarter_turns,
+        flip_v,
+    };
+    let (w, h) = (decoded.width, decoded.height);
+    decoded.pixels = Arc::new(orient.bake_pixels(&decoded.pixels, w, h));
+    (decoded.width, decoded.height) = orient.dims(w, h);
 }
 
 /// Конверсия декодированного `zune-image` кадра в packed RGBA для GPU.
@@ -471,47 +578,17 @@ fn image_to_decoded(
     let src_depth = img.depth();
     let hdr = src_depth == zune_core::bit_depth::BitDepth::Float32;
 
-    // Конвертация цветового пространства в RGBA; если конвертер не умеет
-    // работать с родной разрядностью - падаем на 8 бит.
-    img.convert_color(zune_core::colorspace::ColorSpace::RGBA)
-        .or_else(|conv_err| {
-            if src_depth == zune_core::bit_depth::BitDepth::Eight {
-                Err(conv_err)
-            } else {
-                tracing::warn!(
-                    target: "render",
-                    path = label,
-                    error = %conv_err,
-                    "конвертация цветов безуспешна в родной разрядности - понижаю до 8 бит"
-                );
-                img.convert_depth(zune_core::bit_depth::BitDepth::Eight)?;
-                img.convert_color(zune_core::colorspace::ColorSpace::RGBA)
-            }
-        })?;
-
     let (width, height) = img.metadata().dimensions();
-    anyhow::ensure!(
-        width > 0 && height > 0,
-        "{label}: нулевые размеры декодированного изображения"
-    );
-    let (width, height) = (width as u32, height as u32);
-
-    // zune хранит каналы планарно - интерливим в packed RGBA.
-    let out_depth = img.depth();
-    let pixels = match out_depth {
-        zune_core::bit_depth::BitDepth::Float32 => {
-            let planes = planes_as::<f32>(&img, label)?;
-            Pixels::F32(interleave_rgba(&planes, 1.0))
-        }
-        zune_core::bit_depth::BitDepth::Sixteen => {
-            let planes = planes_as::<u16>(&img, label)?;
-            Pixels::U16(interleave_rgba(&planes, u16::MAX))
-        }
-        _ => {
-            let planes = planes_as::<u8>(&img, label)?;
-            Pixels::U8(interleave_rgba(&planes, 255u8))
-        }
+    check_frame_size(width, height, src_depth)?;
+    img.convert_color(zune_core::colorspace::ColorSpace::RGBA)?;
+    let count = width * height;
+    let pixels = match img.depth() {
+        zune_core::bit_depth::BitDepth::Float32 => Pixels::F32(interleave_rgba(&img, count)?),
+        zune_core::bit_depth::BitDepth::Sixteen => Pixels::U16(interleave_rgba(&img, count)?),
+        zune_core::bit_depth::BitDepth::Eight => Pixels::U8(interleave_rgba(&img, count)?),
+        _ => anyhow::bail!("{label}: неподдерживаемая глубина цвета"),
     };
+    let (width, height) = (width as u32, height as u32);
 
     tracing::info!(
         target: "render",
@@ -519,7 +596,7 @@ fn image_to_decoded(
         width,
         height,
         src_colorspace = ?src_colorspace,
-        src_depth = ?out_depth,
+        src_depth = ?src_depth,
         hdr,
         "изображение декодировано (zune-image)"
     );
@@ -565,8 +642,8 @@ fn image_to_decoded(
 fn colorspace_channels(cs: zune_core::colorspace::ColorSpace) -> (&'static str, bool) {
     use zune_core::colorspace::ColorSpace as Cs;
     match cs {
-        Cs::RGB | Cs::BGR | Cs::ARGB => ("RGB", false),
-        Cs::RGBA | Cs::BGRA => ("RGBA", true),
+        Cs::RGB | Cs::BGR => ("RGB", false),
+        Cs::RGBA | Cs::BGRA | Cs::ARGB => ("RGBA", true),
         Cs::Luma => ("Grayscale", false),
         Cs::LumaA => ("Grayscale + альфа", true),
         Cs::YCbCr => ("YCbCr", false),
@@ -624,7 +701,9 @@ fn sniff_signature(bytes: &[u8]) -> &'static str {
     } else if bytes.starts_with(b"farbfeld") {
         "Farbfeld"
     } else if bytes.first() == Some(&b'P')
-        && bytes.get(1).is_some_and(|c| (b'1'..=b'7').contains(c))
+        && bytes
+            .get(1)
+            .is_some_and(|c| matches!(c, b'5'..=b'7' | b'f' | b'F'))
     {
         "Netpbm"
     } else {
@@ -688,21 +767,6 @@ fn make_hist_thumb(pixels: &Pixels, width: u32, height: u32) -> Option<Arc<HistT
             None
         }
     }
-}
-
-/// Планарные каналы изображения как срезы `T` (разрядность уже согласована).
-fn planes_as<T: Copy + Default + 'static>(
-    img: &zune_image::image::Image,
-    label: &str,
-) -> anyhow::Result<Vec<Vec<T>>> {
-    img.channels_ref(false)
-        .iter()
-        .map(|c| {
-            c.reinterpret_as::<T>()
-                .map(<[T]>::to_vec)
-                .map_err(|e| anyhow::anyhow!("{label}: {e:?}"))
-        })
-        .collect()
 }
 
 /// Снимок характеристик активного изображения (для панели «ⓘ», UI-поток).
@@ -2442,6 +2506,87 @@ mod tests {
         let f32px = Pixels::F32(vec![-0.5, 0.25, 1.5, 1.0]);
         // clamp(0..1)*255 с округлением: -0.5->0, 0.25->64, 1.5->255, 1.0->255.
         assert_eq!(f32px.to_rgba8(), vec![0, 64, 255, 255]);
+    }
+
+    #[test]
+    fn decode_png_exif_rotates_native_rgba16_before_thumbnails() {
+        // 2×1 RGBA16 PNG, big-endian eXIf orientation 6. The first pixel
+        // has nonzero color under zero alpha. Preserve all low bits.
+        let png = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1,
+            16, 6, 0, 0, 0, 164, 178, 163, 201, 0, 0, 0, 26, 101, 88, 73, 102, 77, 77, 0, 42, 0, 0,
+            0, 8, 0, 1, 1, 18, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0, 214, 103, 75, 105, 0, 0,
+            0, 25, 73, 68, 65, 84, 120, 156, 99, 96, 96, 100, 100, 100, 16, 100, 96, 96, 96, 98,
+            100, 98, 16, 90, 125, 22, 0, 3, 109, 1, 164, 155, 116, 182, 26, 0, 0, 0, 0, 73, 69, 78,
+            68, 174, 66, 96, 130,
+        ];
+        let image = decode_image_bytes(&png).unwrap();
+        assert_eq!((image.width, image.height, image.bit_depth), (1, 2, 16));
+        assert!(image.meta.alpha);
+        let Pixels::U16(pixels) = image.pixels.as_ref() else {
+            panic!("expected RGBA16")
+        };
+        assert_eq!(pixels, &[1, 257, 17, 0, 2, 258, 18, 0xabcd]);
+    }
+
+    #[test]
+    fn exif_orientation_orders_asymmetric_corners() {
+        for (index, expected) in [
+            [1, 2, 3, 4, 5, 6],
+            [3, 2, 1, 6, 5, 4],
+            [6, 5, 4, 3, 2, 1],
+            [4, 5, 6, 1, 2, 3],
+            [1, 4, 2, 5, 3, 6],
+            [4, 1, 5, 2, 6, 3],
+            [6, 3, 5, 2, 4, 1],
+            [3, 6, 2, 5, 1, 4],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut image = DecodedImage {
+                width: 3,
+                height: 2,
+                pixels: Arc::new(Pixels::U8((1..=6).flat_map(|x| [x; 4]).collect())),
+                ..Default::default()
+            };
+            apply_exif_orientation(&mut image, index as u16 + 1);
+            assert_eq!(
+                (image.width, image.height),
+                if index < 4 { (3, 2) } else { (2, 3) }
+            );
+            assert_eq!(
+                image.pixels.to_rgba8(),
+                expected.map(|x| [x; 4]).as_flattened()
+            );
+        }
+    }
+
+    #[test]
+    fn farbfeld_preserves_alpha_and_rejects_truncated_pixels() {
+        let bytes = b"farbfeld\0\0\0\x01\0\0\0\x01\x12\x34\x00\x01\xff\xff\x80\x01";
+        let image = decode_image_bytes(bytes).unwrap();
+        let Pixels::U16(pixels) = image.pixels.as_ref() else {
+            panic!("expected RGBA16")
+        };
+        assert_eq!(pixels, &[0x1234, 1, 65535, 0x8001]);
+        assert!(decode_image_bytes(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn oversized_header_rejected_before_decode_but_panorama_allowed() {
+        use zune_core::bit_depth::BitDepth;
+        // 65536×65536 RGBA8 QOI, header only.
+        let oversized = b"qoif\0\x01\0\0\0\x01\0\0\x04\0";
+        let Err(error) = decode_image_bytes(oversized) else {
+            panic!("oversized frame accepted")
+        };
+        assert!(error.to_string().contains("лимит RGBA"));
+        assert!(check_frame_size(0, 1, BitDepth::Eight).is_err());
+        assert!(check_frame_size(usize::MAX, 2, BitDepth::Float32).is_err());
+        assert!(check_frame_size(50_000, 32, BitDepth::Sixteen).is_ok());
+        assert!(check_frame_size(16_384, 16_384, BitDepth::Float32).is_err());
+        assert!(decode_image_bytes(b"\x89PNG\r\n\x1a\n").is_err());
     }
 
     #[test]

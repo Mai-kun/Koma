@@ -19,19 +19,29 @@ pub struct GpsCoords {
     pub altitude: Option<f64>,
 }
 
-/// Извлечь EXIF из файла по расширению: JPEG — APP1, PNG — чанк `eXIf`,
-/// WebP — RIFF-чанк `EXIF`, JPEG XL — бокс `Exif` контейнера. Остальные
-/// форматы: фото-EXIF обычно отсутствует — пустой список.
-pub fn parse(bytes: &[u8], ext: &str) -> ExifTags {
-    let ext = ext.to_ascii_lowercase();
-    let tiff: Option<&[u8]> = match ext.as_str() {
-        "jpg" | "jpeg" => jpeg_exif_blob(bytes),
-        "png" => png_exif_blob(bytes),
-        "webp" => webp_exif_blob(bytes),
-        "jxl" => jxl_exif_blob(bytes),
-        _ => None,
-    };
-    tiff.map(tiff_tags).unwrap_or_default()
+// Use the same container as the pixel decoder, even for renamed files.
+fn raster_exif(bytes: &[u8]) -> Option<&[u8]> {
+    jpeg_exif_blob(bytes)
+        .or_else(|| png_exif_blob(bytes))
+        .or_else(|| webp_exif_blob(bytes))
+}
+
+pub fn parse(bytes: &[u8], _ext: &str) -> ExifTags {
+    raster_exif(bytes)
+        .or_else(|| jxl_exif_blob(bytes))
+        .map(tiff_tags)
+        .unwrap_or_default()
+}
+
+/// JPEG XL uses its own codestream orientation, already applied by jxl-oxide.
+pub(crate) fn orientation(bytes: &[u8]) -> Option<u16> {
+    let tiff = raster_exif(bytes)?;
+    let (entries, little) = primary_ifd(tiff)?;
+    let entry = entries
+        .into_iter()
+        .find(|e| e.tag == 0x0112 && e.type_ == 3 && e.count == 1)?;
+    let value = u16_from([entry.raw[0], entry.raw[1]], little);
+    (1..=8).contains(&value).then_some(value)
 }
 
 /// Десятичные GPS-координаты из разобранных тегов (значение тега
@@ -93,39 +103,28 @@ fn jpeg_exif_blob(bytes: &[u8]) -> Option<&[u8]> {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return None;
     }
-    let mut i = 2usize;
+    let mut rest = &bytes[2..];
     loop {
-        // Маркер: 0xFF, затем код (заполнители 0xFF допускаются).
-        while i < bytes.len() && bytes[i] == 0xFF {
-            i += 1;
+        rest = rest.strip_prefix(&[0xff])?;
+        while let Some(next) = rest.strip_prefix(&[0xff]) {
+            rest = next;
         }
-        if i >= bytes.len() {
-            return None;
-        }
-        let marker = bytes[i];
-        i += 1;
+        let (&marker, payload) = rest.split_first()?;
+        rest = payload;
         match marker {
-            // SOS — дальше сжатые данные, метаданных больше нет.
-            0xDA | 0xD9 => return None,
-            // Сегменты без длины (маркеры-стендэлоны) — пропустить.
+            0x00 | 0xda | 0xd9 => return None,
             0x01 | 0xD0..=0xD7 => continue,
-            0xE1 => {
-                // APP1: длина сегмента + payload «Exif\0\0» + TIFF-блоб.
-                let payload = bytes.get(i..)?;
-                if payload.len() < 4 {
-                    return None;
-                }
-                let seg_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
-                let data = payload.get(2..seg_len.min(payload.len()))?;
-                return data.strip_prefix(b"Exif\0\0");
-            }
-            _ => {
-                // Прочие сегменты: длина 2 байта (big-endian), включает себя.
-                let hdr = bytes.get(i..i + 2)?;
-                let seg_len = u16::from_be_bytes([hdr[0], hdr[1]]) as usize;
-                i += seg_len;
-            }
+            _ => {}
         }
+        let len = u16_at(payload, 0, false)? as usize;
+        let data = payload.get(2..len)?;
+        // XMP can occupy another APP1 before the EXIF segment.
+        if marker == 0xe1
+            && let Some(tiff) = data.strip_prefix(b"Exif\0\0")
+        {
+            return Some(tiff);
+        }
+        rest = &payload[len..];
     }
 }
 
@@ -159,7 +158,8 @@ fn webp_exif_blob(bytes: &[u8]) -> Option<&[u8]> {
         return None;
     }
     let riff_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    let end = (8 + riff_len).min(bytes.len());
+    let end = 8usize.checked_add(riff_len)?;
+    let bytes = bytes.get(..end)?;
     let mut i = 12usize;
     while i + 8 <= end {
         let kind = &bytes[i..i + 4];
@@ -182,82 +182,68 @@ fn webp_exif_blob(bytes: &[u8]) -> Option<&[u8]> {
 /// Lossless JXL (без контейнера) EXIF не несёт — None.
 fn jxl_exif_blob(bytes: &[u8]) -> Option<&[u8]> {
     const SIG: &[u8] = &[0, 0, 0, 0xC, b'J', b'X', b'L', b' ', 0xD, 0xA, 0x87, 0xA];
-    if !bytes.starts_with(SIG) {
-        return None;
-    }
-    let mut i = SIG.len();
-    while i + 8 <= bytes.len() {
-        let size =
-            u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
-        let kind = &bytes[i + 4..i + 8];
+    let mut rest = bytes.strip_prefix(SIG)?;
+    while !rest.is_empty() {
+        let kind = rest.get(4..8)?;
+        let (header, size) = match u32_at(rest, 0, false)? {
+            0 => (8, rest.len()),
+            1 => (
+                16,
+                usize::try_from(u64::from_be_bytes(rest.get(8..16)?.try_into().ok()?)).ok()?,
+            ),
+            n => (8, n as usize),
+        };
+        let payload = rest.get(header..size)?;
         if kind == b"Exif" {
-            // Payload: префикс выравнивания (4 байта) + TIFF. Ищем порядок
-            // байт TIFF по сигнатуре II/MM в первых 16 байтах префиксной зоны.
-            let payload = bytes.get(i + 8..)?;
-            for skip in [4usize, 0, 8] {
-                if let Some(tiff) = payload
-                    .get(skip..)
-                    .filter(|s| s.len() >= 8 && (s.starts_with(b"II") || s.starts_with(b"MM")))
-                {
-                    return Some(tiff);
-                }
-            }
-            return None;
+            let offset = u32_at(payload, 0, false)? as usize;
+            return payload.get(4..)?.get(offset..);
         }
-        if size == 0 {
-            return None; // бокс до конца файла: дальше EXIF не ищем
-        }
-        // Расширенный размер (size == 1): 8 байт после заголовка; сам размер
-        // не нужен — EXIF всегда в первых гигабайтах, шагаем на 8 + 8.
-        i = if size == 1 { i + 8 + 8 } else { i + size }.max(i + 8);
+        rest = &rest[size..];
     }
     None
 }
 
-/// Разобрать TIFF-блоб (IFD0 + SubIFD Exif) в список подписанных тегов.
-fn tiff_tags(tiff: &[u8]) -> ExifTags {
+fn primary_ifd(tiff: &[u8]) -> Option<(Vec<IfdEntry>, bool)> {
     let little = match tiff.get(0..2) {
         Some(b"II") => true,
         Some(b"MM") => false,
-        _ => return Vec::new(),
+        _ => return None,
     };
-    // Магия 42 (u16 по выбранному порядку байт) + смещение IFD0.
-    let Some(magic) = u16_at(tiff, 2, little) else {
-        return Vec::new();
-    };
-    if magic != 42 {
-        return Vec::new();
+    if u16_at(tiff, 2, little)? != 42 {
+        return None;
     }
-    let Some(ifd0) = u32_at(tiff, 4, little) else {
+    let off = u32_at(tiff, 4, little)? as usize;
+    Some((ifd_entries(tiff, off, little)?.0, little))
+}
+
+/// Разобрать TIFF-блоб (IFD0 + SubIFD Exif) в список подписанных тегов.
+fn tiff_tags(tiff: &[u8]) -> ExifTags {
+    let Some((entries, little)) = primary_ifd(tiff) else {
         return Vec::new();
     };
-    let ifd0 = ifd0 as usize;
 
     let mut out = Vec::new();
     // IFD0: камера/объектив/дата + ссылки на Exif SubIFD и GPS IFD.
     let mut exif_sub = None;
     let mut gps_sub = None;
-    if let Some((entries, next)) = ifd_entries(tiff, ifd0, little) {
-        for e in entries {
-            match e.tag {
-                0x010F => push_str(&mut out, "Камера", tiff, e, little, str::to_owned),
-                0x0110 => push_str(&mut out, "Модель камеры", tiff, e, little, str::to_owned),
-                0xA433 => push_str(
-                    &mut out,
-                    "Производитель объектива",
-                    tiff,
-                    e,
-                    little,
-                    str::to_owned,
-                ),
-                0xA434 => push_str(&mut out, "Объектив", tiff, e, little, str::to_owned),
-                0x0132 => push_str(&mut out, "Дата изменения", tiff, e, little, str::to_owned),
-                0x8769 => exif_sub = ifd_value_u32(tiff, e, little),
-                0x8825 => gps_sub = ifd_value_u32(tiff, e, little),
-                _ => {}
-            }
+    for e in entries {
+        match e.tag {
+            0x010F => push_str(&mut out, "Камера", tiff, e, little, str::to_owned),
+            0x0110 => push_str(&mut out, "Модель камеры", tiff, e, little, str::to_owned),
+            0xA433 => push_str(
+                &mut out,
+                "Производитель объектива",
+                tiff,
+                e,
+                little,
+                str::to_owned,
+            ),
+            0xA434 => push_str(&mut out, "Объектив", tiff, e, little, str::to_owned),
+            0x0132 => push_str(&mut out, "Дата изменения", tiff, e, little, str::to_owned),
+            0x8769 => exif_sub = ifd_value_u32(tiff, e, little),
+            0x8825 => gps_sub = ifd_value_u32(tiff, e, little),
+            _ => {}
         }
-        let _ = next; // ThumbnailIFD не нужен
     }
     // Exif SubIFD: выдержка/диафрагма/ISO/фокус/экспокоррекция/вспышка/ББ/
     // цветовое пространство/дата съёмки/фокус 35 мм.
@@ -483,7 +469,7 @@ fn push_int(
     fmt: impl Fn(u64) -> String,
     label: &str,
 ) {
-    if let Some(v) = ifd_value_u64(tiff, e, little) {
+    if let Some(v) = ifd_value_u32(tiff, e, little).map(u64::from) {
         push(out, label, fmt(v));
     }
 }
@@ -563,7 +549,10 @@ impl IfdEntry {
 
 /// Значение ASCII-строки записи (инлайн или по смещению) до первого NUL.
 fn value_string(tiff: &[u8], e: IfdEntry, little: bool) -> Option<String> {
-    let size = e.type_size().checked_mul(e.count)? as usize;
+    if e.type_ != 2 || !(1..=4096).contains(&e.count) {
+        return None;
+    }
+    let size = e.count as usize;
     let bytes: &[u8] = if size <= 4 {
         // Инлайн: первые size байт поля value самой записи (copy — запись
         // передана по значению, ссылаться на неё нельзя).
@@ -579,8 +568,9 @@ fn value_string(tiff: &[u8], e: IfdEntry, little: bool) -> Option<String> {
 /// Прочитать записи IFD по смещению: (записи, смещение следующего IFD).
 fn ifd_entries(tiff: &[u8], off: usize, little: bool) -> Option<(Vec<IfdEntry>, Option<u32>)> {
     let n = u16_at(tiff, off, little)? as usize;
+    let mut p = off.checked_add(2)?;
+    tiff.get(p..)?.get(..n * 12)?;
     let mut out = Vec::with_capacity(n);
-    let mut p = off + 2;
     for _ in 0..n {
         let rec = tiff.get(p..p + 12)?;
         out.push(IfdEntry {
@@ -597,50 +587,24 @@ fn ifd_entries(tiff: &[u8], off: usize, little: bool) -> Option<(Vec<IfdEntry>, 
 
 /// Первое значение записи как u32 (инлайн SHORT/LONG или по смещению LONG).
 fn ifd_value_u32(tiff: &[u8], e: IfdEntry, little: bool) -> Option<u32> {
-    if e.count == 1 && e.type_ == 4 {
-        return Some(u32_from(e.raw, little));
+    if e.count == 0 || !matches!(e.type_, 3 | 4) {
+        return None;
     }
-    if e.count == 1 && e.type_ == 3 {
-        return Some(u16::from_le_bytes([e.raw[0], e.raw[1]]) as u32);
-    }
-    let off = u32_from(e.raw, little) as usize;
+    let size = e.count.checked_mul(e.type_size())? as usize;
+    let data = if size <= 4 {
+        &e.raw[..size]
+    } else {
+        let off = u32_from(e.raw, little) as usize;
+        tiff.get(off..)?.get(..size)?
+    };
     match e.type_ {
-        4 => u32_at(tiff, off, little),
-        3 => u16_at(tiff, off, little).map(u32::from),
-        _ => None,
-    }
-}
-
-/// Первое значение записи как u64 (беззнаковые типы).
-fn ifd_value_u64(tiff: &[u8], e: IfdEntry, little: bool) -> Option<u64> {
-    if e.count == 1 {
-        return ifd_value_u32(tiff, e, little).map(u64::from);
-    }
-    // Массив (ISO может быть SHORT[2]): первое значение по смещению или инлайн.
-
-    match e.type_ {
-        3 => {
-            if e.count * 2 <= 4 {
-                Some(u16_from([e.raw[0], e.raw[1]], little) as u64)
-            } else {
-                let off = u32_from(e.raw, little) as usize;
-                u16_at(tiff, off, little).map(u64::from)
-            }
-        }
-        4 => {
-            if e.count * 4 <= 4 {
-                Some(u32_from(e.raw, little) as u64)
-            } else {
-                let off = u32_from(e.raw, little) as usize;
-                u32_at(tiff, off, little).map(u64::from)
-            }
-        }
-        _ => None,
+        3 => u16_at(data, 0, little).map(u32::from),
+        _ => u32_at(data, 0, little),
     }
 }
 
 fn u16_at(bytes: &[u8], off: usize, little: bool) -> Option<u16> {
-    let b = bytes.get(off..off + 2)?;
+    let b = bytes.get(off..)?.get(..2)?;
     Some(u16_from([b[0], b[1]], little))
 }
 
@@ -653,7 +617,7 @@ fn u16_from(b: [u8; 2], little: bool) -> u16 {
 }
 
 fn u32_at(bytes: &[u8], off: usize, little: bool) -> Option<u32> {
-    let b = bytes.get(off..off + 4)?;
+    let b = bytes.get(off..)?.get(..4)?;
     Some(u32_from([b[0], b[1], b[2], b[3]], little))
 }
 
@@ -670,53 +634,44 @@ fn u32_from(b: [u8; 4], little: bool) -> u32 {
 pub fn icc_profile_name(icc: &[u8]) -> Option<String> {
     // Заголовок ICC: 128 байт, счётчик тегов u32 BE на 128, записи по 12 байт
     // (сигнатура 4 + смещение 4 + размер 4).
-    if icc.len() < 132 {
-        return None;
-    }
-    let count = u32::from_be_bytes([icc[128], icc[129], icc[130], icc[131]]) as usize;
-    for i in 0..count {
-        let base = 132 + i * 12;
-        if base + 12 > icc.len() {
-            break;
+    let count = u32_at(icc, 128, false)? as usize;
+    let table = icc.get(132..)?.get(..count.checked_mul(12)?)?;
+    for tag in table.chunks_exact(12) {
+        // "desc" is the profile description tag. Its payload type changes
+        // from textDescriptionType (v2) to multiLocalizedUnicodeType (v4).
+        if &tag[..4] != b"desc" {
+            continue;
         }
-        let sig = &icc[base..base + 4];
-        let off = u32::from_be_bytes([icc[base + 4], icc[base + 5], icc[base + 6], icc[base + 7]])
-            as usize;
-        // v2: тег «desc» типа descText; v4: «desc»/«lumi»→ «mluc» (UTF-16BE).
-        if sig == b"desc" || sig == b"dmnd" {
-            let body = icc.get(off..)?;
-            if body.len() < 12 || &body[0..4] != b"desc" {
-                continue;
+        let off = u32_at(tag, 4, false)? as usize;
+        let size = u32_at(tag, 8, false)? as usize;
+        let body = icc.get(off..)?.get(..size)?;
+        let count = u32_at(body, 8, false)? as usize;
+        let name = match body.get(..4)? {
+            b"desc" if (1..=4096).contains(&count) => {
+                let raw = body.get(12..)?.get(..count)?;
+                String::from_utf8_lossy(raw.strip_suffix(&[0]).unwrap_or(raw)).into_owned()
             }
-            let n = u32::from_be_bytes([body[8], body[9], body[10], body[11]]) as usize;
-            let name = body.get(12..12 + n.saturating_sub(1))?;
-            return Some(String::from_utf8_lossy(name).trim().to_string());
-        }
-        if sig == b"mluc" {
-            let body = icc.get(off..)?;
-            if body.len() < 16 || &body[0..4] != b"mluc" {
-                continue;
+            b"mluc" if count > 0 && u32_at(body, 12, false)? == 12 => {
+                let records = body.get(16..)?.get(..count.checked_mul(12)?)?;
+                let size = u32_at(records, 4, false)? as usize;
+                let start = u32_at(records, 8, false)? as usize;
+                if size > 8192 || !size.is_multiple_of(2) || start < 16 + records.len() {
+                    return None;
+                }
+                let raw = body.get(start..)?.get(..size)?;
+                let units: Vec<_> = raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_be_bytes(*c))
+                    .collect();
+                String::from_utf16_lossy(&units)
             }
-            let recs = u32::from_be_bytes([body[8], body[9], body[10], body[11]]) as usize;
-            if recs == 0 || body.len() < 16 + recs * 12 {
-                continue;
-            }
-            // Первая запись: язык 2 + страна 2 + размер 4 + смещение 4
-            // (смещение — от начала блока mluc).
-            let rec = &body[16..16 + 12];
-            let size = u32::from_be_bytes([rec[4], rec[5], rec[6], rec[7]]) as usize;
-            let str_off = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]) as usize;
-            let raw = body.get(str_off..str_off.saturating_add(size))?;
-            let units: Vec<u16> = raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_be_bytes(*c))
-                .collect();
-            let name: String = String::from_utf16_lossy(&units).trim().to_string();
-            if !name.is_empty() {
-                return Some(name);
-            }
+            _ => continue,
+        };
+        let name = name.trim_end_matches('\0').trim();
+        if !name.is_empty() {
+            return Some(name.to_string());
         }
     }
     None
@@ -810,6 +765,61 @@ mod tests {
                 .map(|(_, v)| v.as_str()),
             Some("ISO 400")
         );
+    }
+
+    #[test]
+    fn jpeg_xmp_before_exif_and_truncated_app1() {
+        let mut jpeg = b"\xff\xd8\xff\xe1\0\x05XMP\xff\xe1".to_vec();
+        let tiff = synth_tiff();
+        jpeg.extend_from_slice(&((tiff.len() + 8) as u16).to_be_bytes());
+        jpeg.extend_from_slice(b"Exif\0\0");
+        jpeg.extend_from_slice(&tiff);
+        assert_eq!(parse(&jpeg, "png"), tiff_tags(&tiff));
+        jpeg.pop();
+        assert_eq!(jpeg_exif_blob(&jpeg), None);
+    }
+
+    #[test]
+    fn malformed_counts_and_big_endian_short() {
+        let mut entry = IfdEntry {
+            tag: 0x8827,
+            type_: 3,
+            count: 1,
+            raw: [1, 144, 0, 0],
+        };
+        assert_eq!(ifd_value_u32(&[], entry, false), Some(400));
+        for count in [0, u32::MAX, 3] {
+            entry.count = count;
+            assert_eq!(ifd_value_u32(&[], entry, false), None);
+        }
+        let mut tiff = synth_tiff();
+        // Exif SubIFD at 38, second entry (ISO), count field.
+        tiff[56..60].copy_from_slice(&u32::MAX.to_le_bytes());
+        let tags = tiff_tags(&tiff);
+        assert_eq!(tags.len(), 3);
+        assert!(!tags.iter().any(|(_, v)| v.starts_with("ISO ")));
+    }
+
+    #[test]
+    fn icc_desc_v2_and_v4_respect_tag_extent() {
+        let mut profile = vec![0; 128];
+        profile.extend_from_slice(&1u32.to_be_bytes());
+        profile.extend_from_slice(b"desc");
+        profile.extend_from_slice(&144u32.to_be_bytes());
+        for (body, expected) in [
+            (b"desc\0\0\0\0\0\0\0\x05sRGB\0".as_slice(), "sRGB"),
+            (
+                b"mluc\0\0\0\0\0\0\0\x01\0\0\0\x0cruRU\0\0\0\x04\0\0\0\x1c\x04\x2f\0Z".as_slice(),
+                "ЯZ",
+            ),
+        ] {
+            profile.truncate(140);
+            profile.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            profile.extend_from_slice(body);
+            assert_eq!(icc_profile_name(&profile).as_deref(), Some(expected));
+            profile[143] -= 2;
+            assert_eq!(icc_profile_name(&profile), None);
+        }
     }
 
     #[test]
