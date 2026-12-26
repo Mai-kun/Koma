@@ -423,8 +423,9 @@ fn collect_std_tags(tags: &[symphonia::core::meta::Tag]) -> Vec<(String, String)
 /// Декодер symphonia: формат-ридер + аудиодекодер + даунмикс/ресемплинг до
 /// целевой частоты устройства.
 pub struct SymphoniaDecoder {
-    /// Путь к файлу (для аварийного переоткрытия при потере синхронизации).
+    /// Path is a label. Rebuild the reader from this session's open file.
     path: PathBuf,
+    source: std::fs::File,
     reader: Box<dyn FormatReader>,
     decoder: Box<dyn SymphAudioDecoder>,
     track_id: u32,
@@ -459,6 +460,16 @@ impl SymphoniaDecoder {
         }
         let version = crate::files::FileVersion::read(path).ok();
         let src = std::fs::File::open(path).map_err(SymphError::IoError)?;
+        let mut decoder = Self::from_file(path, target_rate, src)?;
+        if decoder.cover.is_none() {
+            decoder.cover = extract_cover_with_lofty(path);
+        }
+        decoder.info.source_version = version.filter(|v| v.verify(path).is_ok());
+        Ok(decoder)
+    }
+
+    fn from_file(path: &Path, target_rate: u32, src: std::fs::File) -> Result<Self, AudioError> {
+        let source = src.try_clone().map_err(SymphError::IoError)?;
         // Размер файла — для оценки битрейта (панель «ⓘ»); диск читает
         // рабочий поток декодирования (инвариант №3), UI-поток не трогает.
         let file_size = src.metadata().map(|m| m.len()).unwrap_or(0);
@@ -543,10 +554,6 @@ impl SymphoniaDecoder {
             })
             .unwrap_or_default();
 
-        if cover.is_none() {
-            cover = extract_cover_with_lofty(path);
-        }
-
         let decoder = symphonia::default::get_codecs()
             .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())?;
 
@@ -563,7 +570,7 @@ impl SymphoniaDecoder {
         });
 
         let info = TrackInfo {
-            source_version: version.filter(|v| v.verify(path).is_ok()),
+            source_version: None,
             codec: codec_name(codec_params.codec).to_string(),
             sample_rate,
             channels: codec_params
@@ -589,6 +596,7 @@ impl SymphoniaDecoder {
 
         Ok(Self {
             path: path.to_path_buf(),
+            source,
             reader,
             decoder,
             track_id,
@@ -806,8 +814,18 @@ impl AudioDecoder for SymphoniaDecoder {
                 "seek не удался — переоткрываю файл"
             );
         }
-        let mut fresh = Self::open(&self.path, self.target_rate)?;
+        // The handles share an offset. Only rewind after abandoning the old
+        // reader, on this decoder's worker. A tag save or external replacement
+        // can change what reopening the pathname would play.
+        use std::io::Seek;
+        self.eof = true;
+        self.source.rewind().map_err(SymphError::IoError)?;
+        let file = self.source.try_clone().map_err(SymphError::IoError)?;
+        let mut fresh = Self::from_file(&self.path, self.target_rate, file)?;
         fresh.seek_internal(pos_us)?;
+        fresh.info.source_version = self.info.source_version;
+        fresh.cover = self.cover.take();
+        fresh.cover_searched = self.cover_searched;
         *self = fresh;
         Ok(())
     }
@@ -1376,6 +1394,25 @@ mod tests {
 
     /// Полный прогон декодера WAV: длительность, декодирование до EOF,
     /// количество кадров и seek с последующим продолжением декодирования.
+    #[test]
+    fn eof_replay_keeps_the_open_track_after_path_replacement() {
+        let dir = crate::files::test_dir();
+        let path = dir.join("song.wav");
+        write_wav(&path, 48_000, 1.0);
+        let mut decoder = SymphoniaDecoder::open(&path, 48_000).unwrap();
+        let mut pcm = Vec::new();
+        while let DecodeStatus::Progress = decoder.decode_next_packet(&mut pcm).unwrap() {}
+        std::fs::rename(&path, dir.join("old.wav")).unwrap();
+        write_wav(&path, 44_100, 0.1);
+        decoder.seek(500_000).unwrap();
+        assert_eq!(decoder.sample_rate(), 48_000);
+        assert_eq!(decoder.duration_us(), Some(1_000_000));
+        decoder.decode_next_packet(&mut pcm).unwrap();
+        assert!(!pcm.is_empty());
+        drop(decoder);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn wav_decode_and_seek() {
         let dir = std::env::temp_dir().join("koma-test-wav");
