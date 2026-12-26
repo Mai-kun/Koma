@@ -7068,7 +7068,6 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         });
     }
     ui.show()?;
-    profile.restore_window(&ui);
 
     // Явный курсор по умолчанию на старте (Wayland может дать произвольный).
     ui.window().with_winit_window(|w| {
@@ -7093,11 +7092,17 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     let wake_hud_mouse = Rc::clone(&wake_hud);
     let eyedropper_ui = ui.as_weak();
     let eyedropper_editor = Rc::clone(&editor);
+    let window_profile = profile.clone();
     ui.window().on_winit_window_event(move |slint_window, event| {
         match event {
             winit::event::WindowEvent::RedrawRequested => {
                 if !flag.get() {
                     flag.set(true);
+                    // Slint can defer native window creation until the event loop.
+                    // Restore once, when winit can supply the actual target monitor.
+                    if let Some(ui) = eyedropper_ui.upgrade() {
+                        window_profile.restore_window(&ui);
+                    }
                     prof::mark("ui: первый кадр отрисован (RedrawRequested)");
                     // Фоновые задачи этапа 3 (строго после показа первого кадра).
                     if request_thumbs(
