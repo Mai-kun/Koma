@@ -560,7 +560,7 @@ export component VideoToolbar inherits Rectangle {
             // Снимок кадра в PNG (F12).
             btn-cam := VideoToolButton {
                 icon: @image-url("icons/camera.svg");
-                tooltip: "Снимок кадра (F12)";
+                tooltip: "Кадр с правками (F12) · Исходный (Shift+F12)";
                 clicked => root.snapshot();
             }
         }

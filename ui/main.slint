@@ -615,7 +615,7 @@ export component MainWindow inherits Window {
     callback video-redo();
     callback video-reset-edits();
     callback video-compare-hold(bool);
-    callback video-snapshot();
+    callback video-snapshot(bool);
 
     // Есть ли вообще контент (картинка или аудио): для заглушки HUD.
     property <bool> has-media: root.has-image || root.has-audio || root.has-video;
@@ -1521,7 +1521,7 @@ export component MainWindow inherits Window {
         redo => root.video-redo();
         reset-edits => root.video-reset-edits();
         compare-hold(on) => root.video-compare-hold(on);
-        snapshot => root.video-snapshot();
+        snapshot => root.video-snapshot(false);
     }
 
     // Тултипы кнопок видео-тулбара (тот же рендер, что у аудио).
@@ -2118,7 +2118,7 @@ export component MainWindow inherits Window {
         }
         video-crop => { root.video-crop-toggle(); }
         video-color => { root.video-color-open = !root.video-color-open; }
-        video-snapshot => root.video-snapshot();
+        video-snapshot(source) => root.video-snapshot(source);
         video-toggle-subs => root.cycle-sub-mode();
 
         copy-image => root.copy-image();
@@ -2335,7 +2335,7 @@ export component MainWindow inherits Window {
             }
             // F12: снимок кадра видео в PNG (рядом с видео или в Изображениях).
             if root.has-video && e.text == Key.F12 {
-                root.video-snapshot();
+                root.video-snapshot(e.modifiers.shift);
                 return accept;
             }
             if root.has-video && !root.video-crop-open && !e.modifiers.control && !e.modifiers.meta && !e.modifiers.alt {

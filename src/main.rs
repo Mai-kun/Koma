@@ -5454,23 +5454,29 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let renderer = Rc::clone(&renderer);
         let current_media = Rc::clone(&current_media);
         let show_toast = Rc::clone(&show_toast);
-        let weak = ui.as_weak();
-        ui.on_video_snapshot(move || {
-            let Some((path, kind)) = current_media.borrow().clone() else { return };
-            if kind != router::MediaKind::Video {
-                return;
-            }
-            let Some(capture) = renderer.borrow().video_pass().snapshot_capture() else {
-                tracing::info!(target: "video", "снимок: кадра пока нет");
+        // Two independent saves allow a quick pair without retaining an
+        // unbounded number of decoded frames, PNG buffers or timers.
+        let slots = [
+            Rc::new(slint::Timer::default()),
+            Rc::new(slint::Timer::default()),
+        ];
+        ui.on_video_snapshot(move |source_pixels| {
+            let Some((path, router::MediaKind::Video)) = current_media.borrow().clone() else { return };
+            let Some(slot) = slots.iter().find(|timer| !timer.running()) else {
+                show_toast("Дождитесь сохранения снимков");
                 return;
             };
-            let file_name = media::snapshot::snapshot_file_name(Some(&path));
-            let dirs = media::snapshot::snapshot_dirs(Some(&path));
-            // Результат воркера -> главный поток: канал + короткий опрос
-            // (Rc-замыкания тоста не Send; таймер останавливается после
-            // первого результата — постоянных таймеров нет).
-            let (snap_tx, snap_rx) = crossbeam_channel::bounded::<anyhow::Result<PathBuf>>(1);
-            std::thread::spawn(move || {
+            let Some(capture) = renderer.borrow().video_pass().snapshot_capture(source_pixels) else {
+                show_toast("Нет кадра для снимка");
+                return;
+            };
+            let label = if source_pixels { "Исходный кадр" } else { "Снимок кадра" };
+            let save = move || -> anyhow::Result<PathBuf> {
+                let mut file_name = media::snapshot::snapshot_file_name(Some(&path));
+                if source_pixels && let Some(base) = file_name.strip_suffix(".png") {
+                    file_name = format!("{base}_source.png");
+                }
+                let dirs = media::snapshot::snapshot_dirs(Some(&path));
                 let job = media::snapshot::SnapshotJob {
                     frame: capture.frame,
                     crop: capture.crop,
@@ -5480,54 +5486,41 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     color: capture.color,
                     file_name,
                 };
-                let outcome = (|| -> anyhow::Result<PathBuf> {
-                    // SAFETY: job.frame — ref'нутая копия кадра, перемещённая
-                    // в этот поток (единственный владелец).
-                    let png = unsafe { media::snapshot::render_snapshot_png(&job) }?;
-                    let saved = media::snapshot::write_png(&png, &job.file_name, &dirs)?;
-                    // Копия кадра в буфер обмена (PNG; без wl-copy/xclip — тихо).
-                    if std::env::var_os("KOMA_NO_CLIPBOARD").is_none() {
-                        let _ = crate::clipboard::copy_image_png(&png);
-                    }
-                    Ok(saved)
-                })();
-                let _ = snap_tx.send(outcome);
-            });
-            // Опрос результата в главном потоке. Таймер «утекает» (паттерн
-            // диагностических хуков: сброшенный Timer остановился бы до
-            // срабатывания); остановка — по первому результату.
-            let weak = weak.clone();
+                // SAFETY: job owns the captured reference through PNG conversion.
+                let png = unsafe { media::snapshot::render_snapshot_png(&job) }?;
+                let saved = media::snapshot::write_png(&png, &job.file_name, &dirs)?;
+                if std::env::var_os("KOMA_NO_CLIPBOARD").is_none() {
+                    let _ = crate::clipboard::copy_image_png(&png);
+                }
+                Ok(saved)
+            };
+            let worker = std::thread::Builder::new().name("video-png".into()).spawn(save);
+            let mut worker = match worker {
+                Ok(worker) => Some(worker),
+                Err(err) => {
+                    show_toast(&format!("{label}: {err}"));
+                    return;
+                }
+            };
+            let poll = Rc::downgrade(slot);
             let show_toast = Rc::clone(&show_toast);
-            let poll: &'static slint::Timer = Box::leak(Box::new(slint::Timer::default()));
-            let stop_flag = Rc::new(Cell::new(false));
-            let stop_set = Rc::clone(&stop_flag);
-            poll.start(
-                slint::TimerMode::Repeated,
-                Duration::from_millis(100),
-                move || {
-                    if stop_set.get() {
-                        poll.stop();
-                        return;
+            slot.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
+                if worker.as_ref().is_some_and(|job| job.is_finished()) {
+                    if let Some(timer) = poll.upgrade() {
+                        timer.stop();
                     }
-                    match snap_rx.try_recv() {
-                        Ok(Ok(p)) => {
-                            stop_set.set(true);
-                            show_toast(&format!("Снимок кадра: {}", p.display()));
-                        }
-                        Ok(Err(err)) => {
-                            stop_set.set(true);
-                            tracing::error!(target: "video", error = %err, "снимок кадра не удался");
-                            if let Some(ui) = weak.upgrade() {
-                                ui.set_status_text(format!("Снимок: {err}").into());
+                    if let Some(job) = worker.take() {
+                        match job.join() {
+                            Ok(Ok(saved)) => show_toast(&format!("{label}: {}", saved.display())),
+                            Ok(Err(err)) => {
+                                tracing::error!(target: "video", error = %err, "снимок кадра не удался");
+                                show_toast(&format!("{label}: {err}"));
                             }
-                        }
-                        Err(crossbeam_channel::TryRecvError::Empty) => {}
-                        Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                            stop_set.set(true);
+                            Err(_) => show_toast("Сбой сохранения снимка"),
                         }
                     }
-                },
-            );
+                }
+            });
         });
     }
 

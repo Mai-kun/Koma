@@ -109,7 +109,7 @@ export component ContextMenu inherits Rectangle {
     callback video-geometry();
     callback video-crop();
     callback video-color();
-    callback video-snapshot();
+    callback video-snapshot(bool);
     callback video-toggle-subs();
 
     // Файловые и общие действия
@@ -225,7 +225,8 @@ export component ContextMenu inherits Rectangle {
                 }
                 CtxItem { label: "Кроп видео"; active: root.video-crop-open; clicked => { root.video-crop(); root.close-requested(); } }
                 CtxItem { label: "Цвет видео"; active: root.video-color-open; clicked => { root.video-color(); root.close-requested(); } }
-                CtxItem { label: "Снимок кадра"; hint: "F12"; clicked => { root.video-snapshot(); root.close-requested(); } }
+                CtxItem { label: "Кадр с правками"; hint: "F12"; clicked => { root.video-snapshot(false); root.close-requested(); } }
+                CtxItem { label: "Исходный кадр"; hint: "Shift+F12"; clicked => { root.video-snapshot(true); root.close-requested(); } }
                 CtxItem { label: "Переключить субтитры"; hint: "S"; clicked => { root.video-toggle-subs(); root.close-requested(); } }
                 Rectangle { height: 1px; background: #ffffff24; }
                 CtxItem { label: "Показать в папке"; clicked => { root.show-folder(); root.close-requested(); } }

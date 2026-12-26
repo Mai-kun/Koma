@@ -1162,7 +1162,7 @@ impl VideoPass {
 
     /// Захват показанного кадра для снимка: `av_frame_ref` (дёшево, без
     /// декодирования) + текущие правки. None — кадра нет / ref не удался.
-    pub fn snapshot_capture(&self) -> Option<SnapshotCapture> {
+    pub fn snapshot_capture(&self, source_pixels: bool) -> Option<SnapshotCapture> {
         let cur = self.current.as_ref()?;
         let mut frame = ffi::AvFrame::new();
         // SAFETY: ref текущего кадра (он жив в self.current до возврата).
@@ -1170,6 +1170,18 @@ impl VideoPass {
         if code < 0 {
             tracing::warn!(target: "video", code, "снимок: av_frame_ref не удался");
             return None;
+        }
+        // A source PNG preserves the coded raster, including its original
+        // orientation. Both modes use the same matrix/range conversion.
+        if source_pixels {
+            return Some(SnapshotCapture {
+                frame,
+                crop: None,
+                quarters: 0,
+                flip_h: false,
+                flip_v: false,
+                color: ColorAdjustment::default(),
+            });
         }
         let edits = if self.compare {
             VideoEdits::default()
@@ -3152,11 +3164,27 @@ mod tests {
         });
         pass.edits.crop = Some(crate::video_tools::CropRect::new(0.25, 0.25, 0.75, 0.75));
         let crop = pass
-            .snapshot_capture()
+            .snapshot_capture(false)
             .expect("capture")
             .crop
             .expect("crop");
         assert_eq!((crop.x0, crop.y0, crop.x1, crop.y1), (8.0, 4.0, 24.0, 12.0));
+        pass.edits.quarter_turns = 1;
+        pass.edits.flip_h = true;
+        pass.edits.color.brightness = 0.3;
+        let source = pass.snapshot_capture(true).expect("source");
+        let adjusted = pass.snapshot_capture(false).expect("adjusted");
+        pass.clear();
+        // SAFETY: the capture owns a reference independent of the renderer.
+        let frame = unsafe { &*source.frame.as_ptr() };
+        assert_eq!((frame.width, frame.height), (32, 16));
+        assert!(source.crop.is_none());
+        assert_eq!(source.quarters, 0);
+        assert!(!source.flip_h && !source.flip_v);
+        assert_eq!(source.color, ColorAdjustment::default());
+        assert!(adjusted.flip_h && adjusted.crop.is_some());
+        assert_eq!(adjusted.quarters, 1);
+        assert_eq!(adjusted.color.brightness, 0.3);
     }
 
     #[test]
