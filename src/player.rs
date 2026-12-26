@@ -349,6 +349,11 @@ impl Player {
     /// Остановить воспроизведение (декодер выгружается, кольцо осушается,
     /// часы замирают на нуле). Видео-сессия останавливается тоже.
     pub fn stop(&mut self) {
+        // Gain and fades preview a single file. They must not leak into
+        // another decoder when navigation bypasses the editor's Close button.
+        if self.dsp_params.is_edit_preview_active() {
+            self.set_edit_preview(false, 0., 0., 0., 0., 0.);
+        }
         if self.clock.is_some() {
             self.reset_track(true);
             let _ = self.send(self.track_generation, AudioCommand::Stop);
@@ -707,6 +712,17 @@ mod tests {
         fn extract_cover_art(&mut self) -> Option<Vec<u8>> {
             None
         }
+    }
+
+    #[test]
+    fn stop_clears_only_the_file_preview() {
+        let mut player = Player::new();
+        player.set_speed(1.5);
+        player.set_edit_preview(true, 0., 1., 0., 0.8, -24.);
+        assert!(player.dsp_params.is_edit_preview_active());
+        player.stop();
+        assert!(!player.dsp_params.is_edit_preview_active());
+        assert_eq!(player.speed(), 1.5);
     }
 
     #[test]
