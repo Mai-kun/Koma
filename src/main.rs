@@ -4055,6 +4055,11 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let mut player = player.borrow_mut();
             if ui.get_playing() {
                 player.pause();
+                // После остановки таймеров HUD может открыться уже на паузе.
+                if let Some(us) = player.position_us() {
+                    ui.set_position_sec(us as f32 / 1.0e6);
+                    ui.set_position_text(fmt_time(us).into());
+                }
                 ui.set_playing(false);
                 timer.stop(); // пауза - таймер таймлайна не нужен
                 // Видео: перерисовки на паузе не запрашиваются (сон);
@@ -4108,6 +4113,12 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let renderer = Rc::clone(&renderer);
         let weak = ui.as_weak();
         let start_video_timer = Rc::clone(&start_video_timer);
+        // Скрытый HUD не обновляет position-sec. Для относительной перемотки
+        // читаем часы по нажатию клавиши, в том числе на паузе.
+        ui.on_playback_position({
+            let player = Rc::clone(&player);
+            move || player.borrow().position_us().unwrap_or(0) as f32 / 1.0e6
+        });
         ui.on_seek_to(move |sec| {
             let Some(ui) = weak.upgrade() else { return };
             // Не перематывать ЗА конец потока: клик по таймлайну у самой

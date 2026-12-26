@@ -419,6 +419,7 @@ export component MainWindow inherits Window {
     callback next-track();
     callback prev-track();
     callback seek-to(float); // секунды
+    callback playback-position() -> float;
     callback set-volume(float); // 0..1
     callback toggle-mute();
     // Этап 4: полный экран, цикл режимов субтитров, панель настроек.
@@ -2341,12 +2342,12 @@ export component MainWindow inherits Window {
             }
             if e.text == Key.LeftArrow && (root.has-audio || root.has-video) {
                 let step = e.modifiers.shift ? 30.0 : 5.0;
-                root.seek-to(Math.max(root.position-sec - step, 0.0));
+                root.seek-to(Math.max(root.playback-position() - step, 0.0));
                 return accept;
             }
             if e.text == Key.RightArrow && (root.has-audio || root.has-video) {
                 let step = e.modifiers.shift ? 30.0 : 5.0;
-                root.seek-to(Math.min(root.position-sec + step, root.duration-sec));
+                root.seek-to(Math.min(root.playback-position() + step, root.duration-sec));
                 return accept;
             }
             if e.text == Key.UpArrow {
