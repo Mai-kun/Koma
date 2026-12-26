@@ -1,8 +1,8 @@
 # Performance measurements
 
-## Wave 01.3 Windows protocol
+## Wave 01.4 Windows protocol
 
-Record both builds' revisions, executable hashes, native prefix, hardware, driver, OS, display refresh rate, media, window size, renderer settings and logging in the [verification record](WAVE-01.3.md). Finish builds, encoding and stress runs before benchmarking. Leave unrelated processes alone. Record other load, including GPU and storage activity where available. Use a fresh output directory for each series.
+Record both builds' revisions, executable hashes, native prefix, hardware, driver, OS, display refresh rate, media, window size, renderer settings and logging in the [verification record](WAVE-01.4.md). Finish builds, encoding and stress runs before benchmarking. Leave unrelated processes alone. Record other load, including GPU and storage activity where available. Use a fresh output directory for each series.
 
 ### Paired startup
 
@@ -16,7 +16,9 @@ python -B -m unittest discover -s scripts -p test_bench_startup.py
 python scripts/bench_startup.py target/new-pairs --fixtures target/wave011 --baseline target/baseline/media-player.exe --exe target/release/media-player.exe --runs 20 --max-background-cpu 25 --extra-pairs 5 --admission-seconds 60
 ```
 
-Point `--baseline` to a preserved Wave 01.2 release. The [harness](../scripts/bench_startup.py) cycles photo → software → D3D11VA, alternating build order each round. Each launch uses a new 800×600 process with OS and driver caches left intact. Record the first observation separately if cache state is unknown. A launch requires complete marks, matching pixels and the expected decoder and format for video. Hardware open must begin after Slint component construction.
+Point `--baseline` to a preserved release. The [harness](../scripts/bench_startup.py) cycles photo → software → D3D11VA, alternating build order each round. Each launch uses a new 800×600 process with OS and driver caches left intact. Record the first observation separately if cache state is unknown. A launch requires complete marks, matching pixels and the expected decoder and format for video. Hardware open must begin after Slint component construction.
+
+The summary fingerprints the executables and fixtures. Identical executable hashes make this a repeatability check. Each row names the build or builds that rejected a pair in `rejected_by`. Inspect their `cpu_over_limit` and `error` fields. The optional `trace` entries preserve repeated events. Calculate per-launch spans from `elapsed_us` before aggregating. Emission order can differ from timestamp order on different threads. The [first composition can be hidden](ARCHITECTURE.md#windows-startup-boundaries).
 
 Choose the CPU limit before running. The example requires both builds in each pair to pass a 25% host CPU cap over the preceding 500 ms and a 25% estimated background cap from launch through matching pixels. The latter subtracts process CPU from host CPU across all logical processors. `app_one_core_pct` uses one logical core as its denominator. The 60 s extra wait budget applies across the series. Loaded attempts remain visible after that budget expires. The default 100% limit alone provides no quiet-host guarantee.
 
@@ -26,6 +28,17 @@ Keep logs, `samples.jsonl` and `summary.json`. Report counts, median, nearest-ra
 - Rust `Instant` markers start at main. Match each operation's start and end across overlapping workers using thread IDs and `elapsed_us`. Track Slint component construction, event-loop entry, GL setup, first decode, upload, underlay submission and media AfterRendering. The first UI frame may precede media. Physical presentation requires an independent measurement.
 
 ### Playback and decode throughput
+
+For the final Windows gate, stage the same prefix and use the two existing 66 s inputs generated below. Run the prebuilt release directly. Substitute fresh output and the location of the unchanged fixtures.
+
+```powershell
+. ./scripts/enter_msvc.ps1 target/wave011
+python -B -u scripts/bench_sustained.py target/new-matrix target/wave013/media
+```
+
+The [matrix](../scripts/bench_sustained.py) requires six consecutive five-second host CPU samples ≤22% before **each** run. The 1,200 s total admission budget is divided among remaining cases with unused time carried forward. It excludes playback. The runner still captures a diagnostic trace when the preflight expires. A valid run also requires ≤25% background CPU across the 64 s observation after window discovery. Four-second slices show shorter bursts. Retain every sample, launch log and summary. The media interval stays [2,62) seconds. Report coverage and misses per case even if the series is incomplete.
+
+Exit 1 indicates an execution or validation problem, 2 incomplete admission, 3 a measured drop miss with full admission. Exit 0 requires all four admitted and strictly below 0.1% using integer counts. Review the clock distribution (median, p95 and maximum), real elapsed time, cadence, identities, queue depth and unexplained losses separately before deciding acceptance. The historical [Wave 01.3 runs](WAVE-01.3.md) used different preflight sequences.
 
 For 60 fps traces, compare the correlation of changed-frame intervals three frames apart and count intervals below 10 ms and above 24 ms. Three frames span five 10 ms audio buffers. The correlation helps distinguish a repeating request pattern from occasional stalls. Compare the clock-error distribution alongside it. Baseline logs use UTC for interval estimates. Current logs record a monotonic timestamp at underlay completion.
 

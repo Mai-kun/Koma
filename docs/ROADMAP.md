@@ -2,6 +2,12 @@
 
 Evidence refers to baseline `13b6302eb39e1620eedcbfcc29f15df7588b1c85` before local edits. Line numbers are for that revision. See [testing](TESTING.md) for what actually ran. The original top-level planning file and archive are untouched. P0 blocks release, P1 affects correctness or usability and P2 covers lower-priority robustness. Reproduction steps below are proposed checks unless linked to a measurement.
 
+## Wave 01.4 decision pending
+
+The [final review](WAVE-01.4.md) passed implementation correctness and failed performance acceptance. Live-clock keyboard seeking is fixed. Keep the Slint WGL probe and serialized hardware initialization. The bypass experiment moved driver work into glutin and gave no reliable release benefit.
+
+The final release measured 12.54 ms for cached navigation against 10 ms. Startup admitted only 1 / 2 / 0 pairs. None of the four 60 fps runs qualified. Retain the [targets and quiet-host protocol](PERFORMANCE.md). The engineering recommendation is to allow functional development with recorded performance debt by explicit user decision. Wave 01 stays open and Wave 02 closed pending that decision or successful verification.
+
 ## Wave 01.3 verification pending
 
 The [verification record](WAVE-01.3.md) compares recovered `8589fc0` with integrated `b91ad28`. The admitted PNG, software and D3D11VA pairs (20 / 23 / 21) measured **346 / 352 / 578 ms** on the integrated release. All three miss the unchanged 250 / 350 / 500 ms medians. Cached navigation passed at 8.93 ms. Preserve rejected launches and the [benchmark protocol](PERFORMANCE.md). The earlier pacing build `cb01671` passed the software startup goal in a different time window.

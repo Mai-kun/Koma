@@ -1,8 +1,8 @@
 # Testing Koma
 
-## Wave 01.3 application checks
+## Wave 01.4 application checks
 
-Use [the current verification record](WAVE-01.3.md) for results, [color verification](COLOR_PIPELINE.md) for the capture contract and [performance](PERFORMANCE.md) for paired startup runs, sustained playback and decoder throughput. The [Wave 01.2](WAVE-01.2.md) and [Wave 01.1](WAVE-01.1.md) reports and Wave 01 results below are historical. The locked package has no selectable project features. The local winit patch stays enabled.
+Use [the current verification record](WAVE-01.4.md) for results, [color verification](COLOR_PIPELINE.md) for the capture contract and [performance](PERFORMANCE.md) for paired startup runs, sustained playback and decoder throughput. The [Wave 01.3](WAVE-01.3.md), [Wave 01.2](WAVE-01.2.md) and [Wave 01.1](WAVE-01.1.md) reports and Wave 01 results below are historical. The locked package has no selectable project features. The local winit patch stays enabled.
 
 ### Linux hardware and clipboard
 
@@ -22,6 +22,7 @@ cargo fmt --all -- --check
 & $mgr run --agent codex cargo test --locked
 & $mgr run --agent codex cargo clippy --locked --all-targets -- -D warnings
 & $mgr run --agent codex cargo build --locked --release
+python -B -m unittest discover -s scripts -p 'test_*.py'
 ```
 
 Stop on a nonzero result and inspect diagnostics. Cargo 1.100.1 here writes generated bindings under `target/{debug,release}/build/{media-player,ffmpeg-sys-next}/<hash>/out/`. Check the suffix on the log constructor, struct layouts, pointer constness and the DLL names. Windows MSVC uses an 8 MiB main thread stack reserve with default commit. Use dumpbin /headers to check that an old binary has not been reused.
@@ -47,6 +48,23 @@ $env:KOMA_DUMP = $null
 ```
 
 Check the log for actual `backend="software" output_format=yuv420p10le` or `backend="d3d11va" output_format=p010le` fields. Missing hardware is a separate outcome. The hardware assertion in `koma_main10_session` fails if fallback occurs. Use a fresh name per capture. F12 reads the current decoded frame. Press twice and run `python scripts/check_main10.py --snapshot PATH1 PATH2`. KOMA_NO_CLIPBOARD skips writing to the system clipboard during F12 tests. KOMA_SHOT=N counts successful video renders from 1. KOMA_SHOT_PATH specifies a PPM file. KOMA_DUMP_FRAME=N skips N successful media renders before PNG capture. KOMA_DUMP_UI_FRAME uses AfterRendering with KOMA_DUMP_UI. Use only one auto-exit capture per run.
+
+### Windows performance checks
+
+Record the release executable and fixture hashes before each comparison. Finish builds and stress runs before launching the prebuilt release. Keep instrumented diagnostic builds separate. Retain every launch, rejected pair and failed preflight with the CPU samples and actual decoder. Use Rust `main` to first media `AfterRendering` for startup. Report process creation to matching client pixels separately. The [hidden first draw](ARCHITECTURE.md#windows-startup-boundaries) can finish before the window appears.
+
+For each 60 fps fixture, verify both software YUV420P and D3D11VA NV12 on the final release. Check changed timestamps, repeated draws, drop reasons and queue depths over the uninterrupted media-clock interval [2, 62) seconds. Report median, p95 and maximum absolute PTS–clock difference. Keep physical presentation and audible sync separate from internal timestamps.
+
+### Keyboard seek after startup
+
+Use the 12 s seek fixture described below in the staged Windows shell. Keep the pointer away from controls so the HUD can hide. The [desktop check](../scripts/check_seek_keys.py) sends Right and Left after 4.5 s, first paused and then in a separate playing session. Use fresh log paths.
+
+```powershell
+python -B scripts/check_seek_keys.py target/paused.log target/wave011/video/seek.mkv
+python -B scripts/check_seek_keys.py target/playing.log target/wave011/video/seek.mkv --playing
+```
+
+Each generation's first draw must follow the prior playback clock by the requested ±5 s within 200 ms for key delivery and frame quantization. The clock must remain stationary between the two paused seeks and advance during the playing test. The test allows time for auto-hide. It cannot verify cursor placement or control visibility directly.
 
 ### Additional media checks
 
@@ -168,7 +186,7 @@ The NVIDIA run used Mesa 25.2.8 over WSL D3D12. EGL warned that DRI3 was unavail
 
 ## Original Wave 01 application acceptance checklist
 
-The historical timing goals and sample counts below apply to the original audit. Use [the current performance protocol](PERFORMANCE.md) for Wave 01.3.
+The historical timing goals and sample counts below apply to the original audit. Use [the current performance protocol](PERFORMANCE.md) for Wave 01.4.
 
 1. Set `KOMA_REPRO_FILE` to the generated clip. Run `cargo test --locked koma_decoder_monotonic -- --ignored --nocapture` with `KOMA_DECODER_SW=1`, then with that variable removed. This override now applies to the app and the three decoder tests. Confirm actual decoder, surface type, transferred format and side data. Run `koma_repro_pipeline` and `snapshot_first_frame` as separate ignored tests. The snapshot test expects a detailed file with a large PNG, so use a non-uniform sample for that test.
 2. Start the app with the same clip and a clean, neutral configuration. Disable ICC, custom hooks and corrections. `KOMA_SHOT=N` defaults to `koma-shot-N.ppm` in the system temporary directory. Use a free path. Sample patch interiors at native scale and compare against the table with a three-code per-channel tolerance for output quantization and dither. Measure raw PNG separately. Record actual metadata and inspect chroma edges with left and centered variants. Do not equate constant-patch results with spatial alignment.
