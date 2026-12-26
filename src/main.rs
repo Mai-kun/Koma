@@ -1322,7 +1322,7 @@ fn request_thumbs(
     let thumbs = thumbs.borrow();
     let pos = pl.position();
     let lo = pos.saturating_sub(40);
-    let hi = (pos + 40).min(pl.len());
+    let hi = pos.saturating_add(41).min(pl.len());
     let mut requested = 0usize;
     for i in lo..hi {
         let m = &pl.items()[i];
@@ -3768,8 +3768,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             // Готовые миниатюры: убрать из «в полёте», положить в кэш.
             while let Ok((path, res)) = thumb_rx.try_recv() {
                 thumb_pending.set(thumb_pending.get().saturating_sub(1));
-                thumb_in_flight.borrow_mut().remove(&path);
-                if let Some(t) = res {
+                if thumb_in_flight.borrow_mut().remove(&path)
+                    && let Some(t) = res
+                {
                     let pixels = Arc::new(render::image_edit::Pixels::U8(t.rgba.clone()));
                     let img = slint::Image::from_rgba8(
                         slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
@@ -3896,10 +3897,12 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     }
                     FsEvent::Trashed { old, result } => {
                         prefetch_cache.invalidate(&old);
+                        thumb_in_flight.borrow_mut().remove(&old);
                         thumbs.borrow_mut().remove(&old);
                         match result {
                             Ok(_) => {
                                 editor.borrow_mut().reset_for_new_file();
+                                renderer.borrow_mut().clear_image();
                                 let next = playlist.borrow_mut().remove(&old).cloned();
                                 show_toast("Перемещено в корзину");
                                 filmstrip_dirty = true;
@@ -3912,6 +3915,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                                     None => {
                                         // Файл был последним: пустой экран.
                                         ui.set_has_image(false);
+                                        ui.set_media_mode(0);
                                         renderer.borrow_mut().clear_image();
                                         renderer
                                             .borrow_mut()
@@ -3940,6 +3944,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                                     thumbs.borrow_mut().insert(new.clone(), img);
                                 }
                                 prefetch_cache.invalidate(&old);
+                                prefetch_cache.invalidate(&new);
+                                thumb_in_flight.borrow_mut().remove(&old);
+                                thumb_in_flight.borrow_mut().remove(&new);
                                 editor.borrow_mut().rename_current_display(&new);
                                 if let Some((p, _)) = current_media.borrow_mut().as_mut()
                                     && *p == old
@@ -7071,6 +7078,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let thumbs = Rc::clone(&thumbs);
         let current_media = Rc::clone(&current_media);
         let weak = ui.as_weak();
+        let pending = Rc::clone(&thumb_in_flight);
         ui.on_overwrite_confirm(move |dont_ask| {
             let Some(ui) = weak.upgrade() else { return };
             ui.set_overwrite_open(false);
@@ -7080,6 +7088,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             // Кэш предзагрузки и миниатюра устареют после записи на диск.
             if let Some((path, _)) = current_media.borrow().as_ref() {
                 prefetch_cache.invalidate(path);
+                pending.borrow_mut().remove(path);
                 thumbs.borrow_mut().remove(path);
             }
             editor.borrow_mut().save_direct();

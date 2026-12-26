@@ -27,7 +27,7 @@ pub const THUMB_H: u32 = 72;
 /// не раздувает RAM даже на тяжёлых 4K/8K кадрах.
 pub const MAX_PREFETCH_BYTES: usize = 160 * 1024 * 1024;
 
-/// LRU-кэш декодированных изображений (ёмкость - соседние фото ±1, лимит 96 МБ).
+/// LRU-кэш декодированных изображений с ограничением по числу записей и байтам.
 /// Потокобезопасен: воркеры кладут результаты, UI-поток забирает.
 pub struct PrefetchCache {
     inner: Mutex<Inner>,
@@ -191,7 +191,10 @@ impl PrefetchCache {
         let mut inner = self.inner.lock().expect("prefetch lock");
         inner.map.clear();
         inner.order.clear();
-        inner.in_flight.clear();
+        // Запущенные декодеры занимают свои слоты до put/finish_failed.
+        // Иначе при смене папки можно превысить лимит и принять старый кадр.
+        self.bump_generation();
+        inner.last_target = None;
         inner.total_bytes = 0;
     }
 
@@ -203,6 +206,10 @@ impl PrefetchCache {
         current: &Path,
         radius: usize,
     ) -> Vec<PathBuf> {
+        let radius = radius.min(paths.len().saturating_sub(1));
+        if radius == 0 {
+            return Vec::new();
+        }
         let Some(pos) = paths.iter().position(|p| p == current) else {
             return Vec::new();
         };
@@ -235,7 +242,11 @@ impl PrefetchCache {
         let mut out = Vec::new();
         for idx in candidates {
             let p = &paths[idx];
-            if !inner.map.contains_key(p) && !inner.in_flight.contains(p) && !out.contains(p) {
+            if p != current
+                && !inner.map.contains_key(p)
+                && !inner.in_flight.contains(p)
+                && !out.contains(p)
+            {
                 out.push(p.clone());
             }
         }
@@ -257,41 +268,38 @@ pub fn decode_thumbnail(path: &Path) -> anyhow::Result<Thumb> {
     thumb_from_pixels(&img.pixels, img.width, img.height)
 }
 
-/// Уменьшение packed RGBA (8 бит) до размера миниатюры: вписывание с
-/// сохранением пропорций (Lanczos3 через общий ресайз редактора).
+/// Уменьшение packed RGBA до размера миниатюры: вписывание с
+/// сохранением пропорций (билинейный ресайз редактора).
 fn thumb_from_pixels(
     pixels: &crate::render::image_edit::Pixels,
     width: u32,
     height: u32,
 ) -> anyhow::Result<Thumb> {
-    let rgba8 = pixels.to_rgba8();
     // Уже вписывается (маленькое фото) - без ресайза.
     let scale = (THUMB_W as f32 / width.max(1) as f32)
         .min(THUMB_H as f32 / height.max(1) as f32)
         .min(1.0);
     let dst_w = ((width as f32 * scale).round() as u32).max(1);
     let dst_h = ((height as f32 * scale).round() as u32).max(1);
-    let src = crate::render::image_edit::Pixels::U8(rgba8);
-    let resized = if dst_w == width && dst_h == height {
-        src
+    // Конвертируем только миниатюру, не копируем полноразмерный буфер RGBA8.
+    let rgba = if dst_w == width && dst_h == height {
+        pixels.to_rgba8()
     } else {
         crate::render::image_edit::resize_pixels(
-            &src,
+            pixels,
             width,
             height,
             dst_w,
             dst_h,
             crate::render::image_edit::ResizeMethod::Bilinear,
         )?
+        .to_rgba8()
     };
-    match resized {
-        crate::render::image_edit::Pixels::U8(rgba) => Ok(Thumb {
-            width: dst_w,
-            height: dst_h,
-            rgba,
-        }),
-        _ => unreachable!("to_rgba8 дал 8 бит - ресайз сохраняет разрядность"),
-    }
+    Ok(Thumb {
+        width: dst_w,
+        height: dst_h,
+        rgba,
+    })
 }
 
 #[cfg(test)]
@@ -431,6 +439,43 @@ mod tests {
         assert!(cache.get(Path::new("b")).is_some());
         cache.clear();
         assert!(cache.get(Path::new("b")).is_none());
+    }
+
+    #[test]
+    fn clear_rejects_late_results_and_keeps_decoder_limit() {
+        let cache = PrefetchCache::new(5);
+        for path in ["a", "b", "c", "d"] {
+            assert!(cache.mark_in_flight(Path::new(path)));
+        }
+        cache.clear();
+        assert!(!cache.mark_in_flight(Path::new("e")));
+        cache.put(img("a"), 0);
+        assert!(!cache.contains(Path::new("a")));
+        assert!(cache.mark_in_flight(Path::new("a")));
+    }
+
+    #[test]
+    fn thumbnail_preserves_aspect_and_converts_native_pixels() {
+        use crate::render::image_edit::Pixels;
+        let pixels = Pixels::U16([65535, 0x8080, 0, 65535].repeat(240 * 60));
+        let thumb = thumb_from_pixels(&pixels, 240, 60).unwrap();
+        assert_eq!((thumb.width, thumb.height), (120, 30));
+        assert_eq!(thumb.rgba, [255, 128, 0, 255].repeat(120 * 30));
+        let small = Pixels::U8(vec![1, 2, 3, 4]);
+        let thumb = thumb_from_pixels(&small, 1, 1).unwrap();
+        assert_eq!((thumb.width, thumb.height), (1, 1));
+        assert_eq!(thumb.rgba, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn neighbor_radius_is_bounded_and_excludes_duplicate_current() {
+        let cache = PrefetchCache::new(5);
+        let paths = ["a", "a", "b"].map(PathBuf::from);
+        assert!(cache.missing_neighbors(&paths, &paths[0], 0).is_empty());
+        assert_eq!(
+            cache.missing_neighbors(&paths, &paths[0], usize::MAX),
+            [PathBuf::from("b")]
+        );
     }
 
     #[test]
