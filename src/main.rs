@@ -3205,7 +3205,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             }
             let next = {
                 let mut pl = playlist.borrow_mut();
-                if dir >= 0 {
+                if weak.upgrade().is_some_and(|ui| ui.get_media_mode() == 2) {
+                    pl.step_audio(dir).cloned()
+                } else if dir >= 0 {
                     pl.next().cloned()
                 } else {
                     pl.prev().cloned()
@@ -4663,6 +4665,29 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     }
     {
         let advance = Rc::clone(&advance_track);
+        let queue = playlist.clone();
+        let open = open_path.clone();
+        let guard = can_leave.clone();
+        let weak = ui.as_weak();
+        let folder_step = advance_track.clone();
+        ui.on_step_folder(move |dir| {
+            if !weak.upgrade().is_some_and(|ui| ui.get_media_mode() == 2) {
+                folder_step(dir as isize);
+                return;
+            }
+            let target = {
+                let queue = queue.borrow();
+                if queue.is_empty() {
+                    return;
+                }
+                let index =
+                    (queue.position() as isize + dir as isize).rem_euclid(queue.len() as isize);
+                queue.items()[index as usize].path.clone()
+            };
+            if guard(LeaveImage::Open(target.clone())) {
+                open(target);
+            }
+        });
         ui.on_next_track(move || advance(1));
         let advance = Rc::clone(&advance_track);
         ui.on_prev_track(move || advance(-1));
@@ -6865,10 +6890,14 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let track_jobs = track_jobs_tx.clone();
         let start_aux = Rc::clone(&start_aux);
         let weak = ui.as_weak();
+        let guard = Rc::clone(&can_leave);
         ui.on_audio_list_item_clicked(move |path| {
             let Some(ui) = weak.upgrade() else { return };
             let path = PathBuf::from(path.as_str());
-            if !playlist.borrow_mut().jump_to(&path) {
+            if ui.get_media_mode() != 2
+                || !guard(LeaveImage::Open(path.clone()))
+                || !playlist.borrow_mut().jump_to(&path)
+            {
                 return;
             }
             sync_audio_list(&ui, &playlist, &track_metas);

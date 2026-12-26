@@ -26,8 +26,7 @@ slint = { version = "1.18.1", default-features = false, features = [
 # (дешифровка 16-бит JXL в коде; без него zune-image 0.5.0 не собирается:
 # webp.rs безусловно импортирует jxl_oxide — апстрим-баг). Отсечены только
 # psd/exif-метаданные/serde. simd/threads — скорость декодирования (старт).
-# tga в zune-image 0.5 не поддерживается (расширение останется в фильтрах —
-# файл не декодируется).
+# TGA и PBM не входят в список форматов открытия.
 zune-image = { version = "0.5.0", default-features = false, features = [
     "bmp", "hdr", "farbfeld", "jpeg", "png", "ppm", "qoi", "webp", "jpeg-xl",
     "simd", "threads",

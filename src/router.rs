@@ -22,7 +22,8 @@ pub enum MediaKind {
 }
 
 pub(crate) const IMAGE_EXTS: &[&str] = &[
-    "jpg", "jpeg", "png", "bmp", "webp", "qoi", "ppm", "pgm", "pbm", "pam", "tga", "hdr", "ff",
+    "jpg", "jpeg", "png", "bmp", "webp", "qoi", "ppm", "pgm", "pam", "pfm", "jxl", "hdr", "ff",
+    "farbfeld",
 ];
 pub(crate) const AUDIO_EXTS: &[&str] = &[
     "flac", "mp3", "ogg", "oga", "opus", "wav", "m4a", "aac", "aif", "aiff", "alac", "caf",
@@ -106,11 +107,17 @@ pub struct MediaFile {
 /// натуральная сортировка по имени (img2 < img10).
 pub fn scan_playlist(path: &Path) -> Vec<MediaFile> {
     let t0 = std::time::Instant::now();
-    let dir = path.parent().unwrap_or(Path::new("."));
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     let mut items = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
-            let p = entry.path();
+            // Keep bare file names bare so the original selection still matches.
+            let p = parent.join(entry.file_name());
             if !p.is_file() {
                 continue;
             }
@@ -132,7 +139,7 @@ pub fn scan_playlist(path: &Path) -> Vec<MediaFile> {
             .and_then(|s| s.to_str())
             .unwrap_or_default()
             .to_lowercase();
-        natural_cmp(&an, &bn)
+        natural_cmp(&an, &bn).then_with(|| a.path.cmp(&b.path))
     });
     // Метка профилировщика старта (скан выполняется в фоновом потоке —
     // см. spawn_playlist_scan в main.rs).
@@ -243,17 +250,59 @@ impl Playlist {
             .iter()
             .position(|m| m.path == path)
             .unwrap_or_default();
-        let mut pl = Self {
+        Self {
             items,
             index,
-            repeat_mode: RepeatMode::default(),
-            shuffle: false,
-            shuffle_order: Vec::new(),
-            shuffle_pos: 0,
-            rng_state: 0x853c49e6748fea9b,
-        };
-        pl.rebuild_shuffle();
-        pl
+            ..Self::default()
+        }
+    }
+
+    /// The opener scans on each track change. Keep the same permutation and
+    /// history for surviving paths, appending newly discovered items once.
+    pub fn inherit_playback(&mut self, old: &Self) {
+        self.repeat_mode = old.repeat_mode;
+        self.rng_state = old.rng_state;
+        self.shuffle = old.shuffle;
+        if !self.shuffle {
+            return;
+        }
+        if self.current() != old.current() {
+            self.rebuild_shuffle();
+            return;
+        }
+        if self.items == old.items {
+            self.shuffle_order.clone_from(&old.shuffle_order);
+            self.shuffle_pos = old.shuffle_pos;
+            return;
+        }
+        let mut indices: std::collections::HashMap<_, _> = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, file)| (&file.path, i))
+            .collect();
+        self.shuffle_order = old
+            .shuffle_order
+            .iter()
+            .filter_map(|&i| indices.remove(&old.items[i].path))
+            .collect();
+        self.shuffle_order.extend(
+            self.items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, file)| indices.contains_key(&file.path).then_some(i)),
+        );
+        self.sync_shuffle_pos();
+    }
+
+    fn sync_shuffle_pos(&mut self) {
+        if self.shuffle {
+            self.shuffle_pos = self
+                .shuffle_order
+                .iter()
+                .position(|&i| i == self.index)
+                .unwrap_or_default();
+        }
     }
 
     /// Простой и быстрый PRNG (xorshift64) без внешних зависимостей.
@@ -330,84 +379,60 @@ impl Playlist {
         self.items.get(self.index)
     }
 
-    /// Следующий файл с учётом Shuffle и RepeatMode.
     pub fn next(&mut self) -> Option<&MediaFile> {
-        if self.items.is_empty() {
-            return None;
-        }
-
-        if self.items.len() == 1 {
-            return self.current();
-        }
-
-        if self.shuffle {
-            if self.shuffle_order.is_empty() || self.shuffle_order.len() != self.items.len() {
-                self.rebuild_shuffle();
-            }
-            if self.shuffle_pos + 1 < self.shuffle_order.len() {
-                self.shuffle_pos += 1;
-                self.index = self.shuffle_order[self.shuffle_pos];
-            } else {
-                // Достигнут конец перемешанного списка — пересобираем и начинаем сначала
-                self.rebuild_shuffle();
-                self.index = self.shuffle_order[0];
-            }
-            return self.current();
-        }
-
-        // Последовательный обход по кругу
-        self.index = (self.index + 1) % self.items.len();
-        self.current()
+        self.step(1, false, true)
     }
 
-    /// Предыдущий файл с учётом Shuffle.
     pub fn prev(&mut self) -> Option<&MediaFile> {
-        if self.items.is_empty() {
-            return None;
-        }
-
-        if self.items.len() == 1 {
-            return self.current();
-        }
-
-        if self.shuffle {
-            if self.shuffle_order.is_empty() || self.shuffle_order.len() != self.items.len() {
-                self.rebuild_shuffle();
-            }
-            if self.shuffle_pos > 0 {
-                self.shuffle_pos -= 1;
-            } else {
-                self.shuffle_pos = self.shuffle_order.len().saturating_sub(1);
-            }
-            self.index = self.shuffle_order[self.shuffle_pos];
-            return self.current();
-        }
-
-        self.index = (self.index + self.items.len() - 1) % self.items.len();
-        self.current()
+        self.step(-1, false, true)
     }
 
-    /// Действие при завершении трека:
-    /// - `RepeatMode::Track`: возвращает текущий трек повторно;
-    /// - `RepeatMode::All`: переходит к следующему треку по кругу;
-    /// - `RepeatMode::Off`: переходит к следующему, либо возвращает `None` при окончании списка.
-    pub fn on_track_ended(&mut self) -> Option<&MediaFile> {
-        if self.items.is_empty() {
-            return None;
-        }
-        if self.repeat_mode == RepeatMode::Track {
-            return self.current();
-        }
-        if self.repeat_mode == RepeatMode::Off {
-            if self.shuffle {
-                if self.shuffle_pos + 1 >= self.shuffle_order.len() {
-                    return None;
+    pub fn step_audio(&mut self, dir: isize) -> Option<&MediaFile> {
+        self.step(dir, true, true)
+    }
+
+    /// Search without moving either cursor until a match is found. Wrapping
+    /// the same permutation makes Previous retrace Next across the boundary.
+    fn step(&mut self, dir: isize, audio_only: bool, wrap: bool) -> Option<&MediaFile> {
+        let n = self.items.len();
+        let mut pos = if self.shuffle {
+            self.shuffle_pos
+        } else {
+            self.index
+        };
+        for _ in 0..n {
+            if dir < 0 {
+                pos = if pos == 0 { n - 1 } else { pos - 1 };
+            } else {
+                pos += 1;
+                if pos == n {
+                    if !wrap {
+                        return None;
+                    }
+                    pos = 0;
                 }
-            } else if self.index + 1 >= self.items.len() {
-                return None;
+            }
+            let idx = if self.shuffle {
+                self.shuffle_order[pos]
+            } else {
+                pos
+            };
+            if !audio_only || self.items[idx].kind == MediaKind::Audio {
+                self.index = idx;
+                self.shuffle_pos = pos;
+                return self.current();
             }
         }
-        self.next()
+        None
+    }
+
+    pub fn on_track_ended(&mut self) -> Option<&MediaFile> {
+        let audio_only = self.current()?.kind == MediaKind::Audio;
+        match self.repeat_mode {
+            RepeatMode::Track => self.current(),
+            RepeatMode::All => self.step(1, audio_only, true),
+            RepeatMode::Off => self.step(1, audio_only, false),
+        }
     }
 
     /// Позиция файла в плейлисте (0 — не найден).
@@ -425,6 +450,17 @@ impl Playlist {
     pub fn jump_to(&mut self, path: &Path) -> bool {
         match self.index_of(path) {
             Some(pos) => {
+                if self.shuffle && pos != self.index {
+                    // A direct selection follows the current track in history.
+                    let Some(old_pos) = self.shuffle_order.iter().position(|&i| i == pos) else {
+                        return false;
+                    };
+                    self.shuffle_order.remove(old_pos);
+                    if old_pos > self.shuffle_pos {
+                        self.shuffle_pos += 1;
+                    }
+                    self.shuffle_order.insert(self.shuffle_pos, pos);
+                }
                 self.index = pos;
                 true
             }
@@ -445,6 +481,7 @@ impl Playlist {
             let idx = (self.index + step * i) % n;
             if self.items[idx].kind == kind {
                 self.index = idx;
+                self.sync_shuffle_pos();
                 return self.current();
             }
         }
@@ -458,12 +495,20 @@ impl Playlist {
     pub fn remove(&mut self, path: &Path) -> Option<&MediaFile> {
         let pos = self.index_of(path)?;
         self.items.remove(pos);
-        if self.items.is_empty() {
-            self.index = 0;
-            return None;
+        if pos < self.index || self.index >= self.items.len() {
+            self.index = self.index.saturating_sub(1);
         }
-        if self.index >= self.items.len() {
-            self.index = self.items.len() - 1;
+        if self.shuffle {
+            self.shuffle_order.retain_mut(|idx| {
+                if *idx == pos {
+                    return false;
+                }
+                if *idx > pos {
+                    *idx -= 1;
+                }
+                true
+            });
+            self.sync_shuffle_pos();
         }
         self.current()
     }
@@ -518,6 +563,15 @@ mod tests {
         assert_eq!(classify(Path::new("x/y.OGG")), Some(MediaKind::Audio));
         assert_eq!(classify(Path::new("x/y.mkv")), Some(MediaKind::Video));
         assert_eq!(classify(Path::new("x/y.txt")), None);
+        for ext in ["jxl", "pfm", "farbfeld"] {
+            assert_eq!(
+                classify(Path::new(&format!("x/y.{ext}"))),
+                Some(MediaKind::Image)
+            );
+        }
+        for ext in ["pbm", "tga"] {
+            assert!(!IMAGE_EXTS.contains(&ext));
+        }
     }
 
     #[test]
@@ -813,6 +867,45 @@ mod tests {
         assert!(single_pl.on_track_ended().is_none());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn music_navigation_keeps_history_across_scans_and_mutations() {
+        let make = |names: &[&str]| Playlist {
+            items: names
+                .iter()
+                .map(|name| MediaFile {
+                    path: PathBuf::from(*name),
+                    kind: classify(Path::new(name)).unwrap(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let names = ["a.wav", "b.jpg", "c.mp3", "d.flac", "e.mkv"];
+        let mut pl = make(&names);
+        assert_eq!(pl.step_audio(-1).unwrap().path, Path::new("d.flac"));
+        assert!(pl.on_track_ended().is_none());
+        assert_eq!(pl.step_audio(1).unwrap().path, Path::new("a.wav"));
+        pl.set_shuffle(true);
+        let second = pl.on_track_ended().unwrap().path.clone();
+        let mut scan = make(&names);
+        assert!(scan.jump_to(&second));
+        scan.inherit_playback(&pl);
+        let third = scan.on_track_ended().unwrap().path.clone();
+        assert_ne!(third, second);
+        assert_ne!(third, Path::new("a.wav"));
+        assert!(scan.on_track_ended().is_none());
+        scan.set_repeat_mode(RepeatMode::All);
+        assert_eq!(scan.on_track_ended().unwrap().path, Path::new("a.wav"));
+        assert_eq!(scan.step_audio(-1).unwrap().path, third);
+        assert!(scan.jump_to(&second));
+        assert_eq!(scan.remove(Path::new("b.jpg")).unwrap().path, second);
+        assert_eq!(scan.step_audio(-1).unwrap().path, third);
+        let mut changed = make(&["a.wav", "c.mp3", "d.flac", "f.wav"]);
+        assert!(changed.jump_to(&third));
+        changed.inherit_playback(&scan);
+        assert_eq!(changed.step_audio(1).unwrap().path, second);
+        assert_eq!(changed.step_audio(1).unwrap().path, Path::new("f.wav"));
     }
 
     #[test]

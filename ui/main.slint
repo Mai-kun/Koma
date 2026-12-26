@@ -435,6 +435,7 @@ export component MainWindow inherits Window {
     callback reset-view();
     // Управление плеером.
     callback toggle-play();
+    callback step-folder(int);
     callback next-track();
     callback prev-track();
     callback seek-to(float); // секунды
@@ -2586,11 +2587,11 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if e.text == Key.PageUp {
-                root.prev-track();
+                root.step-folder(-1);
                 return accept;
             }
             if e.text == Key.PageDown {
-                root.next-track();
+                root.step-folder(1);
                 return accept;
             }
             return reject;
