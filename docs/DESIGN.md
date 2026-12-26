@@ -22,9 +22,17 @@ An R16 UNORM sample divides a stored word by 65535. With limited levels, planar 
 
 The target is full-range RGB with BT.709 primaries and sRGB transfer. Display ICC is optional. libplacebo handles conversion to SDR. Neutral adjustments and compare bypass the extra color passes. Active edits use intermediate textures, then overlays. Compare can change geometry too. Never infer HDR display output from a PQ source.
 
+## Video presentation
+
+`VideoEdits` holds the applied source-relative crop, quarter turns, display-axis reflections, aspect mode, view and color. The on-screen crop outline is a draft. While editing, Auto fit shows the full oriented source without viewport zoom. Apply maps the draft through inverse reflection and rotation into normalized source axes. Cancel leaves history intact. Changing orientation later keeps the same source region.
+
+At draw time the renderer maps that region into decoded pixel coordinates. Sample aspect scales the encoded horizontal axis before the combined metadata and user rotation. Auto fits the oriented result, Fill covers the window and clips overflow, and fixed aspect overrides reshape the destination. Zoom ranges from 100% to 400% in 25-point steps. Pan moves the enlarged destination within its overflow. Click the percentage to reset zoom and pan. The subtitle layer is composed after the video geometry and color passes. [Color verification](COLOR_PIPELINE.md) describes the two draw paths.
+
 ## Capture boundary
 
 F12 takes a reference to the current decoded frame. A worker converts via swscale to full-resolution RGBA, then crops, orients, applies CPU color math and encodes PNG. Converting before an odd crop preserves the full-frame chroma phase at the cost of a full RGBA buffer. The pool must leave referenced storage untouched. The snapshot shares SDR matrix and range selection but omits display ICC, GPU tone mapping, user shaders, sharpening and subtitle overlays. BT.2020 CL is approximated by NCL in swscale. RGB conversions can ignore range flags. A PNG is not evidence of display parity.
+
+Shift+F12 takes the decoded raster before any crop, metadata orientation, user transformation or adjustment. It still converts to 8-bit PNG. Both actions use the same staged publication and collision retry logic. Two save slots bound outstanding frame references and PNG workers. Wait for save confirmation before closing the application.
 
 ## Image revisions and file publication
 
@@ -47,6 +55,16 @@ For redraw requests, interpolate only within audio already submitted. Reserve th
 The playback clock advances from consumed audio at the speed attached to each stereo pair. Silent video and the tail after audio ends use wall time. A seek invalidates old output immediately. The producer stops writing the old generation before requesting a drain. CPAL acknowledges after discarding queued audio. The producer waits for that generation's acknowledgement before republishing. Video seek serials separately invalidate local lookahead, pending cues and EOF. Check [open issues](ROADMAP.md) before relying on frame or sample accuracy.
 
 When hardware transfers fail at EOF, a short tail can end before the normal failure threshold. If the recovery queue still has packets, replay that bounded GOP in software and skip the already published prefix. Simulated transfer errors exercise this branch. Real device loss and recovery beyond the retained GOP need separate verification.
+
+### Video navigation and synchronization
+
+Timeline movement previews a local pointer position and commits one seek on release. Ordinary seeks retain the requested clock even if the frame covering it began earlier. The seek target stays below the known duration. Frame stepping starts from the last displayed timestamp and searches decoded presentation order. The backward search seeks earlier to allow preroll, then chooses the last timestamp strictly below the anchor. Forward chooses the first strictly greater timestamp. Equal timestamps cannot be distinguished. Repeated commands while the search is pending coalesce. At resume, the player seeks to the selected timestamp to invalidate preroll audio before restarting output. Unusual keyframe indexes and damaged timestamps can limit accuracy.
+
+At 0.25×–4×, the same speed control feeds the audio DSP and the video-only clock. Pitch preservation uses WSOLA with a common alignment for both channels. The stronger channel supplies the phase match. With pitch preservation off, changing speed changes pitch. Already buffered samples retain their production speed during a rate change.
+
+Audio and subtitle offsets use signed media milliseconds from −2,000 to +2,000. Positive plays later. At 2×, +500 ms corresponds to 250 ms of wall time. Audio alignment inserts silence or trims samples before the rate processor. A change to active audio delay seeks at the current position. Subtitle lookup subtracts the delay from the current media clock. Seeking includes preroll for delayed packets. Embedded cues crossing a seek or requiring more lookahead than the demuxer provides can still be missed. Offsets follow track replacement within a video and reset on a new file.
+
+One loop marker alone is inert. With B at least 100 ms after A, playing through B seeks back to A, including after a seek past B. A seek before A plays forward normally. The segment takes precedence over file or playlist repeat. The loop uses a generation change and can have a gap at the boundary. With no next item or repeat the player parks the current video at zero, paused.
 
 ## Native sources checked
 
