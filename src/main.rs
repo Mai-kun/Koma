@@ -355,7 +355,9 @@ fn sync_video_edits(
     let edits = history.borrow().current().clone();
     let render_edits = if ui.get_video_crop_open() {
         video_tools::VideoEdits {
+            aspect: video_tools::AspectMode::Auto,
             crop: None,
+            view: Default::default(),
             ..edits.clone()
         }
     } else {
@@ -367,7 +369,12 @@ fn sync_video_edits(
         .set_edits(render_edits);
     ui.set_video_edited(!edits.is_neutral());
     ui.set_video_geo_active(
-        edits.quarter_turns != 0 || edits.flip_h || edits.flip_v || edits.crop.is_some(),
+        edits.quarter_turns != 0
+            || edits.flip_h
+            || edits.flip_v
+            || edits.crop.is_some()
+            || edits.aspect != video_tools::AspectMode::Auto
+            || edits.view != Default::default(),
     );
     let h = history.borrow();
     ui.set_video_can_undo(h.can_undo());
@@ -376,6 +383,7 @@ fn sync_video_edits(
     ui.set_video_flip_h(edits.flip_h);
     ui.set_video_flip_v(edits.flip_v);
     ui.set_video_aspect(edits.aspect.index());
+    ui.set_video_zoom_percent(edits.view.percent());
     let (vals, texts) = video_color_models(&edits);
     ui.set_video_color_values(slint::ModelRc::new(slint::VecModel::from(vals)));
     ui.set_video_color_texts(slint::ModelRc::new(slint::VecModel::from(texts)));
@@ -405,7 +413,7 @@ fn video_display_rect(
         info.height as f32,
         sar,
         q,
-        edits.aspect,
+        video_tools::AspectMode::Auto,
         win_w,
         win_h,
     );
@@ -1690,7 +1698,7 @@ fn video_tick(
             }
             ui.window().request_redraw();
         }
-        None if !ui.get_playing() && !ui.get_video_crop_open() => {
+        None if !ui.get_playing() => {
             if let Some(pts) = renderer.borrow().video_pass().step_resume_pts() {
                 ui.set_position_sec(pts as f32 / 1.0e6);
                 ui.set_position_text(fmt_time(pts).into());
@@ -5076,6 +5084,18 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let history = Rc::clone(&video_history);
         let renderer = Rc::clone(&renderer);
         let weak = ui.as_weak();
+        ui.on_video_view(move |zoom, x, y| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut cur = history.borrow().current().clone();
+            cur.view.adjust(zoom, x, y);
+            history.borrow_mut().push_state(cur);
+            sync_video_edits(&ui, &renderer, &history);
+        });
+    }
+    {
+        let history = Rc::clone(&video_history);
+        let renderer = Rc::clone(&renderer);
+        let weak = ui.as_weak();
         ui.on_video_set_aspect(move |a| {
             let Some(ui) = weak.upgrade() else { return };
             let mut cur = history.borrow().current().clone();
@@ -5095,6 +5115,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             cur.flip_h = false;
             cur.flip_v = false;
             cur.aspect = video_tools::AspectMode::default();
+            cur.view = Default::default();
             history.borrow_mut().push_state(cur.clone());
             sync_video_edits(&ui, &renderer, &history);
         });
@@ -5173,7 +5194,12 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 ui.set_video_crop_open(true);
                 ui.set_video_crop_ratio_index(ratio.get());
                 // Начальная рамка — текущий кроп (или весь кадр).
-                *editing.borrow_mut() = history.borrow().current().crop;
+                let Some(angle) = player.borrow().video_session().map(|s| s.info.rotation_deg)
+                else {
+                    ui.set_video_crop_open(false);
+                    return;
+                };
+                *editing.borrow_mut() = history.borrow().current().crop_draft(angle);
                 *drag.borrow_mut() = None;
                 // Рендер без кропа (без скачка размера при входе).
                 sync_video_edits(&ui, &renderer, &history);
@@ -5192,6 +5218,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let Some(disp) = video_display_rect(&ui, &player, &history) else {
                 return;
             };
+            if !disp.contains(x, y) {
+                return;
+            }
             let cur_rect = editing
                 .borrow()
                 .map_or(disp, |c| video_tools::crop_to_rect(c, disp));
@@ -5244,21 +5273,21 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         });
     }
     {
+        let drag = Rc::clone(&video_crop_drag);
+        ui.on_video_crop_drag_end(move || {
+            // Dragging updates only the draft. Apply is one undo step.
+            drag.borrow_mut().take();
+        });
+    }
+    {
         let player = Rc::clone(&player);
-        let renderer = Rc::clone(&renderer);
         let history = Rc::clone(&video_history);
         let editing = Rc::clone(&video_crop_editing);
         let drag = Rc::clone(&video_crop_drag);
         let weak = ui.as_weak();
-        ui.on_video_crop_drag_end(move || {
+        ui.on_video_crop_resize(move || {
             let Some(ui) = weak.upgrade() else { return };
             drag.borrow_mut().take();
-            // Итог жеста — новый шаг истории (dedup при отсутствии изменений).
-            let final_crop = *editing.borrow();
-            let mut cur = history.borrow().current().clone();
-            cur.crop = final_crop;
-            history.borrow_mut().push_state(cur.clone());
-            sync_video_edits(&ui, &renderer, &history);
             sync_video_crop_ui(&ui, &player, &history, &editing);
         });
     }
@@ -5270,6 +5299,13 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let weak = ui.as_weak();
         ui.on_video_crop_preset(move |i| {
             let Some(ui) = weak.upgrade() else { return };
+            if i < 0 {
+                *editing.borrow_mut() = None;
+                ratio.set(0);
+                ui.set_video_crop_ratio_index(0);
+                sync_video_crop_ui(&ui, &player, &history, &editing);
+                return;
+            }
             ratio.set(i.clamp(0, 4));
             ui.set_video_crop_ratio_index(ratio.get());
             let Some(disp) = video_display_rect(&ui, &player, &history) else {
@@ -5293,12 +5329,16 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let editing = Rc::clone(&video_crop_editing);
         let drag = Rc::clone(&video_crop_drag);
         let weak = ui.as_weak();
+        let player = Rc::clone(&player);
         ui.on_video_crop_apply(move || {
             let Some(ui) = weak.upgrade() else { return };
             let final_crop = *editing.borrow();
             let mut cur = history.borrow().current().clone();
-            cur.crop = final_crop;
-            history.borrow_mut().push_state(cur.clone());
+            let Some(angle) = player.borrow().video_session().map(|s| s.info.rotation_deg) else {
+                return;
+            };
+            cur.apply_crop(final_crop, angle);
+            history.borrow_mut().push_state(cur);
             ui.set_video_crop_open(false);
             *editing.borrow_mut() = None;
             *drag.borrow_mut() = None;

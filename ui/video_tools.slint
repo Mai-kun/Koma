@@ -745,6 +745,8 @@ export component VideoGeoPopover inherits Rectangle {
     callback toggle-flip-h();
     callback toggle-flip-v();
     callback set-aspect(int);
+    in property <int> zoom-percent: 100;
+    callback adjust-view(int,int,int);
     callback reset-geo();
 
     out property <bool> ui-hover: pop-ta.has-hover;
@@ -765,7 +767,7 @@ export component VideoGeoPopover inherits Rectangle {
     border-width: 1px;
     border-color: #ffffff29;
     width: 264px;
-    height: 306px;
+    height: 344px;
 
     pop-ta := TouchArea {
         width: 100%;
@@ -775,7 +777,7 @@ export component VideoGeoPopover inherits Rectangle {
 
     VerticalLayout {
         padding: 12px;
-        spacing: 10px;
+        spacing: 8px;
 
         HorizontalLayout {
             Text {
@@ -875,6 +877,17 @@ export component VideoGeoPopover inherits Rectangle {
             VideoChip { label: "1:1"; active: root.aspect == 4; clicked => root.set-aspect(4); }
             VideoChip { label: "Заполнить окно"; active: root.aspect == 5; clicked => root.set-aspect(5); }
             Rectangle { horizontal-stretch: 1; }
+        }
+        HorizontalLayout {
+            spacing: 4px;
+            alignment: space-between;
+            VideoChip { label: "−"; clicked => root.adjust-view(-1,0,0); }
+            VideoChip { label: "\{root.zoom-percent}%"; active: root.zoom-percent > 100; clicked => root.adjust-view(0,0,0); }
+            VideoChip { label: "+"; clicked => root.adjust-view(1,0,0); }
+            VideoChip { label: "←"; clicked => root.adjust-view(0,-1,0); }
+            VideoChip { label: "↑"; clicked => root.adjust-view(0,0,-1); }
+            VideoChip { label: "↓"; clicked => root.adjust-view(0,0,1); }
+            VideoChip { label: "→"; clicked => root.adjust-view(0,1,0); }
         }
     }
 }
@@ -1203,10 +1216,10 @@ export component VideoCropOverlay inherits Rectangle {
     // Вся область поглощает ввод (пан/зум кадра отключены в режиме кропа).
     crop-ta := TouchArea {
         pointer-event(ev) => {
-            if ev.kind == PointerEventKind.down {
+            if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
                 root.drag-start(self.mouse-x / 1px, self.mouse-y / 1px);
             }
-            if ev.kind == PointerEventKind.up {
+            if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
                 root.drag-end();
             }
         }
@@ -1308,13 +1321,14 @@ export component VideoCropOverlay inherits Rectangle {
             spacing: 6px;
             alignment: center;
 
+            VideoChip { label: "Сброс"; active: false; clicked => root.preset(-1); }
             VideoChip { label: "Свободно"; active: root.ratio-index == 0; clicked => root.preset(0); }
             VideoChip { label: "1:1"; active: root.ratio-index == 1; clicked => root.preset(1); }
             VideoChip { label: "16:9"; active: root.ratio-index == 2; clicked => root.preset(2); }
             VideoChip { label: "4:3"; active: root.ratio-index == 3; clicked => root.preset(3); }
             VideoChip { label: "21:9"; active: root.ratio-index == 4; clicked => root.preset(4); }
             Rectangle { width: 6px; }
-            Text {
+            if root.width > 680px: Text {
                 text: root.size-text;
                 font-size: 12px;
                 color: #e8e8f0;

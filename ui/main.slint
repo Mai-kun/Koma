@@ -222,6 +222,8 @@ export component MainWindow inherits Window {
     in property <bool> video-flip-h: false;
     in property <bool> video-flip-v: false;
     in property <int> video-aspect: 0;
+    in property <int> video-zoom-percent: 100;
+    callback video-view(int,int,int);
     // Панель цвета: позиции слайдеров 0..1 + тексты значений (8 полей).
     in property <[float]> video-color-values: [0.5, 0.75, 0.333333, 0.2, 0.5, 0.5, 0.5, 0.0];
     in property <[string]> video-color-texts: ["+0.00", "1.00", "1.00", "1.00", "+0.00", "+0.00", "+0.00", "0.00"];
@@ -594,6 +596,9 @@ export component MainWindow inherits Window {
     callback video-set-aspect(int);
     callback video-reset-geo();
     callback video-crop-toggle();
+    callback video-crop-resize();
+    changed width => { if root.video-crop-open { root.video-crop-resize(); } }
+    changed height => { if root.video-crop-open { root.video-crop-resize(); } }
     callback video-crop-apply();
     callback video-crop-cancel();
     callback video-crop-preset(int);
@@ -1573,6 +1578,8 @@ export component MainWindow inherits Window {
         flip-h: root.video-flip-h;
         flip-v: root.video-flip-v;
         aspect: root.video-aspect;
+        zoom-percent: root.video-zoom-percent;
+        adjust-view(z,x,y) => { root.video-view(z,x,y); }
 
         close => { root.video-geo-open = false; }
         set-rotation(q) => { root.video-set-rotation(q); }
@@ -2298,6 +2305,10 @@ export component MainWindow inherits Window {
                 return accept;
             }
             // Enter: применить кроп (неразрушающий предпросмотр).
+            if root.is-video && root.video-crop-open && e.text == Key.Return {
+                root.video-crop-apply();
+                return accept;
+            }
             if root.crop-open && e.text == Key.Return {
                 root.crop-apply();
                 return accept;

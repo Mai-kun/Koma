@@ -40,7 +40,7 @@ use crate::media::video_dec::{ExternalSub, FrameMsg, SubEvent, VideoFrame, Video
 use crate::render::image_edit::ColorAdjustment;
 use crate::settings::{self, Quality, SubMode};
 use crate::video_tools::{
-    FrameRect, VideoEdits, combined_quarters, crop_to_frame, dest_rect_edits, wall_delay_us,
+    FrameRect, VideoEdits, combined_quarters, dest_rect_edits, wall_delay_us,
 };
 
 /// `GL_RGBA8` — внутренний формат target-обёртки (см. `pl_opengl_wrap_params`).
@@ -925,6 +925,22 @@ fn rotation_of(deg: f64) -> c_int {
     ((deg / 90.0).round() as c_int).rem_euclid(4)
 }
 
+// pl_frame.crop can be reversed independently of negative plane strides.
+// Convert display reflections to source axes before the logical rotation.
+fn reflect_source(rect: &mut placebo::pl_rect2df, q: u8, horizontal: bool, vertical: bool) {
+    let (x, y) = if q % 2 == 1 {
+        (vertical, horizontal)
+    } else {
+        (horizontal, vertical)
+    };
+    if x {
+        std::mem::swap(&mut rect.x0, &mut rect.x1);
+    }
+    if y {
+        std::mem::swap(&mut rect.y0, &mut rect.y1);
+    }
+}
+
 /// Итоговая логическая ориентация (четверти CW: метаданные + пользователь)
 /// -> PL_ROTATION_N. Одна конвенция с [`rotation_of`].
 fn rotation_for(quarters: u8) -> c_int {
@@ -1166,9 +1182,7 @@ impl VideoPass {
         let (w, h) = (captured.width.max(0) as u32, captured.height.max(0) as u32);
         let meta_deg = self.source.as_ref().map_or(0.0, |s| s.info.rotation_deg);
         let quarters = combined_quarters(meta_deg, edits.quarter_turns);
-        let crop = edits
-            .crop
-            .map(|c| crop_to_frame(c, quarters, edits.flip_h, edits.flip_v, w, h));
+        let crop = edits.frame_crop(w, h);
         Some(SnapshotCapture {
             frame,
             crop,
@@ -1911,26 +1925,22 @@ impl VideoPass {
             let f = &*cur.frame.frame.as_ptr();
             (f.width.max(0) as f32, f.height.max(0) as f32)
         };
-        let frame_crop = edits.crop.map(|c| {
-            crop_to_frame(
-                c,
-                q,
-                edits.flip_h,
-                edits.flip_v,
-                frame_w as u32,
-                frame_h as u32,
-            )
-        });
+        let frame_crop = edits.frame_crop(frame_w as u32, frame_h as u32);
         let (fw, fh) = frame_crop
             .as_ref()
             .map_or((frame_w, frame_h), |c| (c.width(), c.height()));
-        let dest = dest_rect_edits(fw, fh, sar, q, edits.aspect, vp_w as f32, vp_h as f32);
+        let dest = edits.view.apply(
+            dest_rect_edits(fw, fh, sar, q, edits.aspect, vp_w as f32, vp_h as f32),
+            vp_w as f32,
+            vp_h as f32,
+        );
         let color_active = !self.compare && edits.color != ColorAdjustment::default();
 
         // Параметры рендера (пресет качества + тумблеры + хуки; указатель
         // hooks копируется — user_hooks не меняются на время отрисовки).
         let params = self.build_params();
-        let image = unsafe { Self::build_image_frame(cur, q, frame_crop.as_ref())? };
+        let mut image = unsafe { Self::build_image_frame(cur, q, frame_crop.as_ref())? };
+        reflect_source(&mut image.crop, q, edits.flip_h, edits.flip_v);
 
         let result = if color_active {
             // Цветокоррекция активна: кадр без субтитров -> RT, uniform-пассы,
@@ -2394,15 +2404,17 @@ impl VideoPass {
                     self.edits.clone()
                 };
                 let q = combined_quarters(info.rotation_deg, edits.quarter_turns);
-                let crop = edits.crop.map(|c| {
-                    crop_to_frame(c, q, edits.flip_h, edits.flip_v, info.width, info.height)
-                });
+                let crop = edits.frame_crop(info.width, info.height);
                 let (fw, fh) = crop
                     .as_ref()
                     .map_or((info.width as f32, info.height as f32), |c| {
                         (c.width(), c.height())
                     });
-                let (dx, dy, dw, dh) = dest_rect_edits(fw, fh, sar, q, edits.aspect, vp_w, vp_h);
+                let (dx, dy, dw, dh) = edits.view.apply(
+                    dest_rect_edits(fw, fh, sar, q, edits.aspect, vp_w, vp_h),
+                    vp_w,
+                    vp_h,
+                );
                 let (off_x, off_y) = crop.map_or((0.0, 0.0), |c| (c.x0, c.y0));
                 (dx, dy, dw, dh, off_x, off_y, fw, fh)
             }
@@ -3145,6 +3157,26 @@ mod tests {
             .crop
             .expect("crop");
         assert_eq!((crop.x0, crop.y0, crop.x1, crop.y1), (8.0, 4.0, 24.0, 12.0));
+    }
+
+    #[test]
+    fn display_reflection_uses_encoded_axes() {
+        let mut rect = placebo::pl_rect2df {
+            x0: 0.0,
+            y0: 20.0,
+            x1: 100.0,
+            y1: 80.0,
+        };
+        reflect_source(&mut rect, 1, true, false);
+        assert_eq!(
+            (rect.x0, rect.y0, rect.x1, rect.y1),
+            (0.0, 80.0, 100.0, 20.0)
+        );
+        reflect_source(&mut rect, 0, true, true);
+        assert_eq!(
+            (rect.x0, rect.y0, rect.x1, rect.y1),
+            (100.0, 20.0, 0.0, 80.0)
+        );
     }
 
     #[test]

@@ -97,8 +97,7 @@ impl Rect {
     }
 }
 
-/// Нормированный кроп в координатах ОТОБРАЖАЕМОГО кадра (0..1, y вниз,
-/// x0 < x1, y0 < y1). Живёт в состоянии правок — не зависит от окна.
+/// Normalized edges. The draft uses display axes, VideoEdits uses source axes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CropRect {
     pub x0: f32,
@@ -198,11 +197,24 @@ pub fn crop_apply_drag(
     min_px: f32,
     ratio: Option<(f32, f32)>,
 ) -> Rect {
-    let min = min_px.max(1.0);
+    if disp.w <= 0.0 || disp.h <= 0.0 {
+        return disp;
+    }
+    let min = min_px.max(1.0).min(disp.w).min(disp.h);
+    // A window can shrink during a drag, or a fresh selection can
+    // start within a handle's width of the right or bottom edge.
+    let w = start.w.clamp(min, disp.w);
+    let h = start.h.clamp(min, disp.h);
+    let start = Rect::new(
+        start.x.clamp(disp.x, (disp.right() - w).max(disp.x)),
+        start.y.clamp(disp.y, (disp.bottom() - h).max(disp.y)),
+        w,
+        h,
+    );
     // Прямоугольник «предлагаемый» драгом: меняются только стороны ручки.
     let (mut x0, mut y0, mut x1, mut y1) = (start.x, start.y, start.right(), start.bottom());
     // Ограничение дельт окном сразу: ручка не выходит за disp.
-    let clamp = |v: f32, lo: f32, hi: f32| v.clamp(lo, hi);
+    let clamp = |v: f32, lo: f32, hi: f32| v.clamp(lo, hi.max(lo));
     match handle {
         CropHandle::TopLeft => {
             x0 = clamp(start.x + dx, disp.x, x1 - min);
@@ -267,34 +279,14 @@ fn fit_ratio(
     disp: Rect,
     min: f32,
 ) -> Option<(f32, f32, f32, f32)> {
-    let (mut w, mut h) = (x1 - x0, y1 - y0);
-    if w <= 0.0 || h <= 0.0 {
-        return None;
-    }
-    match handle {
-        CropHandle::TopLeft
-        | CropHandle::TopRight
-        | CropHandle::BottomLeft
-        | CropHandle::BottomRight => {
-            // Пропорцию ведёт большая сторона; вторая подгоняется.
-            let by_width = w / r >= h;
-            if by_width {
-                h = (w / r).clamp(min, disp.h);
-                w = (h * r).clamp(min, disp.w);
-            } else {
-                w = (h * r).clamp(min, disp.w);
-                h = (w / r).clamp(min, disp.h);
-            }
-        }
-        CropHandle::Top | CropHandle::Bottom => {
-            // Свободная сторона — высота; ширина подгоняется к ней.
-            w = (h * r).clamp(min, disp.w);
-        }
-        CropHandle::Left | CropHandle::Right => {
-            h = (w / r).clamp(min, disp.h);
-        }
+    let requested = match handle {
         CropHandle::Move => return None,
-    }
+        CropHandle::Top | CropHandle::Bottom => y1 - y0,
+        CropHandle::Left | CropHandle::Right => (x1 - x0) / r,
+        _ => ((x1 - x0) / r).max(y1 - y0),
+    };
+    let h = requested.max(min).max(min / r).min(disp.h).min(disp.w / r);
+    let w = (h * r).min(disp.w);
     // Разворот относительно закреплённой стороны.
     let (nx0, nx1, ny0, ny1) = match handle {
         CropHandle::TopLeft => (x1 - w, x1, y1 - h, y1),
@@ -330,10 +322,8 @@ fn fit_ratio(
     // Кламп в окно (центрированные ручки могут вылезти за disp).
     let cw = nx1 - nx0;
     let ch = ny1 - ny0;
-    let cx = nx0.clamp(disp.x, disp.right() - cw).min(disp.right() - cw);
-    let cy = ny0
-        .clamp(disp.y, disp.bottom() - ch)
-        .min(disp.bottom() - ch);
+    let cx = nx0.clamp(disp.x, (disp.right() - cw).max(disp.x));
+    let cy = ny0.clamp(disp.y, (disp.bottom() - ch).max(disp.y));
     Some((cx, cy, cx + cw, cy + ch))
 }
 
@@ -377,15 +367,13 @@ pub fn crop_preset_rect(rect: Rect, ratio: Option<(f32, f32)>, disp: Rect) -> Re
         return rect; // «Свободно» — без изменений
     };
     let target = rw / rh.max(1.0);
-    let (mut w, mut h) = (rect.w.max(CROP_MIN_PX), rect.h.max(CROP_MIN_PX));
-    if w / h > target {
-        // Рамка шире целевого: подгоняем высоту (ширину сохраняем).
-        h = (w / target).min(disp.h).max(CROP_MIN_PX);
-        w = (h * target).min(disp.w);
-    } else {
-        w = (h * target).min(disp.w).max(CROP_MIN_PX);
-        h = (w / target).min(disp.h);
-    }
+    let h = rect
+        .h
+        .max(rect.w / target)
+        .max(CROP_MIN_PX)
+        .min(disp.h)
+        .min(disp.w / target);
+    let w = (h * target).min(disp.w);
     // Центр прежней рамки, кламп в отображаемый кадр.
     let cx = (rect.x + rect.w / 2.0 - w / 2.0).clamp(disp.x, (disp.right() - w).max(disp.x));
     let cy = (rect.y + rect.h / 2.0 - h / 2.0).clamp(disp.y, (disp.bottom() - h).max(disp.y));
@@ -484,9 +472,14 @@ pub fn dest_rect_edits(
     win_h: f32,
 ) -> (f32, f32, f32, f32) {
     let q = quarters % 4;
-    let (dw0, dh0) = if q % 2 == 1 { (fh, fw) } else { (fw, fh) };
-    let sar = if sar > 0.0 { sar } else { 1.0 };
-    let (mut aw, ah) = (dw0 * sar, dh0);
+    // SAR stretches the encoded x axis, vertical after a quarter turn.
+    let sw = fw
+        * if sar.is_finite() && sar > 0.0 {
+            sar
+        } else {
+            1.0
+        };
+    let (mut aw, ah) = if q % 2 == 1 { (fh, sw) } else { (sw, fh) };
     if aw <= 0.0 || ah <= 0.0 || win_w <= 0.0 || win_h <= 0.0 {
         return (0.0, 0.0, 0.0, 0.0);
     }
@@ -648,6 +641,52 @@ pub fn reset_color_field(color: &mut ColorAdjustment, field: usize) {
 // Состояние правок + история
 // ---------------------------------------------------------------------------
 
+/// Relative viewport controls. No window coordinates or decoded data.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct VideoView {
+    quarters: u8,
+    pan_x: i8,
+    pan_y: i8,
+}
+
+impl VideoView {
+    pub fn percent(self) -> i32 {
+        100 + 25 * i32::from(self.quarters)
+    }
+
+    pub fn adjust(&mut self, zoom: i32, x: i32, y: i32) {
+        if (zoom, x, y) == (0, 0, 0) {
+            *self = Self::default();
+            return;
+        }
+        self.quarters = i32::from(self.quarters).saturating_add(zoom).clamp(0, 12) as u8;
+        self.pan_x = i32::from(self.pan_x).saturating_add(x).clamp(-4, 4) as i8;
+        self.pan_y = i32::from(self.pan_y).saturating_add(y).clamp(-4, 4) as i8;
+    }
+
+    /// Positive pan reveals the right/bottom. Center a letterboxed axis
+    /// and never expose background past an edge, including after resize.
+    pub fn apply(
+        self,
+        base: (f32, f32, f32, f32),
+        width: f32,
+        height: f32,
+    ) -> (f32, f32, f32, f32) {
+        if self == Self::default() {
+            return base;
+        }
+        let scale = self.percent() as f32 / 100.0;
+        let (w, h) = (base.2 * scale, base.3 * scale);
+        let offset = |space: f32, pan: i8| (space + space.min(0.0) * f32::from(pan) / 4.0) * 0.5;
+        (
+            offset(width - w, self.pan_x),
+            offset(height - h, self.pan_y),
+            w,
+            h,
+        )
+    }
+}
+
 /// Неразрушающий стек правок видео (геометрия + цвет). Скорость и петля
 /// A/B — состояние воспроизведения, сюда не входят.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -660,13 +699,45 @@ pub struct VideoEdits {
     pub flip_v: bool,
     /// Режим соотношения сторон.
     pub aspect: AspectMode,
-    /// Кроп в нормированных координатах отображения (None — нет).
+    pub view: VideoView,
+    /// Кроп в нормированных координатах исходника (None — нет).
     pub crop: Option<CropRect>,
     /// Цветокоррекция (та же математика, что у редактора изображений).
     pub color: ColorAdjustment,
 }
 
 impl VideoEdits {
+    pub fn frame_crop(&self, w: u32, h: u32) -> Option<FrameRect> {
+        self.crop.map(|c| crop_to_frame(c, 0, false, false, w, h))
+    }
+
+    pub fn apply_crop(&mut self, draft: Option<CropRect>, angle: f64) {
+        let q = combined_quarters(angle, self.quarter_turns);
+        self.crop = draft
+            .map(|c| {
+                let f = crop_to_frame(c, q, self.flip_h, self.flip_v, 1, 1);
+                CropRect::new(f.x0, f.y0, f.x1, f.y1)
+            })
+            .filter(|c| *c != CropRect::new(0.0, 0.0, 1.0, 1.0));
+    }
+
+    pub fn crop_draft(&self, angle: f64) -> Option<CropRect> {
+        let q = combined_quarters(angle, self.quarter_turns);
+        self.crop.map(|c| {
+            // Invert the display-to-source map in reverse order.
+            let r = crop_to_frame(c, (4 - q) % 4, false, false, 1, 1);
+            let f = crop_to_frame(
+                CropRect::new(r.x0, r.y0, r.x1, r.y1),
+                0,
+                self.flip_h,
+                self.flip_v,
+                1,
+                1,
+            );
+            CropRect::new(f.x0, f.y0, f.x1, f.y1)
+        })
+    }
+
     /// Все правки нейтральны (GPU-пасс не нужен, сравнение «До/После» пусто).
     pub fn is_neutral(&self) -> bool {
         *self == Self::default()
@@ -816,6 +887,44 @@ mod tests {
     }
 
     #[test]
+    fn crop_stays_on_same_source_pixels_after_orientation_and_resize() {
+        let mut edits = VideoEdits::default();
+        edits.apply_crop(Some(CropRect::new(0.25, 0.0, 0.75, 0.25)), 0.0);
+        let source = edits.frame_crop(640, 480).unwrap();
+        assert_eq!(
+            (source.x0, source.y0, source.x1, source.y1),
+            (160., 0., 480., 120.)
+        );
+        for q in 0..4 {
+            edits.quarter_turns = q;
+            for (h, v) in [(true, true), (false, true), (true, false), (false, false)] {
+                edits.flip_h = h;
+                edits.flip_v = v;
+                let draft = edits.crop_draft(90.).unwrap();
+                let resized = Rect::new(40., 10., 512., 384.);
+                let rect = crop_to_rect(draft, resized);
+                edits.apply_crop(Some(rect_to_crop(rect, resized, 640., 480.)), 90.);
+                assert_eq!(edits.frame_crop(640, 480), Some(source));
+            }
+        }
+        edits.apply_crop(None, 90.);
+        assert_eq!(edits.crop, None);
+    }
+
+    #[test]
+    fn crop_drag_survives_tiny_or_stale_display() {
+        let d = Rect::new(20., 7., 6., 4.);
+        for handle in [
+            CropHandle::Move,
+            CropHandle::TopLeft,
+            CropHandle::BottomRight,
+        ] {
+            let r = crop_apply_drag(handle, disp(), 10., 5., d, CROP_MIN_PX, Some((16., 9.)));
+            assert!(d.contains(r.x, r.y) && d.contains(r.right(), r.bottom()));
+        }
+    }
+
+    #[test]
     fn crop_drag_moves_and_clamps() {
         let d = disp();
         let start = Rect::new(300.0, 150.0, 300.0, 200.0);
@@ -944,6 +1053,32 @@ mod tests {
     }
 
     // ---- Аспект ----
+
+    #[test]
+    fn rotated_anamorphic_view_preserves_edges_and_letterbox() {
+        let fit = dest_rect_edits(
+            720.0,
+            576.0,
+            16.0 / 15.0,
+            1,
+            AspectMode::Auto,
+            1200.0,
+            768.0,
+        );
+        assert!((fit.2 - 576.0).abs() < 0.001);
+        assert!((fit.3 - 768.0).abs() < 0.001);
+        let mut view = VideoView::default();
+        view.adjust(4, 4, -4);
+        let (x, y, w, h) = view.apply(fit, 1200.0, 768.0);
+        assert!((x - 24.0).abs() < 0.001 && y == 0.0);
+        assert!((w - 1152.0).abs() < 0.001 && (h - 1536.0).abs() < 0.001);
+        view.adjust(99, 99, 99);
+        assert_eq!(view.percent(), 400);
+        let (x, y, w, h) = view.apply(fit, 1200.0, 768.0);
+        assert_eq!((x + w, y + h), (1200.0, 768.0));
+        view.adjust(0, 0, 0);
+        assert_eq!(view.apply(fit, 1200.0, 768.0), fit);
+    }
 
     #[test]
     fn dest_rect_aspect_modes() {
