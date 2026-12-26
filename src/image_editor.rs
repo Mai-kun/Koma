@@ -1811,7 +1811,14 @@ impl ImageEditor {
             return;
         }
         // Стартовое имя: имя файла + расширение выбранного формата.
-        let default_name = self.default_save_name(format);
+        let suggested = ui.get_save_file_name();
+        let default_name = if crate::files::valid_file_name(&suggested)
+            && image_format(std::path::Path::new(suggested.as_str())) == Some(format)
+        {
+            suggested.to_string()
+        } else {
+            self.default_save_name(format)
+        };
         let Some(path) = crate::dialog::save_file(
             "Сохранить изображение как…",
             match format {

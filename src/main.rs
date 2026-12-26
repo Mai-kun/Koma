@@ -7108,8 +7108,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let rows: Vec<InfoRow> = slint::Model::iter(&model).collect();
             let text = info_rows_to_text(&rows);
             if !clipboard::copy_text(&text) {
-                tracing::warn!(target: "app", "копирование не удалось: нет wl-copy/xclip");
-                ui.set_status_text("Не удалось скопировать: нет wl-copy/xclip".into());
+                tracing::warn!(target: "app", "копирование в буфер обмена не удалось");
+                ui.set_status_text("Не удалось скопировать в буфер обмена".into());
             }
         });
     }
@@ -7434,6 +7434,25 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let Some(version) = editor.borrow().file_version() else {
                 return;
             };
+            // A new suffix is an explicit conversion to a new file.
+            // Retain the source and require the Save As dialog to confirm the copy.
+            if target_ext != old_ext {
+                let index = match target_ext.as_str() {
+                    "png" => 0,
+                    "jpg" | "jpeg" => 1,
+                    "webp" => 2,
+                    "bmp" => 3,
+                    _ => {
+                        ui.set_status_text("Формат сохранения не поддерживается".into());
+                        return;
+                    }
+                };
+                editor.borrow_mut().save_begin();
+                editor.borrow_mut().save_format_changed(index);
+                ui.set_save_format_index(index);
+                ui.set_save_file_name(filename.into());
+                return;
+            }
             let new_path = path.with_file_name(filename);
             fs_busy.set(true);
             let tx = fs_tx.clone();
@@ -7549,7 +7568,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 if clipboard::copy_text(&text) {
                     show_toast("Координаты скопированы");
                 } else {
-                    ui.set_status_text("Не удалось скопировать: нет wl-copy/xclip".into());
+                    ui.set_status_text("Не удалось скопировать в буфер обмена".into());
                 }
             }
         });

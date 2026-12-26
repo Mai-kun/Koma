@@ -52,6 +52,8 @@ export component Filmstrip inherits Rectangle {
     }
 
     changed current-index => { self.ensure-visible(); }
+    changed width => { self.ensure-visible(); }
+    changed content-w => { self.ensure-visible(); }
     init => { self.ensure-visible(); }
 
     flick := Flickable {
@@ -139,7 +141,7 @@ export component Filmstrip inherits Rectangle {
     }
 
     // Индикатор позиции (i/N) в правом углу полосы.
-    Rectangle {
+    if root.items.length > 0: Rectangle {
         x: parent.width - self.width - 6px;
         y: 4px;
         width: pos-text.preferred-width + 14px;

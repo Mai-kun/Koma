@@ -1132,7 +1132,7 @@ export component MainWindow inherits Window {
     // Лента скрывается ВМЕСТЕ с тулбаром (автоскрытие по бездействию мыши):
     // возвращается мгновенно при движении мыши (hud-visible) и остаётся
     // видимой, пока курсор над лентой/тулбаром или открыта панель.
-    property <bool> strip-shown: root.is-image && root.filmstrip-open
+    property <bool> strip-shown: root.is-image && root.filmstrip-open && !root.settings-open && !root.info-open
         && root.hud-visible
         && !root.crop-open && !root.resize-open && !root.save-open
         && !root.rename-open && !root.overwrite-open && !root.batch-open;
@@ -1158,7 +1158,7 @@ export component MainWindow inherits Window {
 
     // Режим пипетки: верхний перехватчик клика для открытия окна выбора формата.
     // Перемещение курсора без зажатия кнопок отслеживается через CursorMoved в main.rs.
-    if root.eyedropper-active && root.has-image && !root.eyedropper-picked: TouchArea {
+    if root.eyedropper-active && root.has-image && !root.eyedropper-picked && !root.settings-open && !root.info-open: TouchArea {
         width: 100%;
         height: 100%;
         mouse-cursor: MouseCursor.crosshair;
@@ -2445,7 +2445,7 @@ export component MainWindow inherits Window {
             if root.has-image
                 && (e.modifiers.control || e.modifiers.meta)
                 && e.modifiers.shift
-                && (e.text == "z" || e.text == "Z" || e.text == "я" || e.text == "Я") {
+                && (e.text == "z" || e.text == "Z" || e.text == "я" || e.text == "Я" || e.text == "\u{1a}") {
                 root.redo-edit();
                 return accept;
             }

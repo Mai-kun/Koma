@@ -49,10 +49,11 @@ component ToolButton inherits Rectangle {
         clicked => root.clicked();
         pointer-event(ev) => {
             if root.holdable {
-                if ev.kind == PointerEventKind.down {
+                if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
                     root.hold-changed(true);
                 }
-                if ev.kind == PointerEventKind.up {
+                if ev.kind == PointerEventKind.cancel
+                    || (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left) {
                     root.hold-changed(false);
                 }
             }
@@ -169,12 +170,13 @@ component ColorSlider inherits Rectangle {
         width: 100%;
         height: 100%;
         pointer-event(ev) => {
-            if ev.kind == PointerEventKind.down {
+            if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
                 root.drag-start();
                 self.pick-value();
                 root.dragging = true;
             }
-            if ev.kind == PointerEventKind.up {
+            if root.dragging && (ev.kind == PointerEventKind.cancel
+                || (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left)) {
                 root.dragging = false;
                 root.drag-end();
             }
@@ -653,6 +655,8 @@ export component ImageToolbar inherits Rectangle {
             y: 8px;
             width: parent.width - 20px;
             height: 36px;
+            content-width: bar-content.preferred-width;
+            content-height: self.height;
 
             bar-content := HorizontalLayout {
                 spacing: 4px;
@@ -1607,7 +1611,6 @@ export component ImageToolbar inherits Rectangle {
             }
             t3 := PopoverItem {
                 label: "Развернуть на 180°";
-                hint: "Shift+Down";
                 clicked => { root.rotate-180(); root.trans-popover-open = false; }
             }
             t4 := PopoverItem {
@@ -1693,8 +1696,8 @@ export component ImageToolbar inherits Rectangle {
                 clicked => { root.bg-toggle(); root.view-popover-open = false; }
             }
             v5 := PopoverItem {
-                label: "Запустить слайдшоу";
-                hint: "Space";
+                label: root.slideshow-running ? "Остановить слайдшоу" : "Запустить слайдшоу";
+                hint: root.slideshow-running ? "Space" : "";
                 active: root.slideshow-running;
                 clicked => { root.slideshow-toggle(); root.view-popover-open = false; }
             }
@@ -1806,10 +1809,11 @@ export component CropOverlay inherits Rectangle {
     // отключены в режиме кропа).
     crop-ta := TouchArea {
         pointer-event(ev) => {
-            if ev.kind == PointerEventKind.down {
+            if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
                 root.drag-start(self.mouse-x / 1px, self.mouse-y / 1px);
             }
-            if ev.kind == PointerEventKind.up {
+            if ev.kind == PointerEventKind.cancel
+                || (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left) {
                 root.drag-end();
             }
         }
@@ -2068,7 +2072,7 @@ export component SavePanel inherits Rectangle {
     callback format-changed(int);
 
     // Качество активно для форматов с потерями (JPEG и WebP).
-    property <bool> quality-active: root.format-index == 1 || root.format-index == 2;
+    property <bool> quality-active: root.format-index == 1;
 
     background: #c0000000;
 
@@ -2363,13 +2367,9 @@ export component RenamePanel inherits Rectangle {
             }
 
             // Динамическая подсказка
-            property <bool> is-supported: root.selected-ext == "png" || root.selected-ext == "jpg"
-                || root.selected-ext == "jpeg" || root.selected-ext == "webp" || root.selected-ext == "bmp";
-            property <bool> is-reencode: root.is-supported && root.selected-ext != root.extension;
-
             Text {
                 text: root.is-reencode
-                    ? "Расширение изменено: файл будет перекодирован в " + (root.selected-ext == "jpg" ? "JPEG" : root.selected-ext == "jpeg" ? "JPEG" : root.selected-ext == "png" ? "PNG" : root.selected-ext == "webp" ? "WEBP" : "BMP")
+                    ? "Сохранить копию в новом формате. Оригинал останется."
                     : "Обычное переименование файла без перекодирования";
                 font-size: 11px;
                 color: root.is-reencode ? #93c5fd : #8a8a9a;
@@ -2380,7 +2380,7 @@ export component RenamePanel inherits Rectangle {
                 alignment: end;
                 Rectangle { horizontal-stretch: 1; }
                 ActionButton {
-                    label: "Переименовать";
+                    label: root.is-reencode ? "Сохранить как…" : "Переименовать";
                     primary: true;
                     clicked => root.apply(root.name-text, root.selected-ext);
                 }
@@ -2422,7 +2422,7 @@ export component BatchPanel inherits Rectangle {
     callback pick-dir();
     callback pick-files();
 
-    property <bool> quality-active: root.format-index == 1 || root.format-index == 2;
+    property <bool> quality-active: root.format-index == 1;
     property <float> progress-fraction: root.progress-total > 0
         ? Math.clamp(root.progress-done / (root.progress-total * 1.0), 0, 1) : 0.0;
 
