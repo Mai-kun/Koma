@@ -451,6 +451,7 @@ export component MainWindow inherits Window {
     callback prev-track();
     callback seek-to(float); // секунды
     callback playback-position() -> float;
+    callback adjust-volume(float);
     callback set-volume(float); // 0..1
     callback toggle-mute();
     // Этап 4: полный экран, цикл режимов субтитров, панель настроек.
@@ -2412,7 +2413,7 @@ export component MainWindow inherits Window {
             }
             if action == "toggle-mute" { root.toggle-mute(); return accept; }
             if action == "volume-up" || action == "volume-down" {
-                root.set-volume(Math.clamp(root.volume + (action == "volume-up" ? 0.1 : -0.1), 0.0, 1.0));
+                root.adjust-volume(action == "volume-up" ? 0.1 : -0.1);
                 return accept;
             }
             if action == "seek-back" || action == "seek-forward"

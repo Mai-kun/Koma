@@ -1221,6 +1221,22 @@ fn main() -> anyhow::Result<()> {
     let early = Rc::new(RefCell::new(None));
     let result = run(Rc::clone(&early));
     // Keep ownership even when window or renderer setup fails before
+fn audio_summary(ui: &MainWindow, player: &player::Player) {
+    ui.global::<Options>().set_audio_summary(
+        format!(
+            "Громкость {:.0}% · Скорость {:.2}× · Эквалайзер {}",
+            player.volume() * 100.0,
+            player.speed(),
+            if player.is_eq_enabled() {
+                "вкл."
+            } else {
+                "выкл."
+            }
+        )
+        .into(),
+    );
+}
+
     // the CLI session is adopted by the player.
     media::video_dec::finish_workers(early.take())?;
     result
@@ -4369,6 +4385,14 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             }
             ui.set_position_sec(us as f32 / 1.0e6);
             ui.set_position_text(fmt_time(us).into());
+        let levels = player.clone();
+        let target = ui.as_weak();
+        ui.on_adjust_volume(move |delta| {
+            if let Some(ui) = target.upgrade() {
+                let v = levels.borrow().volume();
+                ui.invoke_set_volume(v + delta);
+            }
+        });
             ui.window().request_redraw();
         });
     }
@@ -4382,7 +4406,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             player.borrow().set_volume(v);
             ui.set_volume(v);
             profile.change(|p| p.volume = v);
-            if v > 0.0 && ui.get_muted() {
+            if v > 0.0 && player.borrow().muted() {
                 player.borrow().set_muted(false);
                 ui.set_muted(false);
             }
@@ -4393,7 +4417,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let weak = ui.as_weak();
         ui.on_toggle_mute(move || {
             let Some(ui) = weak.upgrade() else { return };
-            let muted = !ui.get_muted();
+            let muted = !player.borrow().muted();
             player.borrow().set_muted(muted);
             ui.set_muted(muted);
         });
@@ -6112,19 +6136,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                             .into(),
                     );
                 }
-                ui.global::<Options>().set_audio_summary(
-                    format!(
-                        "Громкость {:.0}% · Скорость {:.2}× · Эквалайзер {}",
-                        ui.get_volume() * 100.0,
-                        player.borrow().speed(),
-                        if player.borrow().is_eq_enabled() {
-                            "вкл."
-                        } else {
-                            "выкл."
-                        }
-                    )
-                    .into(),
-                );
+                audio_summary(&ui, &player.borrow());
                 if ui.get_media_mode() == 2 {
                     ui.set_output_name(player.borrow().output_name().unwrap_or("—").into());
                     match player.borrow_mut().refresh_outputs() {
