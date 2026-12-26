@@ -173,21 +173,21 @@ enum SubSelection {
     /// Конкретная дорожка контейнера (индекс потока).
     Container(usize),
     /// Внешний файл рядом с видео.
-    External,
+    External(String),
 }
 
 /// Предпочтения воспроизведения видео (дорожки + состояние контейнера).
 #[derive(Debug, Clone, Default)]
 struct VideoPrefs {
     /// Выбранная аудиодорожка (индекс потока; None - лучшая).
-    audio: Option<usize>,
+    audio: Option<Option<usize>>,
     /// Выбранные субтитры.
     sub: SubSelection,
     /// Аудио- и субтитровые дорожки текущего контейнера.
     audio_streams: Vec<media::video_dec::StreamInfo>,
     sub_streams: Vec<media::video_dec::StreamInfo>,
     /// Внешний субтитровый файл найден.
-    has_external: bool,
+    external_names: Vec<String>,
     /// Текущий путь видео (для переоткрытия при смене дорожки).
     path: Option<PathBuf>,
 }
@@ -198,32 +198,122 @@ impl VideoPrefs {
         media::video_dec::VideoOpenOptions {
             hwaccel: settings::global().hwaccel(),
             audio_pref: self.audio,
+            external_pref: match &self.sub {
+                SubSelection::External(name) => Some(name.clone()),
+                _ => None,
+            },
             sub_pref: match self.sub {
                 SubSelection::Auto => None,
-                SubSelection::Off | SubSelection::External => Some(None),
+                SubSelection::Off | SubSelection::External(_) => Some(None),
                 SubSelection::Container(i) => Some(Some(i)),
             },
         }
     }
 
-    /// Описание аудиодорожки для ComboBox.
-    fn audio_label(&self, info: &media::video_dec::StreamInfo) -> String {
-        let mut parts = Vec::new();
-        if !info.title.is_empty() {
-            parts.push(info.title.clone());
-        }
-        if !info.language.is_empty() {
-            parts.push(format!("[{}]", info.language));
-        }
-        if !info.codec.is_empty() {
-            parts.push(format!("({})", info.codec));
-        }
-        if parts.is_empty() {
-            format!("Дорожка {}", info.index)
-        } else {
-            parts.join(" ")
+    fn audio_row(&self) -> i32 {
+        match self.audio {
+            None => 0,
+            Some(None) => 1,
+            Some(Some(idx)) => self
+                .audio_streams
+                .iter()
+                .position(|s| s.index == idx)
+                .map_or(0, |p| p as i32 + 2),
         }
     }
+
+    fn select_audio(&mut self, row: i32) -> bool {
+        let choice = match row {
+            0 => None,
+            1 => Some(None),
+            n if n >= 2 => {
+                let Some(s) = self.audio_streams.get((n - 2) as usize) else {
+                    return false;
+                };
+                Some(Some(s.index))
+            }
+            _ => return false,
+        };
+        if choice == self.audio {
+            return false;
+        }
+        self.audio = choice;
+        true
+    }
+
+    fn audio_label(&self, info: &media::video_dec::StreamInfo) -> String {
+        let mut parts = vec![format!("#{}", info.index)];
+        let lang = info.language.trim();
+        if !lang.is_empty()
+            && lang.len() <= 32
+            && !lang.eq_ignore_ascii_case("und")
+            && lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            parts.push(format!("[{lang}]"));
+        }
+        if info.is_default {
+            parts.push("по умолч.".into());
+        }
+        if info.is_forced {
+            parts.push("принуд.".into());
+        }
+        if !info.title.is_empty() {
+            parts.push(
+                info.title
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(48)
+                    .collect(),
+            );
+        }
+        if !info.codec.is_empty() {
+            parts.push(info.codec.clone());
+        }
+        if info.channels > 0 {
+            parts.push(format!("{} кан.", info.channels));
+            if !info.layout.is_empty() {
+                parts.push(info.layout.clone());
+            }
+        }
+        if info.sample_rate > 0 {
+            parts.push(format!("{} Гц", info.sample_rate));
+        }
+        if let Some(rate) = info.bitrate_bps {
+            parts.push(format!("{} кбит/с", rate / 1000));
+        }
+        parts.join(" ")
+    }
+}
+
+#[test]
+fn audio_choices_preserve_container_indexes_and_explicit_silence() {
+    let mut prefs = VideoPrefs::default();
+    let track = media::video_dec::StreamInfo {
+        index: 7,
+        title: "Commentary".into(),
+        language: "und".into(),
+        codec: "aac".into(),
+        sample_rate: 44100,
+        channels: 2,
+        layout: "stereo".into(),
+        bitrate_bps: None,
+        is_default: true,
+        is_forced: false,
+    };
+    let label = prefs.audio_label(&track);
+    assert!(label.contains("44100") && label.contains("stereo") && !label.contains("und"));
+    prefs.audio_streams.push(track);
+    assert_eq!(prefs.audio_row(), 0);
+    assert!(prefs.select_audio(2));
+    assert_eq!(prefs.audio, Some(Some(7)));
+    assert_eq!(prefs.audio_row(), 2);
+    assert!(!prefs.select_audio(2));
+    assert!(!prefs.select_audio(3));
+    assert_eq!(prefs.audio, Some(Some(7)));
+    assert!(prefs.select_audio(1));
+    assert_eq!(prefs.audio, Some(None));
+    assert!(prefs.select_audio(0));
+    assert_eq!(prefs.audio, None);
 }
 
 /// Текущий медиафайл (путь + вид) - источник характеристик для панели «ⓘ».
@@ -893,7 +983,7 @@ fn refresh_info_panel(
 fn refresh_settings_panel(ui: &MainWindow, prefs: &VideoPrefs) {
     let g = settings::global();
     // Аудио: «По умолчанию» + список дорожек.
-    let mut audio: Vec<SharedString> = vec!["По умолчанию".into()];
+    let mut audio: Vec<SharedString> = vec!["По умолчанию".into(), "Без звука".into()];
     audio.extend(
         prefs
             .audio_streams
@@ -901,13 +991,7 @@ fn refresh_settings_panel(ui: &MainWindow, prefs: &VideoPrefs) {
             .map(|s| prefs.audio_label(s).into()),
     );
     ui.set_audio_tracks(slint::ModelRc::new(slint::VecModel::from(audio)));
-    ui.set_audio_track_index(prefs.audio.map_or(0, |idx| {
-        prefs
-            .audio_streams
-            .iter()
-            .position(|s| s.index == idx)
-            .map_or(0, |p| p + 1) as i32
-    }));
+    ui.set_audio_track_index(prefs.audio_row());
 
     // Субтитры: «Авто», «Отключены», дорожки контейнера, внешний файл.
     let mut subs: Vec<SharedString> = vec!["Авто".into(), "Отключены".into()];
@@ -918,9 +1002,12 @@ fn refresh_settings_panel(ui: &MainWindow, prefs: &VideoPrefs) {
         }
         label.into()
     }));
-    if prefs.has_external {
-        subs.push("Внешний файл".into());
-    }
+    subs.extend(
+        prefs
+            .external_names
+            .iter()
+            .map(|name| SharedString::from(format!("Внешние · {name}"))),
+    );
     ui.set_sub_tracks(slint::ModelRc::new(slint::VecModel::from(subs)));
     let sub_index: i32 = match prefs.sub {
         SubSelection::Auto => 0,
@@ -930,7 +1017,11 @@ fn refresh_settings_panel(ui: &MainWindow, prefs: &VideoPrefs) {
             .iter()
             .position(|s| s.index == idx)
             .map_or(0, |p| p as i32 + 2),
-        SubSelection::External => (2 + prefs.sub_streams.len()) as i32,
+        SubSelection::External(ref name) => prefs
+            .external_names
+            .iter()
+            .position(|n| n == name)
+            .map_or(0, |i| (2 + prefs.sub_streams.len() + i) as i32),
     };
     ui.set_sub_track_index(sub_index);
     ui.set_sub_mode_index(g.sub_mode() as u8 as i32);
@@ -1327,6 +1418,65 @@ fn arm_hud_hide(timer: &Rc<slint::Timer>, weak: &slint::Weak<MainWindow>) {
             }
         },
     );
+}
+
+fn attach_video(
+    ui: &MainWindow,
+    p: &player::Player,
+    renderer: &RefCell<render::Renderer>,
+    video_prefs: &RefCell<VideoPrefs>,
+    path: &Path,
+    info: &media::video_dec::VideoInfo,
+) {
+    {
+        if let Some(session) = p.video_session() {
+            let clock = p.clock().expect("аудиовыход создан play_video").clone();
+            renderer
+                .borrow_mut()
+                .video_pass_mut()
+                .set_source(render::video_pass::VideoSource {
+                    frame_rx: session.frame_rx.clone(),
+                    serial: Arc::clone(&session.serial),
+                    clock,
+                    // ВАЖНО: по наличию аудиопотока в контейнере (audio_decoder уже
+                    // забран take() в play_video: проверка по нему давала
+                    // false, VideoPass вёл часы сам поверх аудио-часов -
+                    // видео шло вдвое быстрее).
+                    has_audio_stream: info.has_audio,
+                    info: info.clone(),
+                    ended: Arc::clone(&session.eof),
+                    path: path.to_owned(),
+                });
+            let external = session.external_sub.as_ref();
+            renderer.borrow_mut().video_pass_mut().set_sub_context(
+                &session.fonts,
+                session.sub_extradata.clone(),
+                external,
+                session.sub_rx.clone(),
+                info.width,
+                info.height,
+            );
+            // Дорожки контейнера - в состояние prefs.
+            let mut prefs = video_prefs.borrow_mut();
+            prefs.audio_streams = session.streams.audio.clone();
+            prefs.sub_streams = session
+                .streams
+                .subs
+                .iter()
+                .filter(|s| media::video_dec::supported_subtitle(&s.codec))
+                .cloned()
+                .collect();
+            prefs.external_names = info.external_names.clone();
+        }
+    }
+    refresh_settings_panel(ui, &video_prefs.borrow());
+}
+
+// Only one native open may be in flight. A newer request replaces the
+// pending one. Arc identity remains stable across seeks, even on the same path.
+struct TrackChange {
+    source: Arc<std::sync::atomic::AtomicU64>,
+    prefs: VideoPrefs,
 }
 
 // A failed Video -> Video transition never enters another renderer mode.
@@ -2610,6 +2760,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
 
     // Открытие медиафайла: классификация, плейлист, декод/воспроизведение.
     let open_path: Rc<dyn Fn(PathBuf)> = {
+        let early_video = Rc::clone(&early_video);
+        let first = Cell::new(true);
         let can_leave = Rc::clone(&can_leave);
         let generation = Arc::clone(&image_generation);
         let repeat = Rc::clone(&repeat_timer);
@@ -2833,59 +2985,33 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     // Выбор дорожек и HWAccel - из настроек.
                     {
                         let mut prefs = video_prefs.borrow_mut();
-                        prefs.path = Some(path.clone());
+                        *prefs = VideoPrefs {
+                            path: Some(path.clone()),
+                            ..Default::default()
+                        };
                     }
                     let opts = video_prefs.borrow().to_options();
                     let opened = player.borrow_mut().play_video(
                         &path,
                         opts,
-                        early_video.borrow_mut().take(),
+                        if first.replace(false) {
+                            early_video.take()
+                        } else {
+                            None
+                        },
                     );
                     match opened {
                         Ok(info) => {
                             ui.set_has_audio(info.has_audio);
                             ui.set_has_video(true);
-                            // Подключить очередь кадров и субтитровый слой.
-                            {
-                                let p = player.borrow();
-                                if let Some(session) = p.video_session() {
-                                    let clock =
-                                        p.clock().expect("аудиовыход создан play_video").clone();
-                                    renderer.borrow_mut().video_pass_mut().set_source(
-                                        render::video_pass::VideoSource {
-                                            frame_rx: session.frame_rx.clone(),
-                                            serial: Arc::clone(&session.serial),
-                                            clock,
-                                            // ВАЖНО: по наличию аудиопотока в контейнере (audio_decoder уже
-                                            // забран take() в play_video: проверка по нему давала
-                                            // false, VideoPass вёл часы сам поверх аудио-часов -
-                                            // видео шло вдвое быстрее).
-                                            has_audio_stream: info.has_audio,
-                                            info: info.clone(),
-                                            ended: Arc::clone(&session.eof),
-                                            path: path.clone(),
-                                        },
-                                    );
-                                    let external = match video_prefs.borrow().sub {
-                                        SubSelection::External => session.external_sub.as_ref(),
-                                        _ => None,
-                                    };
-                                    renderer.borrow_mut().video_pass_mut().set_sub_context(
-                                        &session.fonts,
-                                        session.sub_extradata.clone(),
-                                        external,
-                                        session.sub_rx.clone(),
-                                        info.width,
-                                        info.height,
-                                    );
-                                    // Дорожки контейнера - в состояние prefs.
-                                    let mut prefs = video_prefs.borrow_mut();
-                                    prefs.audio_streams = session.streams.audio.clone();
-                                    prefs.sub_streams = session.streams.subs.clone();
-                                    prefs.has_external = session.external_sub.is_some();
-                                }
-                            }
-                            refresh_settings_panel(&ui, &video_prefs.borrow());
+                            attach_video(
+                                &ui,
+                                &player.borrow(),
+                                &renderer,
+                                &video_prefs,
+                                &path,
+                                &info,
+                            );
                             let title = path
                                 .file_name()
                                 .and_then(|n| n.to_str())
@@ -2960,29 +3086,148 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         })
     };
 
-    // Переоткрытие видео на текущей позиции (смена дорожек/HWAccel):
-    // конвейер пересоздаётся - дорожка меняется корректно для всех потоков.
+    // Track selection belongs to demux and its packet channels. Prepare a
+    // replacement off-thread while the original session continues playing.
+    // The CLI opener slot is free after initial adoption and is joined by
+    // finish_workers even if the window closes during a switch.
     let reopen_video: Rc<dyn Fn()> = {
         let player = Rc::clone(&player);
         let renderer = Rc::clone(&renderer);
-        let video_prefs = Rc::clone(&video_prefs);
-        let open_path = Rc::clone(&open_path);
+        let prefs = Rc::clone(&video_prefs);
+        let history = Rc::clone(&video_history);
+        let start = Rc::clone(&start_video_timer);
         let weak = ui.as_weak();
+        let timer = Rc::new(slint::Timer::default());
+        let next = Rc::new(RefCell::new(None::<TrackChange>));
+        let active = Rc::new(RefCell::new(None::<TrackChange>));
         Rc::new(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            let path = video_prefs.borrow().path.clone();
-            let pos = player.borrow().position_us().unwrap_or(0);
-            let Some(path) = path else { return };
-            tracing::info!(target: "app", pos_us = pos, "переоткрытие видео (смена дорожки/настройки)");
-            open_path(path);
-            if pos > 0 {
-                let _ = player.borrow_mut().seek(pos);
-                renderer.borrow_mut().video_pass_mut().on_seek();
-                renderer.borrow_mut().video_pass_mut().on_sub_seek();
-                ui.set_position_sec(pos as f32 / 1.0e6);
-                ui.set_position_text(fmt_time(pos).into());
+            let Some(source) = player.borrow().video_session().map(|s| s.serial.clone()) else {
+                return;
+            };
+            next.replace(Some(TrackChange {
+                source,
+                prefs: prefs.borrow().clone(),
+            }));
+            if timer.running() {
+                return;
             }
-            ui.window().request_redraw();
+            let tick = Rc::downgrade(&timer);
+            let player = player.clone();
+            let renderer = renderer.clone();
+            let prefs = prefs.clone();
+            let history = history.clone();
+            let start = start.clone();
+            let weak = weak.clone();
+            let next = next.clone();
+            let active = active.clone();
+            let opener = early_video.clone();
+            let poll_switch = move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let reject = |msg: String| {
+                    if let Some(session) = player.borrow().video_session() {
+                        let info = &session.info;
+                        let mut prefs = prefs.borrow_mut();
+                        prefs.audio = Some(info.audio_index);
+                        prefs.sub = match (&info.external_name, info.sub_index) {
+                            (Some(name), _) => SubSelection::External(name.clone()),
+                            (_, Some(i)) => SubSelection::Container(i),
+                            _ => SubSelection::Off,
+                        };
+                        refresh_settings_panel(&ui, &prefs);
+                    }
+                    ui.set_status_text(format!("Дорожка: {msg}").into());
+                };
+                let current = |change: &TrackChange| {
+                    player
+                        .borrow()
+                        .video_session()
+                        .is_some_and(|s| Arc::ptr_eq(&s.serial, &change.source))
+                };
+                if opener.borrow().as_ref().is_some_and(|h| !h.is_finished()) {
+                    return;
+                }
+                if let Some(handle) = opener.take() {
+                    let result = handle
+                        .join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("Ошибка потока открытия")));
+                    if let Some(change) = active
+                        .take()
+                        .filter(|c| current(c) && next.borrow().is_none())
+                    {
+                        let Some(path) = change.prefs.path else {
+                            return;
+                        };
+                        let pos = player.borrow().position_us().unwrap_or(0);
+                        let paused = !ui.get_playing();
+                        match result {
+                            Ok(session) => {
+                                let result = player.borrow_mut().adopt_video(session);
+                                let info = match result {
+                                    Ok(info) => info,
+                                    Err(err) => {
+                                        fail_video(&player, &renderer, &ui, err);
+                                        return;
+                                    }
+                                };
+                                let seek = player.borrow_mut().seek(pos);
+                                if let Err(err) = seek {
+                                    fail_video(&player, &renderer, &ui, err);
+                                    return;
+                                }
+                                attach_video(
+                                    &ui,
+                                    &player.borrow(),
+                                    &renderer,
+                                    &prefs,
+                                    &path,
+                                    &info,
+                                );
+                                ui.set_has_audio(info.has_audio);
+                                ui.set_subtitle_text(Default::default());
+                                ui.set_position_sec(pos as f32 / 1e6);
+                                ui.set_position_text(fmt_time(pos).into());
+                                {
+                                    let mut r = renderer.borrow_mut();
+                                    let pass = r.video_pass_mut();
+                                    pass.on_pause_changed(paused);
+                                    pass.on_seek();
+                                }
+                                sync_video_edits(&ui, &renderer, &history);
+                                tracing::info!(target: "video", pos, paused, audio = info.has_audio, stream = ?info.audio_index, sub = ?info.sub_index, "track switch");
+                                ui.set_status_text(Default::default());
+                                start();
+                            }
+                            Err(err) => reject(err.to_string()),
+                        }
+                    }
+                }
+                if let Some(change) = next.take().filter(current) {
+                    let Some(path) = change.prefs.path.clone() else {
+                        return;
+                    };
+                    let rate = player.borrow().sample_rate();
+                    let opts = change.prefs.to_options();
+                    match std::thread::Builder::new()
+                        .name("video-track".into())
+                        .spawn(move || media::video_dec::VideoSession::open(&path, rate, opts))
+                    {
+                        Ok(h) => {
+                            opener.replace(Some(h));
+                            active.replace(Some(change));
+                            return;
+                        }
+                        Err(err) => reject(err.to_string()),
+                    }
+                }
+                if let Some(t) = tick.upgrade() {
+                    t.stop();
+                }
+            };
+            timer.start(
+                slint::TimerMode::Repeated,
+                Duration::from_millis(16),
+                poll_switch,
+            );
         })
     };
 
@@ -6001,17 +6246,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let weak = ui.as_weak();
         ui.on_settings_audio_track_changed(move |i| {
             let Some(ui) = weak.upgrade() else { return };
-            let idx = if i <= 0 {
-                None
-            } else {
-                video_prefs
-                    .borrow()
-                    .audio_streams
-                    .get((i - 1) as usize)
-                    .map(|s| s.index)
-            };
-            video_prefs.borrow_mut().audio = idx;
-            ui.set_audio_track_index(i.clamp(0, 1000));
+            if !ui.get_has_video() || !video_prefs.borrow_mut().select_audio(i) {
+                return;
+            }
+            ui.set_audio_track_index(i);
             reopen();
         });
     }
@@ -6021,6 +6259,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let weak = ui.as_weak();
         ui.on_settings_sub_track_changed(move |i| {
             let Some(ui) = weak.upgrade() else { return };
+            if !ui.get_has_video() {
+                return;
+            }
             let sel = {
                 let prefs = video_prefs.borrow();
                 if i <= 0 {
@@ -6035,8 +6276,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                             .get((i - 2) as usize)
                             .map(|s| SubSelection::Container(s.index))
                             .unwrap_or(SubSelection::Auto)
-                    } else if prefs.has_external {
-                        SubSelection::External
+                    } else if let Some(name) = prefs.external_names.get((i - 2 - n) as usize) {
+                        SubSelection::External(name.clone())
                     } else {
                         SubSelection::Auto
                     }

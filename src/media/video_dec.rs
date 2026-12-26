@@ -82,6 +82,8 @@ const AV_US: av::AVRational = av::AVRational {
 /// Метаданные видеопотока (для UI и рендера).
 #[derive(Debug, Clone)]
 pub struct VideoInfo {
+    pub external_names: Vec<String>,
+    pub external_name: Option<String>,
     pub width: u32,
     pub height: u32,
     /// Длительность контейнера, мкс (если известна).
@@ -90,6 +92,8 @@ pub struct VideoInfo {
     pub fps: f64,
     /// Есть ли аудиопоток в контейнере.
     pub has_audio: bool,
+    pub audio_index: Option<usize>,
+    pub sub_index: Option<usize>,
     /// Поворот из метаданных (DISPLAYMATRIX), градусы.
     pub rotation_deg: f64,
     /// Sample Aspect Ratio (0 = квадратный пиксель).
@@ -134,6 +138,10 @@ pub struct StreamInfo {
     pub sample_rate: u32,
     /// Число каналов (аудио; 0 — не аудио).
     pub channels: u16,
+    pub layout: String,
+    pub bitrate_bps: Option<u64>,
+    pub is_default: bool,
+    pub is_forced: bool,
 }
 
 /// Списки дорожек контейнера (аудио и субтитры).
@@ -160,10 +168,11 @@ pub struct ExternalSub {
 /// Опции открытия видео (настройки HWAccel и выбранные дорожки).
 #[derive(Debug, Clone, Default)]
 pub struct VideoOpenOptions {
+    pub external_pref: Option<String>,
     /// Пробовать аппаратный декодер (автономный откат на софт).
     pub hwaccel: bool,
-    /// Предпочтительный аудиопоток (None — лучший).
-    pub audio_pref: Option<usize>,
+    /// Предпочтительный аудиопоток (None — лучший, Some(None) — отключён).
+    pub audio_pref: Option<Option<usize>>,
     /// Предпочтительная дорожка субтитров (None — лучшая; NoSubs — без субтитров).
     pub sub_pref: Option<Option<usize>>,
 }
@@ -774,6 +783,8 @@ impl VideoSession {
             height = init.info.height,
             fps = format!("{:.3}", init.info.fps),
             has_audio = init.info.has_audio,
+            audio_index = ?init.info.audio_index,
+            sub_index = ?init.info.sub_index,
             hw_configured = init.info.hw_active,
             rotation = format!("{:.1}", init.info.rotation_deg),
             fonts = init.fonts.len(),
@@ -1426,8 +1437,10 @@ fn demux_thread(
 
         // Аудио: предпочтительная дорожка или лучшая.
         let audio_index = match opts.audio_pref {
-            Some(i) if i < fmt.nb_streams() && stream_is_audio(&fmt, i) => Some(i),
-            _ => fmt.best_stream(av::AVMediaType::AVMEDIA_TYPE_AUDIO).ok(),
+            Some(Some(i)) if i < fmt.nb_streams() && stream_is_audio(&fmt, i) => Some(i),
+            Some(Some(_)) => return Err("Нет такой аудиодорожки".to_owned()),
+            Some(None) => None,
+            None => fmt.best_stream(av::AVMediaType::AVMEDIA_TYPE_AUDIO).ok(),
         };
 
         // Списки дорожек и вшитые шрифты (attachments).
@@ -1435,13 +1448,32 @@ fn demux_thread(
         let fonts = extract_attachments(&mut fmt);
 
         // Внешние субтитры рядом с видео (читаются здесь — рабочем потоке).
-        let external = load_external_sub(path);
+        let external_names = sidecar_names(path);
 
         // Дорожка субтитров: явный выбор / лучшая (pref ASS/SSA) / нет.
         let sub_index = match opts.sub_pref {
             Some(None) => None,
-            Some(Some(i)) => streams.subs.iter().find(|s| s.index == i).map(|s| s.index),
+            Some(Some(i)) => streams
+                .subs
+                .iter()
+                .find(|s| s.index == i && supported_subtitle(&s.codec))
+                .map(|s| s.index),
             None => best_sub_stream(&streams).map(|s| s.index),
+        };
+
+        // Never join an arbitrary preference to the directory. Revalidate it
+        // against the fresh bounded listing, even when replacing a session.
+        let external = if let Some(name) = &opts.external_pref {
+            if !external_names.contains(name) {
+                return Err("Внешние субтитры недоступны".into());
+            }
+            Some(read_sidecar(path, name).ok_or("Не удалось прочитать субтитры")?)
+        } else if opts.sub_pref.is_none() && sub_index.is_none() {
+            external_names
+                .first()
+                .and_then(|name| read_sidecar(path, name))
+        } else {
+            None
         };
 
         // SAFETY: индексы получены av_find_best_stream (валидны).
@@ -1652,6 +1684,8 @@ fn demux_thread(
             .to_string()
         };
         let info = VideoInfo {
+            external_name: external.as_ref().map(|sub| sub.name.clone()),
+            external_names,
             width: u32::try_from(width).unwrap_or(0),
             height: u32::try_from(height).unwrap_or(0),
             duration_us: fmt.duration_us(),
@@ -1661,6 +1695,8 @@ fn demux_thread(
                 0.0
             },
             has_audio: audio_index.is_some(),
+            audio_index,
+            sub_index,
             rotation_deg: rotation,
             sar: if sar.num > 0 && sar.den > 0 {
                 sar.num as f32 / sar.den as f32
@@ -2289,7 +2325,30 @@ unsafe fn stream_meta(fmt: &ffi::AvFormat, index: usize) -> StreamInfo {
         } else {
             0
         };
+        // FFmpeg owns the layout through codecpar. Copy the description
+        // while the stream is live and never display truncated names.
+        let mut buf = [0u8; 128];
+        let layout = if is_audio && av::av_channel_layout_check(&(*par).ch_layout) == 1 {
+            let len = av::av_channel_layout_describe(
+                &(*par).ch_layout,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            );
+            if len > 0 && (len as usize) < buf.len() {
+                CStr::from_bytes_until_nul(&buf)
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
         StreamInfo {
+            layout,
+            bitrate_bps: u64::try_from((*par).bit_rate).ok().filter(|n| *n > 0),
+            is_default: (*stream).disposition & av::AV_DISPOSITION_DEFAULT != 0,
+            is_forced: (*stream).disposition & av::AV_DISPOSITION_FORCED != 0,
             index,
             title,
             language,
@@ -2317,13 +2376,24 @@ fn enumerate_streams(fmt: &ffi::AvFormat) -> StreamLists {
     lists
 }
 
-/// Лучшая субтитровая дорожка: ASS/SSA предпочтительнее текстовых.
+/// Prefer the container's choices, then ASS/SSA. Bitmap streams are
+/// visible in Info but excluded from both automatic and manual selection.
+pub fn supported_subtitle(codec: &str) -> bool {
+    matches!(codec, "ass" | "ssa" | "subrip" | "text" | "mov_text")
+}
+
 fn best_sub_stream(lists: &StreamLists) -> Option<&StreamInfo> {
     lists
         .subs
         .iter()
-        .find(|s| matches!(s.codec.as_str(), "ass" | "ssa"))
-        .or_else(|| lists.subs.first())
+        .filter(|s| supported_subtitle(&s.codec))
+        .min_by_key(|s| {
+            (
+                !s.is_default,
+                !s.is_forced,
+                !matches!(s.codec.as_str(), "ass" | "ssa"),
+            )
+        })
 }
 
 /// Вшитые шрифты контейнера: attachments `TTF`/`OTF` читаются пакетами.
@@ -2454,50 +2524,96 @@ fn extract_attachments(fmt: &mut ffi::AvFormat) -> Vec<(String, Vec<u8>)> {
     results
 }
 
-/// Внешние субтитры рядом с видео: `name.ass`/`.ssa`/`.srt`.
-fn load_external_sub(video_path: &Path) -> Option<ExternalSub> {
-    let stem = video_path.file_stem()?.to_str()?.to_string();
-    let dir = video_path.parent()?;
-    let candidates = [
-        ("ass", ExternalKind::Ass),
-        ("ssa", ExternalKind::Ass),
-        ("srt", ExternalKind::Srt),
-    ];
-    for (ext, kind) in candidates {
-        let candidate = dir.join(format!("{stem}.{ext}"));
-        if !candidate.is_file() {
-            continue;
+const SIDECAR_BYTES: u64 = 4 * 1024 * 1024;
+
+// Accept exact stems and language tags such as .ru, .eng and .pt-BR.
+fn sidecar_rank(stem: &str, name: &str) -> Option<(bool, usize)> {
+    let (base, ext) = name.rsplit_once('.')?;
+    let rank = ["ass", "ssa", "srt"]
+        .iter()
+        .position(|v| v.eq_ignore_ascii_case(ext))?;
+    let suffix = base.strip_prefix(stem)?;
+    if !suffix.is_empty() {
+        let tag = suffix.strip_prefix('.')?;
+        let (lang, region) = tag
+            .split_once('-')
+            .map_or((tag, None), |(l, r)| (l, Some(r)));
+        if !(2..=3).contains(&lang.len())
+            || !lang.bytes().all(|c| c.is_ascii_alphabetic())
+            || region.is_some_and(|r| r.len() != 2 || !r.bytes().all(|c| c.is_ascii_alphabetic()))
+        {
+            return None;
         }
-        let bytes = match std::fs::read(&candidate) {
-            Ok(b) => b,
-            Err(err) => {
-                tracing::warn!(target: "video", error = %err, path = %candidate.display(), "внешние субтитры не читаются");
-                continue;
-            }
-        };
-        let name = candidate
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("внешние субтитры")
-            .to_string();
-        let bytes = match kind {
-            ExternalKind::Ass => bytes,
-            ExternalKind::Srt => {
-                // Конверсия SRT -> ASS (единый путь подачи в libass).
-                let text = String::from_utf8_lossy(&bytes);
-                let events = subtitles::parse_srt(&text);
-                subtitles::build_ass_from_events(&events).into_bytes()
-            }
-        };
-        tracing::info!(target: "video", path = %candidate.display(), bytes = bytes.len(), "внешние субтитры найдены");
-        return Some(ExternalSub { name, bytes });
     }
-    None
+    Some((!suffix.is_empty(), rank))
 }
 
-enum ExternalKind {
-    Ass,
-    Srt,
+fn sidecar_names(video: &Path) -> Vec<String> {
+    let Some(stem) = video.file_stem().and_then(|v| v.to_str()) else {
+        return Vec::new();
+    };
+    let dir = video
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names = entries
+        .take(1024)
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let rank = sidecar_rank(stem, &name)?;
+            entry.file_type().ok()?.is_file().then_some((rank, name))
+        })
+        .collect::<Vec<_>>();
+    // Always check exact names, even in directories above the scan limit.
+    for ext in ["ass", "ssa", "srt"] {
+        let name = format!("{stem}.{ext}");
+        if !names.iter().any(|(_, n)| {
+            if cfg!(windows) {
+                n.eq_ignore_ascii_case(&name)
+            } else {
+                n == &name
+            }
+        }) && std::fs::symlink_metadata(dir.join(&name)).is_ok_and(|m| m.is_file())
+            && let Some(rank) = sidecar_rank(stem, &name)
+        {
+            names.push((rank, name));
+        }
+    }
+    names.sort_unstable();
+    names.into_iter().take(16).map(|(_, n)| n).collect()
+}
+
+fn read_sidecar(video: &Path, name: &str) -> Option<ExternalSub> {
+    use std::io::Read;
+    let path = video.with_file_name(name);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > SIDECAR_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(SIDECAR_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > SIDECAR_BYTES {
+        return None;
+    }
+    if name.to_ascii_lowercase().ends_with(".srt") {
+        let events = subtitles::parse_srt(&String::from_utf8_lossy(&bytes));
+        if events.is_empty() {
+            return None;
+        }
+        bytes = subtitles::build_ass_from_events(&events).into_bytes();
+    }
+    Some(ExternalSub {
+        name: name.into(),
+        bytes,
+    })
 }
 
 /// Разбор AVSubtitle в события libass.
@@ -2648,6 +2764,27 @@ fn send_ass_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidecar_selection_respects_boundaries_and_precedence() {
+        let rank = |name| sidecar_rank("film.1", name);
+        assert!(rank("film.1.srt").unwrap() < rank("film.1.pt-BR.ass").unwrap());
+        assert!(rank("film.1.ass").unwrap() < rank("film.1.ssa").unwrap());
+        for name in ["film.1.ru.SRT", "film.1.eng.ass"] {
+            assert!(rank(name).is_some());
+        }
+        for name in [
+            "film.10.ass",
+            "film.1.en.mp4",
+            "film.1.1.srt",
+            "film.1.other.srt",
+            "film.1.en.de.ass",
+        ] {
+            assert!(rank(name).is_none());
+        }
+        assert!(!supported_subtitle("hdmv_pgs_subtitle"));
+        assert!(supported_subtitle("mov_text"));
+    }
 
     #[test]
     fn shutdown_waits_for_unadopted_cli_and_nested_workers() {

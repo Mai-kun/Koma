@@ -17,8 +17,7 @@
 //!   (смена режима Full<->Simplified пересобирает трек из сохранённых строк);
 //! - **PlainText** — рендер libass не вызывается; чистый текст (без тегов
 //!   `{...}`) извлекается из трека и передаётся в Slint UI;
-//! - **Off** — ни декодер, ни рендерер не тратят ресурсы (демультиплексор
-//!   пропускает субтитровые пакеты).
+//! - **Off** — рендер отключён, события выбранной дорожки сохраняются.
 //!
 //! Цвета битмапов libass — `0xRRGGBBAA` (alpha в младшем байте, 0 =
 //! непрозрачно; подтверждено эмпирически на libass 0.17: белый = 0xFFFFFF00).
@@ -230,13 +229,9 @@ impl SubtitleEngine {
         if mode == self.mode {
             return;
         }
-        let rebuild = matches!(
-            (self.mode, mode),
-            (
-                SubMode::FullAss | SubMode::SimplifiedAss,
-                SubMode::FullAss | SubMode::SimplifiedAss
-            )
-        );
+        // Going through Off or PlainText must also restore the original
+        // ASS overrides when returning to full rendering.
+        let rebuild = (self.mode == SubMode::SimplifiedAss) != (mode == SubMode::SimplifiedAss);
         self.mode = mode;
         if rebuild && self.source.is_some() {
             self.rebuild_track();
@@ -681,9 +676,12 @@ fn parse_srt_timestamp(s: &str) -> Option<u64> {
     let h: u64 = it.next()?.trim().parse().ok()?;
     let m: u64 = it.next()?.trim().parse().ok()?;
     let s: u64 = it.next()?.trim().parse().ok()?;
-    Some(
-        h * 3_600_000_000 + m * 60_000_000 + s * 1_000_000 + ms.trim().parse::<u64>().ok()? * 1_000,
-    )
+    let ms = ms.trim().parse::<u64>().ok()?;
+    if m >= 60 || s >= 60 || ms >= 1000 || it.next().is_some() {
+        return None;
+    }
+    h.checked_mul(3_600_000_000)?
+        .checked_add(m * 60_000_000 + s * 1_000_000 + ms * 1_000)
 }
 
 /// Собрать ASS-файл из событий (для внешних SRT — единый путь подачи в
@@ -753,6 +751,8 @@ mod tests {
 
     #[test]
     fn srt_roundtrip() {
+        assert!(parse_srt_timestamp("18446744073709551615:00:00,000").is_none());
+        assert!(parse_srt_timestamp("00:61:01,000").is_none());
         let srt = "1\n00:00:01,000 --> 00:00:03,500\nПривет,\nмир!\n\n2\n00:00:05,000 --> 00:00:06,000\nВторая строка\n";
         let events = parse_srt(srt);
         assert_eq!(events.len(), 2);

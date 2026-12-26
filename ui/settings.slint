@@ -284,8 +284,8 @@ export component SettingsOverlay inherits Rectangle {
                             width: 100%;
                             model: root.audio-tracks;
                             current-index: root.audio-track-index;
-                            enabled: root.audio-tracks.length > 0;
-                            changed current-index => {
+                            enabled: root.audio-tracks.length > 2;
+                            selected(value) => {
                                 root.audio-track-changed(self.current-index);
                             }
                         }
@@ -297,7 +297,7 @@ export component SettingsOverlay inherits Rectangle {
                             model: root.sub-tracks;
                             current-index: root.sub-track-index;
                             enabled: root.sub-tracks.length > 0;
-                            changed current-index => {
+                            selected(value) => {
                                 root.sub-track-changed(self.current-index);
                             }
                         }

@@ -256,6 +256,14 @@ impl Player {
         }
         crate::prof::mark_once("video: VideoSession::open (demux + декодеры)");
         tracing::info!(target: "video", elapsed_ms = t0.elapsed().as_millis() as u64, path = %path.display(), "видео-сессия открыта");
+        self.adopt_video(session)
+    }
+
+    /// The caller has either opened for the output rate or disabled audio.
+    pub fn adopt_video(
+        &mut self,
+        mut session: VideoSession,
+    ) -> anyhow::Result<crate::media::video_dec::VideoInfo> {
         // VideoPass releases the pause gate on the first frame.
         self.reset_track(true);
         let info = session.info.clone();
