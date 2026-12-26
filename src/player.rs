@@ -678,6 +678,13 @@ impl Player {
         }
     }
 
+    pub fn volume(&self) -> f32 {
+        self.volume.get()
+    }
+    pub fn muted(&self) -> bool {
+        self.muted.get()
+    }
+
     pub fn set_muted(&self, muted: bool) {
         self.muted.set(muted);
         if let Some(out) = &self.output {

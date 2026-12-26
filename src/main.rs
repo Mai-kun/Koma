@@ -1221,6 +1221,11 @@ fn main() -> anyhow::Result<()> {
     let early = Rc::new(RefCell::new(None));
     let result = run(Rc::clone(&early));
     // Keep ownership even when window or renderer setup fails before
+    // the CLI session is adopted by the player.
+    media::video_dec::finish_workers(early.take())?;
+    result
+}
+
 fn audio_summary(ui: &MainWindow, player: &player::Player) {
     ui.global::<Options>().set_audio_summary(
         format!(
@@ -1235,11 +1240,6 @@ fn audio_summary(ui: &MainWindow, player: &player::Player) {
         )
         .into(),
     );
-}
-
-    // the CLI session is adopted by the player.
-    media::video_dec::finish_workers(early.take())?;
-    result
 }
 
 fn restore_audio(
@@ -4385,6 +4385,13 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             }
             ui.set_position_sec(us as f32 / 1.0e6);
             ui.set_position_text(fmt_time(us).into());
+            ui.window().request_redraw();
+        });
+    }
+    {
+        let player = Rc::clone(&player);
+        let weak = ui.as_weak();
+        let profile = profile.clone();
         let levels = player.clone();
         let target = ui.as_weak();
         ui.on_adjust_volume(move |delta| {
@@ -4393,13 +4400,6 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 ui.invoke_set_volume(v + delta);
             }
         });
-            ui.window().request_redraw();
-        });
-    }
-    {
-        let player = Rc::clone(&player);
-        let weak = ui.as_weak();
-        let profile = profile.clone();
         ui.on_set_volume(move |v| {
             let Some(ui) = weak.upgrade() else { return };
             let v = v.clamp(0.0, 1.0);
