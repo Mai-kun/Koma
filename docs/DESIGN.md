@@ -102,3 +102,13 @@ The legacy MinGW script pins the references below. Wave 01.1 uses [MSVC DLLs](..
 
 - [FFmpeg descriptors](https://raw.githubusercontent.com/FFmpeg/FFmpeg/n7.1.1/libavutil/pixdesc.c), [frame properties](https://raw.githubusercontent.com/FFmpeg/FFmpeg/n7.1.1/libavutil/frame.h) and [swscale](https://raw.githubusercontent.com/FFmpeg/FFmpeg/n7.1.1/libswscale/swscale.h)
 - [libplacebo bit encoding](https://raw.githubusercontent.com/haasn/libplacebo/v7.351.0/src/include/libplacebo/colorspace.h), [normalization and chroma](https://raw.githubusercontent.com/haasn/libplacebo/v7.351.0/src/colorspace.c), [texture selection](https://raw.githubusercontent.com/haasn/libplacebo/v7.351.0/src/utils/upload.c), [renderer inference](https://raw.githubusercontent.com/haasn/libplacebo/v7.351.0/src/renderer.c) and [reference AVFrame mapper](https://raw.githubusercontent.com/haasn/libplacebo/v7.351.0/src/include/libplacebo/utils/libav_internal.h)
+
+## Interaction and persistence
+
+A keyboard press resolves to a stable scoped action after the focus handler filters tool and modal input. Buttons, menus and accelerators share the existing callbacks. The player supplies relative seek origins and output levels. Settings changes project back into the overlay and relevant controls. [Preferences and recovery](CONFIGURATION.md) describe reset, defaults and storage. Active edits and stream indices remain session-local.
+
+For playback restoration, an absolute local path locates a candidate. A matching file version and duration qualify the bookmark. A possible music bookmark holds the new clock paused until the decoder reports the source. A newer seek takes precedence. Selection of another audio output or video stream must preserve the ongoing clock independently of the bookmark. A recent-file command uses the same unsaved-edit gate as a new open.
+
+## Offline video boundary
+
+[Export readiness](EXPORT_READINESS.md) describes the source probe, immutable operation choices, timing and publication contract for review. The live rendering context, playback queues and UI properties stay with the active session. Wave 04 adds no video export command.

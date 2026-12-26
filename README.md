@@ -14,6 +14,10 @@ Follow [BUILDING.md](BUILDING.md) for native prerequisites and [the verification
 
 For the Windows MSVC DLL build, enter the [local prefix](BUILDING.md) in the launch shell. Use `target\release\media-player.exe` or the corresponding target-triple subdirectory. File dialogs, clipboard and drag and drop depend on the platform.
 
+## Settings and shortcuts
+
+Use **C** or the gear on the empty window. General includes appearance, image viewing, recent files and optional automatic resume. Audio offers named EQ curves and output selection during music playback. Video groups rendering and track controls. Keys lets you change, unassign and reset local shortcuts. Shortcuts below are defaults. See the [configuration reference](docs/CONFIGURATION.md) for locations, recovery and restart behavior. History and resume start disabled.
+
 ## Controls
 
 | Action | Keys |

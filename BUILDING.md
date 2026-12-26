@@ -226,3 +226,7 @@ if ($LASTEXITCODE) { throw 'Release build failed' }
 The WAV writer is built in. Compressed music export discovers a separate ffmpeg executable on PATH. The CLI must provide the selected encoder, muxer and seekable fd output protocol. Native playback alone does not establish CLI availability. See [the music format table](docs/DESIGN.md#music-editing-and-export). The [Wave 03 fixtures](docs/TESTING.md#wave-03-media-checks) also need ffprobe and a build with libjxl, libwebp, libvorbis and libopus. Keep executable lookup paths trusted.
 
 Use a single Cargo worker on memory-constrained systems, including inside the existing BuildMgr invocation. This limits concurrent rustc processes. A single link can still require several GiB.
+
+## Running isolated builds
+
+The player uses the Serde and serde_json versions in Cargo.lock. No additional native libraries or configuration service are required. Before launching a test binary set `KOMA_HOME` to an absolute, disposable directory. An unset override uses the [normal user profile](docs/CONFIGURATION.md). The [restart test](docs/TESTING.md#wave-04-profiles) creates its own home.

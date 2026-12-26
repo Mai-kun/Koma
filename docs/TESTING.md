@@ -235,3 +235,15 @@ Use the prebuilt test executable reported by Cargo. Set KOMA_TEST_AUDIO_DIR to t
 Use KOMA_EDIT=rot90 and KOMA_EXPORT=rotated.png:png:90 with alpha.png. Compare the independent decode to the transposed reference. Test unchanged RGBA16 against all reference bytes. Compare KOMA_DUMP_FRAME=0 underlay RGB with CPU export at a one-to-one viewport, with and without KOMA_MAX_TEX=256. Compare opaque sources separately from alpha composition. Report maximum and mean absolute channel error. KOMA_DUMP_UI captures the composed window and is unsuitable for numeric pixel comparisons.
 
 For file safety, try navigation and close after a rotation or music edit. Cancel must retain edits. Discard must leave the source byte-identical. Use a malformed neighbor to test restoration, and verify pending rename and overwrite commands cannot transfer to the restored source. Keep all destructive actions on disposable copies.
+
+## Wave 04 profiles
+
+Run the new [restart harness](../scripts/check_preferences.py) directly in the staged Windows environment against the prebuilt release. Use fresh output paths. The harness copies a 12-second or longer seekable video and the 16-second FLAC from Wave 03. It creates a private KOMA_HOME and uses only its own application windows.
+
+```powershell
+python -B scripts/check_preferences.py target/new-restart target/wave011/video/seek.mkv target/wave03/fixtures/audio/01.flac
+```
+
+Check its results.json and individual logs for migration on an actual shortcut command, the saved logical window size, positions on pause and reopen, rejection after same-path replacement, and read-only recovery. For other manual launches set KOMA_HOME to a fresh absolute directory. Both state and preferences are local JSON and may contain private information. Never point destructive tests at a personal profile. Startup, playback, seek and VFR scripts create an isolated profile for each process.
+
+Run the locked test suite, including preferences, storage, shortcuts, window_state, history, equalizer, resources, player and image_pass. Include a normal music device open and a deliberately invalid stored ID. The latter exercises fallback without unplugging hardware. Test reset with a disposable profile. Use the same synthetic entries to check clear, disabled history and conflict messages. Compare changes against the [reference](CONFIGURATION.md).
