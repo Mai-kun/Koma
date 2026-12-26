@@ -26,6 +26,7 @@ from pathlib import Path
 import re
 import statistics
 import subprocess
+import tempfile
 import time
 
 
@@ -201,7 +202,8 @@ def measure(desktop, exe, media, mode, log, row):
     def elapsed():
         return round((time.perf_counter() - start) * 1000, 3)
 
-    with log.open("xb") as output:
+    with tempfile.TemporaryDirectory(prefix="koma-test-") as home, log.open("xb") as output:
+        env["KOMA_HOME"] = str(Path(home).resolve())
         before = desktop.host_times()
         row["launch_utc"] = time.time()
         start = time.perf_counter()

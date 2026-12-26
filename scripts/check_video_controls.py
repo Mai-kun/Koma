@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import time
 
 from bench_startup import Desktop
@@ -100,7 +101,8 @@ def main():
     if not args.hardware:
         env["KOMA_DECODER_SW"] = "1"
     desktop = Desktop()
-    with args.log.open("xb") as output:
+    with tempfile.TemporaryDirectory(prefix="koma-test-") as home, args.log.open("xb") as output:
+        env["KOMA_HOME"] = str(Path(home).resolve())
         proc = subprocess.Popen([args.exe, (args.directory / "player.mkv").resolve(strict=True)],
                                 stdout=output, stderr=subprocess.STDOUT, env=env,
                                 creationflags=subprocess.CREATE_NO_WINDOW)

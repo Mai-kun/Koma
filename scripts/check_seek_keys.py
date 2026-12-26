@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import time
 
 from bench_startup import Desktop
@@ -52,7 +53,8 @@ def main():
     env = {k: v for k, v in os.environ.items() if not k.startswith("KOMA_")}
     env.update(KOMA_WIN="800x600", KOMA_NO_CLIPBOARD="1", KOMA_DECODER_SW="1",
                NO_COLOR="1", RUST_LOG="info,koma_frame=trace")
-    with args.log.open("xb") as log:
+    with tempfile.TemporaryDirectory(prefix="koma-test-") as home, args.log.open("xb") as log:
+        env["KOMA_HOME"] = str(Path(home).resolve())
         proc = subprocess.Popen([args.exe, args.clip.resolve(strict=True)], env=env,
                                 stdout=log, stderr=subprocess.STDOUT,
                                 creationflags=subprocess.CREATE_NO_WINDOW)

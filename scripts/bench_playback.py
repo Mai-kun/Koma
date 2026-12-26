@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import time
 
 from bench_startup import Desktop, cpu_load
@@ -37,7 +38,8 @@ def play(desktop, path, mode, args):
     if mode == "sw":
         env["KOMA_DECODER_SW"] = "1"
     log = args.output / f"{mode}-{path.stem}.log"
-    with log.open("xb") as file:
+    with tempfile.TemporaryDirectory(prefix="koma-test-") as home, log.open("xb") as file:
+        env["KOMA_HOME"] = str(Path(home).resolve())
         p = subprocess.Popen([args.exe, path], env=env, stdout=file, stderr=subprocess.STDOUT,
                              creationflags=subprocess.CREATE_NO_WINDOW)
         try:
