@@ -1,4 +1,12 @@
-# Wave 01 audit and roadmap
+# Koma development roadmap
+
+## Wave 02 authorized
+
+The owner authorized advanced video playback and presentation tools after [Wave 01.4](WAVE-01.4.md). Wave 01 implementation correctness passed. Performance acceptance remains outstanding. This sequencing decision supersedes the earlier pending decisions below. There is no Wave 01.5.
+
+The dedicated performance and reliability wave will repeat the [controlled checks](PERFORMANCE.md). Keep startup medians ≤250 ms for images, ≤350 ms for software video and ≤500 ms for D3D11VA, cached navigation ≤10 ms, steady drops <0.1% and the 20 ms clock aim. The last controlled startup medians were 346 / 352 / 578 ms. Navigation reached 12.54 ms under load and sustained playback lacked quiet admission. Investigate confirmed new regressions in the wave introducing them.
+
+### Historical Wave 01 audit
 
 Evidence refers to baseline `13b6302eb39e1620eedcbfcc29f15df7588b1c85` before local edits. Line numbers are for that revision. See [testing](TESTING.md) for what actually ran. The original top-level planning file and archive are untouched. P0 blocks release, P1 affects correctness or usability and P2 covers lower-priority robustness. Reproduction steps below are proposed checks unless linked to a measurement.
 
