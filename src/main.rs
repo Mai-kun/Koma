@@ -24,6 +24,7 @@ mod audio;
 mod batch;
 mod clipboard;
 mod dialog;
+mod equalizer;
 mod files;
 mod gallery;
 mod image_editor;
@@ -1223,6 +1224,40 @@ fn main() -> anyhow::Result<()> {
     result
 }
 
+fn restore_audio(
+    ui: &MainWindow,
+    profile: &profile::Profile,
+    player: &RefCell<player::Player>,
+    playlist: &RefCell<router::Playlist>,
+) {
+    let prefs = profile.read();
+    player
+        .borrow_mut()
+        .configure_output(prefs.output.clone(), prefs.volume);
+    ui.set_volume(prefs.volume);
+    set_speed(ui, &player.borrow(), prefs.speed);
+    equalizer::restore(ui, profile, &player.borrow());
+    let mut list = playlist.borrow_mut();
+    list.set_repeat_mode(match prefs.repeat {
+        1 => router::RepeatMode::Track,
+        2 => router::RepeatMode::All,
+        _ => router::RepeatMode::Off,
+    });
+    list.set_shuffle(prefs.shuffle);
+    ui.set_audio_repeat_mode(prefs.repeat.into());
+    ui.set_audio_shuffle(prefs.shuffle);
+}
+
+fn set_speed(ui: &MainWindow, player: &player::Player, requested: f32) {
+    player.set_speed(requested.clamp(video_tools::SPEED_MIN, video_tools::SPEED_MAX));
+    let speed = player.speed();
+    let text = SharedString::from(format!("{speed:.2}x"));
+    ui.set_audio_speed(speed);
+    ui.set_video_speed(speed);
+    ui.set_audio_speed_text(text.clone());
+    ui.set_video_speed_text(text);
+}
+
 fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -1426,6 +1461,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
 
     // ---- Плеер (объявлен до poll-цикла - там снимок для панели «ⓘ») ----
     let player = Rc::new(RefCell::new(player::Player::new()));
+    restore_audio(&ui, &profile, &player, &playlist);
     // Текущий медиафайл + характеристики аудио: источники панели
     // «Характеристики медиа» (клавиша I / ⓘ).
     let current_media: CurrentMedia = Rc::new(RefCell::new(
@@ -4388,11 +4424,13 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     {
         let player = Rc::clone(&player);
         let weak = ui.as_weak();
+        let profile = profile.clone();
         ui.on_set_volume(move |v| {
             let Some(ui) = weak.upgrade() else { return };
             let v = v.clamp(0.0, 1.0);
             player.borrow().set_volume(v);
             ui.set_volume(v);
+            profile.change(|p| p.volume = v);
             if v > 0.0 && ui.get_muted() {
                 player.borrow().set_muted(false);
                 ui.set_muted(false);
@@ -4414,6 +4452,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     {
         let playlist = Rc::clone(&playlist);
         let weak = ui.as_weak();
+        let profile = profile.clone();
         ui.on_audio_toggle_repeat(move || {
             let Some(ui) = weak.upgrade() else { return };
             let next_mode = playlist.borrow().repeat_mode().next();
@@ -4424,17 +4463,20 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 router::RepeatMode::All => 2,
             };
             ui.set_audio_repeat_mode(mode_int);
+            profile.change(|p| p.repeat = mode_int as u8);
         });
     }
     {
         let playlist = Rc::clone(&playlist);
         let weak = ui.as_weak();
+        let profile = profile.clone();
         ui.on_audio_toggle_shuffle(move || {
             let Some(ui) = weak.upgrade() else { return };
             let cur = playlist.borrow().is_shuffle();
             let next = !cur;
             playlist.borrow_mut().set_shuffle(next);
             ui.set_audio_shuffle(next);
+            profile.change(|p| p.shuffle = next);
         });
     }
     {
@@ -4524,16 +4566,12 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let weak = ui.as_weak();
         // A single DSP and clock survive a mode switch. Both popovers
         // must always reflect the rate the player accepted.
+        let profile = profile.clone();
         let change_speed = move |requested: f32| {
             let Some(ui) = weak.upgrade() else { return };
             let player = player.borrow();
-            player.set_speed(requested.clamp(video_tools::SPEED_MIN, video_tools::SPEED_MAX));
-            let speed = player.speed();
-            let text = SharedString::from(format!("{speed:.2}x"));
-            ui.set_audio_speed(speed);
-            ui.set_video_speed(speed);
-            ui.set_audio_speed_text(text.clone());
-            ui.set_video_speed_text(text);
+            set_speed(&ui, &player, requested);
+            profile.change(|p| p.speed = player.speed());
         };
         ui.on_audio_set_speed(change_speed.clone());
         ui.on_video_set_speed(change_speed);
@@ -4549,140 +4587,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         ui.on_audio_toggle_preserve_pitch(change_pitch.clone());
         ui.on_video_toggle_preserve_pitch(change_pitch);
     }
-    {
-        let player = Rc::clone(&player);
-        let weak = ui.as_weak();
-        ui.on_audio_eq_toggle_enabled(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            let cur = player.borrow().is_eq_enabled();
-            let next = !cur;
-            player.borrow().set_eq_enabled(next);
-            ui.set_audio_eq_enabled(next);
-            ui.set_audio_eq_active(next);
-        });
-    }
-    {
-        let player = Rc::clone(&player);
-        let weak = ui.as_weak();
-        ui.on_audio_eq_reset_all(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            player.borrow().set_preamp(0.0);
-            for i in 0..10 {
-                player.borrow().set_eq_band(i, 0.0);
-            }
-            ui.set_audio_eq_preamp(0.5);
-            ui.set_audio_eq_preamp_text("0.0 dB".into());
-            let bands = vec![0.5f32; 10];
-            let texts: Vec<slint::SharedString> = vec!["0.0".into(); 10];
-            ui.set_audio_eq_bands(slint::ModelRc::new(slint::VecModel::from(bands)));
-            ui.set_audio_eq_band_texts(slint::ModelRc::new(slint::VecModel::from(texts)));
-            ui.set_audio_eq_preset(0);
-        });
-    }
-    {
-        let player = Rc::clone(&player);
-        let weak = ui.as_weak();
-        ui.on_audio_eq_select_preset(move |id| {
-            let Some(ui) = weak.upgrade() else { return };
-            let preset = match id {
-                0 => audio::dsp::EqPreset::Flat,
-                1 => audio::dsp::EqPreset::BassBoost,
-                2 => audio::dsp::EqPreset::Vocal,
-                3 => audio::dsp::EqPreset::Rock,
-                4 => audio::dsp::EqPreset::Electronic,
-                5 => audio::dsp::EqPreset::Classical,
-                6 => audio::dsp::EqPreset::Night,
-                _ => audio::dsp::EqPreset::Flat,
-            };
-            player.borrow().apply_eq_preset(preset);
-            let (preamp_db, band_dbs) = preset.values();
-            let preamp_val = (preamp_db + 12.0) / 24.0;
-            ui.set_audio_eq_preamp(preamp_val);
-            ui.set_audio_eq_preamp_text(format!("{preamp_db:+.1} dB").into());
-
-            let mut band_vals = Vec::with_capacity(10);
-            let mut band_texts: Vec<slint::SharedString> = Vec::with_capacity(10);
-            for db in band_dbs {
-                band_vals.push((db + 12.0) / 24.0);
-                band_texts.push(format!("{db:+.1}").into());
-            }
-            ui.set_audio_eq_bands(slint::ModelRc::new(slint::VecModel::from(band_vals)));
-            ui.set_audio_eq_band_texts(slint::ModelRc::new(slint::VecModel::from(band_texts)));
-            ui.set_audio_eq_preset(id);
-        });
-    }
-    {
-        let player = Rc::clone(&player);
-        let weak = ui.as_weak();
-        ui.on_audio_eq_preamp_changed(move |v| {
-            let Some(ui) = weak.upgrade() else { return };
-            let v = v.clamp(0.0, 1.0);
-            let db = -12.0 + v * 24.0;
-            player.borrow().set_preamp(db);
-            ui.set_audio_eq_preamp(v);
-            ui.set_audio_eq_preamp_text(format!("{db:+.1} dB").into());
-            ui.set_audio_eq_preset(-1);
-        });
-    }
-    {
-        let player = Rc::clone(&player);
-        let weak = ui.as_weak();
-        ui.on_audio_eq_preamp_reset(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            player.borrow().set_preamp(0.0);
-            ui.set_audio_eq_preamp(0.5);
-            ui.set_audio_eq_preamp_text("0.0 dB".into());
-            ui.set_audio_eq_preset(-1);
-        });
-    }
-    {
-        let player = Rc::clone(&player);
-        let weak = ui.as_weak();
-        ui.on_audio_eq_band_changed(move |idx, v| {
-            let Some(ui) = weak.upgrade() else { return };
-            let idx = idx as usize;
-            if idx < 10 {
-                let v = v.clamp(0.0, 1.0);
-                let db = -12.0 + v * 24.0;
-                player.borrow().set_eq_band(idx, db);
-                let mut bands: Vec<f32> = ui.get_audio_eq_bands().iter().collect();
-                if idx < bands.len() {
-                    bands[idx] = v;
-                    ui.set_audio_eq_bands(slint::ModelRc::new(slint::VecModel::from(bands)));
-                }
-                let mut texts: Vec<slint::SharedString> =
-                    ui.get_audio_eq_band_texts().iter().collect();
-                if idx < texts.len() {
-                    texts[idx] = format!("{db:+.1}").into();
-                    ui.set_audio_eq_band_texts(slint::ModelRc::new(slint::VecModel::from(texts)));
-                }
-                ui.set_audio_eq_preset(-1);
-            }
-        });
-    }
-    {
-        let player = Rc::clone(&player);
-        let weak = ui.as_weak();
-        ui.on_audio_eq_band_reset(move |idx| {
-            let Some(ui) = weak.upgrade() else { return };
-            let idx = idx as usize;
-            if idx < 10 {
-                player.borrow().set_eq_band(idx, 0.0);
-                let mut bands: Vec<f32> = ui.get_audio_eq_bands().iter().collect();
-                if idx < bands.len() {
-                    bands[idx] = 0.5;
-                    ui.set_audio_eq_bands(slint::ModelRc::new(slint::VecModel::from(bands)));
-                }
-                let mut texts: Vec<slint::SharedString> =
-                    ui.get_audio_eq_band_texts().iter().collect();
-                if idx < texts.len() {
-                    texts[idx] = "0.0".into();
-                    ui.set_audio_eq_band_texts(slint::ModelRc::new(slint::VecModel::from(texts)));
-                }
-                ui.set_audio_eq_preset(-1);
-            }
-        });
-    }
+    equalizer::install(&ui, &profile, &player);
 
     // ---- Видео-режим: скорость, петля, шаг, геометрия, кроп, цвет ----
     {
@@ -6244,6 +6149,19 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let Some(ui) = weak.upgrade() else { return };
             if !ui.get_settings_open() {
                 refresh_settings_panel(&ui, &video_prefs.borrow());
+                ui.global::<Options>().set_audio_summary(
+                    format!(
+                        "Громкость {:.0}% · Скорость {:.2}× · Эквалайзер {}",
+                        ui.get_volume() * 100.0,
+                        player.borrow().speed(),
+                        if player.borrow().is_eq_enabled() {
+                            "вкл."
+                        } else {
+                            "выкл."
+                        }
+                    )
+                    .into(),
+                );
                 if ui.get_media_mode() == 2 {
                     ui.set_output_name(player.borrow().output_name().unwrap_or("—").into());
                     match player.borrow_mut().refresh_outputs() {
@@ -6260,6 +6178,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let weak = ui.as_weak();
         let player = Rc::clone(&player);
         let poll = Rc::clone(&start_audio_poll);
+        let profile = profile.clone();
         ui.on_output_selected(move |index| {
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_media_mode() != 2 {
@@ -6277,8 +6196,11 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 };
                 Some(device)
             };
-            match player.borrow_mut().select_output(id) {
-                Ok(()) => poll(),
+            match player.borrow_mut().select_output(id.clone()) {
+                Ok(()) => {
+                    profile.change(|p| p.output = id);
+                    poll();
+                }
                 Err(e) => ui.set_status_text(e.to_string().into()),
             }
         });
@@ -7707,7 +7629,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     if let Ok(spec) = std::env::var("KOMA_VIDEO_SPEED")
         && let Ok(spd) = spec.trim().parse::<f32>()
     {
-        ui.invoke_video_set_speed(spd);
+        set_speed(&ui, &player.borrow(), spd);
         let spd = player.borrow().speed();
         tracing::info!(target: "app", speed = spd, "KOMA_VIDEO_SPEED");
     }

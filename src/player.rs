@@ -200,6 +200,9 @@ impl PreparedOutput {
 /// декодируется тем же потоком декодирования, кадры уходят в VideoPass.
 pub struct Player {
     output: Option<AudioOutput>,
+    preferred_output: Option<String>,
+    volume: Cell<f32>,
+    muted: Cell<bool>,
     clock: Option<Arc<AudioClock>>,
     /// Metadata belongs to the track, even after an immediate seek.
     track_generation: u64,
@@ -222,6 +225,9 @@ impl Player {
     pub fn new() -> Self {
         Self {
             output: None,
+            preferred_output: None,
+            volume: Cell::new(1.0),
+            muted: Cell::new(false),
             clock: None,
             track_generation: 0,
             underruns: None,
@@ -281,18 +287,36 @@ impl Player {
         self.clock.as_ref().map(|c| c.position_us())
     }
 
+    /// Seed the next lazy open without touching CPAL. Live device changes
+    /// still use select_output so the old stream survives a failed switch.
+    pub fn configure_output(&mut self, id: Option<String>, volume: f32) {
+        self.preferred_output = id;
+        self.set_volume(volume);
+    }
+
+    fn apply_levels(&self, output: &AudioOutput) {
+        let levels = output.volume();
+        levels.set_volume(self.volume.get());
+        levels.set_muted(self.muted.get());
+    }
+
     /// Ленивая инициализация аудиовыхода + запуск потока декодирования.
     fn ensure_output(&mut self) -> anyhow::Result<()> {
         if self.output_available() {
             return Ok(());
         }
-        let (output, producer) = {
+        let ((mut output, producer), fallback) = {
             let t0 = std::time::Instant::now();
-            let res = AudioOutput::open(None);
+            let res = open_with_fallback(self.preferred_output.clone(), AudioOutput::open);
             crate::prof::mark_once("audio: cpal-поток запущен (AudioOutput::new)");
             tracing::info!(target: "audio", elapsed_ms = t0.elapsed().as_millis() as u64, "аудиовыход инициализирован");
             res?
         };
+        if let Some(error) = fallback {
+            tracing::warn!(target: "audio", %error, "выбранное устройство недоступно, используется выход по умолчанию");
+            output.name = format!("Замена по умолчанию: {}", output.name);
+        }
+        self.apply_levels(&output);
         let clock = output.clock();
         clock.set_speed(self.dsp_params.speed());
         let underruns = output.underruns();
@@ -349,7 +373,8 @@ impl Player {
     }
 
     pub fn select_output(&mut self, id: Option<String>) -> anyhow::Result<()> {
-        self.start_switch(id)?;
+        self.start_switch(id.clone())?;
+        self.preferred_output = id;
         self.recovery = Recovery::Ready;
         Ok(())
     }
@@ -434,9 +459,8 @@ impl Player {
         }
         let clock = output.clock();
         clock.set_speed(self.speed());
+        self.apply_levels(&output);
         if let Some(previous) = &self.output {
-            output.volume().set_volume(previous.volume().volume());
-            output.volume().set_muted(previous.volume().muted());
             output.set_visualizer_enabled(previous.is_visualizer_enabled());
         }
         // Sample playback intent now. A seek or pause during device open
@@ -645,12 +669,17 @@ impl Player {
 
     /// Громкость 0..1.
     pub fn set_volume(&self, volume: f32) {
+        if !volume.is_finite() {
+            return;
+        }
+        self.volume.set(volume.clamp(0.0, 1.0));
         if let Some(out) = &self.output {
-            out.volume().set_volume(volume);
+            out.volume().set_volume(self.volume.get());
         }
     }
 
     pub fn set_muted(&self, muted: bool) {
+        self.muted.set(muted);
         if let Some(out) = &self.output {
             out.volume().set_muted(muted);
         }
@@ -1001,6 +1030,20 @@ mod tests {
     }
 
     #[test]
+    fn saved_output_is_lazy_and_survives_stop() {
+        let mut player = Player::new();
+        player.configure_output(Some("device".into()), 0.4);
+        player.set_volume(f32::NAN);
+        player.set_muted(true);
+        player.stop();
+        assert_eq!(player.preferred_output.as_deref(), Some("device"));
+        assert_eq!(player.volume.get(), 0.4);
+        assert!(player.muted.get());
+        assert!(!player.output_pending());
+        assert!(player.output.is_none() && player.worker.is_none() && player.clock.is_none());
+    }
+
+    #[test]
     fn missing_output_tries_the_default_once_and_reports_failure() {
         let mut calls = Vec::new();
         let (device, warning) = open_with_fallback(Some("missing".into()), |id| {
@@ -1061,8 +1104,10 @@ mod tests {
         }
         let mut player = Player::new();
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cover.flac");
+        player.configure_output(None, 0.25);
         player.play(&path).unwrap();
         player.pause();
+        assert_eq!(player.output.as_ref().unwrap().volume().volume(), 0.25);
         player.set_volume(0.35);
         player.set_muted(true);
         player.set_speed(1.25);
@@ -1104,6 +1149,20 @@ mod tests {
         player.play(&path).unwrap();
         assert!(!player.dsp_params.is_edit_preview_active());
         assert_eq!(player.speed(), 1.25);
+        drop(player);
+        let mut restored = Player::new();
+        restored.configure_output(Some(selected.id.clone()), 0.45);
+        restored.play(&path).unwrap();
+        assert_eq!(restored.selected_output(), Some(selected.id.as_str()));
+        assert_eq!(restored.output.as_ref().unwrap().volume().volume(), 0.45);
+        drop(restored);
+        let mut missing = Player::new();
+        missing.configure_output(Some("invalid-id".into()), 0.3);
+        missing.play(&path).unwrap();
+        assert!(missing.output_available());
+        assert_eq!(missing.selected_output(), None);
+        assert!(missing.output_name().unwrap().starts_with("Замена"));
+        assert_eq!(missing.output.as_ref().unwrap().volume().volume(), 0.3);
     }
 
     #[test]
