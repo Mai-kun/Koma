@@ -2611,7 +2611,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         Tags {
             path: PathBuf,
             saved: bool,
-            result: anyhow::Result<audio::tags::AudioMetadataTags>,
+            result: anyhow::Result<Box<audio::tags::AudioMetadataTags>>,
         },
         Trashed {
             old: PathBuf,
@@ -6652,7 +6652,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 let result = audio::tags::AudioMetadataTags::read_from_file(&path);
                 let _ = tx.send(FsEvent::Tags {
                     path,
-                    result,
+                    result: result.map(Box::new),
                     saved: false,
                 });
             });
@@ -6768,7 +6768,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 });
                 let _ = tx.send(FsEvent::Tags {
                     path,
-                    result,
+                    result: result.map(Box::new),
                     saved: true,
                 });
             });
