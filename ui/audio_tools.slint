@@ -653,7 +653,7 @@ export component EqualizerPanel inherits Rectangle {
     }
 }
 
-// Поповер управления скоростью (0.5x .. 2.0x) с пресетами и time-stretch.
+// Поповер управления скоростью (0.25x .. 4.0x) с пресетами и time-stretch.
 export component SpeedPopover inherits Rectangle {
     in property <bool> open: false;
     in property <float> speed: 1.0;
@@ -746,10 +746,10 @@ export component SpeedPopover inherits Rectangle {
             }
         }
 
-        // Плавный слайдер 0.5x .. 2.0x (нормализованный 0..1: 0.5 + v * 1.5)
+        // Плавный слайдер 0.25x .. 4.0x (нормализованный 0..1: 0.25 + v * 3.75)
         AudioHSlider {
-            value: (root.speed - 0.5) / 1.5;
-            center: (1.0 - 0.5) / 1.5; // риска на 1.0x
+            value: (root.speed - 0.25) / 3.75;
+            center: (1.0 - 0.25) / 3.75; // риска на 1.0x
             changed(v) => root.slider-changed(v);
             reset_requested => root.reset-speed();
         }

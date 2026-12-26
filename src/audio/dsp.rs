@@ -494,17 +494,25 @@ impl WsolaTimeStretch {
             let search_max = max_delta as isize;
 
             let prev_start = hop_s * 2; // вторая половина предыдущего окна
+            // Match on the stronger channel. Silence on the left would
+            // otherwise make every phase score identical for right-only audio.
+            // Keep a single displacement for both channels to preserve stereo.
+            let mut energy = [0.0_f32; 2];
+            for frame in self.overlap_buf[prev_start..].chunks_exact(2).step_by(4) {
+                energy[0] += frame[0] * frame[0];
+                energy[1] += frame[1] * frame[1];
+            }
+            let channel = usize::from(energy[1] > energy[0]);
             for delta in (search_min..=search_max).step_by(2) {
                 let cand_frame = (target_frame as isize + delta).max(0) as usize;
                 if cand_frame + win > self.input_buf.len() / 2 {
                     continue;
                 }
 
-                // Кросс-корреляция левого канала для скорости
                 let mut corr = 0.0_f32;
-                let cand_base = cand_frame * 2;
+                let cand_base = cand_frame * 2 + channel;
                 for i in (0..hop_s).step_by(4) {
-                    let s_prev = self.overlap_buf[prev_start + i * 2];
+                    let s_prev = self.overlap_buf[prev_start + i * 2 + channel];
                     let s_cand = self.input_buf[cand_base + i * 2];
                     corr += s_prev * s_cand;
                 }
@@ -754,6 +762,43 @@ impl DspProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pitch_and_duration_survive_right_only_stereo_at_video_rates() {
+        let shared = DspSharedParams::new();
+        // 480 Hz, one second. A fixed phase offset is audible for this tone
+        // because a 512-frame synthesis hop spans 5.12 periods.
+        let input: Vec<f32> = (0..48_000)
+            .flat_map(|i| {
+                [
+                    0.0,
+                    0.4 * (std::f32::consts::TAU * (i % 100) as f32 / 100.0).sin(),
+                ]
+            })
+            .collect();
+        for rate in [0.25, 0.5, 1.0, 1.5, 2.0, 4.0] {
+            shared.set_speed(rate);
+            let mut dsp = DspProcessor::new(48_000);
+            let mut out = Vec::new();
+            for packet in input.chunks(2 * 960) {
+                dsp.process_packet(packet, &mut out, &shared);
+            }
+            dsp.finish(&mut out, &shared);
+            assert_eq!(dsp.speed(), rate);
+            let frames = out.len() / 2;
+            assert!(frames.abs_diff((48_000.0 / rate) as usize) <= 1);
+            assert!(out.chunks_exact(2).all(|p| p[0] == 0.0 && p[1].is_finite()));
+            // Exclude the overlap fade-in and EOF padding.
+            let interior = &out[2048..out.len() - 2048];
+            let crossings = interior
+                .windows(4)
+                .step_by(2)
+                .filter(|p| p[1] <= 0.0 && p[3] > 0.0)
+                .count();
+            let hz = crossings as f32 * 96_000.0 / interior.len() as f32;
+            assert!((hz - 480.0).abs() < 7.0, "{rate}x produced {hz} Hz");
+        }
+    }
 
     #[test]
     fn speed_survives_reload_and_packet_boundaries() {

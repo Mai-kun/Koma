@@ -384,7 +384,7 @@ impl Player {
         &self.dsp_params
     }
 
-    /// Установить скорость воспроизведения (0.5x .. 2.0x).
+    /// Установить скорость воспроизведения (0.25x .. 4.0x).
     /// Обновляет параметры DSP и аудио-часы (пропорциональное продвижение AudioClock).
     pub fn set_speed(&self, speed: f32) {
         self.dsp_params.set_speed(speed);
@@ -393,7 +393,6 @@ impl Player {
         }
     }
 
-    #[allow(dead_code)]
     pub fn speed(&self) -> f32 {
         self.dsp_params.speed()
     }

@@ -1282,7 +1282,7 @@ export component MainWindow inherits Window {
 
         close => { root.audio-speed-open = false; }
         select-preset(p) => root.audio-set-speed(p);
-        slider-changed(v) => root.audio-set-speed(0.5 + v * 1.5);
+        slider-changed(v) => root.audio-set-speed(0.25 + v * 3.75);
         reset-speed => root.audio-set-speed(1.0);
         toggle-preserve-pitch(on) => root.audio-toggle-preserve-pitch(on);
     }

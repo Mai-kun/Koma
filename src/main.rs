@@ -4398,22 +4398,32 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     {
         let player = Rc::clone(&player);
         let weak = ui.as_weak();
-        ui.on_audio_set_speed(move |spd| {
+        // A single DSP and clock survive a mode switch. Both popovers
+        // must always reflect the rate the player accepted.
+        let change_speed = move |requested: f32| {
             let Some(ui) = weak.upgrade() else { return };
-            let spd = spd.clamp(0.5, 2.0);
-            player.borrow().set_speed(spd);
-            ui.set_audio_speed(spd);
-            ui.set_audio_speed_text(format!("{spd:.2}x").into());
-        });
+            let player = player.borrow();
+            player.set_speed(requested.clamp(video_tools::SPEED_MIN, video_tools::SPEED_MAX));
+            let speed = player.speed();
+            let text = SharedString::from(format!("{speed:.2}x"));
+            ui.set_audio_speed(speed);
+            ui.set_video_speed(speed);
+            ui.set_audio_speed_text(text.clone());
+            ui.set_video_speed_text(text);
+        };
+        ui.on_audio_set_speed(change_speed.clone());
+        ui.on_video_set_speed(change_speed);
     }
     {
         let player = Rc::clone(&player);
         let weak = ui.as_weak();
-        ui.on_audio_toggle_preserve_pitch(move |on| {
+        let change_pitch = move |on| {
             let Some(ui) = weak.upgrade() else { return };
             player.borrow().set_preserve_pitch(on);
             ui.set_audio_preserve_pitch(on);
-        });
+        };
+        ui.on_audio_toggle_preserve_pitch(change_pitch.clone());
+        ui.on_video_toggle_preserve_pitch(change_pitch);
     }
     {
         let player = Rc::clone(&player);
@@ -4551,29 +4561,6 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     }
 
     // ---- Видео-режим: скорость, петля, шаг, геометрия, кроп, цвет ----
-    {
-        // Скорость 0.25x..4x: DSP (WSOLA/ресемпл) + пропорциональные часы.
-        // VideoPass делит медиа-интервал на скорость (wall_delay) — без
-        // тормозов на 2x-4x и спама кадров на 0.25x-0.5x.
-        let player = Rc::clone(&player);
-        let weak = ui.as_weak();
-        ui.on_video_set_speed(move |spd| {
-            let Some(ui) = weak.upgrade() else { return };
-            let spd = spd.clamp(video_tools::SPEED_MIN, video_tools::SPEED_MAX);
-            player.borrow().set_speed(spd);
-            ui.set_video_speed(spd);
-            ui.set_video_speed_text(format!("{spd:.2}x").into());
-        });
-    }
-    {
-        let player = Rc::clone(&player);
-        let weak = ui.as_weak();
-        ui.on_video_toggle_preserve_pitch(move |on| {
-            let Some(ui) = weak.upgrade() else { return };
-            player.borrow().set_preserve_pitch(on);
-            ui.set_audio_preserve_pitch(on);
-        });
-    }
     {
         // Петля A <-> B: точки в общих ячейках (маркеры на таймлайне HUD);
         // зацикливание обслуживает video_tick (единый seek видео+аудио).
@@ -7291,10 +7278,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     if let Ok(spec) = std::env::var("KOMA_VIDEO_SPEED")
         && let Ok(spd) = spec.trim().parse::<f32>()
     {
-        let spd = spd.clamp(video_tools::SPEED_MIN, video_tools::SPEED_MAX);
-        player.borrow().set_speed(spd);
-        ui.set_video_speed(spd);
-        ui.set_video_speed_text(format!("{spd:.2}x").into());
+        ui.invoke_video_set_speed(spd);
+        let spd = player.borrow().speed();
         tracing::info!(target: "app", speed = spd, "KOMA_VIDEO_SPEED");
     }
 
