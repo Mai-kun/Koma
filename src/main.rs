@@ -27,12 +27,14 @@ mod dialog;
 mod equalizer;
 mod files;
 mod gallery;
+mod history;
 mod image_editor;
 mod image_preferences;
 mod input;
 mod inspector;
 mod profile;
 mod shortcuts;
+mod window_state;
 use inspector::{info_rows_to_text, refresh_info_panel};
 mod media;
 mod paths;
@@ -1654,6 +1656,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     // Keep at most one clean, shared revision until a replacement decodes.
     let previous_image = Rc::new(RefCell::new(None::<render::image_pass::EditSnapshot>));
     let apply_image = {
+        let profile = profile.clone();
         let previous = previous_image.clone();
         let ui = ui.as_weak();
         let renderer = Rc::clone(&renderer);
@@ -1702,6 +1705,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 ui.set_has_video(false);
                 *current_media.borrow_mut() =
                     Some((PathBuf::from(&img.path), router::MediaKind::Image));
+                profile.opened(&ui, Path::new(&img.path), None, 0, false);
                 ui.set_file_title(img.path.clone().into());
             }
             ui.set_status_text(String::new().into());
@@ -2457,7 +2461,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
 
     // Открытие медиафайла: классификация, плейлист, декод/воспроизведение.
     let reload_resources = resources::install(&ui, &profile);
+    let music_pending = Rc::new(Cell::new(false));
     let open_path: Rc<dyn Fn(PathBuf)> = {
+        let pending = music_pending.clone();
+        let profile = profile.clone();
         let reload = reload_resources.clone();
         let pause_show = pause_slideshow.clone();
         let early_video = Rc::clone(&early_video);
@@ -2506,6 +2513,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 ui.set_status_text("Неподдерживаемый тип файла".into());
                 return;
             }
+            profile.checkpoint(player.borrow().position_us());
+            pending.set(kind == Some(router::MediaKind::Audio));
             generation.fetch_add(1, Ordering::SeqCst);
             audio::waveform::cancel_waveform();
             *history.borrow_mut() = Default::default();
@@ -2597,7 +2606,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         .and_then(|n| n.to_str())
                         .unwrap_or("аудио")
                         .to_string();
-                    let opened = player.borrow_mut().play(&path);
+                    let opened = player.borrow_mut().play(&path, profile.may_resume(&path));
                     match opened {
                         Ok(()) => {
                             ui.set_has_audio(true);
@@ -2772,6 +2781,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                             ui.set_position_sec(0.0);
                             ui.set_position_text("0:00".into());
                             ui.set_playing(true);
+                            profile.opened(&ui, &path, info.source_version, dur, true);
                             wake_hud();
                             run_start_audio_poll(&start_audio_poll);
                             // Таймер перерисовки видео (кадры по A/V-часам).
@@ -2911,6 +2921,14 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         let paused = !ui.get_playing();
                         match result {
                             Ok(session) => {
+                                let original = player
+                                    .borrow()
+                                    .video_session()
+                                    .and_then(|v| v.info.source_version);
+                                if original.is_some() && original != session.info.source_version {
+                                    reject("Файл изменился. Откройте его заново.".into());
+                                    return;
+                                }
                                 let result = player.borrow_mut().adopt_video(session);
                                 let info = match result {
                                     Ok(info) => info,
@@ -2993,6 +3011,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
 
     // Окончание трека: авто-переключение с учётом RepeatMode и Shuffle.
     let track_ended: Rc<dyn Fn()> = {
+        let profile = profile.clone();
         let start_video_timer = Rc::clone(&start_video_timer);
         let playlist = Rc::clone(&playlist);
         let player = Rc::clone(&player);
@@ -3021,6 +3040,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 .map(|m| m.path.clone());
             match next_target {
                 Some(path) => {
+                    profile.checkpoint(None);
                     open_path(path);
                 }
                 None if player.borrow().has_video() => {
@@ -3068,6 +3088,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     let outputs = Rc::new(RefCell::new(Vec::<audio::output::OutputDevice>::new()));
     let audio_underruns_last = Rc::new(Cell::new(0u64));
     let audio_poll = {
+        let profile = profile.clone();
         let file_busy = fs_busy.clone();
         let playlist_generation = playlist_generation.clone();
         let source = Rc::clone(&current_media);
@@ -3246,6 +3267,16 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         // аудиодорожка видео-контейнера).
                         if ui.get_media_mode() == 2 {
                             player.borrow_mut().music_version = info.source_version;
+                            if music_pending.replace(false)
+                                && let Some((path, router::MediaKind::Audio)) =
+                                    source.borrow().clone()
+                            {
+                                let initial = player.borrow().at_initial_generation();
+                                profile.opened(&ui, &path, info.source_version, dur, initial);
+                                if ui.get_playing() {
+                                    player.borrow_mut().resume();
+                                }
+                            }
                         }
                         *audio_info.borrow_mut() = Some(info);
                         let output_rate = player.borrow().sample_rate();
@@ -3781,15 +3812,19 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         });
     }
     {
+        let close = profile.clone();
         let guard = Rc::clone(&can_leave);
         ui.on_close_requested(move || {
             if guard(LeaveImage::Close) {
+                close.capture();
                 let _ = slint::quit_event_loop();
             }
         });
+        let close = profile.clone();
         let guard = Rc::clone(&can_leave);
         ui.window().on_close_requested(move || {
             if guard(LeaveImage::Close) {
+                close.capture();
                 slint::CloseRequestResponse::HideWindow
             } else {
                 slint::CloseRequestResponse::KeepWindowShown
@@ -6124,6 +6159,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         ui.on_settings_toggle(move || {
             let Some(ui) = weak.upgrade() else { return };
             if !ui.get_settings_open() {
+                profile.project(&ui);
                 refresh_settings_panel(&ui, &video_prefs.borrow());
                 if !ui.get_has_video() {
                     let p = profile.read();
@@ -7027,11 +7063,54 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     ui.invoke_bg_mode_changed(value, color.into());
                 }
                 "slideshow" => ui.invoke_slideshow_interval_changed(value),
-                _ => {}
+                _ => profile.privacy(&ui, id.as_str(), value != 0),
             }
         });
     }
+    {
+        let profile = profile.clone();
+        let open = open_path.clone();
+        let weak = ui.as_weak();
+        ui.global::<Options>().on_recent(move |index, op| {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(path) = profile.recent(index, op) {
+                ui.set_settings_open(false);
+                open(path);
+            } else {
+                profile.project(&ui);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let profile = profile.clone();
+        let editor = editor.clone();
+        let playlist = playlist.clone();
+        let player = player.clone();
+        let video_prefs = video_prefs.clone();
+        let pause = pause_slideshow.clone();
+        ui.global::<Options>().on_reset(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            profile.reset(&ui);
+            profile.read().apply_video();
+            input::refresh(&ui, &profile);
+            pause();
+            image_preferences::restore(&ui, &profile, &editor);
+            restore_audio(&ui, &profile, &player, &playlist);
+            audio_summary(&ui, &player.borrow());
+            if ui.get_media_mode() == 2 {
+                ui.invoke_output_selected(0);
+            }
+            ui.set_frameless(profile.read().frameless);
+            ui.invoke_no_frame_changed(ui.get_frameless());
+            ui.set_overlay_hud(profile.read().overlay);
+            reload_resources();
+            refresh_settings_panel(&ui, &video_prefs.borrow());
+            ui.window().request_redraw();
+        });
+    }
     ui.show()?;
+    profile.restore_window(&ui);
 
     // Явный курсор по умолчанию на старте (Wayland может дать произвольный).
     ui.window().with_winit_window(|w| {
@@ -7746,6 +7825,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
 
     prof::mark("ui: entering event loop");
     let result = ui.run();
+    profile.checkpoint(player.borrow().position_us());
     player.borrow_mut().stop();
     profile.finish();
     result?;

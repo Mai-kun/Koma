@@ -287,6 +287,11 @@ impl Player {
         self.clock.as_ref().map(|c| c.position_us())
     }
 
+    pub fn at_initial_generation(&self) -> bool {
+        self.clock()
+            .is_some_and(|c| c.generation() == self.track_generation)
+    }
+
     /// Seed the next lazy open without touching CPAL. Live device changes
     /// still use select_output so the old stream survives a failed switch.
     pub fn configure_output(&mut self, id: Option<String>, volume: f32) {
@@ -503,7 +508,7 @@ impl Player {
     }
 
     /// Открыть трек и играть с нуля.
-    pub fn play(&mut self, path: &Path) -> anyhow::Result<()> {
+    pub fn play(&mut self, path: &Path, hold_for_resume: bool) -> anyhow::Result<()> {
         self.stop();
         self.recovery = Recovery::Ready;
         self.music = Some(path.to_path_buf());
@@ -512,7 +517,7 @@ impl Player {
         if let Some(out) = &self.output {
             out.arm_underruns();
         }
-        self.reset_track(false);
+        self.reset_track(hold_for_resume);
         self.send(
             self.track_generation,
             AudioCommand::Load(path.to_path_buf()),
@@ -1112,7 +1117,7 @@ mod tests {
         let mut player = Player::new();
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cover.flac");
         player.configure_output(None, 0.25);
-        player.play(&path).unwrap();
+        player.play(&path, false).unwrap();
         player.pause();
         assert_eq!(player.output.as_ref().unwrap().volume().volume(), 0.25);
         player.set_volume(0.35);
@@ -1153,19 +1158,19 @@ mod tests {
         player.resume();
         wait(|| (player.position_us().unwrap() > 25_000).then_some(Ok(())));
         player.set_edit_preview(true, 0., 1., 0., 0.8, -24.);
-        player.play(&path).unwrap();
+        player.play(&path, false).unwrap();
         assert!(!player.dsp_params.is_edit_preview_active());
         assert_eq!(player.speed(), 1.25);
         drop(player);
         let mut restored = Player::new();
         restored.configure_output(Some(selected.id.clone()), 0.45);
-        restored.play(&path).unwrap();
+        restored.play(&path, false).unwrap();
         assert_eq!(restored.selected_output(), Some(selected.id.as_str()));
         assert_eq!(restored.output.as_ref().unwrap().volume().volume(), 0.45);
         drop(restored);
         let mut missing = Player::new();
         missing.configure_output(Some("invalid-id".into()), 0.3);
-        missing.play(&path).unwrap();
+        missing.play(&path, false).unwrap();
         assert!(missing.output_available());
         assert_eq!(missing.selected_output(), None);
         assert!(missing.output_name().unwrap().starts_with("Замена"));

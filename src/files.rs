@@ -20,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Serialize only the final source check and mutation across Koma workers.
 static COMMIT: Mutex<()> = Mutex::new(());
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FileVersion {
     len: u64,
     modified: SystemTime,
@@ -28,6 +28,10 @@ pub(crate) struct FileVersion {
 }
 
 impl FileVersion {
+    pub(crate) fn supports_bookmark(self) -> bool {
+        self.modified >= UNIX_EPOCH
+    }
+
     pub(crate) fn read(path: &Path) -> io::Result<Self> {
         let meta = fs::symlink_metadata(path)?;
         if !meta.is_file() {

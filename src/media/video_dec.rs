@@ -186,6 +186,7 @@ fn chapter_times_share_origin_and_ignore_bad_tables() {
 /// Метаданные видеопотока (для UI и рендера).
 #[derive(Debug, Clone)]
 pub struct VideoInfo {
+    pub source_version: Option<crate::files::FileVersion>,
     pub external_names: Vec<String>,
     pub external_name: Option<String>,
     pub chapters: Arc<[Chapter]>,
@@ -1591,6 +1592,7 @@ fn demux_thread(
     });
     let opened = (|| -> Result<(ffi::AvFormat, ffi::AvCodecCtx, SessionParts), String> {
         crate::prof::mark_once("video: stream open started");
+        let source_version = crate::files::FileVersion::read(path).ok();
         let mut fmt = ffi::AvFormat::open_with_interrupt(path, Some(Arc::clone(&interrupt)))
             .map_err(|e| e.to_string())?;
         crate::prof::mark_once("video: stream probe complete");
@@ -1859,6 +1861,7 @@ fn demux_thread(
             .to_string()
         };
         let info = VideoInfo {
+            source_version: source_version.filter(|v| v.verify(path).is_ok()),
             external_name: external.as_ref().map(|sub| sub.name.clone()),
             external_names,
             chapters: read_chapters(&fmt, base_us),

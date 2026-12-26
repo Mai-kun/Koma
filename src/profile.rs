@@ -1,27 +1,183 @@
 //! Window-owned preferences. Only a settled snapshot crosses the thread boundary.
 use super::{MainWindow, Options, preferences::Preferences, storage::Store};
+use crate::{files::FileVersion, history::State, window_state};
 use slint::ComponentHandle;
+use std::path::{Path, PathBuf};
+
+struct Documents {
+    preferences: Store<Preferences>,
+    state: Store<State>,
+}
+
+impl Documents {
+    fn save(&mut self, prefs: &Preferences, state: &State) -> anyhow::Result<()> {
+        let config = self.preferences.save(prefs);
+        // An unreadable preferences file must never trigger deletion of history.
+        let session = self.state.save(state);
+        config.and(session)
+    }
+}
 use std::cell::{Ref, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
 pub struct Profile {
     prefs: RefCell<Preferences>,
+    state: RefCell<State>,
+    active: RefCell<Option<PathBuf>>,
     timer: slint::Timer,
     writer: RefCell<Option<std::thread::JoinHandle<()>>>,
-    store: std::sync::Arc<std::sync::Mutex<Store<Preferences>>>,
+    store: std::sync::Arc<std::sync::Mutex<Documents>>,
     ui: slint::Weak<MainWindow>,
 }
 
 impl Profile {
     pub fn new(ui: &MainWindow, prefs: Preferences, store: Store<Preferences>) -> Rc<Self> {
+        let start = std::time::Instant::now();
+        let (file, mut state, warning) = Store::<State>::load(true);
+        state.validate();
+        if let Some(message) = warning {
+            ui.global::<Options>().set_notice(message.into());
+        }
+        tracing::info!(target:"app", load_us=start.elapsed().as_micros() as u64,"state loaded");
         Rc::new(Self {
+            state: RefCell::new(state),
+            active: Default::default(),
             prefs: RefCell::new(prefs),
             timer: Default::default(),
-            store: std::sync::Arc::new(std::sync::Mutex::new(store)),
+            store: std::sync::Arc::new(std::sync::Mutex::new(Documents {
+                preferences: store,
+                state: file,
+            })),
             writer: Default::default(),
             ui: ui.as_weak(),
         })
+    }
+
+    pub fn project(&self, ui: &MainWindow) {
+        let p = self.read();
+        let options = ui.global::<Options>();
+        options.set_remember_window(p.remember_window);
+        options.set_history(p.history);
+        options.set_resume(p.history && p.resume);
+        let mut rows = Vec::new();
+        if p.history {
+            for item in &self.state.borrow().recent {
+                rows.push(slint::SharedString::from(
+                    item.path.to_string_lossy().as_ref(),
+                ));
+            }
+        }
+        options.set_recents(Rc::new(slint::VecModel::from(rows)).into());
+    }
+
+    pub fn recent(self: &Rc<Self>, index: i32, op: i32) -> Option<PathBuf> {
+        let mut state = self.state.borrow_mut();
+        let i = index as usize;
+        match op {
+            0 if self.read().history => return state.recent.get(i).map(|item| item.path.clone()),
+            1 if i < state.recent.len() => {
+                state.recent.remove(i);
+            }
+            2 => state.recent.clear(),
+            _ => return None,
+        }
+        self.schedule();
+        None
+    }
+
+    pub fn privacy(self: &Rc<Self>, ui: &MainWindow, id: &str, enabled: bool) {
+        let mut state = self.state.borrow_mut();
+        if id == "remember-window" {
+            if !enabled {
+                state.window = None;
+            }
+            self.change(|p| p.remember_window = enabled);
+        } else if id == "history" {
+            self.change(|p| {
+                p.history = enabled;
+                if !enabled {
+                    state.recent.clear();
+                    p.resume = false;
+                }
+            });
+        } else if id == "resume" {
+            self.change(|p| p.resume = enabled && p.history);
+            if !enabled {
+                state.forget_positions();
+            }
+        }
+        drop(state);
+        self.project(ui);
+    }
+
+    pub fn may_resume(&self, path: &Path) -> bool {
+        self.read().history
+            && self.read().resume
+            && std::path::absolute(path).is_ok_and(|path| self.state.borrow().has_bookmark(&path))
+    }
+
+    pub fn opened(
+        self: &Rc<Self>,
+        ui: &MainWindow,
+        path: &Path,
+        version: Option<FileVersion>,
+        duration: u64,
+        can_resume: bool,
+    ) {
+        if !self.read().history {
+            return;
+        }
+        let Ok(path) = std::path::absolute(path) else {
+            return;
+        };
+        let resume = self.read().resume && can_resume;
+        let target = self
+            .state
+            .borrow_mut()
+            .opened(&path, version, duration, resume);
+        if duration > 0 {
+            self.active.replace(Some(path));
+        }
+        if ui.get_settings_open() {
+            self.project(ui);
+        }
+        if let Some(us) = target {
+            ui.invoke_seek_to(us as f32 / 1e6);
+            tracing::info!(target:"app",position_us=us,"requested resume");
+        }
+        self.schedule();
+    }
+
+    pub fn checkpoint(self: &Rc<Self>, position: Option<u64>) {
+        if let Some(path) = self.active.take()
+            && self.read().resume
+            && self.read().history
+        {
+            self.state
+                .borrow_mut()
+                .checkpoint(&path, position.unwrap_or_default());
+            self.schedule();
+        }
+    }
+
+    pub fn capture(&self) {
+        if self.read().remember_window
+            && std::env::var_os("KOMA_WIN").is_none()
+            && let Some(ui) = self.ui.upgrade()
+        {
+            let mut s = self.state.borrow_mut();
+            s.window = window_state::capture(&ui, s.window.take());
+        }
+    }
+
+    pub fn restore_window(&self, ui: &MainWindow) {
+        if self.read().remember_window
+            && std::env::var_os("KOMA_WIN").is_none()
+            && let Some(g) = self.state.borrow().window.as_ref()
+        {
+            window_state::restore(ui, g);
+        }
     }
 
     pub fn read(&self) -> Ref<'_, Preferences> {
@@ -63,24 +219,23 @@ impl Profile {
         }
         let store = self.store.clone();
         let snapshot = self.read().clone();
+        let state = self.state.borrow().clone();
         let weak = self.ui.clone();
         self.writer.replace(Some(std::thread::spawn(move || {
             let result = store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .save(&snapshot);
+                .save(&snapshot,&state);
             if let Err(error) = &result {
                 tracing::warn!(%error, "saving preferences");
             }
-            if !explicit && result.is_ok() {
-                return;
-            }
+            if !explicit && result.is_ok() {return}
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = weak.upgrade() {
                     let message = if result.is_ok() {
                         "Настройки сохранены"
                     } else {
-                        "Не удалось записать preferences.json. Проверьте права и другие окна Koma."
+                        "Не удалось сохранить настройки или историю. Проверьте права и другие окна Koma."
                     };
                     ui.global::<Options>().set_notice(message.into());
                     if result.is_err() {
@@ -91,6 +246,13 @@ impl Profile {
         })));
     }
 
+    pub fn reset(self: &Rc<Self>, ui: &MainWindow) {
+        self.change(|p| *p = Preferences::default());
+        *self.state.borrow_mut() = State::default();
+        self.active.take();
+        self.project(ui);
+    }
+
     // Only after the event loop returns. Never wait for the filesystem on an input path.
     pub fn finish(&self) {
         self.timer.stop();
@@ -98,11 +260,12 @@ impl Profile {
             let _ = job.join();
         }
         let snapshot = self.read().clone();
+        let state = self.state.borrow().clone();
         if let Err(error) = self
             .store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .save(&snapshot)
+            .save(&snapshot, &state)
         {
             tracing::warn!(%error, "saving preferences at shutdown");
         }
