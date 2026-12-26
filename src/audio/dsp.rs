@@ -857,7 +857,13 @@ impl DspProcessor {
         let fades = Fades::new(self.sample_rate, fade_in.into(), fade_out.into());
         self.preview_buf.clear();
         self.preview_buf.extend_from_slice(input);
-        for (i, pair) in self.preview_buf.chunks_exact_mut(2).enumerate() {
+        for (i, pair) in self
+            .preview_buf
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
             if self.preview_remaining > 0 {
                 *gain += (target - *gain) / self.preview_remaining as f32;
                 self.preview_remaining -= 1;

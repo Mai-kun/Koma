@@ -636,7 +636,7 @@ pub fn icc_profile_name(icc: &[u8]) -> Option<String> {
     // (сигнатура 4 + смещение 4 + размер 4).
     let count = u32_at(icc, 128, false)? as usize;
     let table = icc.get(132..)?.get(..count.checked_mul(12)?)?;
-    for tag in table.chunks_exact(12) {
+    for tag in table.as_chunks::<12>().0 {
         // "desc" is the profile description tag. Its payload type changes
         // from textDescriptionType (v2) to multiLocalizedUnicodeType (v4).
         if &tag[..4] != b"desc" {

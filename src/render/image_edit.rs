@@ -2064,7 +2064,7 @@ mod tests {
         let mut edited = sharpen_pixels(&pixels, 3, 1, color.sharpen).to_rgba8();
         assert_eq!(&edited[..8], &[0, 0, 0, 128, 255, 255, 255, 128]);
         color.apply_u8(&mut edited, 3, 1);
-        for (x, expected) in edited.chunks_exact(4).enumerate() {
+        for (x, &expected) in edited.as_chunks::<4>().0.iter().enumerate() {
             assert_eq!(
                 sample_pixel(&pixels, 3, 1, x as f32, 0.0, &color).unwrap(),
                 expected
