@@ -498,7 +498,12 @@ impl WsolaTimeStretch {
             // otherwise make every phase score identical for right-only audio.
             // Keep a single displacement for both channels to preserve stereo.
             let mut energy = [0.0_f32; 2];
-            for frame in self.overlap_buf[prev_start..].chunks_exact(2).step_by(4) {
+            for frame in self.overlap_buf[prev_start..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .step_by(4)
+            {
                 energy[0] += frame[0] * frame[0];
                 energy[1] += frame[1] * frame[1];
             }
@@ -787,7 +792,12 @@ mod tests {
             assert_eq!(dsp.speed(), rate);
             let frames = out.len() / 2;
             assert!(frames.abs_diff((48_000.0 / rate) as usize) <= 1);
-            assert!(out.chunks_exact(2).all(|p| p[0] == 0.0 && p[1].is_finite()));
+            assert!(
+                out.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .all(|p| p[0] == 0.0 && p[1].is_finite())
+            );
             // Exclude the overlap fade-in and EOF padding.
             let interior = &out[2048..out.len() - 2048];
             let crossings = interior
