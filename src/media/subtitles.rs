@@ -160,7 +160,6 @@ pub struct SubtitleEngine {
     library: AssLibrary,
     source: Option<SubSource>,
     mode: SubMode,
-    fonts_registered: bool,
     frame_w: i32,
     frame_h: i32,
 }
@@ -168,8 +167,9 @@ pub struct SubtitleEngine {
 impl SubtitleEngine {
     /// Инициализация libass: библиотека, рендерер, шрифты (fontconfig /
     /// DirectWrite — автоопределение).
-    pub fn new() -> anyhow::Result<Self> {
+    pub fn new(fonts: &[(String, Vec<u8>)]) -> anyhow::Result<Self> {
         let library = AssLibrary::new()?;
+        Self::register_fonts(&library, fonts);
         let renderer = AssRenderer::new(&library)?;
         // SAFETY: renderer валиден; строки — NUL-терминированные C-литералы.
         unsafe {
@@ -189,7 +189,6 @@ impl SubtitleEngine {
             library,
             source: None,
             mode: SubMode::FullAss,
-            fonts_registered: false,
             frame_w: 0,
             frame_h: 0,
         })
@@ -197,7 +196,7 @@ impl SubtitleEngine {
 
     /// Регистрация вшитых шрифтов контейнера (`ass_add_font` — libass
     /// копирует данные).
-    pub fn register_fonts(&mut self, fonts: &[(String, Vec<u8>)]) {
+    fn register_fonts(library: &AssLibrary, fonts: &[(String, Vec<u8>)]) {
         for (name, data) in fonts {
             if data.is_empty() {
                 continue;
@@ -210,7 +209,7 @@ impl SubtitleEngine {
             // libass копирует данные в свою структуру шрифтов.
             unsafe {
                 ffi::ass_add_font(
-                    self.library.ptr(),
+                    library.ptr(),
                     cname.as_ptr(),
                     data.as_ptr().cast::<c_char>(),
                     data.len() as c_int,
@@ -218,7 +217,6 @@ impl SubtitleEngine {
             }
         }
         if !fonts.is_empty() {
-            self.fonts_registered = true;
             tracing::info!(target: "video", count = fonts.len(), "libass: вшитые шрифты зарегистрированы");
         }
     }
@@ -824,7 +822,7 @@ mod render_tests {
 
     #[test]
     fn embedded_text_without_ass_extradata() {
-        let mut engine = SubtitleEngine::new().expect("init");
+        let mut engine = SubtitleEngine::new(&[]).expect("init");
         engine.set_container_track(None);
         engine.set_frame_size(640, 360);
         engine.feed_event(srt_to_ass_dialogue(0, 2_000_000, "Test"));
@@ -834,7 +832,7 @@ mod render_tests {
 
     #[test]
     fn rebuilding_ass_track_preserves_original_header_and_cues() {
-        let mut engine = SubtitleEngine::new().expect("init");
+        let mut engine = SubtitleEngine::new(&[]).expect("init");
         let header = build_ass_from_events(&[]).into_bytes();
         let cue = srt_to_ass_dialogue(0, 2_000_000, "Тест");
         engine.set_container_track(Some(header.clone()));
@@ -857,7 +855,7 @@ mod render_tests {
     /// Изолированный прогон libass: заголовок + Dialogue -> render -> битмапы.
     #[test]
     fn libass_renders_dialogue() {
-        let mut engine = SubtitleEngine::new().expect("init");
+        let mut engine = SubtitleEngine::new(&[]).expect("init");
         let header = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,DejaVu Sans,64,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,3,1,2,40,40,50,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
         engine.set_container_track(Some(header.as_bytes().to_vec()));
         engine.set_frame_size(1920, 1080);
@@ -872,7 +870,7 @@ mod render_tests {
     /// рендер в окнах 0-10 с.
     #[test]
     fn libass_container_events_all_windows() {
-        let mut engine = SubtitleEngine::new().expect("init");
+        let mut engine = SubtitleEngine::new(&[]).expect("init");
         let header = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nWrapStyle: 0\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,DejaVu Sans,64,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,3,1,2,2,40,40,50,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
         engine.set_container_track(Some(header.as_bytes().to_vec()));
         engine.set_frame_size(1280, 720);
@@ -899,7 +897,7 @@ mod render_tests {
     /// режиме всегда None; вне окон событий — None.
     #[test]
     fn plain_text_mode_strips_tags_and_respects_windows() {
-        let mut engine = SubtitleEngine::new().expect("init");
+        let mut engine = SubtitleEngine::new(&[]).expect("init");
         engine.set_mode(SubMode::PlainText);
         let header = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,DejaVu Sans,64,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,3,1,2,2,40,40,50,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
         engine.set_container_track(Some(header.as_bytes().to_vec()));

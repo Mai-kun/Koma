@@ -319,9 +319,11 @@ impl VideoColorGfx {
                 let vao = gl
                     .create_vertex_array()
                     .map_err(|e| anyhow::anyhow!("vao цвет-пасса: {e}"))?;
+                self.vao = Some(vao);
                 let vbo = gl
                     .create_buffer()
                     .map_err(|e| anyhow::anyhow!("vbo цвет-пасса: {e}"))?;
+                self.vbo = Some(vbo);
                 gl.bind_vertex_array(Some(vao));
                 gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
                 let verts: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
@@ -335,8 +337,11 @@ impl VideoColorGfx {
                 gl.bind_vertex_array(None);
                 gl.bind_buffer(glow::ARRAY_BUFFER, None);
                 let sharpen = Self::compile(gl, self.is_es, VS_QUAD, FS_SHARPEN)?;
+                self.sharpen = Some(sharpen);
                 let color = Self::compile(gl, self.is_es, VS_QUAD, FS_VCOLOR)?;
+                self.color = Some(color);
                 let copy = Self::compile(gl, self.is_es, VS_QUAD, FS_COPY)?;
+                self.copy = Some(copy);
                 self.u_sharp_size = gl.get_uniform_location(sharpen, "u_size");
                 self.u_sharp_amt = gl.get_uniform_location(sharpen, "u_sharpen");
                 self.u_color = COLOR_UNI_NAMES
@@ -345,11 +350,6 @@ impl VideoColorGfx {
                     .collect::<Vec<_>>()
                     .try_into()
                     .expect("число uniform'ов цвет-пасса");
-                self.vao = Some(vao);
-                self.vbo = Some(vbo);
-                self.sharpen = Some(sharpen);
-                self.color = Some(color);
-                self.copy = Some(copy);
             }
             let recreate = self.rt_a.as_ref().is_none_or(|rt| rt.w != w || rt.h != h);
             if recreate || self.rt_b.is_none() {
@@ -376,7 +376,7 @@ impl VideoColorGfx {
         fs: &str,
     ) -> anyhow::Result<glow::NativeProgram> {
         let version = if is_es {
-            "#version 300 es\nprecision mediump float;\n"
+            "#version 300 es\nprecision highp float;\n"
         } else {
             "#version 330 core\n"
         };
@@ -388,18 +388,24 @@ impl VideoColorGfx {
             unsafe {
                 gl.shader_source(sh, src);
                 gl.compile_shader(sh);
-                let ok = gl.get_shader_compile_status(sh);
-                let log = gl.get_shader_info_log(sh);
-                anyhow::ensure!(ok, "шейдер не скомпилился: {log}");
+                if !gl.get_shader_compile_status(sh) {
+                    let log = gl.get_shader_info_log(sh);
+                    gl.delete_shader(sh);
+                    anyhow::bail!("шейдер не скомпилился: {log}");
+                }
             }
             Ok(sh)
         };
         // SAFETY: только что созданные шейдеры; программа новая.
         unsafe {
             let vsh = shader(glow::VERTEX_SHADER, &vs)?;
-            let fsh = shader(glow::FRAGMENT_SHADER, &fs)?;
+            let fsh = shader(glow::FRAGMENT_SHADER, &fs).inspect_err(|_| gl.delete_shader(vsh))?;
             let program = gl
                 .create_program()
+                .inspect_err(|_| {
+                    gl.delete_shader(vsh);
+                    gl.delete_shader(fsh);
+                })
                 .map_err(|e| anyhow::anyhow!("create_program: {e}"))?;
             gl.attach_shader(program, vsh);
             gl.attach_shader(program, fsh);
@@ -407,11 +413,11 @@ impl VideoColorGfx {
             gl.link_program(program);
             gl.delete_shader(vsh);
             gl.delete_shader(fsh);
-            anyhow::ensure!(
-                gl.get_program_link_status(program),
-                "линковка: {}",
-                gl.get_program_info_log(program)
-            );
+            if !gl.get_program_link_status(program) {
+                let log = gl.get_program_info_log(program);
+                gl.delete_program(program);
+                anyhow::bail!("линковка: {log}");
+            }
             Ok(program)
         }
     }
@@ -459,6 +465,7 @@ impl VideoColorGfx {
             gl.bind_texture(glow::TEXTURE_2D, None);
             let fbo = gl
                 .create_framebuffer()
+                .inspect_err(|_| gl.delete_texture(tex))
                 .map_err(|e| anyhow::anyhow!("FBO цвет-пасса: {e}"))?;
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(fbo));
             gl.framebuffer_texture_2d(
@@ -469,15 +476,17 @@ impl VideoColorGfx {
                 0,
             );
             let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
-            anyhow::ensure!(
-                status == glow::FRAMEBUFFER_COMPLETE,
-                "FBO неполон (0x{status:x})"
-            );
-            let (tex_nz, fbo_nz) = (NonZeroU32::new(tex.0.get()), NonZeroU32::new(fbo.0.get()));
-            let (Some(tex), Some(fbo)) = (tex_nz, fbo_nz) else {
-                anyhow::bail!("нулевые хэндлы цвет-пасса");
-            };
-            Ok(ColorRt { tex, fbo, w, h })
+            if status != glow::FRAMEBUFFER_COMPLETE {
+                gl.delete_framebuffer(fbo);
+                gl.delete_texture(tex);
+                anyhow::bail!("FBO неполон (0x{status:x})");
+            }
+            Ok(ColorRt {
+                tex: tex.0,
+                fbo: fbo.0,
+                w,
+                h,
+            })
         }
     }
 
@@ -559,7 +568,7 @@ fn subtitle_time(clock_us: u64, delay_ms: i32) -> Option<u64> {
 #[test]
 fn signed_subtitle_delay_tracks_media_clock_and_hides_zero_cues() {
     use crate::media::subtitles::{build_ass_from_events, parse_srt};
-    let mut engine = SubtitleEngine::new().expect("init");
+    let mut engine = SubtitleEngine::new(&[]).expect("init");
     engine.set_mode(SubMode::PlainText);
     let srt = "1
 00:00:00,000 --> 00:00:01,000
@@ -1304,14 +1313,13 @@ impl VideoPass {
         video_w: u32,
         video_h: u32,
     ) {
-        let mut engine = match SubtitleEngine::new() {
+        let mut engine = match SubtitleEngine::new(fonts) {
             Ok(e) => e,
             Err(err) => {
                 tracing::error!(target: "video", error = %err, "libass: инициализация не удалась");
                 return;
             }
         };
-        engine.register_fonts(fonts);
         engine.set_frame_size(video_w as i32, video_h as i32);
         match external {
             Some(ext) => {
@@ -2700,6 +2708,7 @@ impl VideoPass {
         // SAFETY: контекст current (BeforeRendering).
         unsafe {
             if let Err(err) = self.color_gfx.ensure(gl, vp_w, vp_h) {
+                self.color_gfx.destroy(gl);
                 tracing::warn!(target: "video", error = %err, "цвет-пасс: инициализация не удалась — кадр без коррекции");
                 // Откат на прямой путь (кадр с субтитрами, без коррекции).
                 let (ovl_ptr, ovl_num) = self

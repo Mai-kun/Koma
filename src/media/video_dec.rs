@@ -2554,12 +2554,16 @@ fn extract_attachments(fmt: &mut ffi::AvFormat) -> Vec<(String, Vec<u8>)> {
             })
         }
     };
+    let mut budget = 32 * 1024 * 1024;
     let font_streams: Vec<(usize, String)> = {
         let mut v = Vec::new();
         for i in 0..fmt.nb_streams() {
             // SAFETY: индексы < nb_streams.
             let t = unsafe { (*(*fmt.stream(i)).codecpar).codec_type };
             if t == av::AVMediaType::AVMEDIA_TYPE_ATTACHMENT && is_font(fmt, i) {
+                if v.len() >= 64 {
+                    break;
+                }
                 v.push((
                     i,
                     attachment_name(fmt, i).unwrap_or_else(|| format!("font{i}")),
@@ -2581,11 +2585,17 @@ fn extract_attachments(fmt: &mut ffi::AvFormat) -> Vec<(String, Vec<u8>)> {
         let extra = unsafe {
             let par = (*fmt.stream(i)).codecpar;
             let (size, data) = ((*par).extradata_size, (*par).extradata);
+            if size > budget {
+                continue;
+            }
             (size > 0 && !data.is_null())
                 .then(|| std::slice::from_raw_parts(data, size as usize).to_vec())
         };
         match extra {
-            Some(bytes) => results.push((name, bytes)),
+            Some(bytes) => {
+                budget -= bytes.len() as i32;
+                results.push((name, bytes))
+            }
             None => packet_needed.push((i, name)),
         }
     }
@@ -2615,7 +2625,8 @@ fn extract_attachments(fmt: &mut ffi::AvFormat) -> Vec<(String, Vec<u8>)> {
                     let p = &*pkt.as_ptr();
                     (p.size, p.data)
                 };
-                if size > 0 && !data.is_null() {
+                if size > 0 && size <= budget && !data.is_null() && buf.1.is_empty() {
+                    budget -= size;
                     // SAFETY: data указывает на size байт (контракт libavformat).
                     unsafe {
                         buf.1
@@ -2628,10 +2639,10 @@ fn extract_attachments(fmt: &mut ffi::AvFormat) -> Vec<(String, Vec<u8>)> {
             unsafe { av::av_packet_unref(pkt.as_mut_ptr()) };
         }
         for (i, name) in packet_needed {
-            if let Some((_, bytes)) = bufs.iter().find(|(bi, _)| bi == &i)
+            if let Some((_, bytes)) = bufs.iter_mut().find(|(bi, _)| bi == &i)
                 && !bytes.is_empty()
             {
-                results.push((name, bytes.clone()));
+                results.push((name, std::mem::take(bytes)));
             }
         }
         // Часть кластеров могла быть прочитана вперёд — вернуться в начало.
