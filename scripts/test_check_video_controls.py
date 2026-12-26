@@ -1,0 +1,44 @@
+import unittest
+
+from check_video_controls import STEPS, verify
+
+
+class VideoControlsTest(unittest.TestCase):
+    def setUp(self):
+        self.pts = [4_960_000, 5_000_000, 5_040_000, 5_120_000, 5_200_000, 5_280_000,
+                    5_360_000, 5_400_000]
+        self.trace = ['backend="software" output_format=yuv420p']
+
+        def draw(pts, serial):
+            self.trace.append(f"video underlay pts_us={pts} clock_us={pts} dropped=0 serial={serial}")
+
+        draw(500_000, 0)
+        draw(0, 1)
+        draw(5_000_000, 2)
+        index = 1
+        for serial, direction in enumerate(STEPS, 3):
+            index += direction
+            draw(self.pts[index], serial)
+        anchor = self.pts[index]
+        draw(anchor, serial + 1)
+        draw(anchor + 720_000, serial + 1)
+        for generation in range(serial + 2, serial + 5):
+            self.trace.append(f"A/B loop a_us={anchor}")
+            draw(anchor, generation)
+
+    def test_adjacent_frames_and_returns(self):
+        self.assertEqual(verify("\n".join(self.trace), self.pts, False)["loops"], 3)
+
+    def test_reject_skipped_step(self):
+        self.trace[4] = self.trace[4].replace("4960000", "5000000")
+        with self.assertRaisesRegex(RuntimeError, "adjacent"):
+            verify("\n".join(self.trace), self.pts, False)
+
+    def test_reject_loop_drift(self):
+        self.trace[-2] = "A/B loop a_us=6000000"
+        with self.assertRaisesRegex(RuntimeError, "Loop start moved"):
+            verify("\n".join(self.trace), self.pts, False)
+
+    def test_reject_fallback(self):
+        with self.assertRaisesRegex(RuntimeError, "d3d11va"):
+            verify("\n".join(self.trace), self.pts, True)
