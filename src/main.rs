@@ -3520,9 +3520,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     ui.window().request_redraw();
                 }
                 None => {
-                    player.borrow_mut().stop();
-                    // Видео кончилось: последний кадр больше не нужен (экран - фон).
-                    renderer.borrow_mut().clear_video();
+                    player.borrow_mut().pause();
+                    if let Err(e) = player.borrow_mut().seek(0) {
+                        ui.set_status_text(e.to_string().into());
+                    }
                     ui.set_playing(false);
                     ui.set_has_video(false);
                     ui.set_subtitle_text(String::new().into());
@@ -3536,8 +3537,14 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     // Опрос плеера: события (Started/Ended/Error) + обновление таймлайна.
     // Таймер работает, пока трек играет; на паузе останавливается. Свойства
     // таймлайна обновляются только при видимом HUD (~12 Гц).
+    let outputs = Rc::new(RefCell::new(Vec::<audio::output::OutputDevice>::new()));
     let audio_underruns_last = Rc::new(Cell::new(0u64));
     let audio_poll = {
+        let file_busy = fs_busy.clone();
+        let playlist_generation = playlist_generation.clone();
+        let source = Rc::clone(&current_media);
+        let removed = Rc::clone(&removed_tracks);
+        let outputs = Rc::clone(&outputs);
         let loop_a = Rc::clone(&loop_a);
         let loop_b = Rc::clone(&loop_b);
         let ui = ui.as_weak();
@@ -3559,6 +3566,52 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         move || {
             let Some(ui) = ui.upgrade() else { return };
 
+            if ui.get_media_mode() == 2 {
+                let mut player = player.borrow_mut();
+                let devices = player.poll_outputs();
+                let change = player.poll_output();
+                if devices.is_some() || change.is_some() {
+                    if let Some(result) = devices {
+                        match result {
+                            Ok(list) => {
+                                *outputs.borrow_mut() = list;
+                                let mut labels: Vec<SharedString> = vec!["По умолчанию".into()];
+                                labels.extend(
+                                    outputs.borrow().iter().map(|d| d.name.as_str().into()),
+                                );
+                                ui.set_output_devices(slint::ModelRc::new(slint::VecModel::from(
+                                    labels,
+                                )));
+                            }
+                            Err(e) => ui.set_status_text(e.to_string().into()),
+                        }
+                    }
+                    if let Some(result) = change {
+                        match result {
+                            Ok(message) => {
+                                *audio_info.borrow_mut() = None;
+                                *viz_processor.borrow_mut() = None;
+                                ui.set_status_text(message.into());
+                            }
+                            Err(e) => {
+                                if !player.output_available() {
+                                    ui.set_playing(false);
+                                }
+                                ui.set_status_text(e.to_string().into());
+                            }
+                        }
+                    }
+                    ui.set_output_index(
+                        outputs
+                            .borrow()
+                            .iter()
+                            .position(|d| Some(d.id.as_str()) == player.selected_output())
+                            .map_or(0, |idx| idx as i32 + 1),
+                    );
+                    ui.set_output_name(player.output_name().unwrap_or("—").into());
+                }
+            }
+
             // Готовые плейлисты из фонового скана (см. spawn_playlist_scan).
             while let Ok((id, mut pl)) = playlist_rx.try_recv() {
                 if id != playlist_generation.get() {
@@ -3566,8 +3619,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 }
                 playlist_pending.set(false);
                 let old = playlist.borrow();
-                pl.set_repeat_mode(old.repeat_mode());
-                pl.set_shuffle(old.is_shuffle());
+                for path in removed.borrow().iter() {
+                    pl.remove(path);
+                }
+                pl.inherit_playback(&old);
                 drop(old);
                 *playlist.borrow_mut() = pl;
                 // Панель «Треки»: новый плейлист - мгновенная пересборка
@@ -3661,12 +3716,16 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
 
                         // Характеристики дорожки - панель «ⓘ» (аудио и
                         // аудиодорожка видео-контейнера).
+                        if ui.get_media_mode() == 2 {
+                            player.borrow_mut().music_version = info.source_version;
+                        }
                         *audio_info.borrow_mut() = Some(info);
+                        let output_rate = player.borrow().sample_rate();
                         if ui.get_audio_viz_open()
                             && let Some(consumer) = player.borrow_mut().take_viz_consumer()
                         {
                             *viz_processor.borrow_mut() = Some(
-                                audio::visualizer::VisualizerProcessor::new(consumer, sample_rate),
+                                audio::visualizer::VisualizerProcessor::new(consumer, output_rate),
                             );
                         }
                         tracing::debug!(
@@ -3686,6 +3745,19 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                             renderer.borrow_mut().clear_image();
                         }
                     }
+                    player::AudioEvent::OpenFailed(msg) => {
+                        player.borrow_mut().stop();
+                        audio::waveform::cancel_waveform();
+                        ui.set_playing(false);
+                        ui.set_has_audio(false);
+                        ui.set_media_mode(0);
+                        ui.set_file_title(Default::default());
+                        ui.set_track_title(Default::default());
+                        ui.set_status_text(format!("Аудио: {msg}").into());
+                        *source.borrow_mut() = None;
+                        timer.stop();
+                        return;
+                    }
                     player::AudioEvent::Error(msg) => {
                         player.borrow_mut().pause();
                         renderer
@@ -3696,12 +3768,14 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         ui.set_playing(false);
                     }
                     player::AudioEvent::Ended if player.borrow().has_video() => {}
-                    player::AudioEvent::Ended if ui.get_audio_edit_playing_selection() => {
+                    player::AudioEvent::Ended if player.borrow().dsp_params().selection_only() => {
                         let start = audio_edit_history.borrow().current().trim_start_sec;
                         let _ = player.borrow_mut().seek((start * 1.0e6) as u64);
                     }
                     player::AudioEvent::Ended
-                        if audio_edit_history.borrow().is_dirty()
+                        if file_busy.get()
+                            || playlist_pending.get()
+                            || audio_edit_history.borrow().is_dirty()
                             || ui.get_audio_export_exporting()
                             || ui.get_audio_tags_open() =>
                     {
@@ -3728,19 +3802,6 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 underruns_last.set(underruns);
             }
 
-            // Воспроизведение выделения в редакторе: возврат на trim_start при достижении trim_end
-            if ui.get_playing() && !ui.get_has_video() && ui.get_audio_edit_playing_selection() {
-                let cur = audio_edit_history.borrow().current().clone();
-                let end_us = (cur.trim_end_sec * 1.0e6) as u64;
-                let start_us = (cur.trim_start_sec * 1.0e6) as u64;
-                let position = player.borrow().position_us();
-                if position.is_some_and(|us| us >= end_us) {
-                    let _ = player.borrow_mut().seek(start_us);
-                    ui.set_position_sec(cur.trim_start_sec as f32);
-                    ui.set_position_text(fmt_time(start_us).into());
-                }
-            }
-
             // Таймлайн - только когда HUD видим и трек играет.
             if ui.get_playing()
                 && !ui.get_has_video()
@@ -3749,7 +3810,12 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             {
                 ui.set_position_sec(us as f32 / 1.0e6);
                 ui.set_position_text(fmt_time(us).into());
-            } else if !ui.get_playing() {
+            } else if !ui.get_playing()
+                && (ui.get_media_mode() != 2
+                    || (!player.borrow().output_pending()
+                        && audio_info.borrow().is_some()
+                        && !playlist_pending.get()))
+            {
                 // Пауза: таймер опроса не нужен.
                 timer.stop();
             }
@@ -4660,7 +4726,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     ui.set_position_text(fmt_time(us).into());
                 }
                 ui.set_playing(false);
-                timer.stop(); // пауза - таймер таймлайна не нужен
+                if player.has_video() {
+                    timer.stop();
+                } // Music may still have an opener or output request in flight.
                 // Видео: перерисовки на паузе не запрашиваются (сон);
                 // VideoPass отличает нарочитую паузу от гейта старта
                 // (снятие гейта не расталкивает паузу пользователя).
@@ -4694,7 +4762,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     let mut renderer = renderer.borrow_mut();
                     renderer.video_pass_mut().on_seek();
                     renderer.video_pass_mut().on_sub_seek();
-                } else if !player.has_video() && dur_us > 0 && pos.saturating_add(500_000) >= dur_us
+                } else if !player.has_video()
+                    && dur_us > 0
+                    && pos >= dur_us
+                    && !player.dsp_params().selection_only()
                 {
                     let _ = player.seek(0);
                     ui.set_position_sec(0.0);
@@ -4870,6 +4941,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let weak = ui.as_weak();
         ui.on_audio_set_point_a(move || {
             let Some(ui) = weak.upgrade() else { return };
+            if player.borrow().dsp_params().selection_only() {
+                return;
+            }
             if loop_a.get().is_some() && loop_b.get().is_none() {
                 loop_a.set(None);
                 ui.set_audio_has_loop_a(false);
@@ -4898,6 +4972,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let weak = ui.as_weak();
         ui.on_audio_set_point_b(move || {
             let Some(ui) = weak.upgrade() else { return };
+            if player.borrow().dsp_params().selection_only() {
+                return;
+            }
             if loop_b.get().is_some() && loop_a.get().is_none() {
                 loop_b.set(None);
                 ui.set_audio_has_loop_b(false);
@@ -4934,7 +5011,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             ui.set_audio_loop_b_sec(0.0);
             ui.set_audio_loop_a_text("".into());
             ui.set_audio_loop_b_text("".into());
-            player.borrow().set_loop(None, None);
+            if !player.borrow().dsp_params().selection_only() {
+                player.borrow().set_loop(None, None);
+            }
         });
     }
     {
@@ -5994,8 +6073,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let weak = ui.as_weak();
         ui.on_audio_edit_toggle_play_selection(move || {
             let Some(ui) = weak.upgrade() else { return };
-            let cur_sel = !ui.get_audio_edit_playing_selection();
+            let cur_sel = !player.borrow().dsp_params().selection_only();
             ui.set_audio_edit_playing_selection(cur_sel);
+            ui.invoke_audio_reset_loop();
+            player.borrow().preview_selection(cur_sel);
             if cur_sel {
                 let cur = history.borrow().current().clone();
                 let start_us = (cur.trim_start_sec * 1.0e6) as u64;
@@ -6517,13 +6598,49 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     {
         let video_prefs = Rc::clone(&video_prefs);
         let weak = ui.as_weak();
+        let player = Rc::clone(&player);
+        let poll = Rc::clone(&start_audio_poll);
         ui.on_settings_toggle(move || {
             let Some(ui) = weak.upgrade() else { return };
             if !ui.get_settings_open() {
                 refresh_settings_panel(&ui, &video_prefs.borrow());
+                if ui.get_media_mode() == 2 {
+                    ui.set_output_name(player.borrow().output_name().unwrap_or("—").into());
+                    match player.borrow_mut().refresh_outputs() {
+                        Ok(()) => poll(),
+                        Err(e) => ui.set_status_text(e.to_string().into()),
+                    }
+                }
             }
             ui.set_settings_open(!ui.get_settings_open());
             ui.window().request_redraw();
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let player = Rc::clone(&player);
+        let poll = Rc::clone(&start_audio_poll);
+        ui.on_output_selected(move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_media_mode() != 2 {
+                return;
+            }
+            let id = if index == 0 {
+                None
+            } else {
+                let Some(device) = outputs
+                    .borrow()
+                    .get((index - 1) as usize)
+                    .map(|d| d.id.clone())
+                else {
+                    return;
+                };
+                Some(device)
+            };
+            match player.borrow_mut().select_output(id) {
+                Ok(()) => poll(),
+                Err(e) => ui.set_status_text(e.to_string().into()),
+            }
         });
     }
     {
@@ -7787,8 +7904,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 tracing::info!(target: "app", "KOMA_PANEL=video_crop: кроп-оверлей видео");
             }
             "settings" => {
-                refresh_settings_panel(&ui, &video_prefs.borrow());
-                ui.set_settings_open(true);
+                ui.invoke_settings_toggle();
                 tracing::info!(target: "app", "KOMA_PANEL=settings: панель открыта на старте");
             }
             "info" => {

@@ -16,6 +16,21 @@ use cpal::{SampleFormat, StreamConfig};
 
 use super::clock::AudioClock;
 
+#[derive(Debug)]
+pub struct OutputDevice {
+    pub id: String,
+    pub name: String,
+}
+
+fn stream_failed(kind: cpal::ErrorKind) -> bool {
+    // CPAL reports automatic reroutes, scheduling warnings and transient
+    // underruns through this same callback. Those streams are still running.
+    !matches!(
+        kind,
+        cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::Xrun
+    )
+}
+
 /// Ёмкость кольца: ~0.5 сек стерео PCM.
 const BUFFER_SECONDS: f64 = 0.5;
 /// Предпочтительная частота устройства.
@@ -146,6 +161,9 @@ pub struct AudioOutput {
     /// Держится живым: остановка потока происходит при Drop.
     #[allow(dead_code)]
     stream: cpal::Stream,
+    pub selected_id: Option<String>,
+    pub name: String,
+    failed: Arc<AtomicBool>,
     clock: Arc<AudioClock>,
     volume: Arc<VolumeState>,
     /// Счётчик пустых RT-колбэков при играющем (не на паузе) треке —
@@ -162,20 +180,49 @@ pub struct AudioOutput {
 }
 
 impl AudioOutput {
+    pub fn devices() -> anyhow::Result<Vec<OutputDevice>> {
+        let host = cpal::default_host();
+        let mut devices = Vec::new();
+        for device in host.output_devices()? {
+            let Ok(id) = device.id() else { continue };
+            let id = id.to_string();
+            let name = device
+                .description()
+                .map(|d| d.name().to_owned())
+                .unwrap_or_else(|_| id.clone());
+            devices.push(OutputDevice { id, name });
+        }
+        Ok(devices)
+    }
+
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
     /// Инициализирует cpal (устройство вывода по умолчанию, формат f32,
     /// стерео на 48 кГц или ближайший поддерживаемый) и запускает поток
     /// вывода. Возвращает выход и producer-конец SPSC-кольца для потока
     /// декодирования (производитель всегда пишет interleaved stereo f32
     /// на частоте устройства).
-    pub fn new() -> anyhow::Result<(Self, rtrb::Producer<OutputFrame>)> {
+    pub fn open(
+        selected_id: Option<String>,
+    ) -> anyhow::Result<(Self, rtrb::Producer<OutputFrame>)> {
         let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| anyhow::anyhow!("нет устройства аудиовывода по умолчанию"))?;
-        let device_name = device.description().map(|d| d.name().to_string());
+        let device = match &selected_id {
+            Some(id) => host
+                .device_by_id(&id.parse()?)
+                .ok_or_else(|| anyhow::anyhow!("выбранное устройство недоступно"))?,
+            None => host
+                .default_output_device()
+                .ok_or_else(|| anyhow::anyhow!("нет устройства аудиовывода по умолчанию"))?,
+        };
+        let name = device
+            .description()
+            .map(|d| d.name().to_owned())
+            .unwrap_or_else(|_| "<нет имени>".into());
         tracing::info!(
             target: "audio",
-            device = device_name.as_deref().unwrap_or("<нет имени>"),
+            device = %name,
             "устройство аудиовывода"
         );
 
@@ -223,8 +270,12 @@ impl AudioOutput {
             }
         };
 
+        let failed = Arc::new(AtomicBool::new(false));
+        let cb_failed = Arc::clone(&failed);
         let error_callback = move |err: cpal::Error| {
-            tracing::warn!(target: "audio", error = %err, "ошибка аудиопотока cpal");
+            if stream_failed(err.kind()) {
+                cb_failed.store(true, Ordering::Release);
+            }
         };
 
         let config = StreamConfig {
@@ -243,6 +294,9 @@ impl AudioOutput {
         Ok((
             Self {
                 stream,
+                selected_id,
+                name,
+                failed,
                 clock,
                 volume,
                 underruns,
@@ -342,6 +396,22 @@ impl AudioOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebuild_only_when_the_cpal_stream_is_lost() {
+        use cpal::ErrorKind::*;
+        for kind in [Xrun, RealtimeDenied, DeviceChanged] {
+            assert!(!stream_failed(kind));
+        }
+        for kind in [
+            DeviceNotAvailable,
+            StreamInvalidated,
+            HostUnavailable,
+            BackendError,
+        ] {
+            assert!(stream_failed(kind));
+        }
+    }
 
     fn setup() -> (rtrb::Producer<OutputFrame>, Callback) {
         let (tx, audio) = rtrb::RingBuffer::new(4);

@@ -8,6 +8,7 @@
 //! при ближайшем вызове, а поток декодирования дожидается подтверждения
 //! перед записью нового PCM — без щелчков.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,7 +19,7 @@ use crossbeam_channel::{Receiver, Sender};
 
 use crate::audio::clock::AudioClock;
 use crate::audio::dsp::{DspProcessor, DspSharedParams, EqPreset};
-use crate::audio::output::{AudioOutput, OutputFrame};
+use crate::audio::output::{AudioOutput, OutputDevice, OutputFrame};
 use crate::media::audio_dec::{self, AudioDecoder};
 use crate::media::video_dec::VideoSession;
 
@@ -72,7 +73,124 @@ pub enum AudioEvent {
     /// Трек дослушан до конца (кольцо осушено).
     Ended,
     /// Неисправимая ошибка декодирования.
+    OpenFailed(String),
     Error(String),
+}
+
+// Each output owns its command and event queues. A retiring decoder can
+// neither take new commands nor publish EOF into the replacement session.
+struct DecodeWorker {
+    ctrl: Sender<(u64, AudioCommand)>,
+    events: Receiver<(u64, AudioEvent)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DecodeWorker {
+    fn spawn(
+        producer: rtrb::Producer<OutputFrame>,
+        clock: Arc<AudioClock>,
+        dsp: Arc<DspSharedParams>,
+        rate: u32,
+    ) -> anyhow::Result<Self> {
+        let (ctrl, rx) = crossbeam_channel::unbounded();
+        let (tx, events) = crossbeam_channel::unbounded();
+        let thread = thread::Builder::new()
+            .name("audio-decode".into())
+            .spawn(move || decode_worker(rx, tx, producer, clock, dsp, rate))?;
+        Ok(Self {
+            ctrl,
+            events,
+            thread: Some(thread),
+        })
+    }
+
+    fn send(&self, generation: u64, command: AudioCommand) -> anyhow::Result<()> {
+        self.ctrl
+            .send((generation, command))
+            .map_err(|_| anyhow::anyhow!("поток декодирования не отвечает"))?;
+        self.wake();
+        Ok(())
+    }
+
+    fn wake(&self) {
+        if let Some(thread) = &self.thread {
+            thread.thread().unpark();
+        }
+    }
+}
+
+impl Drop for DecodeWorker {
+    fn drop(&mut self) {
+        let _ = self.send(0, AudioCommand::Shutdown);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct PreparedOutput {
+    version: Option<crate::files::FileVersion>,
+    output: AudioOutput,
+    worker: DecodeWorker,
+    track_generation: u64,
+    message: String,
+}
+
+struct OutputSwitch {
+    ready: Receiver<anyhow::Result<PreparedOutput>>,
+    retire: Sender<(AudioOutput, DecodeWorker)>,
+}
+
+#[derive(Default)]
+enum Recovery {
+    #[default]
+    Ready,
+    TriedDefault,
+    Offline,
+}
+
+fn open_with_fallback<T>(
+    id: Option<String>,
+    mut open: impl FnMut(Option<String>) -> anyhow::Result<T>,
+) -> anyhow::Result<(T, Option<String>)> {
+    if let Some(id) = id {
+        match open(Some(id)) {
+            Ok(device) => return Ok((device, None)),
+            Err(error) => {
+                let fallback = open(None)
+                    .map_err(|other| anyhow::anyhow!("{error}. Выход по умолчанию: {other}"))?;
+                return Ok((fallback, Some(error.to_string())));
+            }
+        }
+    }
+    Ok((open(None)?, None))
+}
+
+impl PreparedOutput {
+    fn open(path: &Path, id: Option<String>, dsp: Arc<DspSharedParams>) -> anyhow::Result<Self> {
+        let ((output, producer), fallback) = open_with_fallback(id, AudioOutput::open)?;
+        let message = match fallback {
+            Some(err) => format!("{err}. Выход по умолчанию: {}", output.name),
+            None => format!("Аудиовыход: {}", output.name),
+        };
+        let version = crate::files::FileVersion::read(path).ok();
+        let decoder = audio_dec::open_decoder(path, output.sample_rate)?;
+        if let Some(expected) = version {
+            expected.verify(path)?;
+        }
+        let clock = output.clock();
+        clock.set_paused(true);
+        let track_generation = clock.invalidate(0);
+        let worker = DecodeWorker::spawn(producer, clock, dsp, output.sample_rate)?;
+        worker.send(track_generation, AudioCommand::LoadExternal(decoder))?;
+        Ok(Self {
+            version,
+            output,
+            worker,
+            track_generation,
+            message,
+        })
+    }
 }
 
 /// Контроллер аудио. Живёт в UI-потоке; аудиовыход и поток декодирования
@@ -81,10 +199,6 @@ pub enum AudioEvent {
 /// Видео-сессия (если есть) живёт рядом: аудиопоток из контейнера
 /// декодируется тем же потоком декодирования, кадры уходят в VideoPass.
 pub struct Player {
-    ctrl_tx: Sender<(u64, AudioCommand)>,
-    ctrl_rx: Receiver<(u64, AudioCommand)>,
-    events_tx: Sender<(u64, AudioEvent)>,
-    events_rx: Receiver<(u64, AudioEvent)>,
     output: Option<AudioOutput>,
     clock: Option<Arc<AudioClock>>,
     /// Metadata belongs to the track, even after an immediate seek.
@@ -93,53 +207,60 @@ pub struct Player {
     /// телеметрия недогрузов аудиокольца.
     underruns: Option<Arc<AtomicU64>>,
     dsp_params: Arc<DspSharedParams>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<DecodeWorker>,
+    music: Option<PathBuf>,
+    pub music_version: Option<crate::files::FileVersion>,
+    loop_points: Cell<(Option<u64>, Option<u64>)>,
+    scan: Option<Receiver<anyhow::Result<Vec<OutputDevice>>>>,
+    switch: Option<OutputSwitch>,
+    recovery: Recovery,
     /// Активная видео-сессия (demux + декодеры + очередь кадров).
     video: Option<VideoSession>,
 }
 
 impl Player {
     pub fn new() -> Self {
-        let (ctrl_tx, ctrl_rx) = crossbeam_channel::unbounded();
-        let (events_tx, events_rx) = crossbeam_channel::unbounded();
         Self {
-            ctrl_tx,
-            ctrl_rx,
-            events_tx,
-            events_rx,
             output: None,
             clock: None,
             track_generation: 0,
             underruns: None,
             dsp_params: DspSharedParams::new(),
             worker: None,
+            music: None,
+            music_version: None,
+            loop_points: Cell::new((None, None)),
+            scan: None,
+            switch: None,
+            recovery: Recovery::Ready,
             video: None,
         }
     }
 
     /// Канал событий (UI-поток опрашивает).
     pub fn events(&self) -> impl Iterator<Item = AudioEvent> + '_ {
-        self.events_rx.try_iter().filter_map(|(generation, event)| {
-            let current = match event {
-                AudioEvent::Started { .. } => generation == self.track_generation,
-                _ => self
-                    .clock
-                    .as_ref()
-                    .is_some_and(|c| c.generation() == generation),
-            };
-            current.then_some(event)
-        })
+        self.worker
+            .iter()
+            .flat_map(|w| w.events.try_iter())
+            .filter_map(|(generation, event)| {
+                let current = match event {
+                    AudioEvent::Started { .. } | AudioEvent::OpenFailed(_) => {
+                        generation == self.track_generation
+                    }
+                    _ => self
+                        .clock
+                        .as_ref()
+                        .is_some_and(|c| c.generation() == generation),
+                };
+                current.then_some(event)
+            })
     }
 
     fn send(&self, generation: u64, command: AudioCommand) -> anyhow::Result<()> {
         let Some(worker) = &self.worker else {
             return Ok(());
         };
-        self.ctrl_tx
-            .send((generation, command))
-            .map_err(|_| anyhow::anyhow!("поток декодирования не отвечает"))?;
-        worker.thread().unpark();
-        Ok(())
+        worker.send(generation, command)
     }
 
     fn reset_track(&mut self, paused: bool) {
@@ -162,12 +283,12 @@ impl Player {
 
     /// Ленивая инициализация аудиовыхода + запуск потока декодирования.
     fn ensure_output(&mut self) -> anyhow::Result<()> {
-        if self.output.is_some() {
+        if self.output_available() {
             return Ok(());
         }
         let (output, producer) = {
             let t0 = std::time::Instant::now();
-            let res = AudioOutput::new();
+            let res = AudioOutput::open(None);
             crate::prof::mark_once("audio: cpal-поток запущен (AudioOutput::new)");
             tracing::info!(target: "audio", elapsed_ms = t0.elapsed().as_millis() as u64, "аудиовыход инициализирован");
             res?
@@ -175,23 +296,178 @@ impl Player {
         let clock = output.clock();
         clock.set_speed(self.dsp_params.speed());
         let underruns = output.underruns();
-        let worker = {
-            let ctrl_rx = self.ctrl_rx.clone();
-            let events_tx = self.events_tx.clone();
-            let clock = Arc::clone(&clock);
-            let dsp_params = Arc::clone(&self.dsp_params);
-            let output_rate = output.sample_rate;
-            thread::Builder::new()
-                .name("audio-decode".into())
-                .spawn(move || {
-                    decode_worker(ctrl_rx, events_tx, producer, clock, dsp_params, output_rate)
-                })?
-        };
+        let worker = DecodeWorker::spawn(
+            producer,
+            clock.clone(),
+            self.dsp_params.clone(),
+            output.sample_rate,
+        )?;
         self.output = Some(output);
         self.clock = Some(clock);
         self.underruns = Some(underruns);
         self.worker = Some(worker);
         Ok(())
+    }
+
+    pub fn refresh_outputs(&mut self) -> anyhow::Result<()> {
+        if self.scan.is_none() {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            thread::Builder::new()
+                .name("audio-devices".into())
+                .spawn(move || {
+                    let _ = tx.send(AudioOutput::devices());
+                })?;
+            self.scan = Some(rx);
+        }
+        Ok(())
+    }
+
+    pub fn poll_outputs(&mut self) -> Option<anyhow::Result<Vec<OutputDevice>>> {
+        let result = match self.scan.as_ref()?.try_recv() {
+            Ok(result) => result,
+            Err(crossbeam_channel::TryRecvError::Empty) => return None,
+            Err(_) => Err(anyhow::anyhow!("не удалось получить список устройств")),
+        };
+        self.scan = None;
+        Some(result)
+    }
+
+    pub fn output_pending(&self) -> bool {
+        self.scan.is_some() || self.switch.is_some()
+    }
+
+    pub fn selected_output(&self) -> Option<&str> {
+        self.output.as_ref()?.selected_id.as_deref()
+    }
+
+    pub fn output_name(&self) -> Option<&str> {
+        self.output.as_ref().map(|o| o.name.as_str())
+    }
+
+    pub fn output_available(&self) -> bool {
+        self.output.as_ref().is_some_and(|o| !o.failed())
+    }
+
+    pub fn select_output(&mut self, id: Option<String>) -> anyhow::Result<()> {
+        self.start_switch(id)?;
+        self.recovery = Recovery::Ready;
+        Ok(())
+    }
+
+    fn start_switch(&mut self, id: Option<String>) -> anyhow::Result<()> {
+        anyhow::ensure!(self.switch.is_none(), "дождитесь переключения аудиовыхода");
+        let path = self
+            .music
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("откройте аудиофайл"))?;
+        let dsp = self.dsp_params.clone();
+        // The private receiver is the request token. Dropping it on
+        // navigation or stop leaves the candidate on its opener
+        // thread, including CPAL teardown and the decoder join.
+        let (tx, ready) = crossbeam_channel::bounded(0);
+        let (retire, old) = crossbeam_channel::bounded(1);
+        thread::Builder::new()
+            .name("audio-switch".into())
+            .spawn(move || {
+                if tx.send(PreparedOutput::open(&path, id, dsp)).is_ok() {
+                    drop(old.recv());
+                }
+            })?;
+        self.switch = Some(OutputSwitch { ready, retire });
+        Ok(())
+    }
+
+    pub fn poll_output(&mut self) -> Option<anyhow::Result<String>> {
+        self.music.as_ref()?;
+        if self.switch.is_none() {
+            if self.output_available() || matches!(self.recovery, Recovery::Offline) {
+                return None;
+            }
+            if matches!(self.recovery, Recovery::TriedDefault) {
+                self.pause();
+                self.recovery = Recovery::Offline;
+                return Some(Err(anyhow::anyhow!(
+                    "аудиовыход недоступен, выберите устройство"
+                )));
+            }
+            self.recovery = Recovery::TriedDefault;
+            if let Err(err) = self.start_switch(None) {
+                self.recovery = Recovery::Offline;
+                self.pause();
+                return Some(Err(err));
+            }
+            return None;
+        }
+        let result = match self.switch.as_ref()?.ready.try_recv() {
+            Ok(result) => result,
+            Err(crossbeam_channel::TryRecvError::Empty) => return None,
+            Err(_) => Err(anyhow::anyhow!("поток выбора устройства остановлен")),
+        };
+        let switch = self.switch.take()?;
+        let result = result.and_then(|next| self.adopt_output(next, switch.retire));
+        if result.is_err() && !self.output_available() {
+            self.recovery = Recovery::Offline;
+            self.pause();
+        }
+        Some(result)
+    }
+
+    fn adopt_output(
+        &mut self,
+        next: PreparedOutput,
+        retire: Sender<(AudioOutput, DecodeWorker)>,
+    ) -> anyhow::Result<String> {
+        let PreparedOutput {
+            version,
+            output,
+            worker,
+            track_generation,
+            message,
+        } = next;
+        if self.music_version.is_some() && self.music_version != version {
+            let _ = retire.send((output, worker));
+            anyhow::bail!("Аудиофайл изменился. Откройте его заново");
+        }
+        if output.failed() {
+            let _ = retire.send((output, worker));
+            anyhow::bail!("новое устройство аудиовывода недоступно");
+        }
+        let clock = output.clock();
+        clock.set_speed(self.speed());
+        if let Some(previous) = &self.output {
+            output.volume().set_volume(previous.volume().volume());
+            output.volume().set_muted(previous.volume().muted());
+            output.set_visualizer_enabled(previous.is_visualizer_enabled());
+        }
+        // Sample playback intent now. A seek or pause during device open
+        // must supersede the state that was current at request time.
+        let paused = self.clock.as_ref().is_none_or(|c| c.is_paused());
+        self.pause();
+        let pos = self.position_us().unwrap_or(0);
+        if pos > 0
+            && let Err(err) = worker.send(clock.invalidate(pos), AudioCommand::Seek(pos))
+        {
+            let _ = retire.send((output, worker));
+            if !paused {
+                self.resume();
+            }
+            return Err(err);
+        }
+        output.arm_underruns();
+        self.underruns = Some(output.underruns());
+        if let (Some(old), Some(decoder)) =
+            (self.output.replace(output), self.worker.replace(worker))
+        {
+            let _ = retire.send((old, decoder));
+        }
+        self.track_generation = track_generation;
+        self.clock = Some(clock);
+        let (a, b) = self.loop_points.get();
+        self.set_loop(a, b);
+        if !paused {
+            self.resume();
+        }
+        Ok(message)
     }
 
     /// Счётчик недогрузов аудиокольца (пустые RT-колбэки при играющем треке).
@@ -204,9 +480,10 @@ impl Player {
 
     /// Открыть трек и играть с нуля.
     pub fn play(&mut self, path: &Path) -> anyhow::Result<()> {
-        if self.video.is_some() {
-            self.stop();
-        }
+        self.stop();
+        self.recovery = Recovery::Ready;
+        self.music = Some(path.to_path_buf());
+        self.loop_points.set((None, None));
         self.ensure_output()?;
         if let Some(out) = &self.output {
             out.arm_underruns();
@@ -325,6 +602,7 @@ impl Player {
     /// Установить границы петли A <-> B (в мкс). Если a_us и b_us заданы и a < b,
     /// при достижении позиции b поток перематывается на точку a.
     pub fn set_loop(&self, a_us: Option<u64>, b_us: Option<u64>) {
+        self.loop_points.set((a_us, b_us));
         self.send(self.track_generation, AudioCommand::SetLoop { a_us, b_us })
             .ok();
     }
@@ -335,7 +613,7 @@ impl Player {
             clock.set_paused(false);
         }
         if let Some(worker) = &self.worker {
-            worker.thread().unpark();
+            worker.wake();
         }
     }
 
@@ -349,6 +627,10 @@ impl Player {
     /// Остановить воспроизведение (декодер выгружается, кольцо осушается,
     /// часы замирают на нуле). Видео-сессия останавливается тоже.
     pub fn stop(&mut self) {
+        self.music = None;
+        self.music_version = None;
+        self.switch = None;
+        self.scan = None;
         // Gain and fades preview a single file. They must not leak into
         // another decoder when navigation bypasses the editor's Close button.
         if self.dsp_params.is_edit_preview_active() {
@@ -357,8 +639,8 @@ impl Player {
         if self.clock.is_some() {
             self.reset_track(true);
             let _ = self.send(self.track_generation, AudioCommand::Stop);
-            self.video = None;
         }
+        self.video = None;
     }
 
     /// Громкость 0..1.
@@ -452,6 +734,16 @@ impl Player {
         self.dsp_params.is_eq_enabled()
     }
 
+    pub fn preview_selection(&self, enabled: bool) {
+        self.dsp_params.set_selection_only(enabled);
+        if enabled {
+            let (start, end, ..) = self.dsp_params.edit_preview_params();
+            self.set_loop(Some((start * 1e6) as u64), Some((end * 1e6) as u64));
+        } else {
+            self.set_loop(None, None);
+        }
+    }
+
     pub fn set_edit_preview(
         &self,
         active: bool,
@@ -463,21 +755,15 @@ impl Player {
     ) {
         self.dsp_params
             .set_edit_preview(active, trim_start, trim_end, fade_in, fade_out, gain_db);
+        if self.dsp_params.selection_only() {
+            self.preview_selection(active);
+        }
     }
 }
 
 impl Default for Player {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl Drop for Player {
-    fn drop(&mut self) {
-        let _ = self.send(self.track_generation, AudioCommand::Shutdown);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
     }
 }
 
@@ -572,7 +858,7 @@ fn decode_worker(
                 }
                 Err(err) => {
                     events
-                        .send((generation, AudioEvent::Error(err.to_string())))
+                        .send((generation, AudioEvent::OpenFailed(err.to_string())))
                         .ok();
                 }
             }
@@ -715,6 +1001,112 @@ mod tests {
     }
 
     #[test]
+    fn missing_output_tries_the_default_once_and_reports_failure() {
+        let mut calls = Vec::new();
+        let (device, warning) = open_with_fallback(Some("missing".into()), |id| {
+            calls.push(id.clone());
+            anyhow::ensure!(id.is_none(), "missing device");
+            Ok(44_100)
+        })
+        .unwrap();
+        assert_eq!(calls, [Some("missing".into()), None]);
+        assert_eq!(device, 44_100);
+        assert_eq!(warning.as_deref(), Some("missing device"));
+        let mut count = 0;
+        let result: anyhow::Result<((), _)> = open_with_fallback(None, |_| {
+            count += 1;
+            anyhow::bail!("no default")
+        });
+        assert!(result.is_err());
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn stop_revokes_device_work_and_failed_recovery_does_not_spin() {
+        let mut player = Player::new();
+        assert!(player.select_output(None).is_err());
+        player.music = Some("old.flac".into());
+        let (tx, ready) = crossbeam_channel::bounded(1);
+        let (retire, _) = crossbeam_channel::bounded(1);
+        player.switch = Some(OutputSwitch { ready, retire });
+        assert!(player.output_pending());
+        assert!(player.select_output(None).is_err());
+        player.stop();
+        assert!(!player.output_pending());
+        assert!(tx.send(Err(anyhow::anyhow!("obsolete"))).is_err());
+        assert!(player.poll_output().is_none());
+        player.music = Some("new.flac".into());
+        player.clock = Some(Arc::new(AudioClock::new()));
+        player.recovery = Recovery::TriedDefault;
+        assert!(player.poll_output().unwrap().is_err());
+        assert!(player.clock().unwrap().is_paused());
+        for _ in 0..10 {
+            assert!(player.poll_output().is_none());
+            assert!(!player.output_pending());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a CPAL output device"]
+    fn music_output_switch_real_device() {
+        fn wait<T>(mut poll: impl FnMut() -> Option<anyhow::Result<T>>) -> T {
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(result) = poll() {
+                    return result.unwrap();
+                }
+                assert!(start.elapsed() < Duration::from_secs(10));
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let mut player = Player::new();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cover.flac");
+        player.play(&path).unwrap();
+        player.pause();
+        player.set_volume(0.35);
+        player.set_muted(true);
+        player.set_speed(1.25);
+        player.set_visualizer_enabled(true);
+        player.set_loop(Some(10_000), Some(80_000));
+        player.refresh_outputs().unwrap();
+        let devices = wait(|| player.poll_outputs());
+        let selected = devices
+            .iter()
+            .find(|d| Some(d.name.as_str()) == player.output_name())
+            .unwrap();
+        eprintln!(
+            "{} CPAL devices, selecting {}",
+            devices.len(),
+            selected.name
+        );
+        player.select_output(Some(selected.id.clone())).unwrap();
+        player.seek(25_000).unwrap();
+        eprintln!("{}", wait(|| player.poll_output()));
+        assert_eq!(player.selected_output(), Some(selected.id.as_str()));
+        assert_eq!(player.position_us(), Some(25_000));
+        assert!(player.clock().unwrap().is_paused());
+        assert!(player.is_visualizer_enabled());
+        assert_eq!(player.loop_points.get(), (Some(10_000), Some(80_000)));
+        let volume = player.output.as_ref().unwrap().volume();
+        assert_eq!(volume.volume(), 0.35);
+        assert!(volume.muted());
+        player.select_output(Some("invalid-id".into())).unwrap();
+        eprintln!("{}", wait(|| player.poll_output()));
+        assert_eq!(player.selected_output(), None);
+        assert_eq!(player.position_us(), Some(25_000));
+        assert!(player.clock().unwrap().is_paused());
+        assert_eq!(player.speed(), 1.25);
+        assert!(player.output_available());
+        player.set_loop(None, None);
+        player.resume();
+        wait(|| (player.position_us().unwrap() > 25_000).then_some(Ok(())));
+        player.set_edit_preview(true, 0., 1., 0., 0.8, -24.);
+        player.play(&path).unwrap();
+        assert!(!player.dsp_params.is_edit_preview_active());
+        assert_eq!(player.speed(), 1.25);
+    }
+
+    #[test]
     fn stop_clears_only_the_file_preview() {
         let mut player = Player::new();
         player.set_speed(1.5);
@@ -734,7 +1126,7 @@ mod tests {
         player.restart().unwrap();
         assert_eq!(player.position_us(), Some(0));
         assert!(!player.clock().unwrap().is_paused());
-        assert!(player.ctrl_rx.is_empty());
+        assert!(player.worker.is_none());
     }
 
     #[test]
@@ -760,7 +1152,25 @@ mod tests {
         player.seek(7_000_000).unwrap();
         clock.mark_audio_ended(old);
         assert!(!clock.audio_ended());
-        player.events_tx.send((old, AudioEvent::Ended)).unwrap();
+        let (ctrl, _rx) = crossbeam_channel::unbounded();
+        let (tx, events) = crossbeam_channel::unbounded();
+        player.worker = Some(DecodeWorker {
+            ctrl,
+            events,
+            thread: None,
+        });
+        tx.send((old, AudioEvent::Ended)).unwrap();
+        assert_eq!(player.events().count(), 0);
+        player.track_generation = old;
+        tx.send((old, AudioEvent::OpenFailed("bad file".into())))
+            .unwrap();
+        assert!(matches!(
+            player.events().next(),
+            Some(AudioEvent::OpenFailed(_))
+        ));
+        player.stop();
+        tx.send((old, AudioEvent::OpenFailed("late".into())))
+            .unwrap();
         assert_eq!(player.events().count(), 0);
     }
 
@@ -770,19 +1180,9 @@ mod tests {
         let (producer, _consumer) = rtrb::RingBuffer::new(4);
         let clock = Arc::new(AudioClock::new());
         player.clock = Some(clock.clone());
-        let worker_clock = clock.clone();
-        let ctrl = player.ctrl_rx.clone();
-        let events = player.events_tx.clone();
-        player.worker = Some(thread::spawn(move || {
-            decode_worker(
-                ctrl,
-                events,
-                producer,
-                worker_clock,
-                DspSharedParams::new(),
-                48_000,
-            );
-        }));
+        player.worker = Some(
+            DecodeWorker::spawn(producer, clock.clone(), DspSharedParams::new(), 48_000).unwrap(),
+        );
         let seeks = Arc::new(Mutex::new(Vec::new()));
         let dec = MockDecoder {
             pos_us: 0,
@@ -795,7 +1195,10 @@ mod tests {
             .unwrap();
         player.set_loop(Some(100_000), Some(250_000));
         player
-            .events_rx
+            .worker
+            .as_ref()
+            .unwrap()
+            .events
             .recv_timeout(Duration::from_secs(2))
             .unwrap();
         clock.set_position_us(260_000);

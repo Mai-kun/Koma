@@ -249,6 +249,10 @@ export component MainWindow inherits Window {
     in property <int> audio-delay-ms;
     in property <int> subtitle-delay-ms;
     callback settings-delay-changed(bool,string);
+    in property <[string]> output-devices;
+    in property <int> output-index;
+    in property <string> output-name;
+    callback output-selected(int);
     in property <[string]> audio-tracks: [];
     in-out property <int> audio-track-index: 0;
     in property <[string]> sub-tracks: [];
@@ -971,7 +975,7 @@ export component MainWindow inherits Window {
             seek-to(sec) => root.seek-to(sec);
             set-volume(v) => root.set-volume(v);
             toggle-mute => root.toggle-mute();
-            settings-requested => { root.settings-open = true; }
+            settings-requested => { root.settings-toggle(); }
             info-requested => { root.info-toggle(); }
         }
     }
@@ -1062,6 +1066,11 @@ export component MainWindow inherits Window {
     SettingsOverlay {
         open: root.settings-open;
         video: root.has-video;
+        music: root.is-audio;
+        output-devices: root.output-devices;
+        output-index: root.output-index;
+        output-name: root.output-name;
+        output-selected(i) => { root.output-selected(i); }
         audio-delay-ms: root.audio-delay-ms;
         subtitle-delay-ms: root.subtitle-delay-ms;
         delay-changed(audio, value) => { root.settings-delay-changed(audio, value); }
@@ -2255,9 +2264,9 @@ export component MainWindow inherits Window {
             if e.text == Key.Escape {
                 if root.ctx-open {
                     root.ctx-open = false;
-                } else if root.is-video && root.settings-open {
+                } else if root.settings-open {
                     root.settings-open = false;
-                } else if root.is-video && root.info-open {
+                } else if root.info-open {
                     root.info-open = false;
                 } else if root.eyedropper-picked {
                     root.eyedropper-picker-close();
@@ -2317,7 +2326,11 @@ export component MainWindow inherits Window {
                 return accept;
             }
             // Не отправлять команды скрытому плееру из модального слоя.
-            if root.is-video && (root.settings-open || root.info-open || root.ctx-open) {
+            if root.audio-export-open || root.audio-tags-open || root.resize-open || root.save-open
+                || root.rename-open || root.overwrite-open || root.batch-open {
+                return accept;
+            }
+            if root.settings-open || root.info-open || root.ctx-open {
                 if root.settings-open && (e.text == "c" || e.text == "C" || e.text == "с" || e.text == "С") {
                     root.settings-open = false;
                 }

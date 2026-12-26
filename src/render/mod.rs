@@ -187,11 +187,6 @@ impl Renderer {
         self.image_pass.clear();
     }
 
-    /// Остановить видео-пасс (остановка плеера без смены файла).
-    pub fn clear_video(&mut self) {
-        self.video_pass.clear();
-    }
-
     /// Плавный зум колесом к курсору (`cx`/`cy` — физические пиксели окна).
     pub fn zoom_at(&mut self, factor: f32, cx: f32, cy: f32) {
         self.image_pass.zoom_at(factor, cx, cy);

@@ -140,6 +140,11 @@ component DelayControl inherits HorizontalLayout {
 export component SettingsOverlay inherits Rectangle {
     in property <bool> open: false;
     in property <bool> video;
+    in property <bool> music;
+    in property <[string]> output-devices;
+    in property <int> output-index;
+    in property <string> output-name;
+    callback output-selected(int);
     in property <int> audio-delay-ms;
     in property <int> subtitle-delay-ms;
     callback delay-changed(bool,string);
@@ -252,6 +257,20 @@ export component SettingsOverlay inherits Rectangle {
                     spacing: 10px;
                     padding-right: 16px;
 
+                    if root.music: SectionTitle { text: "Вывод звука"; }
+                    if root.music: Row {
+                        label: "Устройство";
+                        ComboBox {
+                            width: 100%;
+                            model: root.output-devices;
+                            current-index: root.output-index;
+                            selected(value) => { root.output-selected(self.current-index); }
+                        }
+                    }
+                    if root.music: Row {
+                        label: "Сейчас";
+                        Text { text: root.output-name; color: #d7d9de; overflow: elide; }
+                    }
                     SectionTitle { text: "Окно"; }
                     Row {
                         label: "Рамка окна:";
