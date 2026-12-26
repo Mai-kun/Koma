@@ -1600,7 +1600,12 @@ impl VideoPass {
         // Покадровый шаг: опрашиваем конвейер, пока кадры нового поколения
         // не добраны (шаг выполняется на паузе — до проверки user_pause).
         if self.pending_step.is_some() {
-            return Some(if !src.frame_rx.is_empty() || self.is_ended() {
+            // Even if demux is backpressured, let render release a playing
+            // startup gate at its deadline. A deliberate pause stays paused.
+            let expired = self
+                .gate
+                .is_some_and(|start| start.elapsed() >= GATE_TIMEOUT);
+            return Some(if !src.frame_rx.is_empty() || self.is_ended() || expired {
                 Duration::ZERO
             } else {
                 Duration::from_micros(STEP_POLL)

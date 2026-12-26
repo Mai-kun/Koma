@@ -68,6 +68,24 @@ const VIDEO_STAGING_QUEUE: usize = 256;
 /// мелкие, память несущественна. Пока demux заблокирован на полной
 /// видео-очереди, звук обязан продолжать поступать в декодер.
 const AUDIO_PKT_QUEUE: usize = 256;
+
+// A paused seek can need two seconds of audio before its video frame.
+// Reserve another second for interleaving and decoder reorder. Opus can
+// change packet duration midstream, down to 2.5 ms. Never trust reported
+// frame sizes to allocate an unbounded channel.
+fn audio_packet_capacity(codec: av::AVCodecID, rate: i32, samples: i32) -> usize {
+    if codec == av::AVCodecID::AV_CODEC_ID_OPUS {
+        return 1200;
+    }
+    if rate <= 0 || samples <= 0 {
+        return AUDIO_PKT_QUEUE;
+    }
+    (rate as usize)
+        .saturating_mul(3)
+        .div_ceil(samples as usize)
+        .clamp(AUDIO_PKT_QUEUE, 1200)
+}
+
 /// Ёмкость очереди субтитровых событий (переполнение = дроп событий).
 const SUB_EVENT_QUEUE: usize = 256;
 /// Таймаут ожидания init-результата demux-потока (UI-поток ждёт синхронно).
@@ -830,7 +848,6 @@ impl VideoSession {
         let (error_tx, error_rx) = bounded(1);
         let (frame_tx, frame_rx) = bounded::<FrameMsg>(FRAME_QUEUE);
         let (video_pkt_tx, video_pkt_rx) = bounded::<PacketMsg>(VIDEO_PKT_QUEUE);
-        let (audio_pkt_tx, audio_pkt_rx) = bounded::<PacketMsg>(AUDIO_PKT_QUEUE);
         let (sub_tx, sub_rx) = bounded::<SubEvent>(SUB_EVENT_QUEUE);
         let serial = Arc::new(AtomicU64::new(0));
         let eof = Arc::new(AtomicU64::new(u64::MAX));
@@ -854,8 +871,6 @@ impl VideoSession {
                     frame_tx,
                     video_pkt_tx,
                     video_pkt_rx,
-                    audio_pkt_tx,
-                    audio_pkt_rx,
                     sub_tx,
                     sub_rx,
                     serial,
@@ -1542,8 +1557,6 @@ fn demux_thread(
     frame_tx: Sender<FrameMsg>,
     video_pkt_tx: Sender<PacketMsg>,
     video_pkt_rx: Receiver<PacketMsg>,
-    audio_pkt_tx: Sender<PacketMsg>,
-    audio_pkt_rx: Receiver<PacketMsg>,
     sub_tx: Sender<SubEvent>,
     sub_rx: Receiver<SubEvent>,
     serial: Arc<AtomicU64>,
@@ -1697,6 +1710,12 @@ fn demux_thread(
             .transpose()?;
 
         // Аудиодекодер + swr -> stereo f32 на частоте устройства.
+        let capacity = audio_index.map_or(1, |ai| {
+            // SAFETY: ai is the validated audio stream of this open input.
+            let par = unsafe { &*(*fmt.stream(ai)).codecpar };
+            audio_packet_capacity(par.codec_id, par.sample_rate, par.frame_size)
+        });
+        let (audio_pkt_tx, audio_pkt_rx) = bounded(capacity);
         let audio: Option<AudioStreamInit> = match audio_index {
             Some(ai) => Some({
                 // SAFETY: индекс валиден.
@@ -1874,6 +1893,8 @@ fn demux_thread(
             fmt,
             video_codec,
             SessionParts {
+                audio_pkt_tx,
+                audio_pkt_rx,
                 video_index,
                 audio_index,
                 sub_index,
@@ -1940,6 +1961,8 @@ fn demux_thread(
     }
 
     // Ответ UI-потоку: метаданные + аудио-части (pkt_rx уже внутри).
+    let audio_pkt_tx = parts.audio_pkt_tx;
+    let audio_pkt_rx = parts.audio_pkt_rx;
     let audio = parts.audio;
     let info = parts.info;
     let streams = parts.streams;
@@ -2317,6 +2340,8 @@ fn route_owned(
 
 /// Части, вычисленные при открытии (внутренние).
 struct SessionParts {
+    audio_pkt_tx: Sender<PacketMsg>,
+    audio_pkt_rx: Receiver<PacketMsg>,
     video_index: usize,
     audio_index: Option<usize>,
     sub_index: Option<usize>,
@@ -3020,6 +3045,22 @@ mod tests {
     }
 
     #[test]
+    fn paused_preroll_fits_short_packets_and_bounds_untrusted_metadata() {
+        use av::AVCodecID::{AV_CODEC_ID_AAC, AV_CODEC_ID_OPUS};
+        let opus = audio_packet_capacity(AV_CODEC_ID_OPUS, 48000, 960);
+        assert!(opus * 2500 > 2_000_000);
+        assert_eq!(
+            audio_packet_capacity(AV_CODEC_ID_AAC, 48000, 1024),
+            AUDIO_PKT_QUEUE
+        );
+        assert_eq!(
+            audio_packet_capacity(AV_CODEC_ID_AAC, 0, 0),
+            AUDIO_PKT_QUEUE
+        );
+        assert_eq!(audio_packet_capacity(AV_CODEC_ID_AAC, i32::MAX, 1), 1200);
+    }
+
+    #[test]
     fn subtitles_carry_demux_generation_through_pending_and_eof() {
         let (tx, rx) = bounded(2);
         flush_pending(0, PendingKind::Text(vec!["old".into()]), 2_000_000, &tx, 7);
@@ -3137,6 +3178,47 @@ mod tests {
             &AtomicBool::new(true),
             &AtomicU64::new(0)
         ));
+    }
+
+    #[test]
+    #[ignore = "KOMA_REPRO_FILE: H.264 with 2.5 ms Opus packets"]
+    fn koma_paused_short_packets() {
+        let _workers = fixture_workers();
+        let path = std::env::var("KOMA_REPRO_FILE").expect("KOMA_REPRO_FILE");
+        let mut session = VideoSession::open(
+            Path::new(&path),
+            48_000,
+            VideoOpenOptions {
+                hwaccel: std::env::var_os("KOMA_DECODER_SW").is_none(),
+                ..Default::default()
+            },
+        )
+        .expect("open fixture");
+        let mut audio = session.audio_decoder.take().expect("Opus audio");
+        let target = 7_000_000;
+        session.set_delays_ms((2000, 0));
+        session.seek(target);
+        audio.seek(target).unwrap();
+        let generation = session.serial.load(Ordering::Acquire);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut pcm = Vec::new();
+        let mut buffered = 0;
+        loop {
+            assert!(Instant::now() < deadline, "paused seek blocked on audio");
+            // A half-second output ring at 0.25x holds only 125 ms of media.
+            if buffered < 6000 {
+                audio.decode_next_packet(&mut pcm).unwrap();
+                buffered += pcm.len() / 2;
+            }
+            if let Ok(FrameMsg::Frame(frame)) =
+                session.frame_rx.recv_timeout(Duration::from_millis(1))
+                && frame.serial == generation
+                && frame.pts_us >= target
+            {
+                assert!(frame.pts_us < target + 50_000);
+                break;
+            }
+        }
     }
 
     #[test]
