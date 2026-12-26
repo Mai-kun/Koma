@@ -1,5 +1,11 @@
 # Koma development roadmap
 
+## Wave 04 review snapshot
+
+The owner authorized [architecture and persistence](WAVE-04.md) and later requested the report before further testing. Earlier sequencing decisions below are historical. The independent architecture review found no remaining critical issue. Configuration and storage passed targeted checks. Commands and configurable shortcuts are integrated. Final acceptance for these areas and cross-mode restoration awaits separate Windows application launches and UI verification. WSL2 compilation was interrupted by request. Retain the Linux timeout and physical platform gaps.
+
+[Performance](PERFORMANCE.md) remains outstanding for Wave 06 with unchanged numerical gates. No Wave 04 measurements were completed. The [export design](EXPORT_READINESS.md) is available for review. Verify the release before deciding on Wave 05. Start with immutable input selection and packet-boundary eligibility, then validate timestamp and color parity before encoding. Wave 05 has not begun.
+
 ## Wave 03 authorized
 
 The owner authorized [image and audio development](WAVE-03.md) following Wave 02 functional acceptance for its tested scope. Wave 01 correctness passed. Startup, navigation and playback performance remain outstanding at the original targets. Wave 06 owns controlled acceptance and extended reliability tests. Wave 04 architecture and persistence require separate authorization.
