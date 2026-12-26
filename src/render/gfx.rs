@@ -86,11 +86,6 @@ pub struct GlassGfx {
     image_rt: Option<Rt>,
     /// Копия слоя после pre-пасса резкости (вход геометрического пасса).
     blit_rt: Option<Rt>,
-    /// Виньетка: RGBA16F-текстура 512×512 с запечённым на CPU множителем
-    /// (RGB = vig, может быть > 1 для светлой виньетки) + кэш ключа
-    /// (vignette, aspect). Программа - `ColorProg::vig`.
-    vig_tex: Option<glow::NativeTexture>,
-    vig_cache: (u32, u32),
     blur_a: Option<Rt>,
     blur_b: Option<Rt>,
 }
@@ -165,20 +160,6 @@ void main() {
 }
 "#;
 
-/// Вершинный шейдер виньеточного overlay-квада: прямоугольник задаётся
-/// NDC-uniform'ом (вся геометрия считается на CPU - в фрагментном шейдере
-/// только одна выборка, см. комментарий к FS_SHARPEN про драйвер NVIDIA).
-const VS_VIG: &str = r#"
-uniform vec4 u_ndc; // x0, y0, x1, y1 в NDC
-in vec2 a_pos;
-out vec2 v_uv;
-void main() {
-    vec2 t = a_pos * 0.5 + 0.5;
-    v_uv = t;
-    gl_Position = vec4(mix(u_ndc.xy, u_ndc.zw, t), 0.0, 1.0);
-}
-"#;
-
 /// Программа пасса трансформации: локации uniform'ов запрашиваются один раз
 /// при компиляции (перекомпиляции при движении ползунков нет - только
 /// glUniform).
@@ -188,16 +169,13 @@ struct ColorProg {
     /// Pre-пасс резкости (image_rt → blit_rt) и его uniform'ы.
     sharpen: glow::NativeProgram,
     u_sharp: Vec<Option<glow::NativeUniformLocation>>,
-    /// Виньеточный квад (VS_VIG + FS_COPY) и локация NDC-прямоугольника.
-    vig: glow::NativeProgram,
-    u_ndc: Option<glow::NativeUniformLocation>,
 }
 
 /// Имена uniform'ов pre-пасса резкости.
 const SHARPEN_UNIS: [&str; 3] = ["u_tex", "u_size", "u_sharpen"];
 
 /// Имена uniform'ов единого пасса трансформации (индексы = порядок записи).
-const GEO_UNIS: [&str; 14] = [
+const GEO_UNIS: [&str; 15] = [
     "u_tex",
     "u_size",
     "u_center",
@@ -212,6 +190,7 @@ const GEO_UNIS: [&str; 14] = [
     "u_temperature",
     "u_tint",
     "u_filter",
+    "u_vignette",
 ];
 
 impl ColorProg {
@@ -244,6 +223,8 @@ pub struct TransformUniforms {
     /// Резкость: 0..2 (0 - нейтрально; Unsharp Mask 3×3).
     pub sharpen: f32,
     pub filter: f32,
+    /// Vignette strength divided by squared half-diagonal in screen pixels.
+    pub vignette: f32,
     // Произвольный поворот (0° - тождественная матрица в шейдере).
     pub straighten_deg: f32,
     /// Зум автообрезки (>= 1; 1 - без масштабирования).
@@ -271,17 +252,19 @@ void main() {
     vec2 t = 1.0 / u_size;
     vec4 s = texture(u_tex, v_uv);
     vec3 c = s.rgb / max(s.a, 0.0039);
-    vec3 n0 = texture(u_tex, v_uv + vec2(-t.x, -t.y)).rgb;
-    vec3 n1 = texture(u_tex, v_uv + vec2( 0.0, -t.y)).rgb;
-    vec3 n2 = texture(u_tex, v_uv + vec2( t.x, -t.y)).rgb;
-    vec3 n3 = texture(u_tex, v_uv + vec2(-t.x,  0.0)).rgb;
-    vec3 n4 = texture(u_tex, v_uv + vec2( t.x,  0.0)).rgb;
-    vec3 n5 = texture(u_tex, v_uv + vec2(-t.x,  t.y)).rgb;
-    vec3 n6 = texture(u_tex, v_uv + vec2( 0.0,  t.y)).rgb;
-    vec3 n7 = texture(u_tex, v_uv + vec2( t.x,  t.y)).rgb;
-    vec3 blur = (c + n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7) / 9.0;
+    // Average premultiplied samples, then divide once by their total coverage.
+    vec4 sum = s;
+    sum += texture(u_tex, v_uv + vec2(-t.x, -t.y));
+    sum += texture(u_tex, v_uv + vec2( 0.0, -t.y));
+    sum += texture(u_tex, v_uv + vec2( t.x, -t.y));
+    sum += texture(u_tex, v_uv + vec2(-t.x,  0.0));
+    sum += texture(u_tex, v_uv + vec2( t.x,  0.0));
+    sum += texture(u_tex, v_uv + vec2(-t.x,  t.y));
+    sum += texture(u_tex, v_uv + vec2( 0.0,  t.y));
+    sum += texture(u_tex, v_uv + vec2( t.x,  t.y));
+    vec3 blur = sum.rgb / max(sum.a, 0.0039);
     c = clamp(c + u_sharpen * (c - blur), 0.0, 1.0);
-    o_color = vec4(c, s.a);
+    o_color = vec4(c * s.a, s.a);
 }
 "#;
 
@@ -289,13 +272,13 @@ void main() {
 /// Один фрагментный шейдер, все параметры uniform'ы (glUniform1f/2f/4f):
 /// ползунки двигаются мгновенно, БЕЗ перекомпиляции. Формулы точь-в-точь
 /// повторяют CPU-экспорт (`ColorAdjustment::transform_rgb` в
-/// src/render/image_edit.rs) - предпросмотр и файл идентичны.
+/// src/render/image_edit.rs).
 /// Источник - слой тайлов с premultiplied-альфой (прозрачный фон):
 /// RGB анпремультиплицируются; пустые углы поворота прозрачны.
 /// Конструкция безветвенная и без texelFetch/множественных выборок: на
 /// части драйверов NVIDIA такое сочетание с геометрией компилируется
 /// неверно (мусор вне центральной области кадра), поэтому резкость
-/// вынесена в FS_SHARPEN, а виньетка - в overlay-квад (draw_vignette).
+/// вынесена в FS_SHARPEN.
 const FS_GEO: &str = r#"
 uniform sampler2D u_tex;
 uniform vec2 u_size;     // размер окна, px
@@ -311,6 +294,7 @@ uniform float u_highlights;
 uniform float u_temperature;
 uniform float u_tint;
 uniform float u_filter;
+uniform float u_vignette;
 in vec2 v_uv;
 out vec4 o_color;
 
@@ -347,7 +331,7 @@ void main() {
     vec4 s = texture(u_tex, px / u_size);
     float a = s.a;
     vec3 c = s.rgb / max(a, 0.0039);
-    c = xform(c, 1.0);
+    c = xform(c, 1.0 + u_vignette * dot(d0, d0));
     o_color = vec4(c, a * ok.x * ok.y);
 }
 "#;
@@ -372,8 +356,6 @@ impl GlassGfx {
             scene: None,
             image_rt: None,
             blit_rt: None,
-            vig_tex: None,
-            vig_cache: (0, 0),
             blur_a: None,
             blur_b: None,
         }
@@ -495,23 +477,28 @@ impl GlassGfx {
             gl.disable(glow::SCISSOR_TEST);
             gl.disable(glow::BLEND);
 
-            // --- Pre-пасс резкости: image_rt → blit_rt (u_sharpen = 0 - копия).
-            gl.bind_framebuffer(
-                glow::DRAW_FRAMEBUFFER,
-                Some(glow::NativeFramebuffer(blit.fbo)),
-            );
-            gl.viewport(0, 0, img_rt.w, img_rt.h);
-            gl.use_program(Some(prog.sharpen));
-            if let Some(loc) = prog.sharp(1) {
-                gl.uniform_2_f32(Some(loc), img_rt.w as f32, img_rt.h as f32);
-            }
-            if let Some(loc) = prog.sharp(2) {
-                gl.uniform_1_f32(Some(loc), p.sharpen);
-            }
-            bind_texture(gl, img_rt.tex);
-            self.draw_quad(gl);
-            gl.use_program(None);
-            gl.bind_texture(glow::TEXTURE_2D, None);
+            let source = if p.sharpen > 0.0 {
+                gl.bind_framebuffer(
+                    glow::DRAW_FRAMEBUFFER,
+                    Some(glow::NativeFramebuffer(blit.fbo)),
+                );
+                gl.viewport(0, 0, img_rt.w, img_rt.h);
+                gl.use_program(Some(prog.sharpen));
+                if let Some(loc) = prog.sharp(1) {
+                    gl.uniform_2_f32(Some(loc), img_rt.w as f32, img_rt.h as f32);
+                }
+                if let Some(loc) = prog.sharp(2) {
+                    gl.uniform_1_f32(Some(loc), p.sharpen);
+                }
+                bind_texture(gl, img_rt.tex);
+                self.draw_quad(gl);
+                gl.use_program(None);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+
+                blit.tex
+            } else {
+                img_rt.tex
+            };
 
             gl.bind_framebuffer(
                 glow::DRAW_FRAMEBUFFER,
@@ -571,133 +558,11 @@ impl GlassGfx {
             if let Some(loc) = prog.geo(13) {
                 gl.uniform_1_f32(Some(loc), p.filter);
             }
-            bind_texture(gl, blit.tex);
+            if let Some(loc) = prog.geo(14) {
+                gl.uniform_1_f32(Some(loc), p.vignette);
+            }
+            bind_texture(gl, source);
             self.draw_quad(gl);
-            gl.disable(glow::BLEND);
-            gl.use_program(None);
-            gl.bind_texture(glow::TEXTURE_2D, None);
-        }
-    }
-
-    /// Гарантировать актуальность виньеточной текстуры: 512×512 RGBA16F,
-    /// RGB = множитель виньетки (может быть > 1 для светлой). Пересоздаётся
-    /// только при смене силы виньетки или пропорции отображаемой области
-    /// (зум масштабирует квад целиком - пересчёт не нужен).
-    ///
-    /// SAFETY: контекст current.
-    pub fn ensure_vignette(&mut self, gl: &glow::Context, vignette: f32, aspect: f32) {
-        let key = (vignette.to_bits(), aspect.to_bits());
-        if self.vig_cache == key && self.vig_tex.is_some() {
-            return;
-        }
-        {
-            const SIDE: usize = 512;
-            let aspect = aspect.max(0.05);
-            // Полудиагональ прямоугольника с пропорцией aspect (высота = 1).
-            let half_diag = 0.5 * (aspect * aspect + 1.0).sqrt();
-            let mut data = Vec::with_capacity(SIDE * SIDE * 4);
-            for j in 0..SIDE {
-                let v = j as f32 / (SIDE - 1) as f32;
-                for i in 0..SIDE {
-                    let u = i as f32 / (SIDE - 1) as f32;
-                    let dx = u * aspect - aspect / 2.0;
-                    let dy = v - 0.5;
-                    let r = ((dx * dx + dy * dy).sqrt() / half_diag).clamp(0.0, 2.0);
-                    let vig = (1.0 + vignette * r * r).clamp(0.0, 4.0);
-                    data.extend_from_slice(&[vig, vig, vig, 1.0]);
-                }
-            }
-            if self.vig_tex.is_none() {
-                // SAFETY: контекст current; новая текстура.
-                let tex = unsafe { gl.create_texture() }
-                    .map_err(|e| tracing::error!(target: "render", error = %e, "vig texture"))
-                    .ok();
-                let Some(tex) = tex else { return };
-                unsafe {
-                    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                    gl.tex_parameter_i32(
-                        glow::TEXTURE_2D,
-                        glow::TEXTURE_MIN_FILTER,
-                        glow::LINEAR as i32,
-                    );
-                    gl.tex_parameter_i32(
-                        glow::TEXTURE_2D,
-                        glow::TEXTURE_MAG_FILTER,
-                        glow::LINEAR as i32,
-                    );
-                    gl.tex_parameter_i32(
-                        glow::TEXTURE_2D,
-                        glow::TEXTURE_WRAP_S,
-                        glow::CLAMP_TO_EDGE as i32,
-                    );
-                    gl.tex_parameter_i32(
-                        glow::TEXTURE_2D,
-                        glow::TEXTURE_WRAP_T,
-                        glow::CLAMP_TO_EDGE as i32,
-                    );
-                    gl.bind_texture(glow::TEXTURE_2D, None);
-                }
-                self.vig_tex = Some(tex);
-            }
-            let Some(tex) = self.vig_tex else { return };
-            // SAFETY: контекст current; заливка содержимого (RGBA16F, float).
-            unsafe {
-                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                gl.tex_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    glow::RGBA16F as i32,
-                    SIDE as i32,
-                    SIDE as i32,
-                    0,
-                    glow::RGBA,
-                    glow::FLOAT,
-                    glow::PixelUnpackData::Slice(Some(bytemuck_slice(&data))),
-                );
-                gl.bind_texture(glow::TEXTURE_2D, None);
-            }
-            self.vig_cache = key;
-        }
-    }
-
-    /// Нарисовать виньеточный квад: множитель RGB = vig накладывается на
-    /// текущий FBO (сцену) умножением (blendFunc ZERO/SRC_COLOR) в
-    /// прямоугольнике отображаемой области. Прямоугольник - физические
-    /// пиксели окна, y вниз.
-    ///
-    /// SAFETY: контекст current; состояние восстанавливает вызывающий.
-    /// `rect` - (x, y, w, h) отображаемой области, физ. px окна (y вниз).
-    pub unsafe fn draw_vignette(
-        &self,
-        gl: &glow::Context,
-        rect: (f32, f32, f32, f32),
-        win: (f32, f32),
-    ) {
-        let (x, y, w, h) = rect;
-        let (win_w, win_h) = win;
-        let (Some(tp), Some(tex)) = (&self.transform, &self.vig_tex) else {
-            return;
-        };
-        let prog = tp.vig;
-        // NDC: x слева-направо, y переворачивается (окно y вниз → GL y вверх).
-        let nx0 = x / win_w * 2.0 - 1.0;
-        let nx1 = (x + w) / win_w * 2.0 - 1.0;
-        let ny0 = 1.0 - (y + h) / win_h * 2.0;
-        let ny1 = 1.0 - y / win_h * 2.0;
-        unsafe {
-            gl.viewport(0, 0, win_w as i32, win_h as i32);
-            gl.disable(glow::SCISSOR_TEST);
-            // dst = dst * src.rgb (умножение виньеточным множителем).
-            gl.enable(glow::BLEND);
-            gl.blend_func(glow::ZERO, glow::SRC_COLOR);
-            gl.use_program(Some(prog));
-            if let Some(loc) = tp.u_ndc.as_ref() {
-                gl.uniform_4_f32(Some(loc), nx0, ny0, nx1, ny1);
-            }
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(*tex));
-            self.draw_quad(gl);
-            gl.blend_func(glow::ONE, glow::ZERO);
             gl.disable(glow::BLEND);
             gl.use_program(None);
             gl.bind_texture(glow::TEXTURE_2D, None);
@@ -857,7 +722,7 @@ impl GlassGfx {
     /// SAFETY: контекст current.
     unsafe fn compile(gl: &glow::Context, is_es: bool, vs: &str, fs: &str) -> anyhow::Result<Prog> {
         let version = if is_es {
-            "#version 300 es\nprecision mediump float;\n"
+            "#version 300 es\nprecision highp float;\n"
         } else {
             "#version 330 core\n"
         };
@@ -931,17 +796,11 @@ impl GlassGfx {
                 .map(|n| gl.get_uniform_location(sharp.program, n))
                 .collect()
         };
-        // SAFETY: контекст current; программа виньеточного квада.
-        let vig = unsafe { Self::compile(gl, is_es, VS_VIG, FS_COPY)? };
-        // SAFETY: валидная слинкованная программа.
-        let u_ndc = unsafe { gl.get_uniform_location(vig.program, "u_ndc") };
         Ok(ColorProg {
             program: prog.program,
             u,
             sharpen: sharp.program,
             u_sharp,
-            vig: vig.program,
-            u_ndc,
         })
     }
 
@@ -1047,10 +906,6 @@ impl GlassGfx {
             if let Some(p) = self.transform.take() {
                 gl.delete_program(p.program);
                 gl.delete_program(p.sharpen);
-                gl.delete_program(p.vig);
-            }
-            if let Some(t) = self.vig_tex.take() {
-                gl.delete_texture(t);
             }
             if let Some(vbo) = self.vbo.take() {
                 gl.delete_buffer(vbo);

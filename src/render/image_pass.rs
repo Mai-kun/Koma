@@ -1176,34 +1176,23 @@ impl ImagePass {
         self.straighten_auto = auto;
     }
 
-    /// Зум автообрезки (>= 1): во сколько раз растянуть содержимое, чтобы
-    /// повернутый кадр накрыл ОКНО целиком (без клиньев фона по углам).
-    /// Окно обычно шире/уже изображения, поэтому покрытие считается от
-    /// размеров окна (в экспорте - от размеров кадра, см. rotate_cover_zoom).
+    /// Автообрезка покрывает кадр как при экспорте, независимо от размера окна.
     pub fn auto_crop_zoom(&self) -> f32 {
         if !self.straighten_auto || self.straighten.abs() < 1e-4 {
             return 1.0;
         }
         let (dw, dh) = self.display_dims();
-        let Some((win_w, win_h)) = self.last_viewport else {
-            return 1.0;
-        };
-        if dw == 0 || dh == 0 || win_w <= 0.0 || win_h <= 0.0 {
+        if dw == 0 || dh == 0 {
             return 1.0;
         }
-        let t = self.straighten.to_radians().abs();
-        let (c, s) = (t.cos(), t.sin());
-        let (wf, hf) = (dw as f32, dh as f32);
-        // Проекции углов ОКНА на оси повернутого кадра против полуразмеров
-        // кадра: максимум = зум покрытия (окно целиком внутри кадра).
-        let cover_x = (win_w * c + win_h * s) / wf;
-        let cover_y = (win_w * s + win_h * c) / hf;
-        cover_x.max(cover_y).max(1.0)
+        super::image_edit::rotate_cover_zoom_ext(dw as f32, dh as f32, self.straighten)
     }
 
     /// Активен ли GPU-пасс трансформации (цветокоррекция или поворот).
     fn transform_needed(&self) -> bool {
-        !self.color.is_neutral() || self.straighten.abs() > 1e-4
+        !self.color.is_neutral()
+            || self.straighten.abs() > 1e-4
+            || self.active.as_ref().is_some_and(|image| image.meta.alpha)
     }
 
     /// Миниатюра гистограммы активного изображения (UI-поток; для compare -
@@ -1668,7 +1657,8 @@ impl ImagePass {
         let params = placebo::pl_render_params {
             // Zero initialization selects PL_CLEAR_COLOR on API 7.
             background_color: [CLEAR_COLOR[0], CLEAR_COLOR[1], CLEAR_COLOR[2]],
-            background_transparency: 0.0, // непрозрачный letterbox
+            // Preserve coverage until the final blend over the selected background.
+            background_transparency: if transform { 1.0 } else { 0.0 },
             skip_target_clearing: true,
             color_adjustment: color_ptr,
             ..unsafe { zeroed() }
@@ -1849,6 +1839,8 @@ impl ImagePass {
                 tint: self.color.tint,
                 sharpen: self.color.sharpen,
                 filter: self.color.filter,
+                vignette: 4.0 * self.color.vignette
+                    / ((dw as f32 * scale).powi(2) + (dh as f32 * scale).powi(2)).max(f32::EPSILON),
                 straighten_deg: self.straighten,
                 zoom,
                 win_h,
@@ -1857,19 +1849,6 @@ impl ImagePass {
             };
             // SAFETY: контекст current; blend восстанавливает GlStateGuard.
             unsafe { self.gfx.apply_transform(gl, &unis) };
-
-            // Виньетка - overlay-квад с CPU-запечённой текстурой (умножение
-            // RGB), поверх изображения в сцене. Квад = отображаемая область
-            // с зумом автообрезки (виньетка масштабируется с контентом).
-            if self.color.vignette != 0.0 {
-                let (rw, rh) = (dw as f32 * scale * zoom, dh as f32 * scale * zoom);
-                let rx = dx + (dw as f32 * scale - rw) / 2.0;
-                let ry = dy + (dh as f32 * scale - rh) / 2.0;
-                let aspect = rw / rh.max(1.0);
-                self.gfx.ensure_vignette(gl, self.color.vignette, aspect);
-                // SAFETY: контекст current; blend/program восстанавливаются.
-                unsafe { self.gfx.draw_vignette(gl, (rx, ry, rw, rh), (win_w, win_h)) };
-            }
         }
 
         // Композит сцены на экран: резкий кадр целиком + размытая копия в
@@ -2689,6 +2668,30 @@ mod tests {
         assert!(pass.color().is_neutral());
         assert_eq!(pass.fit_mode(), FitMode::Fit);
         assert_eq!((pass.display_dims().0, pass.display_dims().1), (10, 8));
+    }
+
+    #[test]
+    fn straightened_crop_keeps_the_same_source_point_under_zoom() {
+        let mut pass = ImagePass::new();
+        pass.set_decoded(DecodedImage {
+            width: 300,
+            height: 250,
+            ..DecodedImage::default()
+        });
+        pass.set_crop(Some(Rect::new(20, 30, 200, 200)));
+        pass.set_straighten(45.0, true);
+        for side in [100.0, 400.0] {
+            pass.last_viewport = Some((side, side));
+            assert!((pass.auto_crop_zoom() - 2.0_f32.sqrt()).abs() < 1e-5);
+        }
+        // A point 30 source pixels to the right rotates down and right.
+        pass.pan_by(4.0, -6.0);
+        let cursor = (264.0, 254.0);
+        for factor in [1.0, 2.0] {
+            pass.zoom_at(factor, cursor.0, cursor.1);
+            let (x, y) = pass.window_to_image(cursor.0, cursor.1).unwrap();
+            assert!((x - 150.0).abs() < 1e-4 && (y - 130.0).abs() < 1e-4);
+        }
     }
 
     #[test]

@@ -314,7 +314,7 @@ const SEPIA_B: [f32; 3] = [0.272, 0.534, 0.131];
 
 /// Полная цветокоррекция: базовые параметры (семантика бывшего
 /// `pl_color_adjustment`) + дополнительные (этап 2). Формулы ТОЧНО
-/// совпадают с фрагментным шейдером `FS_TRANSFORM` (`src/render/gfx.rs`) —
+/// совпадают с фрагментным шейдером `FS_GEO` (`src/render/gfx.rs`) —
 /// предпросмотр на GPU и CPU-экспорт математически идентичны по построению.
 ///
 /// Все операции точечные (пиксель = функция пикселя + радиус виньетки),
@@ -419,11 +419,11 @@ impl ColorAdjustment {
         }
         let mut k = 1.0f32;
         if self.shadows != 0.0 {
-            let m = (1.0 - luma).max(0.0);
+            let m = 1.0 - luma.clamp(0.0, 1.0);
             k *= 1.0 + SHADOWS_GAIN * self.shadows * m * m;
         }
         if self.highlights != 0.0 {
-            let m = luma.max(0.0);
+            let m = luma.clamp(0.0, 1.0);
             k *= 1.0 + HIGHLIGHTS_GAIN * self.highlights * m * m;
         }
         if k != 1.0 {
@@ -546,10 +546,10 @@ fn sample_chan<T: Chan>(src: &[T], w: usize, h: usize, x: isize, y: isize, ch: u
 
 /// Резкость (Unsharp Mask 3×3): `out = c + amount·(c − box3×3(c))`.
 /// Пространственный проход, применяется ДО цветокоррекции (и на GPU —
-/// в том же порядке, см. `FS_TRANSFORM`). Края реплицируются (clamp),
+/// в том же порядке, см. `FS_SHARPEN`). Края реплицируются (clamp),
 /// как и CLAMP_TO_EDGE в шейдере.
 pub fn sharpen_pixels(pixels: &Pixels, width: u32, height: u32, amount: f32) -> Pixels {
-    if amount <= 0.0 || width < 3 || height < 3 {
+    if amount <= 0.0 || width == 0 || height == 0 {
         return pixels.clone();
     }
     match pixels {
@@ -564,27 +564,38 @@ fn sharpen_channels<T: Chan>(src: &[T], width: u32, height: u32, amount: f32) ->
     let mut out = Vec::with_capacity(src.len());
     for y in 0..h {
         for x in 0..w {
-            let mut c = [0.0f32; 3];
-            for (ch, cc) in c.iter_mut().enumerate() {
-                *cc = sample_chan(src, w, h, x as isize, y as isize, ch);
-            }
-            let mut blur = [0.0f32; 3];
-            for j in -1..=1isize {
-                for i in -1..=1isize {
-                    for (ch, b) in blur.iter_mut().enumerate() {
-                        *b += sample_chan(src, w, h, x as isize + i, y as isize + j, ch);
-                    }
-                }
-            }
-            for (ch, cc) in c.iter().enumerate() {
-                out.push(T::from_norm(cc + amount * (cc - blur[ch] / 9.0)));
-            }
-            // Альфа копируется без изменений.
-            let a = src[(y * w + x) * 4 + 3];
-            out.push(a);
+            out.extend(sharpen_at(src, w, h, x, y, amount));
         }
     }
     out
+}
+
+// Keep the same intermediate channel precision for export and the eyedropper.
+fn sharpen_at<T: Chan>(src: &[T], w: usize, h: usize, x: usize, y: usize, amount: f32) -> [T; 4] {
+    let i = (y * w + x) * 4;
+    let mut px = [src[i], src[i + 1], src[i + 2], src[i + 3]];
+    if amount <= 0.0 || px[3].to_norm() <= 0.0 {
+        return px;
+    }
+    let mut blur = [0.0; 3];
+    let mut coverage = 0.0;
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let sx = (x as isize + dx).clamp(0, w as isize - 1) as usize;
+            let sy = (y as isize + dy).clamp(0, h as isize - 1) as usize;
+            let start = (sy * w + sx) * 4;
+            let a = src[start + 3].to_norm().clamp(0.0, 1.0);
+            coverage += a;
+            for (ch, sum) in blur.iter_mut().enumerate() {
+                *sum += src[start + ch].to_norm() * a;
+            }
+        }
+    }
+    for (ch, sum) in blur.into_iter().enumerate() {
+        let c = px[ch].to_norm();
+        px[ch] = T::from_norm((c + amount * (c - sum / coverage)).clamp(0.0, 1.0));
+    }
+    px
 }
 
 /// Произвольный поворот (выравнивание горизонта) с билинейной выборкой.
@@ -689,52 +700,28 @@ pub fn sample_pixel(
     fy: f32,
     color: &ColorAdjustment,
 ) -> Option<[u8; 4]> {
-    if fx < 0.0 || fy < 0.0 || fx >= width as f32 || fy >= height as f32 {
+    if !(0.0..width as f32).contains(&fx) || !(0.0..height as f32).contains(&fy) {
         return None;
     }
     let (w, h) = (width as usize, height as usize);
-    let (x, y) = (fx.floor() as usize, fy.floor() as usize);
-    let idx = (y * w + x) * 4 + 3;
-    let alpha = match pixels {
-        Pixels::U8(v) => v[idx].to_norm(),
-        Pixels::U16(v) => v[idx].to_norm(),
-        Pixels::F32(v) => v[idx].clamp(0.0, 1.0),
-    };
-    // Выборка канала (кламп координат — края реплицируются, как в шейдере).
-    let chan = |dx: isize, dy: isize, ch: usize| -> f32 {
-        let (sx, sy) = (x as isize + dx, y as isize + dy);
-        match pixels {
-            Pixels::U8(v) => sample_chan(v, w, h, sx, sy, ch),
-            Pixels::U16(v) => sample_chan(v, w, h, sx, sy, ch),
-            Pixels::F32(v) => sample_chan(v, w, h, sx, sy, ch),
-        }
-    };
-    let mut rgb = [0.0f32; 3];
-    for (ch, c) in rgb.iter_mut().enumerate() {
-        *c = chan(0, 0, ch);
+    let (x, y) = (fx as usize, fy as usize);
+    if pixels.pixel_count() < w.checked_mul(h)? {
+        return None;
     }
-    if color.sharpen > 0.0 {
-        // Локальный box 3×3 по буферу (края реплицируются) — как в шейдере.
-        let mut blur = [0.0f32; 3];
-        for j in -1..=1isize {
-            for i in -1..=1isize {
-                for (ch, b) in blur.iter_mut().enumerate() {
-                    *b += chan(i, j, ch);
-                }
-            }
-        }
-        for (ch, c) in rgb.iter_mut().enumerate() {
-            *c += color.sharpen * (*c - blur[ch] / 9.0);
-        }
-    }
+    let amount = color.sharpen;
+    let [r, g, b, a] = match pixels {
+        Pixels::U8(v) => sharpen_at(v, w, h, x, y, amount).map(Chan::to_norm),
+        Pixels::U16(v) => sharpen_at(v, w, h, x, y, amount).map(Chan::to_norm),
+        Pixels::F32(v) => sharpen_at(v, w, h, x, y, amount),
+    };
     Some(finish_sample(
-        rgb,
+        [r, g, b],
         color,
         x,
         y,
         width,
         height,
-        alpha * 255.0,
+        a * 255.0,
     ))
 }
 
@@ -801,6 +788,9 @@ impl Histogram {
 pub fn compute_histogram(rgba: &[u8]) -> Histogram {
     let mut h = Histogram::default();
     for px in rgba.as_chunks::<4>().0 {
+        if px[3] == 0 {
+            continue;
+        }
         let (r, g, b) = (px[0] as usize, px[1] as usize, px[2] as usize);
         h.r[r] += 1;
         h.g[g] += 1;
@@ -1128,13 +1118,15 @@ impl ExportFormat {
 /// кодирование выбранного формата. Без FFmpeg (zune-image + свой BMP).
 ///
 /// Порядок и формулы совпадают с GPU-пайплайном (`image_pass.rs` +
-/// `FS_TRANSFORM` в gfx.rs): предпросмотр и экспорт идентичны по построению.
+/// `FS_GEO` в gfx.rs): предпросмотр и экспорт идентичны по построению.
 ///
 /// Цветокоррекция применяется в родном пространстве буфера: для 8/16-бит —
 /// в гамма-кодированном sRGB (как в GPU-пайплайне), для float HDR — в
 /// линейном свете (transfer LINEAR), до приведения к 8 битам.
 /// Для JPEG/WebP/BMP 16-битные и float-источники предварительно приводятся
 /// к 8 битам; PNG сохраняет родную глубину (8/16 бит).
+/// Экспорт создаёт новое изображение из пикселей. EXIF (включая GPS
+/// и ориентацию), XMP и исходный ICC-профиль не копируются.
 #[allow(clippy::too_many_arguments)] // полный конвейер: буфер, геометрия, правки, формат
 pub fn export_pixels(
     pixels: &Pixels,
@@ -1179,6 +1171,17 @@ pub fn export_pixels(
         _ => (cur, cur_w, cur_h),
     };
 
+    // 2.3 Резкость (Unsharp Mask 3×3) — до цветокоррекции, как на GPU.
+    let owned_sharp: Option<Pixels> = if color.sharpen > 0.0 {
+        Some(sharpen_pixels(cur, cur_w, cur_h, color.sharpen))
+    } else {
+        None
+    };
+    let cur = match &owned_sharp {
+        Some(sharp) => sharp,
+        None => cur,
+    };
+
     // 2.5 Произвольный поворот (выравнивание горизонта) — билинейная
     // выборка, размеры кадра сохраняются (как на GPU).
     let owned_rot: Option<Pixels> = if straighten.abs() > 1e-4 {
@@ -1195,17 +1198,6 @@ pub fn export_pixels(
     let (cur, cur_w, cur_h) = match &owned_rot {
         Some(rot) => (rot, cur_w, cur_h),
         None => (cur, cur_w, cur_h),
-    };
-
-    // 2.7 Резкость (Unsharp Mask 3×3) — до цветокоррекции, как на GPU.
-    let owned_sharp: Option<Pixels> = if color.sharpen > 0.0 {
-        Some(sharpen_pixels(cur, cur_w, cur_h, color.sharpen))
-    } else {
-        None
-    };
-    let cur = match &owned_sharp {
-        Some(sharp) => sharp,
-        None => cur,
     };
 
     // 3. Цветокоррекция в родном пространстве + приведение глубины.
@@ -2057,6 +2049,41 @@ mod tests {
         }
         .apply_u8(&mut v, 1, 1);
         assert_eq!(&v[..3], &[128, 100, 60]);
+    }
+
+    #[test]
+    fn sharpen_and_eyedropper_agree_for_thin_translucent_images() {
+        let pixels = Pixels::U8(vec![20, 20, 20, 128, 200, 200, 200, 128, 255, 0, 0, 0]);
+        let color = ColorAdjustment {
+            sharpen: 1.0,
+            brightness: 0.25,
+            gamma: 1.2,
+            vignette: -0.5,
+            ..Default::default()
+        };
+        let mut edited = sharpen_pixels(&pixels, 3, 1, color.sharpen).to_rgba8();
+        assert_eq!(&edited[..8], &[0, 0, 0, 128, 255, 255, 255, 128]);
+        color.apply_u8(&mut edited, 3, 1);
+        for (x, expected) in edited.chunks_exact(4).enumerate() {
+            assert_eq!(
+                sample_pixel(&pixels, 3, 1, x as f32, 0.0, &color).unwrap(),
+                expected
+            );
+        }
+        let hist = compute_histogram(&edited);
+        assert_eq!(hist.r.iter().sum::<u32>(), 2);
+        assert_eq!(hist.r, hist.g);
+        assert!(sample_pixel(&pixels, 3, 1, f32::NAN, 0.0, &color).is_none());
+    }
+
+    #[test]
+    fn highlights_mask_saturates_after_positive_exposure() {
+        let color = ColorAdjustment {
+            exposure: 1.0,
+            highlights: -1.0,
+            ..Default::default()
+        };
+        assert_eq!(color.transform_rgb([0.75; 3], 1.0), [0.375; 3]);
     }
 
     #[test]

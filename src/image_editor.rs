@@ -937,7 +937,19 @@ impl ImageEditor {
         let Pixels::U8(rgba) = thumb.pixels.as_ref() else {
             return;
         };
-        let mut px = rgba.clone();
+        let mut px = if color.sharpen > 0.0 {
+            let Pixels::U8(sharp) = crate::render::image_edit::sharpen_pixels(
+                thumb.pixels.as_ref(),
+                thumb.width,
+                thumb.height,
+                color.sharpen,
+            ) else {
+                return;
+            };
+            sharp
+        } else {
+            rgba.clone()
+        };
         color.apply_u8(&mut px, thumb.width, thumb.height);
         let hist = compute_histogram(&px);
         let img = render_histogram(&hist, HIST_W, HIST_H);
