@@ -21,7 +21,7 @@ impl Default for AudioEditState {
             fade_in_sec: 0.0,
             fade_out_sec: 0.0,
             gain_db: 0.0,
-            include_eq_and_speed: true,
+            include_eq_and_speed: false,
         }
     }
 }
@@ -32,6 +32,7 @@ pub struct AudioEditHistory {
     undo_stack: Vec<AudioEditState>,
     redo_stack: Vec<AudioEditState>,
     current: AudioEditState,
+    checkpoint: AudioEditState,
 }
 
 impl AudioEditHistory {
@@ -39,12 +40,21 @@ impl AudioEditHistory {
         Self {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            checkpoint: initial.clone(),
             current: initial,
         }
     }
 
     pub fn current(&self) -> &AudioEditState {
         &self.current
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.current != self.checkpoint
+    }
+
+    pub fn mark_exported(&mut self, snapshot: AudioEditState) {
+        self.checkpoint = snapshot;
     }
 
     pub fn can_undo(&self) -> bool {
@@ -57,6 +67,9 @@ impl AudioEditHistory {
 
     pub fn push_state(&mut self, new_state: AudioEditState) {
         if self.current != new_state {
+            if self.undo_stack.len() == 128 {
+                self.undo_stack.remove(0);
+            }
             self.undo_stack.push(self.current.clone());
             self.redo_stack.clear();
             self.current = new_state;
@@ -220,4 +233,26 @@ mod tests {
         history.redo();
         assert_eq!(history.current().gain_db, 3.0);
     }
+}
+
+#[test]
+fn export_checkpoint_tracks_the_submitted_edit_across_branches() {
+    let mut history = AudioEditHistory::default();
+    for i in 1..=200 {
+        history.push_state(AudioEditState {
+            trim_end_sec: i as f64,
+            ..Default::default()
+        });
+    }
+    assert_eq!(history.undo_stack.len(), 128);
+    let submitted = history.current().clone();
+    history.undo();
+    history.mark_exported(submitted);
+    assert!(history.is_dirty());
+    history.redo();
+    assert!(!history.is_dirty());
+    history.undo();
+    history.push_state(AudioEditState::default());
+    assert!(history.is_dirty());
+    assert!(!history.can_redo());
 }

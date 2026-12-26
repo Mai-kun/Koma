@@ -583,6 +583,7 @@ export component MainWindow inherits Window {
     callback audio-export-select-bitrate(int);
     callback audio-export-browse();
     callback audio-export-start();
+    callback audio-export-completed();
     callback audio-export-cancel();
     callback audio-tags-title-edited(string);
     callback audio-tags-artist-edited(string);
@@ -2621,7 +2622,7 @@ export component MainWindow inherits Window {
             VerticalLayout {
                 padding: 14px;
                 spacing: 12px;
-                Text { text: "Сохранить изменения изображения?"; color: white; font-size: 16px; horizontal-alignment: center; }
+                Text { text: root.is-audio ? "Экспортировать изменения аудио?" : "Сохранить изменения изображения?"; color: white; font-size: 16px; horizontal-alignment: center; }
                 HorizontalLayout {
                     spacing: 6px;
                     for label[idx] in ["Отмена", "Сохранить как…", "Отбросить"]: Rectangle {

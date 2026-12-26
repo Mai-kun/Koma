@@ -2484,10 +2484,12 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     *open_image_slot.borrow_mut() = Some(Rc::clone(&open_image));
 
     // Навигация стрелками ←/→ (режим фото): соседнее изображение папки.
+    let audio_edit_history = Rc::new(RefCell::new(audio::edit::AudioEditHistory::default()));
     let pending_leave = Rc::new(RefCell::new(None));
     let discarding = Rc::new(Cell::new(false));
     // Decide before moving the playlist cursor or invalidating the current document.
     let can_leave: Rc<dyn Fn(LeaveImage) -> bool> = {
+        let history = Rc::clone(&audio_edit_history);
         let pending = Rc::clone(&pending_leave);
         let discard = Rc::clone(&discarding);
         let editor = Rc::clone(&editor);
@@ -2500,10 +2502,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             if pending.borrow().is_some() {
                 return false;
             }
-            if busy.get()
-                || editor.borrow().is_busy()
-                || (matches!(action, LeaveImage::Close) && ui.get_audio_export_exporting())
-            {
+            if busy.get() || editor.borrow().is_busy() || ui.get_audio_export_exporting() {
                 ui.set_status_text("Дождитесь завершения операции".into());
                 return false;
             }
@@ -2513,7 +2512,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             } else if ui.get_rename_open() || ui.get_overwrite_open() || ui.get_save_open() {
                 return false;
             }
-            if !discard.get() && editor.borrow().is_dirty() {
+            if !discard.get() && (editor.borrow().is_dirty() || history.borrow().is_dirty()) {
                 tracing::info!(target:"app", "unsaved image transition held");
                 *pending.borrow_mut() = Some(action);
                 ui.set_unsaved_open(true);
@@ -2580,7 +2579,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     let audio_timer = Rc::new(slint::Timer::default());
     let viz_timer = Rc::new(slint::Timer::default());
     let viz_processor = Rc::new(RefCell::new(None::<audio::visualizer::VisualizerProcessor>));
-    let audio_edit_history = Rc::new(RefCell::new(audio::edit::AudioEditHistory::default()));
+
     let export_formats = Rc::new(RefCell::new(Vec::<audio::export::AudioExportFormat>::new()));
     let export_cancel_flag = Rc::new(RefCell::new(None::<Arc<AtomicBool>>));
     let loop_a: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
@@ -2890,6 +2889,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let early_video = Rc::clone(&early_video);
         let first = Cell::new(true);
         let can_leave = Rc::clone(&can_leave);
+        let history = Rc::clone(&audio_edit_history);
         let generation = Arc::clone(&image_generation);
         let repeat = Rc::clone(&repeat_timer);
         let upgrade = Rc::clone(&upgrade_timer);
@@ -2933,6 +2933,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 return;
             }
             generation.fetch_add(1, Ordering::SeqCst);
+            *history.borrow_mut() = Default::default();
             repeat.stop();
             upgrade.stop();
             editor.borrow_mut().reset_for_new_file();
@@ -3604,6 +3605,21 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         ui.set_playing(false);
                     }
                     player::AudioEvent::Ended if player.borrow().has_video() => {}
+                    player::AudioEvent::Ended if ui.get_audio_edit_playing_selection() => {
+                        let start = audio_edit_history.borrow().current().trim_start_sec;
+                        let _ = player.borrow_mut().seek((start * 1.0e6) as u64);
+                    }
+                    player::AudioEvent::Ended
+                        if audio_edit_history.borrow().is_dirty()
+                            || ui.get_audio_export_exporting()
+                            || ui.get_audio_tags_open() =>
+                    {
+                        player.borrow_mut().pause();
+                        ui.set_playing(false);
+                        let _ = player.borrow_mut().seek(0);
+                        ui.set_position_sec(0.0);
+                        ui.set_position_text("0:00".into());
+                    }
                     player::AudioEvent::Ended => track_ended(),
                 }
             }
@@ -4076,6 +4092,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             ui.set_unsaved_open(false);
             tracing::info!(target:"app", choice, "unsaved image decision");
             match choice {
+                1 if ui.get_media_mode() == 2 => ui.invoke_audio_edit_open_export(),
                 1 => ui.invoke_save_requested(),
                 2 => {
                     discarding.set(true);
@@ -5639,15 +5656,19 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             ui.set_audio_edit_open(next_open);
             if next_open {
                 let dur = ui.get_duration_sec() as f64;
-                let initial = audio::edit::AudioEditState {
-                    trim_start_sec: 0.0,
-                    trim_end_sec: if dur > 0.0 { dur } else { 1.0 },
-                    fade_in_sec: 0.0,
-                    fade_out_sec: 0.0,
-                    gain_db: 0.0,
-                    include_eq_and_speed: true,
-                };
-                *history.borrow_mut() = audio::edit::AudioEditHistory::new(initial.clone());
+                if !dur.is_finite() || dur <= 0.0 {
+                    ui.set_audio_edit_open(false);
+                    ui.set_status_text("Для редактирования нужна длительность трека".into());
+                    return;
+                }
+                if history.borrow().current().trim_end_sec == 0.0 {
+                    *history.borrow_mut() =
+                        audio::edit::AudioEditHistory::new(audio::edit::AudioEditState {
+                            trim_end_sec: dur,
+                            ..Default::default()
+                        });
+                }
+                let initial = history.borrow().current().clone();
                 sync_audio_edit_ui(&ui, &history.borrow(), dur);
                 player.borrow().set_edit_preview(
                     true,
@@ -6147,6 +6168,14 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let history = Rc::clone(&audio_edit_history);
         let player = Rc::clone(&player);
         let weak = ui.as_weak();
+        let submitted = Rc::new(RefCell::new(None));
+        let snapshot = Rc::clone(&submitted);
+        let saved = Rc::clone(&history);
+        ui.on_audio_export_completed(move || {
+            if let Some(state) = snapshot.borrow_mut().take() {
+                saved.borrow_mut().mark_exported(state);
+            }
+        });
         ui.on_audio_export_start(move || {
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_audio_export_exporting() {
@@ -6171,6 +6200,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 return;
             };
             let edit_state = history.borrow().current().clone();
+            *submitted.borrow_mut() = Some(edit_state.clone());
             let dsp_params = Arc::clone(player.borrow().dsp_params());
 
             let options = audio::export::AudioExportOptions {
@@ -6209,6 +6239,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                             ui.set_audio_export_exporting(false);
                             match res {
                                 Ok(()) => {
+                                    ui.invoke_audio_export_completed();
                                     ui.set_audio_export_status("Готово!".into());
                                     ui.set_audio_export_open(false);
                                     ui.set_toast("Экспорт аудио завершён успешно".into());
@@ -7559,7 +7590,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     fade_in_sec: 0.0,
                     fade_out_sec: 0.0,
                     gain_db: 0.0,
-                    include_eq_and_speed: true,
+                    include_eq_and_speed: false,
                 };
                 *audio_edit_history.borrow_mut() = audio::edit::AudioEditHistory::new(initial);
                 sync_audio_edit_ui(&ui, &audio_edit_history.borrow(), dur);
