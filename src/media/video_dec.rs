@@ -809,11 +809,27 @@ pub fn finish_workers(unused: Option<VideoOpen>) -> anyhow::Result<()> {
         })?;
     // A native driver can ignore cancellation. Report the failure instead
     // of waiting forever or forcibly destroying another thread's objects.
-    let ok = completion
-        .recv_timeout(budget)
-        .map_err(|e| anyhow::anyhow!("video shutdown incomplete: {e}"))?;
+    let ok = wait_for_shutdown(&completion, budget)?;
     anyhow::ensure!(reaper.join().is_ok() && ok, "video worker panicked");
     Ok(())
+}
+
+// Terminal shutdown only. Never use this for ordinary media switches.
+fn wait_for_shutdown(completion: &Receiver<bool>, budget: Duration) -> anyhow::Result<bool> {
+    let result = completion.recv_timeout(budget);
+    #[cfg(target_os = "linux")]
+    if let Err(crossbeam_channel::RecvTimeoutError::Timeout) = result {
+        // A live VA worker can still execute driver code while normal process
+        // exit unloads Mesa. Report failure and skip user-space exit handlers.
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            b"video shutdown incomplete: native worker timeout\n",
+        );
+        // SAFETY: the event loop has exited and cancellation and the bounded
+        // join have failed. _exit takes only a status and terminates all threads.
+        unsafe { libc::_exit(1) }
+    }
+    result.map_err(|e| anyhow::anyhow!("video shutdown incomplete: {e}"))
 }
 
 /// Fixture tests share the same process-wide native worker registry.
@@ -2939,6 +2955,28 @@ mod tests {
         }
         assert!(!supported_subtitle("hdmv_pgs_subtitle"));
         assert!(supported_subtitle("mov_text"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_shutdown_timeout_reports_failure_in_child() {
+        const CHILD: &str = "KOMA_TEST_SHUTDOWN_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let (_live, pending) = bounded(1);
+            let _ = wait_for_shutdown(&pending, Duration::ZERO);
+            panic!("timeout returned into normal shutdown");
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "media::video_dec::tests::linux_shutdown_timeout_reports_failure_in_child",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&child.stderr).contains("native worker timeout"));
     }
 
     #[test]
