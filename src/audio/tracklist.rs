@@ -20,6 +20,7 @@ use lofty::probe::Probe;
 pub const COVER_PX: u32 = 40;
 /// Предел памяти на пиксели обложек (по задаче — ~24 МБ).
 const COVER_BUDGET: usize = 24 * 1024 * 1024;
+const MAX_TRACKS: usize = 8192;
 
 /// Метаданные одного трека (готовы для UI; чтение — только воркер).
 #[derive(Debug, Clone, Default)]
@@ -54,12 +55,16 @@ impl TrackMetaCache {
     }
 
     pub fn insert(&mut self, path: PathBuf, meta: TrackMeta) {
+        if let Some(previous) = self.map.remove(&path) {
+            self.used -= previous.cover_bytes();
+            self.order.retain(|entry| entry != &path);
+        }
         self.used += meta.cover_bytes();
         self.order.push_back(path.clone());
         self.map.insert(path, meta);
         // Вытеснение: обложки 40×40 крошечные, лимит достигается только
         // на очень больших папках — простого FIFO достаточно.
-        while self.used > COVER_BUDGET {
+        while self.used > COVER_BUDGET || self.map.len() > MAX_TRACKS {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
@@ -96,23 +101,29 @@ pub fn read_track_meta(path: &Path) -> anyhow::Result<TrackMeta> {
     };
     if let Some(tag) = tag {
         if let Some(t) = tag.title() {
-            meta.title = t.to_string();
+            meta.title = t.chars().take(512).collect();
         }
         if let Some(a) = tag.artist() {
-            meta.artist = a.to_string();
+            meta.artist = a.chars().take(512).collect();
         }
-        // Первая картинка с данными (front cover обычно первая).
-        if let Some(bytes) = tag
-            .pictures()
+    }
+    let pictures = || {
+        tagged
+            .tags()
             .iter()
-            .map(|p| p.data())
-            .find(|d| !d.is_empty())
-            && let Some(cover) = cover_thumb(bytes)
-        {
-            meta.cover_rgba = Some(cover.rgba);
-            meta.cover_w = cover.width;
-            meta.cover_h = cover.height;
-        }
+            .flat_map(|tag| tag.pictures())
+            .filter(|p| !p.data().is_empty())
+    };
+    let front = lofty::picture::PictureType::CoverFront;
+    if let Some(cover) = pictures()
+        .filter(|p| p.pic_type() == front)
+        .chain(pictures().filter(|p| p.pic_type() != front))
+        .take(4)
+        .find_map(|p| cover_thumb(p.data()))
+    {
+        meta.cover_rgba = Some(cover.rgba);
+        meta.cover_w = cover.width;
+        meta.cover_h = cover.height;
     }
     Ok(meta)
 }
@@ -123,10 +134,36 @@ struct SmallThumb {
     rgba: Vec<u8>,
 }
 
+/// Embedded artwork is optional. Reject oversized headers before allocating
+/// the image, including for the full-size view.
+pub fn decode_cover(bytes: &[u8]) -> anyhow::Result<crate::render::image_pass::DecodedImage> {
+    use zune_core::{bytestream::ZCursor, options::DecoderOptions};
+    use zune_image::codecs::ImageFormat;
+    anyhow::ensure!(bytes.len() <= 16 * 1024 * 1024, "обложка превышает 16 МиБ");
+    let (format, source) = ImageFormat::guess_format(ZCursor::new(bytes))
+        .ok_or_else(|| anyhow::anyhow!("неизвестный формат обложки"))?;
+    let options = DecoderOptions::default()
+        .set_max_width(4096)
+        .set_max_height(4096)
+        .png_set_decode_animated(false)
+        .jxl_set_decode_animated(false);
+    let mut decoder = format.decoder_with_options(source, options)?;
+    let header = decoder
+        .read_headers()?
+        .ok_or_else(|| anyhow::anyhow!("нет заголовка обложки"))?;
+    let (w, h) = header.dimensions();
+    anyhow::ensure!(
+        (1..=4096).contains(&w) && (1..=4096).contains(&h),
+        "недопустимый размер обложки"
+    );
+    drop(decoder);
+    crate::render::image_pass::decode_image_bytes(bytes)
+}
+
 /// Декод байтов обложки (zune-image, без FFmpeg) и даунскейл до
 /// вписывания в [`COVER_PX`]×[`COVER_PX`]. Ошибка — просто без обложки.
 fn cover_thumb(bytes: &[u8]) -> Option<SmallThumb> {
-    let img = crate::render::image_pass::decode_image_bytes(bytes).ok()?;
+    let img = decode_cover(bytes).ok()?;
     let (width, height) = (img.width, img.height);
     let scale = (COVER_PX as f32 / width.max(1) as f32)
         .min(COVER_PX as f32 / height.max(1) as f32)
@@ -153,6 +190,32 @@ fn cover_thumb(bytes: &[u8]) -> Option<SmallThumb> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cover_from_flac_and_invalid_artwork() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cover.flac");
+        let meta = read_track_meta(&file).unwrap();
+        assert_eq!((meta.cover_w, meta.cover_h), (16, 16));
+        assert_eq!(meta.cover_bytes(), 16 * 16 * 4);
+        assert!(cover_thumb(b"broken").is_none());
+        assert!(decode_cover(b"P6\n5000 5000\n255\n").is_err());
+    }
+
+    #[test]
+    fn replacement_retires_old_cover_and_queue_entry() {
+        let mut cache = TrackMetaCache::default();
+        let path = PathBuf::from("music.flac");
+        cache.insert(
+            path.clone(),
+            TrackMeta {
+                cover_rgba: Some(vec![1; 64]),
+                ..TrackMeta::default()
+            },
+        );
+        cache.insert(path, TrackMeta::default());
+        assert_eq!(cache.used_bytes(), 0);
+        assert_eq!(cache.order.len(), 1);
+    }
 
     /// Теги/длительность читаются из WAV без FFmpeg; обложки нет — поля пустые.
     #[test]

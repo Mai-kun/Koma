@@ -3,10 +3,12 @@
 //! Инвариант: выполняется строго в фоне (`audio-waveform` поток), не блокируя
 //! холодный старт и без инициализации FFmpeg для форматов, поддерживаемых `symphonia`.
 
-use std::collections::HashMap;
+use crate::files::FileVersion;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::codecs::audio::AudioDecoderOptions;
@@ -28,92 +30,224 @@ impl Default for WaveformPoint {
     }
 }
 
-static WAVEFORM_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Vec<WaveformPoint>>>>> = OnceLock::new();
+const MAX_BINS: usize = 4096;
+const CACHE_ENTRIES: usize = 64;
+type Peaks = Arc<Vec<WaveformPoint>>;
+type Callback = Box<dyn FnOnce(Peaks, u64) + Send>;
 
-fn get_cache() -> &'static Mutex<HashMap<PathBuf, Arc<Vec<WaveformPoint>>>> {
-    WAVEFORM_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+struct Request {
+    path: PathBuf,
+    bins: usize,
+    generation: u64,
+    callback: Callback,
 }
 
-/// Получить кэшированную волновую форму, если она уже построена.
-pub fn get_cached_waveform(path: &Path) -> Option<Arc<Vec<WaveformPoint>>> {
-    let guard = get_cache().lock().unwrap();
-    guard.get(path).cloned()
+struct Queue {
+    pending: Option<Request>,
+    running: bool,
 }
 
-/// Запустить расчёт волновой формы в фоне (с проверкой кэша).
+static QUEUE: Mutex<Queue> = Mutex::new(Queue {
+    pending: None,
+    running: false,
+});
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub fn is_current(generation: u64) -> bool {
+    GENERATION.load(Ordering::Acquire) == generation
+}
+
+pub fn cancel_waveform() {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+    queue.pending = None;
+}
+
+/// Only the current track needs analysis. One worker consumes the newest request.
+/// Check the generation again when applying an already queued UI event.
 pub fn request_waveform<F>(path: PathBuf, num_bins: usize, callback: F)
 where
-    F: FnOnce(Arc<Vec<WaveformPoint>>) + Send + 'static,
+    F: FnOnce(Peaks, u64) + Send + 'static,
 {
-    if let Some(cached) = get_cached_waveform(&path) {
-        callback(cached);
-        return;
-    }
-
-    std::thread::Builder::new()
-        .name("audio-waveform".into())
-        .spawn(move || {
-            let points = compute_waveform_peaks(&path, num_bins).unwrap_or_else(|err| {
-                tracing::warn!(target: "audio", path = %path.display(), error = %err, "ошибка расчёта волновой формы");
-                vec![WaveformPoint::default(); num_bins]
-            });
-            let arc = Arc::new(points);
-            {
-                let mut guard = get_cache().lock().unwrap();
-                guard.insert(path, Arc::clone(&arc));
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let generation = GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    queue.pending = Some(Request {
+        path,
+        bins: num_bins,
+        generation,
+        callback: Box::new(callback),
+    });
+    if !queue.running {
+        match std::thread::Builder::new()
+            .name("audio-waveform".into())
+            .spawn(worker)
+        {
+            Ok(_) => queue.running = true,
+            Err(error) => {
+                queue.pending = None;
+                tracing::warn!(target: "audio", %error, "не удалось запустить расчёт волновой формы");
             }
-            callback(arc);
-        })
-        .ok();
+        }
+    }
 }
 
-/// Расчёт карты пиков из сэмплов PCM в памяти (для тестов и экспорта).
-#[allow(dead_code)]
-pub fn compute_peaks_from_samples(
+fn worker() {
+    loop {
+        let request = {
+            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(request) = queue.pending.take() else {
+                queue.running = false;
+                return;
+            };
+            request
+        };
+        let Request {
+            path,
+            bins,
+            generation,
+            callback,
+        } = request;
+        let result = waveform(&path, bins, || is_current(generation));
+        if is_current(generation) {
+            match result {
+                Ok(points) => callback(points, generation),
+                Err(error) => {
+                    tracing::warn!(target: "audio", path = %path.display(), %error, "ошибка расчёта волновой формы")
+                }
+            }
+        }
+    }
+}
+
+#[derive(PartialEq)]
+struct CacheKey {
+    path: PathBuf,
+    version: FileVersion,
+    bins: usize,
+}
+
+static CACHE: Mutex<VecDeque<(CacheKey, Peaks)>> = Mutex::new(VecDeque::new());
+
+fn waveform(path: &Path, bins: usize, current: impl Fn() -> bool) -> anyhow::Result<Peaks> {
+    anyhow::ensure!(
+        (1..=MAX_BINS).contains(&bins),
+        "invalid waveform resolution"
+    );
+    let path = path.canonicalize()?;
+    let version = FileVersion::read(&path)?;
+    let key = CacheKey {
+        path,
+        version,
+        bins,
+    };
+    anyhow::ensure!(current(), "cancelled");
+    if let Some((_, points)) = CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, _)| k == &key)
+    {
+        return Ok(points.clone());
+    }
+    let points = Arc::new(compute_waveform_peaks(&key.path, bins, &current)?);
+    version.verify(&key.path)?;
+    anyhow::ensure!(current(), "cancelled");
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= CACHE_ENTRIES {
+        cache.pop_front();
+    }
+    cache.push_back((key, points.clone()));
+    Ok(points)
+}
+
+impl WaveformPoint {
+    fn merge(&mut self, point: Self) {
+        self.min = self.min.min(point.min);
+        self.max = self.max.max(point.max);
+    }
+}
+
+// Unknown duration and variable packet sizes are common. Compact adjacent
+// equal-length frame blocks in pairs, keeping at least 16 blocks per output
+// bin on long tracks. The last, partial block counts only its actual frames.
+struct Envelope {
+    blocks: Vec<WaveformPoint>,
+    frames: u64,
+    stride: u64,
+    bins: usize,
+}
+
+impl Envelope {
+    fn new(bins: usize) -> Self {
+        Self {
+            blocks: Vec::with_capacity(32 * bins),
+            frames: 0,
+            stride: 1,
+            bins,
+        }
+    }
+
+    fn extend(&mut self, samples: &[f32], channels: usize) {
+        for frame in samples.chunks_exact(channels) {
+            if self.frames.is_multiple_of(self.stride) {
+                if self.blocks.len() == 32 * self.bins {
+                    for i in 0..self.blocks.len() / 2 {
+                        let mut pair = self.blocks[2 * i];
+                        pair.merge(self.blocks[2 * i + 1]);
+                        self.blocks[i] = pair;
+                    }
+                    self.blocks.truncate(self.blocks.len() / 2);
+                    self.stride *= 2;
+                }
+                self.blocks.push(WaveformPoint::default());
+            }
+            if let Some(point) = self.blocks.last_mut() {
+                for &s in frame {
+                    if s.is_finite() {
+                        point.min = point.min.min(s).max(-1.);
+                        point.max = point.max.max(s).min(1.);
+                    }
+                }
+            }
+            self.frames += 1;
+        }
+    }
+
+    fn finish(self) -> Vec<WaveformPoint> {
+        let mut points = vec![WaveformPoint::default(); self.bins];
+        if self.frames == 0 {
+            return points;
+        }
+        let boundary = |b: usize| (b as u128 * self.frames as u128 / self.bins as u128) as u64;
+        for (i, point) in points.iter_mut().enumerate() {
+            let start = boundary(i);
+            let end = boundary(i + 1).max(start + 1);
+            for &block in
+                &self.blocks[(start / self.stride) as usize..end.div_ceil(self.stride) as usize]
+            {
+                point.merge(block);
+            }
+        }
+        points
+    }
+}
+
+#[cfg(test)]
+fn compute_peaks_from_samples(
     samples: &[f32],
     channels: usize,
     num_bins: usize,
 ) -> Vec<WaveformPoint> {
-    if num_bins == 0 {
-        return Vec::new();
-    }
-    let ch = channels.max(1);
-    let frames = samples.len() / ch;
-    if frames == 0 {
-        return vec![WaveformPoint::default(); num_bins];
-    }
-
-    let mut result = Vec::with_capacity(num_bins);
-    for b in 0..num_bins {
-        let start_f = b * frames / num_bins;
-        let end_f = ((b + 1) * frames / num_bins).max(start_f + 1).min(frames);
-        let mut min_val = 0.0_f32;
-        let mut max_val = 0.0_f32;
-
-        for f in start_f..end_f {
-            let idx = f * ch;
-            for c in 0..ch {
-                if idx + c < samples.len() {
-                    let s = samples[idx + c];
-                    if s < min_val {
-                        min_val = s;
-                    }
-                    if s > max_val {
-                        max_val = s;
-                    }
-                }
-            }
-        }
-        result.push(WaveformPoint {
-            min: min_val.clamp(-1.0, 0.0),
-            max: max_val.clamp(0.0, 1.0),
-        });
-    }
-    result
+    let mut envelope = Envelope::new(num_bins);
+    envelope.extend(samples, channels);
+    envelope.finish()
 }
 
-/// Построение карты пиков аудиофайла через symphonia (чистый Rust, без FFmpeg).
-pub fn compute_waveform_peaks(path: &Path, num_bins: usize) -> anyhow::Result<Vec<WaveformPoint>> {
+fn compute_waveform_peaks(
+    path: &Path,
+    num_bins: usize,
+    current: &impl Fn() -> bool,
+) -> anyhow::Result<Vec<WaveformPoint>> {
     let file = File::open(path)?;
     let mut hint = Hint::new();
     if let Some(ext) = path.extension() {
@@ -144,72 +278,29 @@ pub fn compute_waveform_peaks(path: &Path, num_bins: usize) -> anyhow::Result<Ve
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())?;
 
-    // Читаем пакетами и собираем локальные блоки min/max (например по ~1024 сэмплов)
-    let mut block_peaks: Vec<(f32, f32)> = Vec::new();
+    let mut envelope = Envelope::new(num_bins);
     let mut pcm_buf = Vec::new();
-
-    while let Ok(Some(packet)) = reader.next_packet() {
+    loop {
+        anyhow::ensure!(current(), "cancelled");
+        let Some(packet) = reader.next_packet()? else {
+            break;
+        };
         if packet.track_id != track_id {
             continue;
         }
-
-        let decoded = match decoder.decode(&packet) {
-            Ok(buf) => buf,
-            Err(symphonia::core::errors::Error::DecodeError(_)) => continue,
-            Err(symphonia::core::errors::Error::ResetRequired) => break,
-            Err(err) => return Err(err.into()),
-        };
-
+        let decoded = decoder.decode(&packet)?;
+        let channels = decoded.spec().channels().count();
+        anyhow::ensure!(channels != 0, "empty channel layout");
+        anyhow::ensure!(
+            decoded.frames().saturating_mul(channels) <= 4 * 1024 * 1024,
+            "oversized PCM packet"
+        );
         pcm_buf.clear();
         decoded.copy_to_vec_interleaved::<f32>(&mut pcm_buf);
-        if pcm_buf.is_empty() {
-            continue;
-        }
-
-        for chunk in pcm_buf.chunks(1024) {
-            let mut min_val = 0.0_f32;
-            let mut max_val = 0.0_f32;
-            for &s in chunk {
-                if s < min_val {
-                    min_val = s;
-                }
-                if s > max_val {
-                    max_val = s;
-                }
-            }
-            block_peaks.push((min_val, max_val));
-        }
+        envelope.extend(&pcm_buf, channels);
     }
-
-    if block_peaks.is_empty() {
-        return Ok(vec![WaveformPoint::default(); num_bins]);
-    }
-
-    // Ресемплируем block_peaks в целевые num_bins
-    let mut result = Vec::with_capacity(num_bins);
-    let total_blocks = block_peaks.len();
-    for b in 0..num_bins {
-        let start_i = b * total_blocks / num_bins;
-        let end_i = ((b + 1) * total_blocks / num_bins)
-            .max(start_i + 1)
-            .min(total_blocks);
-        let mut min_val = 0.0_f32;
-        let mut max_val = 0.0_f32;
-        for &(bl_min, bl_max) in &block_peaks[start_i..end_i] {
-            if bl_min < min_val {
-                min_val = bl_min;
-            }
-            if bl_max > max_val {
-                max_val = bl_max;
-            }
-        }
-        result.push(WaveformPoint {
-            min: min_val.clamp(-1.0, 0.0),
-            max: max_val.clamp(0.0, 1.0),
-        });
-    }
-
-    Ok(result)
+    anyhow::ensure!(envelope.frames > 0, "empty audio stream");
+    Ok(envelope.finish())
 }
 
 #[cfg(test)]
@@ -242,5 +333,49 @@ mod tests {
             assert!(p.min < -0.8);
             assert!(p.max > 0.8);
         }
+    }
+    #[test]
+    fn bounded_envelope_keeps_tail_and_ignores_packet_boundaries() {
+        let mut samples = vec![0.0; 200_002];
+        samples[100_001] = -1.;
+        samples[200_000] = 2.;
+        samples[200_001] = f32::NAN;
+        let mut envelope = Envelope::new(5);
+        for packet in samples.chunks(222) {
+            envelope.extend(packet, 2);
+            assert!(envelope.blocks.len() <= 160);
+        }
+        let peaks = envelope.finish();
+        assert_eq!(peaks, compute_peaks_from_samples(&samples, 2, 5));
+        assert_eq!(peaks[2].min, -1.);
+        assert_eq!(peaks[4].max, 1.);
+        assert_eq!(peaks[3], WaveformPoint::default());
+    }
+
+    #[test]
+    fn cached_waveform_checks_resolution_and_cancellation() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cover.flac");
+        let peaks = waveform(&file, 8, || true).unwrap();
+        assert!(Arc::ptr_eq(&peaks, &waveform(&file, 8, || true).unwrap()));
+        assert_eq!(waveform(&file, 9, || true).unwrap().len(), 9);
+        assert!(waveform(&file, 8, || false).is_err());
+        assert!(waveform(&file, usize::MAX, || true).is_err());
+    }
+
+    #[test]
+    fn replaced_source_does_not_reuse_peaks() {
+        let dir = std::env::temp_dir().join(format!("koma-waveform-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("track.flac");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cover.flac"),
+            &file,
+        )
+        .unwrap();
+        assert!(waveform(&file, 32, || true).is_ok());
+        std::fs::write(&file, b"broken").unwrap();
+        assert!(waveform(&file, 32, || true).is_err());
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }

@@ -1273,9 +1273,9 @@ fn request_track_meta(
         .filter(|m| m.kind == router::MediaKind::Audio)
         .and_then(|m| audio.iter().position(|p| *p == &m.path))
         .unwrap_or(0);
-    let mut order: Vec<usize> = Vec::with_capacity(n);
+    let mut order: Vec<usize> = Vec::with_capacity(49);
     order.push(cur);
-    for d in 1..n {
+    for d in 1..n.min(25) {
         if let Some(i) = cur.checked_add(d).filter(|i| *i < n) {
             order.push(i);
         }
@@ -1292,9 +1292,11 @@ fn request_track_meta(
         if !in_flight.borrow_mut().insert(path.clone()) {
             continue; // чтение уже идёт
         }
-        if jobs_tx.send(path).is_ok() {
-            requested += 1;
+        if let Err(err) = jobs_tx.try_send(path) {
+            in_flight.borrow_mut().remove(&err.into_inner());
+            break;
         }
+        requested += 1;
     }
     pending.set(pending.get() + requested);
     if requested > 0 {
@@ -2018,7 +2020,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         Rc::new(RefCell::new(audio::tracklist::TrackMetaCache::default()));
     let track_meta_pending = Rc::new(Cell::new(0usize));
     let track_meta_in_flight: Rc<RefCell<HashSet<PathBuf>>> = Rc::new(RefCell::new(HashSet::new()));
-    let (track_jobs_tx, track_jobs_rx) = crossbeam_channel::unbounded::<PathBuf>();
+    let (track_jobs_tx, track_jobs_rx) = crossbeam_channel::bounded::<PathBuf>(64);
     let (track_res_tx, track_res_rx) =
         crossbeam_channel::bounded::<(PathBuf, Option<audio::tracklist::TrackMeta>)>(64);
     // Предзагрузка соседей (±2) в LRU-кэш на 5 экранных прокси
@@ -2346,7 +2348,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             start_poll();
             let tx = tx.clone();
             std::thread::spawn(move || {
-                let result = render::image_pass::decode_image_bytes(&cover);
+                let result = audio::tracklist::decode_cover(&cover);
                 prof::mark_once("decode: обложка декодирована");
                 if let Err(err) = &result {
                     tracing::warn!(target: "audio", error = %err, "декодирование обложки не удалось");
@@ -3006,24 +3008,31 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                             ui.set_duration_text("0:00".into());
                             // Асинхронное построение карты пиков волновой формы (без блокировки UI и cold start)
                             let ui_w = ui.as_weak();
-                            audio::waveform::request_waveform(path.clone(), 240, move |peaks| {
-                                let ui_w = ui_w.clone();
-                                let _ = slint::invoke_from_event_loop(move || {
-                                    if let Some(ui) = ui_w.upgrade() {
-                                        let pts: Vec<WaveformPoint> = peaks
-                                            .iter()
-                                            .map(|p| WaveformPoint {
-                                                min: p.min,
-                                                max: p.max,
-                                            })
-                                            .collect();
-                                        ui.set_audio_waveform_points(slint::ModelRc::new(
-                                            slint::VecModel::from(pts),
-                                        ));
-                                        ui.set_audio_has_waveform(true);
-                                    }
-                                });
-                            });
+                            audio::waveform::request_waveform(
+                                path.clone(),
+                                240,
+                                move |peaks, generation| {
+                                    let ui_w = ui_w.clone();
+                                    let _ = slint::invoke_from_event_loop(move || {
+                                        if let Some(ui) = ui_w.upgrade() {
+                                            if !audio::waveform::is_current(generation) {
+                                                return;
+                                            }
+                                            let pts: Vec<WaveformPoint> = peaks
+                                                .iter()
+                                                .map(|p| WaveformPoint {
+                                                    min: p.min,
+                                                    max: p.max,
+                                                })
+                                                .collect();
+                                            ui.set_audio_waveform_points(slint::ModelRc::new(
+                                                slint::VecModel::from(pts),
+                                            ));
+                                            ui.set_audio_has_waveform(true);
+                                        }
+                                    });
+                                },
+                            );
                             wake_hud();
                             run_start_audio_poll(&start_audio_poll);
                             if ui.get_audio_viz_open() {
@@ -3697,7 +3706,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 Duration::from_millis(33),
                 move || {
                     let Some(ui) = weak.upgrade() else { return };
-                    if !ui.get_audio_viz_open() {
+                    if !ui.get_audio_viz_open() || ui.get_media_mode() != 2 {
                         timer_cb.stop();
                         return;
                     }
@@ -3759,7 +3768,6 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let track_meta_pending = Rc::clone(&track_meta_pending);
         let track_meta_in_flight = Rc::clone(&track_meta_in_flight);
         let track_res_rx = track_res_rx.clone();
-        let track_jobs = track_jobs_tx.clone();
         let tag_source = Rc::clone(&tag_source);
         let aux_poll: Rc<dyn Fn()> = Rc::new(move || {
             let Some(ui) = ui.upgrade() else { return };
@@ -3814,19 +3822,6 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             if tracklist_dirty && ui.get_audio_list_open() {
                 sync_audio_list(&ui, &playlist, &track_metas);
             }
-            // Панель открыта: ленивая догрузка - дозаявки на ещё не
-            // кэшированные треки (дальние - в последнюю очередь). Когда всё
-            // в кэше, заявок нет и aux-таймер останавливается (энергия).
-            if ui.get_audio_list_open() {
-                request_track_meta(
-                    &playlist,
-                    &track_metas,
-                    &track_meta_in_flight,
-                    &track_meta_pending,
-                    &track_jobs,
-                );
-            }
-
             // События файловых операций.
             while let Ok(ev) = fs_rx.try_recv() {
                 fs_busy.set(false);

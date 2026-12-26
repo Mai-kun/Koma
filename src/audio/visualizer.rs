@@ -44,21 +44,21 @@ impl VisualizerProcessor {
                 * (1.0 - (2.0 * std::f32::consts::PI * (i as f32) / (FFT_SIZE as f32 - 1.0)).cos());
         }
 
-        // Логарифмическое распределение полос от 35 Гц до ~16 кГц
-        let nyquist = (sample_rate as f32 * 0.5).min(20000.0);
-        let min_freq = 35.0_f32;
-        let max_freq = nyquist.min(16000.0);
-        let bin_hz = (sample_rate as f32) / (FFT_SIZE as f32);
-
+        // Reserve one FFT bin per band before distributing the rest
+        // logarithmically. A 512-point FFT cannot resolve 35 Hz at 48 kHz.
+        let bin_hz = sample_rate.max(1) as f32 / FFT_SIZE as f32;
+        let mut start = (35.0 / bin_hz)
+            .ceil()
+            .clamp(1., (FFT_SIZE / 2 - SPECTRUM_BANDS) as f32) as usize;
+        let end = ((16000.0 / bin_hz).ceil() as usize).clamp(start + SPECTRUM_BANDS, FFT_SIZE / 2);
+        let first = start;
+        let extra = end - first - SPECTRUM_BANDS;
         let mut band_bins = [(0, 0); SPECTRUM_BANDS];
         for (b, bin) in band_bins.iter_mut().enumerate() {
-            let f_low = min_freq * (max_freq / min_freq).powf(b as f32 / SPECTRUM_BANDS as f32);
-            let f_high =
-                min_freq * (max_freq / min_freq).powf((b + 1) as f32 / SPECTRUM_BANDS as f32);
-
-            let bin_start = ((f_low / bin_hz).floor() as usize).clamp(1, FFT_SIZE / 2 - 2);
-            let bin_end = ((f_high / bin_hz).ceil() as usize).clamp(bin_start + 1, FFT_SIZE / 2);
-            *bin = (bin_start, bin_end);
+            let fraction = (b + 1) as f32 / SPECTRUM_BANDS as f32;
+            let next = first + b + ((extra + 1) as f32).powf(fraction).round() as usize;
+            *bin = (start, next);
+            start = next;
         }
 
         Self {
@@ -79,9 +79,16 @@ impl VisualizerProcessor {
         let mut got_new_data = false;
 
         // Вычитываем все доступные сэмплы из lock-free кольца
-        while let Ok(sample) = self.consumer.pop() {
+        for _ in 0..self.consumer.slots() {
+            let Ok(sample) = self.consumer.pop() else {
+                break;
+            };
             if !is_paused {
-                self.buf[self.buf_idx] = sample;
+                self.buf[self.buf_idx] = if sample.is_finite() {
+                    sample.clamp(-1., 1.)
+                } else {
+                    0.
+                };
                 self.buf_idx = (self.buf_idx + 1) % FFT_SIZE;
                 got_new_data = true;
             }
@@ -111,7 +118,7 @@ impl VisualizerProcessor {
                 }
 
                 // Нормализация FFT (когерентный коэффициент усиления окна Ханна N / 4 для пика синуса 0 dBFS)
-                let norm_mag = max_mag / (FFT_SIZE as f32 * 0.25);
+                let norm_mag = max_mag / ((FFT_SIZE - 1) as f32 * 0.25);
                 // Наклон частотной шкалы (+0.25 dB на полосу) для естественного баланса высоких частот
                 let tilt_db = (b as f32) * 0.25;
                 let db = 20.0 * (norm_mag + 1e-6).log10() + tilt_db;
@@ -124,10 +131,14 @@ impl VisualizerProcessor {
                 if target > self.levels[b] {
                     self.levels[b] = self.levels[b] * 0.35 + target * 0.65;
                 } else {
-                    self.levels[b] = (self.levels[b] * 0.82 - 0.008).max(0.0);
+                    self.levels[b] = (self.levels[b] * 0.82 - 0.008).max(target);
                 }
             }
         } else {
+            if is_paused {
+                self.buf.fill(0.);
+                self.buf_idx = 0;
+            }
             // На паузе: полосы плавно затухают в 0
             for val in self.levels.iter_mut() {
                 *val = (*val * 0.80 - 0.015).max(0.0);
@@ -146,7 +157,10 @@ impl VisualizerProcessor {
     pub fn reset(&mut self) {
         self.levels.fill(0.0);
         self.buf.fill(0.0);
-        while self.consumer.pop().is_ok() {}
+        self.buf_idx = 0;
+        for _ in 0..self.consumer.slots() {
+            let _ = self.consumer.pop();
+        }
     }
 }
 
@@ -208,6 +222,27 @@ pub fn radix2_fft(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bands_are_disjoint_and_pause_clears_the_analysis_window() {
+        for rate in [8000, 44100, 48000, 96000, 192000] {
+            let (_, mut producer, consumer) = create_visualizer_channel();
+            let mut viz = VisualizerProcessor::new(consumer, rate);
+            assert!(viz.band_bins.windows(2).all(|pair| pair[0].1 == pair[1].0));
+            assert!(
+                viz.band_bins
+                    .iter()
+                    .all(|&(lo, hi)| lo > 0 && lo < hi && hi <= FFT_SIZE / 2)
+            );
+            for value in [1., f32::NAN, f32::INFINITY] {
+                producer.push(value).unwrap();
+            }
+            viz.update(false);
+            assert!(viz.buf.iter().all(|s| s.is_finite()));
+            viz.update(true);
+            assert_eq!(viz.buf, [0.; FFT_SIZE]);
+        }
+    }
 
     #[test]
     fn test_fft_impulse_flat_spectrum() {
