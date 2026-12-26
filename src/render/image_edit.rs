@@ -613,8 +613,7 @@ pub fn rotate_pixels(
     }
 }
 
-/// Зум покрытия для непрерывных размеров (GPU: размеры окна/кадра в px;
-/// CPU-пиксельные центры передают `w−1 × h−1`). k = max по углам кадра
+/// Зум покрытия по полным размерам кадра в пикселях. k = max по углам кадра
 /// max(2|x′|/w, 2|y′|/h) — свёрнуто в две формулы-члена.
 pub fn rotate_cover_zoom_ext(w: f32, h: f32, deg: f32) -> f32 {
     let t = deg.to_radians().abs();
@@ -631,15 +630,14 @@ fn rotate_channels<T: Chan>(
 ) -> Vec<T> {
     let (w, h) = (width as usize, height as usize);
     let (wf, hf) = (width as f32, height as f32);
-    // Пиксельно-центровые координаты: домен [0, w−1], центр (w−1)/2 —
-    // поэтому зум покрытия считается по полурасширениям (w−1, h−1).
+    // Границы кадра проходят на полпикселя за центрами крайних пикселей.
     let zoom = if auto_crop {
-        rotate_cover_zoom_ext(wf - 1.0, hf - 1.0, deg)
+        rotate_cover_zoom_ext(wf, hf, deg)
     } else {
         1.0
     };
     // Обратное отображение (экран → источник), y вниз, поворот по часовой.
-    let t = -deg.to_radians();
+    let t = deg.to_radians();
     let (c, s) = (t.cos(), t.sin());
     let (cx, cy) = ((wf - 1.0) / 2.0, (hf - 1.0) / 2.0);
     let mut out = Vec::with_capacity(src.len());
@@ -650,23 +648,29 @@ fn rotate_channels<T: Chan>(
             let sx = cx + (c * dx + s * dy) / zoom;
             let sy = cy + (-s * dx + c * dy) / zoom;
             // Внутри ли точка источника (иначе — прозрачный угол).
-            let inside = sx >= 0.0 && sx <= wf - 1.0 && sy >= 0.0 && sy <= hf - 1.0;
+            if !auto_crop && (sx < -0.5 || sx >= wf - 0.5 || sy < -0.5 || sy >= hf - 0.5) {
+                out.extend_from_slice(&[T::from_norm(0.0); 4]);
+                continue;
+            }
             let (x0, y0) = (sx.floor() as isize, sy.floor() as isize);
             let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
-            for ch in 0..3 {
-                let a = sample_chan(src, w, h, x0, y0, ch) * (1.0 - fx)
-                    + sample_chan(src, w, h, x0 + 1, y0, ch) * fx;
-                let b = sample_chan(src, w, h, x0, y0 + 1, ch) * (1.0 - fx)
-                    + sample_chan(src, w, h, x0 + 1, y0 + 1, ch) * fx;
-                out.push(T::from_norm(a * (1.0 - fy) + b * fy));
+            // Интерполяция с премультипликацией исключает цвет прозрачных соседей.
+            let mut rgb = [0.0; 3];
+            let mut alpha = 0.0;
+            for (ix, iy, weight) in [
+                (x0, y0, (1.0 - fx) * (1.0 - fy)),
+                (x0 + 1, y0, fx * (1.0 - fy)),
+                (x0, y0 + 1, (1.0 - fx) * fy),
+                (x0 + 1, y0 + 1, fx * fy),
+            ] {
+                let a = sample_chan(src, w, h, ix, iy, 3) * weight;
+                alpha += a;
+                for (ch, value) in rgb.iter_mut().enumerate() {
+                    *value += sample_chan(src, w, h, ix, iy, ch) * a;
+                }
             }
-            // Альфа: билинейная, за пределами источника — прозрачный угол.
-            let a0 = sample_chan(src, w, h, x0, y0, 3) * (1.0 - fx)
-                + sample_chan(src, w, h, x0 + 1, y0, 3) * fx;
-            let a1 = sample_chan(src, w, h, x0, y0 + 1, 3) * (1.0 - fx)
-                + sample_chan(src, w, h, x0 + 1, y0 + 1, 3) * fx;
-            let a = a0 * (1.0 - fy) + a1 * fy;
-            let alpha = if inside { a } else { 0.0 };
+            let inv = if alpha > 0.0 { alpha.recip() } else { 0.0 };
+            out.extend(rgb.map(|value| T::from_norm(value * inv)));
             out.push(T::from_norm(alpha.max(0.0)));
         }
     }
@@ -2077,6 +2081,36 @@ mod tests {
         let at = |x: usize, y: usize| v[(y * w as usize + x) * 4];
         assert!(at(3, 2) < 90, "тёмная сторона контрастнее: {}", at(3, 2));
         assert!(at(4, 2) > 165, "светлая сторона контрастнее: {}", at(4, 2));
+    }
+
+    #[test]
+    fn straighten_rotates_clockwise_without_bleeding_transparent_rgb() {
+        let mut pixels = [0, 0, 255, 0].repeat(9);
+        pixels[5 * 4..6 * 4].copy_from_slice(&[255, 0, 0, 255]);
+        let pixels = Pixels::U8(pixels);
+        for (deg, index) in [(45.0, 8), (-45.0, 2)] {
+            let rotated = rotate_pixels(&pixels, 3, 3, deg, true).to_rgba8();
+            assert_eq!(&rotated[index * 4..index * 4 + 4], &[255, 0, 0, 255]);
+            assert_eq!(&rotated[5 * 4..6 * 4], &[255, 0, 0, 64]);
+        }
+    }
+
+    #[test]
+    fn auto_crop_covers_single_pixel_axes() {
+        for (w, h) in [(1, 1), (1, 5), (5, 1)] {
+            let src = Pixels::U8([0, 100, 200, 255].repeat((w * h) as usize));
+            let rotated = rotate_pixels(&src, w, h, 30.0, true);
+            assert_eq!(rotated.to_rgba8(), src.to_rgba8());
+        }
+    }
+
+    #[test]
+    fn resize_filters_colors_with_alpha() {
+        let src = Pixels::U8(vec![255, 0, 0, 255, 0, 0, 255, 0]);
+        let dst = resize_pixels(&src, 2, 1, 3, 1, ResizeMethod::Bilinear).unwrap();
+        let rgba = dst.to_rgba8();
+        assert_eq!(&rgba[4..7], &[255, 0, 0]);
+        assert!((127..=128).contains(&rgba[7]));
     }
 
     #[test]

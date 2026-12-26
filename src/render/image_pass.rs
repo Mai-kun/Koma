@@ -1406,7 +1406,7 @@ impl ImagePass {
         let zoom = self.auto_crop_zoom();
         let (cx, cy) = (dx + dw as f32 * scale / 2.0, dy + dh as f32 * scale / 2.0);
         // Инверсия: поворот по часовой на θ (экран, y вниз) → R_s(−θ).
-        let t = -self.straighten.to_radians();
+        let t = self.straighten.to_radians();
         let (c, s) = (t.cos(), t.sin());
         let (ddx, ddy) = (x - cx, y - cy);
         let k = scale * zoom;
