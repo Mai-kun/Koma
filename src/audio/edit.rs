@@ -101,7 +101,7 @@ impl AudioEditHistory {
 /// Вычисляет пик фрагмента и возвращает gain в dB (в диапазоне -24.0 .. +24.0 dB).
 pub fn compute_normalization_gain(peak_amp: f32) -> f32 {
     const TARGET_LINEAR: f32 = 0.9885531; // 10^(-0.1 / 20)
-    if peak_amp <= 1e-6 {
+    if !peak_amp.is_finite() || peak_amp <= 1e-6 {
         return 0.0;
     }
     let gain_linear = TARGET_LINEAR / peak_amp;
@@ -110,52 +110,67 @@ pub fn compute_normalization_gain(peak_amp: f32) -> f32 {
 }
 
 /// Поиск пиковой амплитуды в interleaved PCM буфере.
-#[allow(dead_code)]
 pub fn find_peak_amplitude(pcm: &[f32]) -> f32 {
     let mut peak = 0.0_f32;
     for &s in pcm {
         let abs = s.abs();
-        if abs > peak {
+        if abs.is_finite() && abs > peak {
             peak = abs;
         }
     }
     peak
 }
 
-/// Применение фейдов (Fade In / Fade Out) и усиления (Gain) к PCM-буферу in-place.
-pub fn apply_edits_to_pcm(pcm: &mut [f32], sample_rate: u32, channels: u16, edit: &AudioEditState) {
-    let ch = channels.max(1) as usize;
-    let total_frames = pcm.len() / ch;
-    if total_frames == 0 {
-        return;
+/// Sample positions are relative to the selected source, before time stretching.
+pub(super) struct Fades {
+    attack: u64,
+    release: u64,
+}
+
+impl Fades {
+    pub(super) fn new(rate: u32, fade_in: f64, fade_out: f64) -> Self {
+        Self {
+            attack: (fade_in * f64::from(rate)).round() as u64,
+            release: (fade_out * f64::from(rate)).round() as u64,
+        }
     }
 
-    let _duration_sec = total_frames as f64 / sample_rate as f64;
-    let gain_linear = (10.0_f64.powf(edit.gain_db / 20.0)) as f32;
-    let fade_in_frames = (edit.fade_in_sec * sample_rate as f64).round() as usize;
-    let fade_out_frames = (edit.fade_out_sec * sample_rate as f64).round() as usize;
-
-    for frame in 0..total_frames {
-        let mut factor = gain_linear;
-
-        // Fade In
-        if fade_in_frames > 0 && frame < fade_in_frames {
-            let ramp = frame as f32 / fade_in_frames as f32;
-            factor *= ramp;
+    pub(super) fn factor(&self, frame: u64, length: u64) -> f32 {
+        let mut factor = 1.0;
+        if frame < self.attack {
+            factor *= frame as f32 / self.attack as f32;
         }
-
-        // Fade Out
-        if fade_out_frames > 0 && frame + fade_out_frames >= total_frames {
-            let frames_left = total_frames - frame;
-            let ramp = frames_left as f32 / fade_out_frames as f32;
-            factor *= ramp;
+        // The last included sample reaches zero, even for a one-frame fade.
+        let remaining = length.saturating_sub(1).saturating_sub(frame);
+        if remaining < self.release {
+            factor *= remaining as f32 / self.release as f32;
         }
+        factor
+    }
+}
 
-        let base = frame * ch;
-        for c in 0..ch {
-            if base + c < pcm.len() {
-                pcm[base + c] *= factor;
-            }
+pub(super) fn linear_gain(db: f32) -> f32 {
+    if db.is_finite() {
+        10.0_f32.powf(db.clamp(-24.0, 24.0) / 20.0)
+    } else {
+        1.0
+    }
+}
+
+/// Применение фейдов (Fade In / Fade Out) и усиления (Gain) к PCM-буферу in-place.
+pub fn apply_edits_to_pcm(pcm: &mut [f32], sample_rate: u32, channels: u16, edit: &AudioEditState) {
+    if channels == 0 || sample_rate == 0 {
+        return;
+    }
+    let frames = pcm.chunks_exact_mut(usize::from(channels));
+    let length = frames.len() as u64;
+    let gain = linear_gain(edit.gain_db as f32);
+    let fades = Fades::new(sample_rate, edit.fade_in_sec, edit.fade_out_sec);
+    for (frame, samples) in frames.enumerate() {
+        let factor = gain * fades.factor(frame as u64, length);
+        for sample in samples {
+            let value = *sample * factor;
+            *sample = if value.is_finite() { value } else { 0.0 };
         }
     }
 }
