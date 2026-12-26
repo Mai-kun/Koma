@@ -145,22 +145,36 @@ fn chapter_rows(ui: &MainWindow, info: &media::video_dec::VideoInfo) {
 
 /// Формат времени «MM:SS.ms» из секунд.
 fn fmt_time_ms(sec: f64) -> String {
-    let sec = sec.max(0.0);
-    let total_secs = sec.floor() as u64;
-    let ms = ((sec - sec.floor()) * 100.0).round() as u64;
-    let (m, s) = (total_secs / 60, total_secs % 60);
-    format!("{m:02}:{s:02}.{ms:02}")
+    let ticks = (sec.max(0.0) * 100.0).round() as u64;
+    format!(
+        "{:02}:{:02}.{:02}",
+        ticks / 6000,
+        ticks / 100 % 60,
+        ticks % 100
+    )
 }
 
-/// Разбор строки «MM:SS.ms» / «SS.ms» в секунды.
 fn parse_time_ms(s: &str) -> Option<f64> {
     let s = s.trim();
-    if let Some((min_str, sec_str)) = s.split_once(':') {
-        let min: f64 = min_str.parse().ok()?;
-        let sec: f64 = sec_str.parse().ok()?;
-        Some(min * 60.0 + sec)
+    let result = if let Some((minutes, seconds)) = s.split_once(':') {
+        let minutes = minutes.parse::<u64>().ok()?;
+        let seconds = seconds.parse::<f64>().ok()?;
+        if !(0.0..60.0).contains(&seconds) {
+            return None;
+        }
+        minutes as f64 * 60.0 + seconds
     } else {
-        s.parse::<f64>().ok()
+        s.parse::<f64>().ok()?
+    };
+    (result.is_finite() && result >= 0.0).then_some(result)
+}
+
+#[test]
+fn edit_times_carry_rounding_and_reject_invalid_bounds() {
+    assert_eq!(fmt_time_ms(59.999), "01:00.00");
+    assert_eq!(parse_time_ms("02:01.25"), Some(121.25));
+    for input in ["NaN", "inf", "-1", "1:60", "1:NaN", "1:-2"] {
+        assert_eq!(parse_time_ms(input), None);
     }
 }
 
@@ -5945,6 +5959,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let mut cur = history.borrow().current().clone();
             cur.trim_start_sec = s_sec.min(e_sec);
             cur.trim_end_sec = s_sec.max(e_sec);
+            if cur.trim_end_sec <= cur.trim_start_sec {
+                sync_audio_edit_ui(&ui, &history.borrow(), dur);
+                return;
+            }
             history.borrow_mut().push_state(cur.clone());
             sync_audio_edit_ui(&ui, &history.borrow(), dur);
             player.borrow().set_edit_preview(
@@ -5980,6 +5998,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 let dur = ui.get_duration_sec() as f64;
                 let mut cur = history.borrow().current().clone();
                 cur.trim_start_sec = sec.clamp(0.0, cur.trim_end_sec);
+                if cur.trim_end_sec <= cur.trim_start_sec {
+                    sync_audio_edit_ui(&ui, &history.borrow(), dur);
+                    return;
+                }
                 history.borrow_mut().push_state(cur.clone());
                 sync_audio_edit_ui(&ui, &history.borrow(), dur);
                 player.borrow().set_edit_preview(
@@ -6002,7 +6024,11 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             if let Some(sec) = parse_time_ms(&text) {
                 let dur = ui.get_duration_sec() as f64;
                 let mut cur = history.borrow().current().clone();
-                cur.trim_end_sec = sec.clamp(cur.trim_start_sec, dur);
+                cur.trim_end_sec = sec.clamp(cur.trim_start_sec, dur.max(cur.trim_start_sec));
+                if cur.trim_end_sec <= cur.trim_start_sec {
+                    sync_audio_edit_ui(&ui, &history.borrow(), dur);
+                    return;
+                }
                 history.borrow_mut().push_state(cur.clone());
                 sync_audio_edit_ui(&ui, &history.borrow(), dur);
                 player.borrow().set_edit_preview(
@@ -6029,6 +6055,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let dur = ui.get_duration_sec() as f64;
             let mut cur = history.borrow().current().clone();
             cur.trim_start_sec = cur_sec.clamp(0.0, cur.trim_end_sec);
+            if cur.trim_end_sec <= cur.trim_start_sec {
+                sync_audio_edit_ui(&ui, &history.borrow(), dur);
+                return;
+            }
             history.borrow_mut().push_state(cur.clone());
             sync_audio_edit_ui(&ui, &history.borrow(), dur);
             player.borrow().set_edit_preview(
@@ -6053,7 +6083,11 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 .map_or(0.0, |us| us as f64 / 1.0e6);
             let dur = ui.get_duration_sec() as f64;
             let mut cur = history.borrow().current().clone();
-            cur.trim_end_sec = cur_sec.clamp(cur.trim_start_sec, dur);
+            cur.trim_end_sec = cur_sec.clamp(cur.trim_start_sec, dur.max(cur.trim_start_sec));
+            if cur.trim_end_sec <= cur.trim_start_sec {
+                sync_audio_edit_ui(&ui, &history.borrow(), dur);
+                return;
+            }
             history.borrow_mut().push_state(cur.clone());
             sync_audio_edit_ui(&ui, &history.borrow(), dur);
             player.borrow().set_edit_preview(
@@ -6278,7 +6312,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let mut cur = history.borrow().current().clone();
             cur.include_eq_and_speed = on;
             history.borrow_mut().push_state(cur);
-            ui.set_audio_edit_include_eq_speed(on);
+            sync_audio_edit_ui(&ui, &history.borrow(), ui.get_duration_sec() as f64);
         });
     }
 
