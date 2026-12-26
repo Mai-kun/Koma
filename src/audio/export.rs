@@ -2,9 +2,8 @@
 //!
 //! Инварианты:
 //! 1. WAV (16 / 24 / 32f PCM) экспортируется на чистом Rust БЕЗ запуска FFmpeg.
-//! 2. FLAC / MP3 / M4A (AAC) / OGG (Opus/Vorbis) экспортируются через ленивый FFmpeg
-//!    (`FfmpegRuntime::get()`), который инициализируется ТОЛЬКО в момент экспорта в сжатый формат.
-//! 3. Проверка доступных энкодеров в системе (WAV доступен всегда, остальные — по наличию в FFmpeg).
+//! 2. Сжатые форматы проверяются и записываются одной программой ffmpeg.
+//! 3. Для вывода используем уже открытый файл, без повторного открытия по пути.
 //! 4. Фоновый экспорт с отменой и прогрессом.
 
 use std::fs::File;
@@ -16,8 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::audio::dsp::{DspProcessor, DspSharedParams};
 use crate::audio::edit::{AudioEditState, apply_edits_to_pcm};
-use crate::files::StagedFile;
-use crate::media::ffmpeg_lazy::FfmpegRuntime;
+use crate::files::{FileVersion, StagedFile};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WavBitDepth {
@@ -64,6 +62,7 @@ impl AudioExportFormat {
 /// Параметры экспорта аудио.
 #[derive(Clone, Debug)]
 pub struct AudioExportOptions {
+    pub source_version: Option<FileVersion>,
     pub format: AudioExportFormat,
     pub bitrate_kbps: u32, // для MP3 / AAC / OGG (например 320, 256, 192, 128)
     pub edit: AudioEditState,
@@ -72,6 +71,7 @@ pub struct AudioExportOptions {
 impl Default for AudioExportOptions {
     fn default() -> Self {
         Self {
+            source_version: None,
             format: AudioExportFormat::Wav16,
             bitrate_kbps: 320,
             edit: AudioEditState::default(),
@@ -79,45 +79,94 @@ impl Default for AudioExportOptions {
     }
 }
 
-/// Проверка доступных энкодеров в системе.
-/// WAV (16 / 24 / 32f) доступен ВСЕГДА (чистый Rust).
-/// Сжатые форматы проверяются через ленивый FFmpeg.
+fn ffmpeg() -> Command {
+    let mut command = Command::new("ffmpeg");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    command.args(["-hide_banner", "-nostdin"]);
+    command
+}
+
+fn cli_listing(option: &str) -> io::Result<String> {
+    let result = ffmpeg().arg(option).output()?;
+    if !result.status.success() {
+        return Err(io::Error::other(format!(
+            "ffmpeg {option}: {}",
+            result.status
+        )));
+    }
+    Ok(String::from_utf8_lossy(&result.stdout).into_owned())
+}
+
+fn compressed_formats(
+    encoders: &str,
+    muxers: &str,
+    protocols: &str,
+) -> Vec<(AudioExportFormat, &'static str, &'static str)> {
+    let mut formats = vec![];
+    // fd: keeps the staged handle seekable for M4A, FLAC and MP3 headers.
+    if !protocols
+        .split_once("Output:")
+        .is_some_and(|(_, output)| output.split_whitespace().any(|name| name == "fd"))
+    {
+        return formats;
+    }
+    let has_encoder = |encoder| {
+        encoders.lines().any(|line| {
+            let mut columns = line.split_whitespace();
+            columns
+                .next()
+                .is_some_and(|flags| flags.starts_with('A') && !flags.contains('X'))
+                && columns.next() == Some(encoder)
+        })
+    };
+    for (format, encoder, muxer) in [
+        (AudioExportFormat::Flac, "flac", "flac"),
+        (AudioExportFormat::Mp3, "libmp3lame", "mp3"),
+        (AudioExportFormat::Aac, "aac", "ipod"),
+        (
+            AudioExportFormat::Ogg,
+            if has_encoder("libopus") {
+                "libopus"
+            } else {
+                "libvorbis"
+            },
+            "ogg",
+        ),
+    ] {
+        if has_encoder(encoder)
+            && muxers
+                .lines()
+                .any(|line| line.split_whitespace().nth(1) == Some(muxer))
+        {
+            formats.push((format, encoder, muxer));
+        }
+    }
+    formats
+}
+
+fn cli_formats() -> io::Result<Vec<(AudioExportFormat, &'static str, &'static str)>> {
+    Ok(compressed_formats(
+        &cli_listing("-encoders")?,
+        &cli_listing("-muxers")?,
+        &cli_listing("-protocols")?,
+    ))
+}
+
 pub fn get_available_export_formats() -> Vec<AudioExportFormat> {
-    let mut list = vec![
+    let mut formats = vec![
         AudioExportFormat::Wav16,
         AudioExportFormat::Wav24,
         AudioExportFormat::Wav32Float,
     ];
-
-    if FfmpegRuntime::get().is_ok() {
-        use ffmpeg_sys_next as av;
-        unsafe {
-            // FLAC
-            if !av::avcodec_find_encoder_by_name(c"flac".as_ptr()).is_null() {
-                list.push(AudioExportFormat::Flac);
-            }
-            // MP3
-            if !av::avcodec_find_encoder_by_name(c"libmp3lame".as_ptr()).is_null()
-                || !av::avcodec_find_encoder_by_name(c"mp3".as_ptr()).is_null()
-            {
-                list.push(AudioExportFormat::Mp3);
-            }
-            // AAC
-            if !av::avcodec_find_encoder_by_name(c"aac".as_ptr()).is_null() {
-                list.push(AudioExportFormat::Aac);
-            }
-            // OGG / Vorbis / Opus
-            if !av::avcodec_find_encoder_by_name(c"libvorbis".as_ptr()).is_null()
-                || !av::avcodec_find_encoder_by_name(c"vorbis".as_ptr()).is_null()
-                || !av::avcodec_find_encoder_by_name(c"libopus".as_ptr()).is_null()
-                || !av::avcodec_find_encoder_by_name(c"opus".as_ptr()).is_null()
-            {
-                list.push(AudioExportFormat::Ogg);
-            }
-        }
+    match cli_formats() {
+        Ok(available) => formats.extend(available.into_iter().map(|(format, _, _)| format)),
+        Err(err) => tracing::warn!(%err, "ffmpeg CLI unavailable for compressed export"),
     }
-
-    list
+    formats
 }
 
 /// Запись RIFF/WAVE заголовка и PCM-сэмплов в поток (чистый Rust, без FFmpeg).
@@ -148,7 +197,8 @@ pub fn write_wav_stream<W: Write>(
         .ok()
         .and_then(|n| n.checked_mul(bytes_per_sample))
         .ok_or_else(invalid)?;
-    let riff_len = data_len.checked_add(36).ok_or_else(invalid)?;
+    let padding = data_len % 2;
+    let riff_len = data_len.checked_add(36 + padding).ok_or_else(invalid)?;
 
     let format_tag: u16 = match bit_depth {
         WavBitDepth::Pcm16 | WavBitDepth::Pcm24 => 1, // WAVE_FORMAT_PCM
@@ -198,6 +248,9 @@ pub fn write_wav_stream<W: Write>(
         }
     }
 
+    if padding != 0 {
+        writer.write_all(&[0])?;
+    }
     writer.flush()?;
     Ok(())
 }
@@ -225,6 +278,22 @@ pub fn write_wav_file(
     Ok(())
 }
 
+/// Analyze the selected source samples with fades and without existing gain.
+pub fn selection_gain(
+    path: &Path,
+    mut edit: AudioEditState,
+    cancel: &AtomicBool,
+) -> anyhow::Result<f32> {
+    let (mut samples, rate, channels) =
+        decode_audio_slice(path, edit.trim_start_sec, edit.trim_end_sec, cancel, |_| {})?;
+    anyhow::ensure!(!samples.is_empty(), "Пустое выделение");
+    edit.gain_db = 0.0;
+    apply_edits_to_pcm(&mut samples, rate, channels, &edit);
+    Ok(super::edit::compute_normalization_gain(
+        super::edit::find_peak_amplitude(&samples),
+    ))
+}
+
 /// Декодирование фрагмента аудиофайла в память (стерео interleaved PCM)
 /// с применением Trim [start..end].
 pub fn decode_audio_slice(
@@ -242,6 +311,13 @@ pub fn decode_audio_slice(
     use symphonia::core::meta::MetadataOptions;
     use symphonia::core::units::Time;
 
+    anyhow::ensure!(
+        trim_start_sec.is_finite()
+            && trim_start_sec >= 0.0
+            && trim_end_sec.is_finite()
+            && trim_end_sec > trim_start_sec,
+        "Некорректное выделение"
+    );
     let file = File::open(source_path)?;
     let mut hint = Hint::new();
     if let Some(ext) = source_path.extension() {
@@ -269,12 +345,12 @@ pub fn decode_audio_slice(
         _ => return Err(anyhow::anyhow!("не аудиодорожка")),
     };
 
-    let sample_rate = codec_params.sample_rate.unwrap_or(44100);
+    let sample_rate = codec_params.sample_rate.unwrap_or(0);
     let channels = codec_params
         .channels
         .as_ref()
         .map(|c| c.count() as u16)
-        .unwrap_or(2);
+        .unwrap_or(0);
 
     anyhow::ensure!(channels > 0 && sample_rate > 0, "некорректный аудиоформат");
     let mut decoder = symphonia::default::get_codecs()
@@ -304,6 +380,13 @@ pub fn decode_audio_slice(
         u64::MAX
     };
 
+    anyhow::ensure!(end_frame > start_frame, "Пустое выделение");
+    // Reserve room for the decoded selection, optional DSP and the encoder.
+    let max_samples = 64 * 1024 * 1024;
+    anyhow::ensure!(
+        (end_frame - start_frame) <= max_samples / u64::from(channels),
+        "Слишком длинное выделение (лимит PCM 256 МиБ)"
+    );
     let mut current_frame = 0u64;
     let expected_frames = if end_frame < u64::MAX {
         end_frame.saturating_sub(start_frame).max(1)
@@ -375,7 +458,8 @@ pub fn export_audio_async<P, C>(
     cancel_flag: Arc<AtomicBool>,
     on_progress: P,
     on_complete: C,
-) where
+) -> io::Result<()>
+where
     P: Fn(f32) + Send + 'static,
     C: FnOnce(Result<(), String>) + Send + 'static,
 {
@@ -395,6 +479,13 @@ pub fn export_audio_async<P, C>(
                     !target_path.try_exists()?,
                     "Файл уже существует. Выберите новое имя"
                 );
+                let source_version = match options.source_version {
+                    Some(version) => {
+                        version.verify(&source_path)?;
+                        version
+                    }
+                    None => FileVersion::read(&source_path)?,
+                };
                 // 1. Декодирование фрагмента
                 let (mut pcm, sample_rate, channels) = decode_audio_slice(
                     &source_path,
@@ -412,15 +503,22 @@ pub fn export_audio_async<P, C>(
                 apply_edits_to_pcm(&mut pcm, sample_rate, channels, &options.edit);
 
                 // 3. Опционально применение EQ и скорости
-                if options.edit.include_eq_and_speed && channels == 2 {
+                if options.edit.include_eq_and_speed {
+                    anyhow::ensure!(channels == 2, "Для эффектов EQ и скорости требуется стерео");
                     let mut dsp = DspProcessor::new(sample_rate);
                     dsp.set_sample_rate(sample_rate, &dsp_params);
-                    let mut dsp_out = Vec::with_capacity(pcm.len());
-                    dsp.process_packet(&pcm, &mut dsp_out, &dsp_params);
-                    dsp.finish(&mut dsp_out, &dsp_params);
-                    if !dsp_out.is_empty() {
-                        pcm = dsp_out;
+                    const MAX_SAMPLES: usize = 64 * 1024 * 1024;
+                    let estimated =
+                        (pcm.len() as f64 / f64::from(dsp_params.speed())).ceil() as usize;
+                    anyhow::ensure!(estimated <= MAX_SAMPLES, "Результат превышает 256 МиБ PCM");
+                    let mut dsp_out = Vec::new();
+                    dsp_out.try_reserve_exact(estimated)?;
+                    for chunk in pcm.chunks(8192) {
+                        anyhow::ensure!(!cancel_flag.load(Ordering::Relaxed), "экспорт отменён");
+                        dsp.process_packet(chunk, &mut dsp_out, &dsp_params);
                     }
+                    dsp.finish(&mut dsp_out, &dsp_params);
+                    pcm = dsp_out;
                 }
 
                 on_progress(0.8);
@@ -431,7 +529,7 @@ pub fn export_audio_async<P, C>(
 
                 // 4. Запись в целевой формат
                 anyhow::ensure!(!pcm.is_empty(), "нет аудиоданных");
-                let mut stage = StagedFile::write(&target_path, |file, temporary| {
+                let mut stage = StagedFile::write(&target_path, |file, _| {
                     match options.format {
                         AudioExportFormat::Wav16
                         | AudioExportFormat::Wav24
@@ -453,68 +551,44 @@ pub fn export_audio_async<P, C>(
                         | AudioExportFormat::Mp3
                         | AudioExportFormat::Aac
                         | AudioExportFormat::Ogg => {
-                            // Инициализируем ленивый FFmpeg
-                            FfmpegRuntime::get()
-                                .map_err(|e| anyhow::anyhow!("FFmpeg runtime error: {e}"))?;
-
-                            // Пишем временный WAV в pipe процесса ffmpeg
-                            let mut wav_bytes = Vec::new();
-                            write_wav_stream(
-                                &mut wav_bytes,
-                                &pcm,
-                                sample_rate,
-                                channels,
-                                WavBitDepth::Pcm16,
-                            )?;
-
-                            let mut cmd = Command::new("ffmpeg");
-                            cmd.arg("-y").arg("-f").arg("wav").arg("-i").arg("-"); // читаем из stdin
-
-                            match options.format {
-                                AudioExportFormat::Flac => {
-                                    cmd.arg("-c:a").arg("flac");
-                                }
-                                AudioExportFormat::Mp3 => {
-                                    cmd.arg("-c:a")
-                                        .arg("libmp3lame")
-                                        .arg("-b:a")
-                                        .arg(format!("{}k", options.bitrate_kbps));
-                                }
-                                AudioExportFormat::Aac => {
-                                    cmd.arg("-c:a")
-                                        .arg("aac")
-                                        .arg("-b:a")
-                                        .arg(format!("{}k", options.bitrate_kbps));
-                                }
-                                AudioExportFormat::Ogg => {
-                                    cmd.arg("-c:a")
-                                        .arg("libvorbis")
-                                        .arg("-b:a")
-                                        .arg(format!("{}k", options.bitrate_kbps));
-                                }
-                                _ => {}
+                            let (_, encoder, muxer) = cli_formats()?
+                                .into_iter()
+                                .find(|(format, _, _)| *format == options.format)
+                                .ok_or_else(|| anyhow::anyhow!("Энкодер ffmpeg недоступен"))?;
+                            let mut cmd = ffmpeg();
+                            cmd.args(["-v", "error", "-f", "wav", "-i", "pipe:0", "-c:a", encoder]);
+                            if options.format != AudioExportFormat::Flac {
+                                cmd.arg("-b:a").arg(format!("{}k", options.bitrate_kbps));
                             }
-
-                            let muxer = if options.format == AudioExportFormat::Aac {
-                                "ipod"
-                            } else {
-                                options.format.extension()
-                            };
-                            cmd.arg("-f")
-                                .arg(muxer)
-                                .arg(std::path::absolute(temporary)?);
-                            cmd.stdin(Stdio::piped())
-                                .stdout(Stdio::null())
+                            cmd.args(["-f", muxer, "fd:"])
+                                .stdin(Stdio::piped())
+                                .stdout(Stdio::from(file.try_clone()?))
                                 .stderr(Stdio::null());
 
                             let mut child = cmd.spawn()?;
-                            let mut stdin = child
+                            let stdin = child
                                 .stdin
                                 .take()
                                 .ok_or_else(|| io::Error::other("нет канала для FFmpeg"))?;
                             // Closing the child releases a blocked pipe writer on cancellation.
                             let status = std::thread::scope(|scope| -> anyhow::Result<_> {
-                                let writer = scope.spawn(move || stdin.write_all(&wav_bytes));
+                                let writer =
+                                    match std::thread::Builder::new().spawn_scoped(scope, || {
+                                        write_wav_stream(
+                                            &mut BufWriter::new(stdin),
+                                            &pcm,
+                                            sample_rate,
+                                            channels,
+                                            WavBitDepth::Float32,
+                                        )
+                                    }) {
+                                        Ok(writer) => writer,
+                                        Err(error) => {
+                                            let _ = child.kill();
+                                            let _ = child.wait();
+                                            return Err(error.into());
+                                        }
+                                    };
                                 let status = loop {
                                     match child.try_wait() {
                                         Ok(Some(status)) => break status,
@@ -536,6 +610,7 @@ pub fn export_audio_async<P, C>(
                                     .map_err(|_| io::Error::other("сбой записи FFmpeg"))??;
                                 Ok(status)
                             })?;
+                            anyhow::ensure!(file.metadata()?.len() > 0, "ffmpeg не записал данные");
                             if !status.success() {
                                 return Err(anyhow::anyhow!(
                                     "ffmpeg завершился с кодом {:?}",
@@ -548,6 +623,8 @@ pub fn export_audio_async<P, C>(
                     Ok(())
                 })?;
                 anyhow::ensure!(!cancel_flag.load(Ordering::Relaxed), "экспорт отменён");
+                source_version.verify(&source_path)?;
+                anyhow::ensure!(!cancel_flag.load(Ordering::Relaxed), "экспорт отменён");
                 stage.publish_new(&target_path)?;
                 on_progress(1.0);
                 Ok(())
@@ -555,12 +632,118 @@ pub fn export_audio_async<P, C>(
 
             on_complete(res.map_err(|e| e.to_string()));
         })
-        .ok();
+        .map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn export_fixture(
+        source: &Path,
+        target: &Path,
+        format: AudioExportFormat,
+        cancel: bool,
+        change: bool,
+    ) -> Result<(), String> {
+        let options = AudioExportOptions {
+            source_version: Some(FileVersion::read(source).unwrap()),
+            format,
+            bitrate_kbps: 128,
+            edit: AudioEditState {
+                trim_end_sec: 0.1,
+                ..Default::default()
+            },
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let change_path = source.to_owned();
+        export_audio_async(
+            source.to_owned(),
+            target.to_owned(),
+            options,
+            DspSharedParams::new(),
+            Arc::new(AtomicBool::new(cancel)),
+            move |progress| {
+                if change && progress >= 0.8 {
+                    std::fs::write(&change_path, b"changed").unwrap();
+                }
+            },
+            move |result| tx.send(result).unwrap(),
+        )
+        .unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap()
+    }
+
+    #[test]
+    fn cancelled_and_changed_sources_leave_no_export() {
+        let dir = crate::files::test_dir();
+        let source = dir.join("source.wav");
+        let target = dir.join("export.wav");
+        write_wav_file(&source, &[0.1; 9600], 48000, 2, WavBitDepth::Pcm16).unwrap();
+        for (cancel, change) in [(true, false), (false, true)] {
+            assert!(
+                export_fixture(&source, &target, AudioExportFormat::Wav16, cancel, change).is_err()
+            );
+            assert!(!target.exists());
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        assert_eq!(std::fs::read(source).unwrap(), b"changed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg CLI with compressed audio support"]
+    fn export_all_advertised_formats() {
+        let dir = crate::files::test_dir();
+        let source = dir.join("source.wav");
+        write_wav_file(&source, &[0.1; 9600], 48000, 2, WavBitDepth::Pcm16).unwrap();
+        let formats = get_available_export_formats();
+        assert!(formats.len() > 3);
+        for format in formats {
+            let target = dir.join(format!("экспорт-{format:?}.{}", format.extension()));
+            export_fixture(&source, &target, format, false, false).unwrap();
+            assert!(
+                ffmpeg()
+                    .args(["-v", "error", "-xerror", "-i"])
+                    .arg(&target)
+                    .args(["-map", "0:a:0", "-f", "null", "-"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            eprintln!(
+                "{format:?}: {} bytes",
+                std::fs::metadata(target).unwrap().len()
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cli_requires_matching_encoders_muxers_and_seekable_output() {
+        let encoders =
+            " A....D libopus Opus\n A....D aac AAC\n A..X.. vorbis experimental\n A....D mp3 other";
+        let muxers = " E ogg Ogg\n E mp3 MP3";
+        assert!(compressed_formats(encoders, muxers, "Input: fd Output: pipe").is_empty());
+        assert_eq!(
+            compressed_formats(encoders, muxers, "Output: fd"),
+            [(AudioExportFormat::Ogg, "libopus", "ogg")]
+        );
+        assert_eq!(
+            compressed_formats(" A....D libvorbis", muxers, "Output: fd"),
+            [(AudioExportFormat::Ogg, "libvorbis", "ogg")]
+        );
+    }
+
+    #[test]
+    fn wav24_pads_odd_data_without_counting_padding_as_audio() {
+        let mut bytes = Vec::new();
+        write_wav_stream(&mut bytes, &[1.0], 48000, 1, WavBitDepth::Pcm24).unwrap();
+        assert_eq!(bytes.len(), 48);
+        assert_eq!(&bytes[4..8], &40u32.to_le_bytes());
+        assert_eq!(&bytes[40..44], &3u32.to_le_bytes());
+        assert_eq!(&bytes[44..], &[255, 255, 127, 0]);
+    }
 
     #[test]
     fn wav_never_overwrites_or_publishes_invalid_input() {
@@ -571,6 +754,28 @@ mod tests {
         std::fs::write(&path, b"existing").unwrap();
         assert!(write_wav_file(&path, &[0.0; 2], 48000, 2, WavBitDepth::Pcm16).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn normalization_measures_both_channels_after_trim_and_fades() {
+        let dir = crate::files::test_dir();
+        let path = dir.join("peak.wav");
+        let mut pcm = vec![0.0; 9600];
+        pcm[0] = 1.0;
+        pcm[960] = 1.0;
+        pcm[4001] = -0.5;
+        write_wav_file(&path, &pcm, 48000, 2, WavBitDepth::Float32).unwrap();
+        let edit = AudioEditState {
+            trim_start_sec: 0.01,
+            trim_end_sec: 0.08,
+            fade_in_sec: 0.01,
+            gain_db: 8.0,
+            ..Default::default()
+        };
+        let gain = selection_gain(&path, edit, &AtomicBool::new(false)).unwrap();
+        assert!((gain - 5.9206).abs() < 0.001);
+        assert!(decode_audio_slice(&path, 0.1, 0.1, &AtomicBool::new(false), |_| {}).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

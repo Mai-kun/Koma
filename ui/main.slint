@@ -190,6 +190,7 @@ export component MainWindow inherits Window {
     in property <[string]> audio-export-formats: ["WAV 16-бит", "WAV 24-бит", "WAV 32f", "FLAC", "MP3", "M4A", "OGG"];
     in property <int> audio-export-selected-format: 0;
     in property <int> audio-export-selected-bitrate: 3;
+    in property <bool> audio-export-lossy;
     in property <bool> audio-export-exporting: false;
     in property <float> audio-export-progress: 0.0;
     in property <string> audio-export-status: "";

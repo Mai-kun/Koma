@@ -6259,49 +6259,98 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let player = Rc::clone(&player);
         let show_toast = Rc::clone(&show_toast);
         let weak = ui.as_weak();
+        let media = Rc::clone(&current_media);
+        let timer = Rc::new(slint::Timer::default());
+        let generation = Rc::clone(&playlist_generation);
         ui.on_audio_edit_normalize(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            let dur = ui.get_duration_sec() as f64;
-            let cur = history.borrow().current().clone();
-            let points = ui.get_audio_waveform_points();
-            let num_pts = points.row_count();
-            let s_ratio = if dur > 0.0 {
-                cur.trim_start_sec / dur
-            } else {
-                0.0
-            };
-            let e_ratio = if dur > 0.0 {
-                cur.trim_end_sec / dur
-            } else {
-                1.0
-            };
-            let mut peak: f32 = 0.0;
-            if num_pts > 0 {
-                let start_idx = ((s_ratio * num_pts as f64).floor() as usize).min(num_pts - 1);
-                let end_idx = ((e_ratio * num_pts as f64).ceil() as usize).min(num_pts);
-                for i in start_idx..end_idx {
-                    if let Some(pt) = points.row_data(i) {
-                        peak = peak.max(pt.min.abs()).max(pt.max.abs());
-                    }
-                }
+            if timer.running() {
+                return;
             }
-            if peak < 0.001 {
-                peak = 1.0;
+            let Some((path, router::MediaKind::Audio)) = media.borrow().clone() else {
+                return;
+            };
+            let state = history.borrow().current().clone();
+            let id = generation.get();
+            let generation = generation.clone();
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let stop = Arc::new(AtomicBool::new(false));
+            let cancel = stop.clone();
+            let selection = state.clone();
+            let Some(version) = player.borrow().music_version else {
+                show_toast("Не удалось проверить источник");
+                return;
+            };
+            if let Err(error) =
+                std::thread::Builder::new()
+                    .name("audio-peak".into())
+                    .spawn(move || {
+                        let result = (|| -> anyhow::Result<f32> {
+                            version.verify(&path)?;
+                            let gain = audio::export::selection_gain(&path, selection, &cancel)?;
+                            version.verify(&path)?;
+                            Ok(gain)
+                        })();
+                        let _ = tx.send(result);
+                    })
+            {
+                show_toast(&error.to_string());
+                return;
             }
-            let gain_db = audio::edit::compute_normalization_gain(peak) as f64;
-            let mut new_state = cur;
-            new_state.gain_db = gain_db;
-            history.borrow_mut().push_state(new_state.clone());
-            sync_audio_edit_ui(&ui, &history.borrow(), dur);
-            player.borrow().set_edit_preview(
-                true,
-                new_state.trim_start_sec as f32,
-                new_state.trim_end_sec as f32,
-                new_state.fade_in_sec as f32,
-                new_state.fade_out_sec as f32,
-                new_state.gain_db as f32,
+            show_toast("Анализ пиков…");
+            let (history, player, weak, toast) = (
+                history.clone(),
+                player.clone(),
+                weak.clone(),
+                show_toast.clone(),
             );
-            show_toast(&format!("Нормализация: {:+.1} dB", gain_db));
+            let tick = Rc::downgrade(&timer);
+            timer.start(
+                slint::TimerMode::Repeated,
+                Duration::from_millis(80),
+                move || {
+                    let Some(timer) = tick.upgrade() else { return };
+                    let Some(ui) = weak.upgrade() else {
+                        timer.stop();
+                        return;
+                    };
+                    if generation.get() != id
+                        || !ui.get_audio_edit_open()
+                        || history.borrow().current() != &state
+                        || ui.get_audio_export_open()
+                    {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    let result = match rx.try_recv() {
+                        Err(crossbeam_channel::TryRecvError::Empty) => return,
+                        Err(_) => Err(anyhow::anyhow!("Ошибка анализа")),
+                        Ok(result) => result,
+                    };
+                    timer.stop();
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let gain = match result {
+                        Ok(value) => value,
+                        Err(error) => {
+                            toast(&error.to_string());
+                            return;
+                        }
+                    };
+                    let mut next = state.clone();
+                    next.gain_db = gain as f64;
+                    history.borrow_mut().push_state(next);
+                    sync_audio_edit_ui(&ui, &history.borrow(), ui.get_duration_sec() as f64);
+                    player.borrow().set_edit_preview(
+                        true,
+                        state.trim_start_sec as f32,
+                        state.trim_end_sec as f32,
+                        state.fade_in_sec as f32,
+                        state.fade_out_sec as f32,
+                        gain,
+                    );
+                    toast(&format!("Нормализация: {gain:+.1} dB"));
+                },
+            );
         });
     }
     {
@@ -6321,34 +6370,75 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let export_formats = Rc::clone(&export_formats);
         let current_media = Rc::clone(&current_media);
         let weak = ui.as_weak();
+        let scan = Rc::new(slint::Timer::default());
+        let generation = Rc::clone(&playlist_generation);
         ui.on_audio_edit_open_export(move || {
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_audio_export_exporting() {
                 ui.set_audio_export_open(true);
                 return;
             }
-            let formats = audio::export::get_available_export_formats();
-            let format_labels: Vec<slint::SharedString> =
-                formats.iter().map(|f| f.label().into()).collect();
-            *export_formats.borrow_mut() = formats;
-            ui.set_audio_export_formats(slint::ModelRc::new(slint::VecModel::from(format_labels)));
-            ui.set_audio_export_selected_format(0);
-            ui.set_audio_export_selected_bitrate(3); // 256 kbps
-            ui.set_audio_export_exporting(false);
-            ui.set_audio_export_progress(0.0);
-            ui.set_audio_export_status(String::new().into());
-
-            if let Some((path, _)) = current_media.borrow().as_ref() {
-                let parent = path.parent().unwrap_or(Path::new(""));
-                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
-                let ext = export_formats
-                    .borrow()
-                    .first()
-                    .map_or("wav", |f| f.extension());
-                let default_output = parent.join(format!("{stem}_edited.{ext}"));
-                ui.set_audio_export_path(default_output.to_string_lossy().to_string().into());
+            if scan.running() {
+                return;
             }
-            ui.set_audio_export_open(true);
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let task = std::thread::Builder::new()
+                .name("audio-encoders".into())
+                .spawn(move || {
+                    let _ = tx.send(audio::export::get_available_export_formats());
+                });
+            if let Err(e) = task {
+                ui.set_status_text(e.to_string().into());
+                return;
+            }
+            let id = generation.get();
+            let generation = generation.clone();
+            let weak = ui.as_weak();
+            let current_media = current_media.clone();
+            let export_formats = export_formats.clone();
+            let timer = Rc::downgrade(&scan);
+            scan.start(
+                slint::TimerMode::Repeated,
+                Duration::from_millis(50),
+                move || {
+                    let formats = match rx.try_recv() {
+                        Ok(list) => list,
+                        Err(crossbeam_channel::TryRecvError::Empty) => return,
+                        Err(_) => Vec::new(),
+                    };
+                    if let Some(scan) = timer.upgrade() {
+                        scan.stop();
+                    }
+                    let Some(ui) = weak.upgrade() else { return };
+                    if generation.get() != id || ui.get_media_mode() != 2 {
+                        return;
+                    }
+                    let labels: Vec<SharedString> =
+                        formats.iter().map(|f| f.label().into()).collect();
+                    *export_formats.borrow_mut() = formats;
+                    ui.set_audio_export_formats(slint::ModelRc::new(slint::VecModel::from(labels)));
+                    ui.set_audio_export_selected_format(0);
+                    ui.set_audio_export_lossy(false);
+                    ui.set_audio_export_selected_bitrate(3); // 256 kbps
+                    ui.set_audio_export_exporting(false);
+                    ui.set_audio_export_progress(0.0);
+                    ui.set_audio_export_status(String::new().into());
+
+                    if let Some((path, _)) = current_media.borrow().as_ref() {
+                        let parent = path.parent().unwrap_or(Path::new(""));
+                        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
+                        let ext = export_formats
+                            .borrow()
+                            .first()
+                            .map_or("wav", |f| f.extension());
+                        let default_output = parent.join(format!("{stem}_edited.{ext}"));
+                        ui.set_audio_export_path(
+                            default_output.to_string_lossy().to_string().into(),
+                        );
+                    }
+                    ui.set_audio_export_open(true);
+                },
+            );
         });
     }
     {
@@ -6360,6 +6450,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let formats = export_formats.borrow();
             if let Some(fmt) = formats.get(idx) {
                 ui.set_audio_export_selected_format(idx as i32);
+                use audio::export::AudioExportFormat::{Aac, Mp3, Ogg};
+                ui.set_audio_export_lossy(matches!(fmt, Mp3 | Aac | Ogg));
                 let cur_path = PathBuf::from(ui.get_audio_export_path().as_str());
                 let new_path = cur_path.with_extension(fmt.extension());
                 ui.set_audio_export_path(new_path.to_string_lossy().to_string().into());
@@ -6428,14 +6520,19 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let Some((src_path, _)) = current_media.borrow().clone() else {
                 return;
             };
+            let Some(version) = player.borrow().music_version else {
+                ui.set_audio_export_status("Не удалось подтвердить исходный файл".into());
+                return;
+            };
             let edit_state = history.borrow().current().clone();
             *submitted.borrow_mut() = Some(edit_state.clone());
-            let dsp_params = Arc::clone(player.borrow().dsp_params());
+            let dsp_params = player.borrow().dsp_params().export_snapshot();
 
             let options = audio::export::AudioExportOptions {
                 format,
                 bitrate_kbps,
                 edit: edit_state,
+                source_version: Some(version),
             };
 
             let cancel = Arc::new(AtomicBool::new(false));
@@ -6447,7 +6544,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
 
             let ui_weak_progress = ui.as_weak();
             let ui_weak_complete = ui.as_weak();
-            audio::export::export_audio_async(
+            if let Err(err) = audio::export::export_audio_async(
                 src_path,
                 out_path,
                 options,
@@ -6481,7 +6578,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         }
                     });
                 },
-            );
+            ) {
+                ui.set_audio_export_exporting(false);
+                ui.set_audio_export_status(err.to_string().into());
+            }
         });
     }
     {
@@ -7869,31 +7969,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             }
             "tags" => ui.invoke_audio_toggle_tags(),
             "export" => {
-                let formats = audio::export::get_available_export_formats();
-                let format_labels: Vec<slint::SharedString> =
-                    formats.iter().map(|f| f.label().into()).collect();
-                *export_formats.borrow_mut() = formats;
-                ui.set_audio_export_formats(slint::ModelRc::new(slint::VecModel::from(
-                    format_labels,
-                )));
-                ui.set_audio_export_selected_format(0);
-                ui.set_audio_export_selected_bitrate(3); // 256 kbps
-                ui.set_audio_export_exporting(false);
-                ui.set_audio_export_progress(0.0);
-                ui.set_audio_export_status(String::new().into());
-                if let Some((path, _)) = current_media.borrow().as_ref() {
-                    let parent = path.parent().unwrap_or(Path::new(""));
-                    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
-                    let ext = export_formats
-                        .borrow()
-                        .first()
-                        .map_or("wav", |f| f.extension());
-                    let default_output = parent.join(format!("{stem}_edited.{ext}"));
-                    ui.set_audio_export_path(default_output.to_string_lossy().to_string().into());
-                } else {
-                    ui.set_audio_export_path("/tmp/track_edited.wav".into());
-                }
-                ui.set_audio_export_open(true);
+                ui.invoke_audio_edit_open_export();
                 tracing::info!(target: "app", "KOMA_PANEL=export: окно экспорта аудио");
             }
             "viz" => {

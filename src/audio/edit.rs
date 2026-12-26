@@ -180,6 +180,89 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preview_matches_exported_stereo_selection_with_speed_and_eq() {
+        use crate::audio::dsp::{DspProcessor, DspSharedParams};
+        use crate::audio::export::{
+            AudioExportFormat, AudioExportOptions, WavBitDepth, decode_audio_slice,
+            export_audio_async, write_wav_file,
+        };
+        use std::sync::{Arc, atomic::AtomicBool, mpsc};
+
+        let dir = crate::files::test_dir();
+        let source = dir.join("source.wav");
+        let target = dir.join("selection.wav");
+        let samples: Vec<_> = (0..960)
+            .flat_map(|i| [0.2 * (i as f32 * 0.1).cos(), -0.15])
+            .collect();
+        write_wav_file(&source, &samples, 48000, 2, WavBitDepth::Float32).unwrap();
+        let edit = AudioEditState {
+            trim_start_sec: 0.005,
+            trim_end_sec: 0.013,
+            fade_in_sec: 0.006,
+            fade_out_sec: 0.004,
+            gain_db: 4.0,
+            include_eq_and_speed: true,
+        };
+        let params = DspSharedParams::new();
+        params.set_edit_preview(true, 0.005, 0.013, 0.006, 0.004, 4.0);
+        params.set_speed(1.5);
+        params.set_preserve_pitch(false);
+        params.set_eq_enabled(true);
+        params.set_band(5, 3.0);
+        let mut dsp = DspProcessor::new(48000);
+        dsp.set_sample_rate(48000, &params);
+        dsp.reset_playback_pos(5000);
+        let mut preview = Vec::new();
+        for packet in samples[480..1248].chunks(94) {
+            dsp.process_packet(packet, &mut preview, &params);
+        }
+        dsp.finish(&mut preview, &params);
+
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        export_audio_async(
+            source,
+            target.clone(),
+            AudioExportOptions {
+                edit,
+                format: AudioExportFormat::Wav32Float,
+                ..Default::default()
+            },
+            params.export_snapshot(),
+            cancel.clone(),
+            |_| {},
+            move |result| tx.send(result).unwrap(),
+        )
+        .unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        let (export, rate, channels) =
+            decode_audio_slice(&target, 0.0, 0.01, &cancel, |_| {}).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!((rate, channels, export.len()), (48000, 2, 512));
+        assert_eq!(preview.len(), export.len());
+        assert!(find_peak_amplitude(&export) > 0.1);
+        for (i, (a, b)) in preview.iter().zip(export).enumerate() {
+            assert!((*a - b).abs() < 1e-5, "sample {i}: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn one_frame_fade_and_nonfinite_samples() {
+        let mut samples = [f32::NAN, 0.25, f32::INFINITY, -0.5, 0.9, 0.4];
+        assert_eq!(find_peak_amplitude(&samples), 0.9);
+        assert_eq!(compute_normalization_gain(f32::NAN), 0.0);
+        let edit = AudioEditState {
+            fade_out_sec: 1.0 / 48000.0,
+            gain_db: f64::NAN,
+            ..Default::default()
+        };
+        apply_edits_to_pcm(&mut samples, 48000, 2, &edit);
+        assert_eq!(samples, [0.0, 0.25, 0.0, -0.5, 0.0, 0.0]);
+    }
+
+    #[test]
     fn test_normalization_gain() {
         // Пик 1.0 -> целевой уровень -0.1 dBFS
         let g1 = compute_normalization_gain(1.0);
