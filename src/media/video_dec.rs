@@ -79,11 +79,98 @@ const AV_US: av::AVRational = av::AVRational {
     den: 1_000_000,
 };
 
+#[derive(Debug, Clone)]
+pub struct Chapter {
+    pub title: String,
+    pub start_us: u64,
+    pub end_us: Option<u64>,
+}
+
+fn chapter_time(ticks: i64, base: av::AVRational, origin: i64) -> Option<i64> {
+    if ticks == AV_NOPTS_VALUE || base.num <= 0 || base.den <= 0 {
+        return None;
+    }
+    let micros = i128::from(ticks) * i128::from(base.num) * 1_000_000 / i128::from(base.den);
+    i64::try_from(micros - i128::from(origin)).ok()
+}
+
+fn normalize_chapters(chapters: &mut Vec<Chapter>, duration: Option<u64>) {
+    if let Some(duration) = duration.filter(|&d| d > 0) {
+        chapters.retain(|c| c.start_us < duration);
+        for c in chapters.iter_mut() {
+            c.end_us = c.end_us.map(|e| e.min(duration));
+        }
+    }
+    chapters.sort_by_key(|c| c.start_us);
+    chapters.dedup_by_key(|c| c.start_us);
+    for c in chapters {
+        c.end_us = c.end_us.filter(|&end| end > c.start_us);
+    }
+}
+
+fn read_chapters(fmt: &ffi::AvFormat, origin: i64) -> Arc<[Chapter]> {
+    // SAFETY: demux owns this context until all chapter values have been copied.
+    let ctx = unsafe { &*fmt.as_ptr() };
+    let mut out = Vec::new();
+    if !ctx.chapters.is_null() {
+        for i in 0..ctx.nb_chapters.min(4096) as usize {
+            // SAFETY: the array has nb_chapters slots. Ignore null entries.
+            let Some(ch) = (unsafe { (*ctx.chapters.add(i)).as_ref() }) else {
+                continue;
+            };
+            let Some(start) = chapter_time(ch.start, ch.time_base, origin) else {
+                continue;
+            };
+            let end = chapter_time(ch.end, ch.time_base, origin);
+            if start < 0 && end.is_none_or(|e| e <= 0) {
+                continue;
+            }
+            // SAFETY: metadata belongs to the same live chapter.
+            let title = unsafe { dict_str(ch.metadata, b"title\0") }.unwrap_or_default();
+            out.push(Chapter {
+                title: title
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(160)
+                    .collect(),
+                start_us: start.max(0) as u64,
+                end_us: end.and_then(|e| u64::try_from(e).ok()),
+            });
+        }
+    }
+    normalize_chapters(&mut out, fmt.duration_us());
+    out.into()
+}
+
+#[test]
+fn chapter_times_share_origin_and_ignore_bad_tables() {
+    let ms = av::AVRational { num: 1, den: 1000 };
+    assert_eq!(chapter_time(2300, ms, 300_000), Some(2_000_000));
+    assert_eq!(chapter_time(-100, ms, -500_000), Some(400_000));
+    assert_eq!(chapter_time(0, av::AVRational { num: 1, den: 0 }, 0), None);
+    assert_eq!(chapter_time(AV_NOPTS_VALUE, ms, 0), None);
+    let mut chapters: Vec<_> = [(8, 22), (3, 2), (20, 21), (3, 9)]
+        .into_iter()
+        .map(|(start_us, end)| Chapter {
+            start_us,
+            end_us: Some(end),
+            title: String::new(),
+        })
+        .collect();
+    normalize_chapters(&mut chapters, Some(20));
+    assert_eq!(chapters.len(), 2);
+    assert_eq!(chapters[0].start_us, 3);
+    assert_eq!(chapters[0].end_us, None);
+    assert_eq!(chapters[1].end_us, Some(20));
+}
+
 /// Метаданные видеопотока (для UI и рендера).
 #[derive(Debug, Clone)]
 pub struct VideoInfo {
     pub external_names: Vec<String>,
     pub external_name: Option<String>,
+    pub chapters: Arc<[Chapter]>,
     pub width: u32,
     pub height: u32,
     /// Длительность контейнера, мкс (если известна).
@@ -1738,6 +1825,7 @@ fn demux_thread(
         let info = VideoInfo {
             external_name: external.as_ref().map(|sub| sub.name.clone()),
             external_names,
+            chapters: read_chapters(&fmt, base_us),
             width: u32::try_from(width).unwrap_or(0),
             height: u32::try_from(height).unwrap_or(0),
             duration_us: fmt.duration_us(),

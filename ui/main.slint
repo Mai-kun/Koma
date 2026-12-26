@@ -14,6 +14,7 @@
 // `hud-visible` (мышь, таймер в Rust), таймлайн/громкость - аудио.
 
 import { TitleBar } from "titlebar.slint";
+import { ListView } from "std-widgets.slint";
 import { Hud } from "hud.slint";
 import { SettingsOverlay } from "settings.slint";
 import { InfoPanel, InfoRow } from "info.slint";
@@ -88,6 +89,11 @@ export component MainWindow inherits Window {
     in property <string> position-text: "";
     in property <string> duration-text: "";
     in property <string> track-title: "";
+    in property <[string]> chapter-labels;
+    in property <[float]> chapter-marks;
+    in-out property <bool> chapters-open: false;
+    callback chapter-seek(int, int);
+    changed has-video => { if !root.has-video { root.chapters-open = false; } }
     in property <float> volume: 1.0;
     in property <bool> muted: false;
     // Чистый текст субтитров (режим Plain Text).
@@ -936,6 +942,7 @@ export component MainWindow inherits Window {
             position-text: root.position-text;
             duration-text: root.duration-text;
             track-title: root.track-title;
+            chapter-marks: root.chapter-marks;
             volume: root.volume;
             muted: root.muted;
             audio-vol-open <=> root.audio-vol-open;
@@ -2059,12 +2066,69 @@ export component MainWindow inherits Window {
         }
     }
 
+    if root.has-video && root.chapters-open && root.chapter-labels.length > 0: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #00000055;
+        TouchArea { clicked => { root.chapters-open = false; } }
+        Rectangle {
+            width: min(432px, parent.width - 24px);
+            height: min(368px, parent.height - 44px, 72px + root.chapter-labels.length * 36px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: #ffffff29;
+            background: #131722fa;
+            TouchArea { }
+            VerticalLayout {
+                padding: 14px;
+                spacing: 8px;
+                HorizontalLayout {
+                    height: 32px;
+                    Text { text: "Главы"; font-size: 15px; font-weight: 600; color: #f3f5fa; vertical-alignment: center; }
+                    Text { text: "Ctrl + PgUp / PgDn"; font-size: 11px; color: #a7b0c9; vertical-alignment: center; horizontal-alignment: right; }
+                    Rectangle {
+                        width: 32px;
+                        border-radius: 6px;
+                        background: close-ta.has-hover ? #ffffff22 : transparent;
+                        Text { text: "×"; font-size: 18px; color: #f3f5fa; vertical-alignment: center; horizontal-alignment: center; }
+                        close-ta := TouchArea { mouse-cursor: pointer; clicked => { root.chapters-open = false; } }
+                    }
+                }
+                ListView {
+                    vertical-stretch: 1;
+                    for label[idx] in root.chapter-labels: Rectangle {
+                        height: 36px;
+                        border-radius: 7px;
+                        background: row-ta.has-hover ? #7aa2ff35 : transparent;
+                        Text {
+                            x: 8px;
+                            width: parent.width - 16px;
+                            text: label;
+                            color: row-ta.has-hover ? #ffffff : #ccd4e6;
+                            font-size: 13px;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                        row-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.chapters-open = false; root.chapter-seek(idx, 0); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Контекстное меню ПКМ (просмотр, аудио и видео): у курсора.
     if root.ctx-open: ContextMenu {
         width: 100%;
         height: 100%;
         cursor-x: root.ctx-x;
         cursor-y: root.ctx-y;
+        has-chapters: root.has-video && root.chapter-labels.length > 0;
+        chapters => { root.chapters-open = true; }
         is-audio: root.is-audio;
         is-video: root.is-video;
 
@@ -2147,6 +2211,23 @@ export component MainWindow inherits Window {
         key-pressed(e) => {
             if root.unsaved-open {
                 if e.text == Key.Escape { root.unsaved-choice(0); }
+                return accept;
+            }
+            if root.has-video && root.chapter-labels.length > 0 && !root.ctx-open
+                && !root.info-open && !root.settings-open && !root.video-crop-open
+                && !root.video-geo-open && !root.video-color-open && !root.video-speed-open {
+                if e.text == "g" || e.text == "G" || e.text == "п" || e.text == "П" {
+                    if !e.repeat { root.chapters-open = !root.chapters-open; }
+                    return accept;
+                }
+                if e.modifiers.control && (e.text == Key.PageUp || e.text == Key.PageDown) {
+                    root.chapters-open = false;
+                    root.chapter-seek(0, e.text == Key.PageUp ? -1 : 1);
+                    return accept;
+                }
+            }
+            if root.chapters-open && root.has-video {
+                if e.text == Key.Escape { root.chapters-open = false; }
                 return accept;
             }
             // Esc: закрыть открытую панель/режим (контекстное меню, окно

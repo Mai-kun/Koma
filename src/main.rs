@@ -110,6 +110,39 @@ fn fmt_time(us: u64) -> String {
     }
 }
 
+fn chapter_rows(ui: &MainWindow, info: &media::video_dec::VideoInfo) {
+    ui.set_chapters_open(false);
+    let labels: Vec<SharedString> = info
+        .chapters
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let stamp = |t| format!("{}.{:03}", fmt_time(t), t / 1000 % 1000);
+            let end = c
+                .end_us
+                .map(|e| format!(" – {}", stamp(e)))
+                .unwrap_or_default();
+            let title = if c.title.is_empty() {
+                format!("Глава {}", i + 1)
+            } else {
+                c.title.clone()
+            };
+            format!("{}{}   {}", stamp(c.start_us), end, title).into()
+        })
+        .collect();
+    if !labels.is_empty() {
+        tracing::info!(target:"video", count=labels.len(),"chapters");
+    }
+    ui.set_chapter_labels(slint::ModelRc::new(slint::VecModel::from(labels)));
+    let marks: Vec<f32> = info
+        .chapters
+        .iter()
+        .take(256)
+        .map(|c| c.start_us as f32 / 1e6)
+        .collect();
+    ui.set_chapter_marks(slint::ModelRc::new(slint::VecModel::from(marks)));
+}
+
 /// Формат времени «MM:SS.ms» из секунд.
 fn fmt_time_ms(sec: f64) -> String {
     let sec = sec.max(0.0);
@@ -3108,6 +3141,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                             ui.set_track_title(title.into());
                             ui.set_status_text(String::new().into());
                             let dur = info.duration_us.unwrap_or(0);
+                            chapter_rows(&ui, &info);
                             ui.set_duration_sec(dur as f32 / 1.0e6);
                             ui.set_duration_text(fmt_time(dur).into());
                             ui.set_position_sec(0.0);
@@ -4554,6 +4588,32 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     ui.window().request_redraw();
                 }
             }
+        });
+    }
+    {
+        let player = player.clone();
+        let weak = ui.as_weak();
+        ui.on_chapter_seek(move |index, direction| {
+            let Some(ui) = weak.upgrade() else { return };
+            let player = player.borrow();
+            let Some(session) = player.video_session() else {
+                return;
+            };
+            let chapters = &session.info.chapters;
+            let position = player.position_us().unwrap_or(0);
+            let next = chapters.partition_point(|c| c.start_us <= position.saturating_add(1000));
+            let row = match direction {
+                -1 => next.saturating_sub(2),
+                1 => next,
+                _ => index as usize,
+            };
+            let Some(chapter) = chapters.get(row) else {
+                return;
+            };
+            let target = chapter.start_us;
+            drop(player);
+            tracing::info!(target:"video", row, target, "chapter seek");
+            ui.invoke_seek_to(target as f32 / 1e6);
         });
     }
     {
@@ -7521,6 +7581,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 tracing::info!(target: "app", "KOMA_PANEL=zoom: увеличенная обложка аудио");
             }
             // Панели видео-режима (проверка вёрстки поверх кадра; HUD видим).
+            "chapters" if ui.get_has_video() && ui.get_chapter_labels().row_count() != 0 => {
+                ui.set_chapters_open(true)
+            }
             "video_speed" => {
                 ui.set_video_speed_open(true);
                 tracing::info!(target: "app", "KOMA_PANEL=video_speed: поповер скорости видео");

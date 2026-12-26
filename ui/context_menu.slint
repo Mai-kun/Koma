@@ -106,6 +106,8 @@ export component ContextMenu inherits Rectangle {
     callback video-step-forward();
     callback video-step-back();
     callback video-speed();
+    in property <bool> has-chapters;
+    callback chapters();
     callback video-geometry();
     callback video-crop();
     callback video-color();
@@ -214,6 +216,7 @@ export component ContextMenu inherits Rectangle {
 
                 CtxItem { label: "Открыть файл…"; hint: "O"; clicked => { root.open-file(); root.close-requested(); } }
                 CtxItem { label: root.playing ? "Пауза" : "Продолжить"; hint: "Space"; clicked => { root.toggle-play(); root.close-requested(); } }
+                if root.has-chapters: CtxItem { label: "Главы"; hint: "G"; clicked => { root.chapters(); root.close-requested(); } }
                 CtxItem { label: "Шаг +1 кадр"; hint: "."; clicked => { root.video-step-forward(); root.close-requested(); } }
                 CtxItem { label: "Шаг −1 кадр"; hint: ","; clicked => { root.video-step-back(); root.close-requested(); } }
                 Rectangle { height: 1px; background: #ffffff24; }

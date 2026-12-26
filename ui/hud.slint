@@ -44,6 +44,7 @@ export component Hud inherits Rectangle {
     property <bool> has-media: root.has-image || root.has-audio || root.has-video;
     property <bool> has-playback: root.has-audio || root.has-video;
     in property <bool> playing: false;
+    in property <[float]> chapter-marks;
     in property <float> position-sec: 0.0;
     in property <float> duration-sec: 0.0;
     in property <string> position-text: "";
@@ -316,6 +317,15 @@ export component Hud inherits Rectangle {
                             border-color: #7aa2ff;
                             drop-shadow-blur: 4px;
                             drop-shadow-color: #00000088;
+                        }
+
+                        for marker in root.chapter-marks: Rectangle {
+                            visible: root.has-video && root.duration-sec > 0 && marker > 0;
+                            x: parent.width * Math.clamp(marker / Math.max(0.001, root.duration-sec), 0, 1) - 1px;
+                            y: (parent.height - 10px) / 2;
+                            width: 2px;
+                            height: 10px;
+                            background: #c9d8ff;
                         }
 
                         // Маркер точки A
