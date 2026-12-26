@@ -1,0 +1,17 @@
+// One projection per window. Rust owns the assignments and resolves key events.
+export global Shortcuts {
+    in property <int> revision;
+    in property <bool> recording;
+    callback capture(string, bool, bool, bool);
+    callback resolve(string, bool, bool, bool, bool, int) -> string;
+    pure callback label(string, int) -> string;
+
+    pure public function hint(action: string) -> string {
+        return self.label(action, self.revision);
+    }
+
+    pure public function tip(title: string, action: string) -> string {
+        let binding = self.hint(action);
+        return binding == "" ? title : title + " (" + binding + ")";
+    }
+}

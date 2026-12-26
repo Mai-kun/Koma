@@ -1,3 +1,5 @@
+import { Shortcuts } from "shortcuts.slint";
+
 // HUD: оверлей поверх кадра libplacebo. При пустом состоянии - заглушка
 // «Перетащите медиафайл…» и кнопка «Открыть файл»; при аудио - плавающая
 // панель управления снизу (Play/Pause, Prev/Next, таймлайн с перемоткой,
@@ -110,7 +112,7 @@ export component Hud inherits Rectangle {
             }
 
             Text {
-                text: "Перетащите изображение, аудио или видеофайл в окно\nCtrl+V: файл/путь из буфера обмена, O: диалог открытия\nили передайте путь аргументом CLI";
+                text: "Перетащите изображение, аудио или видеофайл в окно\nили передайте путь аргументом CLI";
                 font-size: 14px;
                 color: #9a9aa8;
                 horizontal-alignment: center;
@@ -142,10 +144,24 @@ export component Hud inherits Rectangle {
                         vertical-alignment: center;
                     }
                 }
+                Rectangle { width: 10px; }
+                Rectangle {
+                    width: 40px;
+                    height: 38px;
+                    border-radius: 7px;
+                    background: settings-ta.has-hover ? #2a2a42 : #1a1a26;
+                    border-width: 1px;
+                    border-color: settings-ta.has-hover ? #7aa2ff : #3a3a50;
+                    Image { source: @image-url("icons/settings.svg"); width: 20px; height: 20px; colorize: #d7d9de; }
+                    settings-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => root.settings-requested();
+                    }
+                }
             }
 
             Text {
-                text: "или нажмите клавишу O · Ctrl+V: вставить файл из буфера обмена";
+                text: Shortcuts.tip("Открыть файл", "open-file") + " · " + Shortcuts.tip("Вставить файл из буфера", "paste-file");
                 font-size: 11px;
                 color: #6a6a78;
                 horizontal-alignment: center;

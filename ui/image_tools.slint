@@ -1,3 +1,5 @@
+import { Shortcuts } from "shortcuts.slint";
+
 // Инструменты редактора изображений: тулбар из векторных SVG-иконок с
 // тултипами (4 группы с разделителями), панель цветокоррекции в 2 колонки
 // (линейные шкалы с центральной риской, редактируемые числа, двойной клик -
@@ -664,7 +666,7 @@ export component ImageToolbar inherits Rectangle {
                 // Группа 1: Трансформация (поповер).
                 trans-btn := ToolTextButton {
                     label: "Трансформация ▾";
-                    tooltip: "Повороты и отражения (R / H / V)";
+                    tooltip: "Повороты и отражения";
                     active: root.trans-popover-open;
                     clicked => {
                         root.trans-popover-open = !root.trans-popover-open;
@@ -688,13 +690,13 @@ export component ImageToolbar inherits Rectangle {
                 // Группа 3: просмотр и инструменты.
                 film-btn := ToolButton {
                     icon: @image-url("icons/filmstrip.svg");
-                    tooltip: "Показать ленту миниатюр (T)";
+                    tooltip: Shortcuts.tip("Показать ленту миниатюр", "toggle-list");
                     active: root.filmstrip-open;
                     clicked => root.filmstrip-toggle();
                 }
                 crop-btn := ToolButton {
                     icon: @image-url("icons/crop.svg");
-                    tooltip: "Кадрирование и рамка (X)";
+                    tooltip: Shortcuts.tip("Кадрирование и рамка", "crop-toggle");
                     enabled: !root.busy;
                     clicked => root.crop-requested();
                 }
@@ -712,7 +714,7 @@ export component ImageToolbar inherits Rectangle {
                 }
                 pipette-btn := ToolButton {
                     icon: @image-url("icons/eyedropper.svg");
-                    tooltip: "Цвет пикселя под курсором (K)";
+                    tooltip: Shortcuts.tip("Цвет пикселя под курсором", "eyedropper-toggle");
                     active: root.eyedropper-active;
                     clicked => root.eyedropper-toggle();
                 }
@@ -721,13 +723,13 @@ export component ImageToolbar inherits Rectangle {
                 // Группа 4: действия правки.
                 undo-btn := ToolButton {
                     icon: @image-url("icons/undo.svg");
-                    tooltip: "Отменить действие (Ctrl+Z)";
+                    tooltip: Shortcuts.tip("Отменить действие", "undo-edit");
                     enabled: root.can-undo && !root.busy;
                     clicked => root.undo-requested();
                 }
                 redo-btn := ToolButton {
                     icon: @image-url("icons/redo.svg");
-                    tooltip: "Повторить действие (Ctrl+Y)";
+                    tooltip: Shortcuts.tip("Повторить действие", "redo-edit");
                     enabled: root.can-redo && !root.busy;
                     clicked => root.redo-requested();
                 }
@@ -750,7 +752,7 @@ export component ImageToolbar inherits Rectangle {
                 // Группа 5: файловые операции (поповер) + характеристики.
                 file-btn := ToolTextButton {
                     label: "Файл ▾";
-                    tooltip: "Операции с файлом (Ctrl+S, F2, Del)";
+                    tooltip: "Операции с файлом";
                     active: root.file-popover-open;
                     clicked => {
                         root.file-popover-open = !root.file-popover-open;
@@ -760,7 +762,7 @@ export component ImageToolbar inherits Rectangle {
                 }
                 info-btn := ToolButton {
                     icon: @image-url("icons/info.svg");
-                    tooltip: "Характеристики изображения (I)";
+                    tooltip: Shortcuts.tip("Характеристики изображения", "info-toggle");
                     clicked => root.info-requested();
                 }
             }
@@ -1099,12 +1101,12 @@ export component ImageToolbar inherits Rectangle {
                 }
                 ToolTextButton {
                     label: "Копировать";
-                    tooltip: "Копировать коррекцию (Ctrl+Shift+C)";
+                    tooltip: Shortcuts.tip("Копировать коррекцию", "copy-correction");
                     clicked => root.copy-correction();
                 }
                 ToolTextButton {
                     label: "Вставить";
-                    tooltip: "Вставить коррекцию (Ctrl+Shift+V)";
+                    tooltip: Shortcuts.tip("Вставить коррекцию", "paste-correction");
                     clicked => root.paste-correction();
                 }
                 ToolButton {
@@ -1601,12 +1603,12 @@ export component ImageToolbar inherits Rectangle {
             spacing: 2px;
             t1 := PopoverItem {
                 label: "Повернуть влево (−90°)";
-                hint: "Shift+R";
+                hint: Shortcuts.hint("rotate-ccw");
                 clicked => { root.rotate-ccw(); root.trans-popover-open = false; }
             }
             t2 := PopoverItem {
                 label: "Повернуть вправо (+90°)";
-                hint: "R";
+                hint: Shortcuts.hint("rotate-cw");
                 clicked => { root.rotate-cw(); root.trans-popover-open = false; }
             }
             t3 := PopoverItem {
@@ -1615,12 +1617,12 @@ export component ImageToolbar inherits Rectangle {
             }
             t4 := PopoverItem {
                 label: "Отразить по горизонтали";
-                hint: "H";
+                hint: Shortcuts.hint("flip-h");
                 clicked => { root.flip-h(); root.trans-popover-open = false; }
             }
             t5 := PopoverItem {
                 label: "Отразить по вертикали";
-                hint: "V";
+                hint: Shortcuts.hint("flip-v");
                 clicked => { root.flip-v(); root.trans-popover-open = false; }
             }
         }
@@ -1659,7 +1661,7 @@ export component ImageToolbar inherits Rectangle {
             }
             v3 := PopoverItem {
                 label: "Масштаб 1:1";
-                hint: "1";
+                hint: Shortcuts.hint("zoom-100");
                 active: root.fit-state == 2;
                 clicked => { root.fit-selected(2); root.view-popover-open = false; }
             }
@@ -1697,7 +1699,7 @@ export component ImageToolbar inherits Rectangle {
             }
             v5 := PopoverItem {
                 label: root.slideshow-running ? "Остановить слайдшоу" : "Запустить слайдшоу";
-                hint: root.slideshow-running ? "Space" : "";
+                hint: root.slideshow-running ? Shortcuts.hint("toggle-play") : "";
                 active: root.slideshow-running;
                 clicked => { root.slideshow-toggle(); root.view-popover-open = false; }
             }
@@ -1726,13 +1728,13 @@ export component ImageToolbar inherits Rectangle {
             spacing: 2px;
             f1 := PopoverItem {
                 label: "Сохранить";
-                hint: "Ctrl+S";
+                hint: Shortcuts.hint("save-direct");
                 enabled: !root.busy;
                 clicked => { root.save-direct-requested(); root.file-popover-open = false; }
             }
             f2 := PopoverItem {
                 label: "Сохранить как…";
-                hint: "Ctrl+Shift+S";
+                hint: Shortcuts.hint("save-as");
                 enabled: !root.busy;
                 clicked => { root.save-requested(); root.file-popover-open = false; }
             }
@@ -1743,12 +1745,12 @@ export component ImageToolbar inherits Rectangle {
             }
             f4 := PopoverItem {
                 label: "Переименовать";
-                hint: "F2";
+                hint: Shortcuts.hint("rename");
                 clicked => { root.rename-requested(); root.file-popover-open = false; }
             }
             f5 := PopoverItem {
                 label: "Корзина";
-                hint: "Del";
+                hint: Shortcuts.hint("delete-file");
                 clicked => { root.delete-file(); root.file-popover-open = false; }
             }
             f6 := PopoverItem {

@@ -1,3 +1,5 @@
+import { Shortcuts } from "shortcuts.slint";
+
 // Видео-режим: стеклянный тулбар над HUD и панели инструментов — тот же
 // стиль, что у редактора изображений и аудио: GlassRect с GPU-блюром,
 // векторные SVG-иконки 2px (строгое вертикальное центрирование), тултипы,
@@ -418,12 +420,12 @@ export component VideoToolbar inherits Rectangle {
             // Пошагово: −1 / +1 кадр (пауза включается автоматически).
             btn-back := VideoToolButton {
                 icon: @image-url("icons/step-back.svg");
-                tooltip: "Назад на кадр (,)";
+                tooltip: Shortcuts.tip("Назад на кадр", "step-back");
                 clicked => root.step-back();
             }
             btn-fwd := VideoToolButton {
                 icon: @image-url("icons/step-fwd.svg");
-                tooltip: "Вперёд на кадр (.)";
+                tooltip: Shortcuts.tip("Вперёд на кадр", "step-forward");
                 clicked => root.step-fwd();
             }
 
@@ -560,7 +562,7 @@ export component VideoToolbar inherits Rectangle {
             // Снимок кадра в PNG (F12).
             btn-cam := VideoToolButton {
                 icon: @image-url("icons/camera.svg");
-                tooltip: "Кадр с правками (F12) · Исходный (Shift+F12)";
+                tooltip: Shortcuts.tip("Кадр с правками", "snapshot") + " · " + Shortcuts.tip("Исходный", "snapshot-source");
                 clicked => root.snapshot();
             }
         }

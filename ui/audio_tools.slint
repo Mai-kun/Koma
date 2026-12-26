@@ -1,3 +1,5 @@
+import { Shortcuts } from "shortcuts.slint";
+
 // Стеклянный тулбар управления воспроизведением аудио и панель 10-полосного эквалайзера.
 //
 // Тот же стиль, что и в редакторе картинок: GlassRect с реальным GPU Kawase-блюром,
@@ -988,7 +990,7 @@ export component AudioToolbar inherits Rectangle {
             // Панель «Список треков» (аналог ленты миниатюр в режиме фото)
             btn-list := AudioToolButton {
                 icon: @image-url("icons/list.svg");
-                tooltip: "Список треков (T)";
+                tooltip: Shortcuts.tip("Список треков", "toggle-list");
                 active: root.list-open;
                 clicked => root.toggle-list();
             }

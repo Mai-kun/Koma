@@ -13,10 +13,13 @@
 // HUD (hud.slint) - плавающая панель плеера снизу: автоскрытие по
 // `hud-visible` (мышь, таймер в Rust), таймлайн/громкость - аудио.
 
+import { Shortcuts } from "shortcuts.slint";
+export { Shortcuts }
 import { TitleBar } from "titlebar.slint";
 import { ListView } from "std-widgets.slint";
 import { Hud } from "hud.slint";
-import { SettingsOverlay } from "settings.slint";
+import { SettingsOverlay, Options } from "settings.slint";
+export { Options }
 import { InfoPanel, InfoRow } from "info.slint";
 import { ImageToolbar, CropOverlay, ResizePanel, SavePanel, OverwritePanel, RenamePanel, BatchPanel, GlassRect } from "image_tools.slint";
 import { AudioToolbar, SpeedPopover, EqualizerPanel, SpectrumVisualizer, WaveformView, AudioEditPanel, AudioExportModal, AudioTagEditorModal, WaveformPoint, VolumePopover } from "audio_tools.slint";
@@ -435,6 +438,7 @@ export component MainWindow inherits Window {
     in-out property <bool> unsaved-open;
     callback unsaved-choice(int);
     callback no-frame-changed(bool);
+    callback overlay-changed(bool);
     callback start-drag();
     // Ввод изображения: factor - множитель зума, координаты - логические px.
     callback zoom-at(float, length, length);
@@ -1099,7 +1103,7 @@ export component MainWindow inherits Window {
             root.frameless = v;
             root.no-frame-changed(v);
         }
-        hud-mode-changed(v) => { root.overlay-hud = v; }
+        hud-mode-changed(v) => { root.overlay-hud = v; root.overlay-changed(v); }
         quality-changed(i) => { root.settings-quality-changed(i); }
         deband-changed(v) => { root.settings-deband-changed(v); }
         dither-changed(v) => { root.settings-dither-changed(v); }
@@ -2133,7 +2137,7 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     height: 32px;
                     Text { text: "Главы"; font-size: 15px; font-weight: 600; color: #f3f5fa; vertical-alignment: center; }
-                    Text { text: "Ctrl + PgUp / PgDn"; font-size: 11px; color: #a7b0c9; vertical-alignment: center; horizontal-alignment: right; }
+                    Text { text: Shortcuts.hint("prev-chapter") + "  " + Shortcuts.hint("next-chapter"); font-size: 11px; color: #a7b0c9; vertical-alignment: center; horizontal-alignment: right; }
                     Rectangle {
                         width: 32px;
                         border-radius: 6px;
@@ -2251,31 +2255,32 @@ export component MainWindow inherits Window {
         settings => { root.ctx-open = false; root.settings-toggle(); }
     }
 
-    // Горячие клавиши: O - открыть, Ctrl+V - файл из буфера, Space - play/pause, Left/Right - ±5 c,
-    // Shift+Left/Right - ±30 c, Up/Down - громкость, F - полный экран,
-    // M - mute, S - режим субтитров, PgUp/PgDn - трек, C - настройки, I - характеристики,
-    // Esc - закрыть открытую панель.
-    FocusScope {
+    // Key resolution is shared with the settings editor and all shortcut labels.
+    // The overlay stack still owns cancellation and tool-specific input.
+    changed settings-open => { if !root.settings-open { app-keys.focus(); } }
+    app-keys := FocusScope {
+        property <bool> recording: Shortcuts.recording && root.settings-open;
+        changed recording => {
+            if self.recording { self.focus(); }
+            else if Shortcuts.recording { Shortcuts.capture("", false, false, false); }
+        }
         key-pressed(e) => {
+            // Slint sends separate presses for the modifiers of a chord.
+            if e.text == Key.Shift || e.text == Key.ShiftR || e.text == Key.Control
+                || e.text == Key.ControlR || e.text == Key.Alt || e.text == Key.AltGr
+                || e.text == Key.Meta || e.text == Key.MetaR || e.text == Key.CapsLock {
+                return accept;
+            }
             if root.unsaved-open {
                 if e.text == Key.Escape { root.unsaved-choice(0); }
                 return accept;
             }
-            if root.has-video && root.chapter-labels.length > 0 && !root.ctx-open
-                && !root.info-open && !root.settings-open && !root.video-crop-open
-                && !root.video-geo-open && !root.video-color-open && !root.video-speed-open {
-                if e.text == "g" || e.text == "G" || e.text == "п" || e.text == "П" {
-                    if !e.repeat { root.chapters-open = !root.chapters-open; }
-                    return accept;
+            if self.recording {
+                if e.text == Key.Escape {
+                    Shortcuts.capture("", false, false, false);
+                } else if !e.repeat && e.text != "" {
+                    Shortcuts.capture(e.text, e.modifiers.control || e.modifiers.meta, e.modifiers.shift, e.modifiers.alt);
                 }
-                if e.modifiers.control && (e.text == Key.PageUp || e.text == Key.PageDown) {
-                    root.chapters-open = false;
-                    root.chapter-seek(0, e.text == Key.PageUp ? -1 : 1);
-                    return accept;
-                }
-            }
-            if root.chapters-open && root.has-video {
-                if e.text == Key.Escape { root.chapters-open = false; }
                 return accept;
             }
             // Esc: закрыть открытую панель/режим (контекстное меню, окно
@@ -2288,6 +2293,8 @@ export component MainWindow inherits Window {
                     root.settings-open = false;
                 } else if root.info-open {
                     root.info-open = false;
+                } else if root.chapters-open {
+                    root.chapters-open = false;
                 } else if root.eyedropper-picked {
                     root.eyedropper-picker-close();
                 } else if root.trans-popover-open || root.view-popover-open
@@ -2336,296 +2343,129 @@ export component MainWindow inherits Window {
                     root.color-open = false;
                 } else if root.bg-open {
                     root.bg-open = false;
-                } else if root.settings-open {
-                    root.settings-open = false;
-                } else if root.info-open {
-                    root.info-open = false;
                 } else if root.fullscreen {
                     root.toggle-fullscreen();
                 }
                 return accept;
             }
-            // Не отправлять команды скрытому плееру из модального слоя.
             if root.audio-export-open || root.audio-tags-open || root.resize-open || root.save-open
-                || root.rename-open || root.overwrite-open || root.batch-open {
+                || root.rename-open || root.overwrite-open || root.batch-open || root.ctx-open
+                || root.eyedropper-picked {
                 return accept;
             }
-            if root.settings-open || root.info-open || root.ctx-open {
-                if root.settings-open && (e.text == "c" || e.text == "C" || e.text == "с" || e.text == "С") {
-                    root.settings-open = false;
-                }
-                if root.info-open && (e.text == "i" || e.text == "I" || e.text == "ш" || e.text == "Ш") {
-                    root.info-open = false;
-                }
+            let action = Shortcuts.resolve(e.text, e.modifiers.control || e.modifiers.meta,
+                e.modifiers.shift, e.modifiers.alt, e.repeat, root.media-mode);
+            if root.settings-open || root.info-open {
+                if root.settings-open && action == "settings-toggle" { root.settings-toggle(); }
+                else if root.info-open && action == "info-toggle" { root.info-toggle(); }
                 return accept;
             }
-            if root.is-video && root.video-crop-open {
+            if root.has-video && root.video-crop-open {
                 if e.text == Key.Return { root.video-crop-apply(); }
                 return accept;
             }
-            if root.has-video && !e.modifiers.control && !e.modifiers.meta && !e.modifiers.alt {
-                if e.text == "a" || e.text == "A" || e.text == "ф" || e.text == "Ф" {
-                    if !e.repeat { root.cycle-video-track(true); }
+            if root.has-video && root.chapter-labels.length > 0
+                && !root.video-geo-open && !root.video-color-open && !root.video-speed-open {
+                if action == "chapters" {
+                    root.chapters-open = !root.chapters-open;
                     return accept;
                 }
-                if e.text == "u" || e.text == "U" || e.text == "г" || e.text == "Г" {
-                    if !e.repeat { root.cycle-video-track(false); }
+                if action == "prev-chapter" || action == "next-chapter" {
+                    root.chapters-open = false;
+                    root.chapter-seek(0, action == "prev-chapter" ? -1 : 1);
                     return accept;
                 }
             }
-            // Ctrl+Shift+C: копировать коррекцию (до Ctrl+V/обычных клавиш).
-            if root.has-image
-                && (e.modifiers.control || e.modifiers.meta)
-                && e.modifiers.shift
-                && (e.text == "c" || e.text == "C" || e.text == "с" || e.text == "С"
-                    || e.text == "\u{3}") {
-                root.copy-correction();
-                return accept;
-            }
-            // Ctrl+Shift+S: «Сохранить как…» (до Ctrl+S).
-            if root.has-image
-                && (e.modifiers.control || e.modifiers.meta)
-                && e.modifiers.shift
-                && (e.text == "s" || e.text == "S" || e.text == "ы" || e.text == "Ы"
-                    || e.text == "\u{13}") {
-                root.save-requested();
-                return accept;
-            }
-            // Ctrl+C: копировать изображение с правками (до Ctrl+V/настроек).
-            if root.has-image
-                && (e.modifiers.control || e.modifiers.meta)
-                && !e.modifiers.shift
-                && (e.text == "c" || e.text == "C" || e.text == "с" || e.text == "С"
-                    || e.text == "\u{3}") {
-                root.copy-image();
-                return accept;
-            }
-            // Ctrl+S: «Сохранить» в текущий файл (подтверждение перезаписи).
-            if root.has-image
-                && (e.modifiers.control || e.modifiers.meta)
-                && !e.modifiers.shift
-                && (e.text == "s" || e.text == "S" || e.text == "ы" || e.text == "Ы"
-                    || e.text == "\u{13}") {
-                root.save-direct-requested();
-                return accept;
-            }
-            // Ctrl+Shift+V: вставить коррекцию (до Ctrl+V вставки файла).
-            if root.has-image
-                && (e.modifiers.control || e.modifiers.meta)
-                && e.modifiers.shift
-                && (e.text == "v" || e.text == "V" || e.text == "м" || e.text == "М"
-                    || e.text == "\u{16}") {
-                root.paste-correction();
-                return accept;
-            }
-            // K: пипетка (и русская раскладка: K - «л»).
-            if root.has-image
-                && (e.text == "k" || e.text == "K" || e.text == "л" || e.text == "Л") {
-                root.eyedropper-toggle();
-                return accept;
-            }
-            // Ctrl+V: вставка файла/пути из буфера обмена. Slint с Ctrl
-            // отдаёт и букву, и control-символ - матчим оба варианта
-            // (в т.ч. русскую раскладку: V - это «м»).
-            if (e.modifiers.control || e.modifiers.meta)
-                && (e.text == "v" || e.text == "V" || e.text == "м" || e.text == "М"
-                    || e.text == "\u{16}") {
-                root.paste-file();
-                return accept;
-            }
-            // Ctrl+S: сохранить изображение (\"\\u{13}\" - control-символ).
-            if root.has-image
-                && (e.modifiers.control || e.modifiers.meta)
-                && (e.text == "s" || e.text == "S" || e.text == "ы" || e.text == "Ы"
-                    || e.text == "\u{13}") {
-                root.save-requested();
-                return accept;
-            }
-            // Ctrl+Shift+Z: redo правок изображения (проверяется ДО Ctrl+Z).
-            if root.has-image
-                && (e.modifiers.control || e.modifiers.meta)
-                && e.modifiers.shift
-                && (e.text == "z" || e.text == "Z" || e.text == "я" || e.text == "Я" || e.text == "\u{1a}") {
-                root.redo-edit();
-                return accept;
-            }
-            // Ctrl+Y: redo (в т.ч. русская раскладка: Y - «н»).
-            if root.has-image
-                && (e.modifiers.control || e.modifiers.meta)
-                && (e.text == "y" || e.text == "Y" || e.text == "н" || e.text == "Н"
-                    || e.text == "\u{19}") {
-                root.redo-edit();
-                return accept;
-            }
-            // Ctrl+Z: undo правок изображения.
-            if root.has-image
-                && (e.modifiers.control || e.modifiers.meta)
-                && (e.text == "z" || e.text == "Z" || e.text == "я" || e.text == "Я"
-                    || e.text == "\u{1a}") {
-                root.undo-edit();
-                return accept;
-            }
-            // Enter: применить кроп (неразрушающий предпросмотр).
+            if root.chapters-open { return accept; }
             if root.crop-open && e.text == Key.Return {
                 root.crop-apply();
                 return accept;
             }
-            // \ (удержание): временно показать оригинал («До/После») —
-            // фото и видео (видео: кадр без правок, метаданные поворота —
-            // часть источника).
             if (root.has-image || root.has-video) && e.text == "\\" {
                 if root.has-video {
-                    if !root.video-compare-active {
-                        root.video-compare-hold(true);
-                    }
+                    if !root.video-compare-active { root.video-compare-hold(true); }
                 } else if !root.compare-active {
                     root.compare-hold(true);
                 }
                 return accept;
             }
-            if root.has-video && !root.settings-open && !root.info-open
-                && !root.video-crop-open && !root.ctx-open
-                && !e.modifiers.control && !e.modifiers.meta && !e.modifiers.alt
-                && (e.text == "d" || e.text == "D" || e.text == "в" || e.text == "В") {
-                if !e.repeat { root.video-stats-open = !root.video-stats-open; }
+
+            // Only dispatch through the same callbacks used by pointer controls.
+            if action == "open-file" { root.open-file(); return accept; }
+            if action == "paste-file" { root.paste-file(); return accept; }
+            if action == "settings-toggle" { root.settings-toggle(); return accept; }
+            if action == "info-toggle" { root.info-toggle(); return accept; }
+            if action == "toggle-fullscreen" { root.toggle-fullscreen(); return accept; }
+            if action == "prev-folder" || action == "next-folder" {
+                root.step-folder(action == "prev-folder" ? -1 : 1);
                 return accept;
             }
-            // F12: снимок кадра видео в PNG (рядом с видео или в Изображениях).
-            if root.has-video && e.text == Key.F12 {
-                root.video-snapshot(e.modifiers.shift);
+            if action == "toggle-play" {
+                if root.slideshow-running { root.slideshow-toggle(); }
+                else if root.has-audio || root.has-video { root.toggle-play(); }
                 return accept;
             }
-            if root.has-video && !root.video-crop-open && !e.modifiers.control && !e.modifiers.meta && !e.modifiers.alt {
-                if e.text == "[" || e.text == "х" || e.text == "Х" { root.video-set-point-a(); return accept; }
-                if e.text == "]" || e.text == "ъ" || e.text == "Ъ" { root.video-set-point-b(); return accept; }
-            }
-            // Покадровый шаг видео: `.` — +1 кадр, `,` — −1 кадр
-            // (и русская раскладка: «ю»/«б»). Шаг ставит видео на паузу.
-            if root.has-video
-                && (e.text == "." || e.text == ">" || e.text == "ю" || e.text == "Ю"
-                    || e.text == "," || e.text == "<" || e.text == "б" || e.text == "Б") {
-                root.video-step((e.text == "." || e.text == ">" || e.text == "ю" || e.text == "Ю") ? 1 : -1);
+            if action == "toggle-list" {
+                if root.has-image { root.filmstrip-toggle(); }
+                else if root.has-audio { root.audio-list-toggle(); }
                 return accept;
             }
-            // ---- Редактор изображений: R/Shift+R, H, V, 1, X ----
+            if action == "toggle-mute" { root.toggle-mute(); return accept; }
+            if action == "volume-up" || action == "volume-down" {
+                root.set-volume(Math.clamp(root.volume + (action == "volume-up" ? 0.1 : -0.1), 0.0, 1.0));
+                return accept;
+            }
+            if action == "seek-back" || action == "seek-forward"
+                || action == "seek-back-long" || action == "seek-forward-long" {
+                let step = action == "seek-back" ? -5.0 : action == "seek-forward" ? 5.0
+                    : action == "seek-back-long" ? -30.0 : 30.0;
+                // Always read the current player clock, including with the HUD hidden.
+                root.seek-to(Math.max(root.playback-position() + step, 0.0));
+                return accept;
+            }
             if root.has-image {
-                if (e.text == "r" || e.text == "R" || e.text == "к" || e.text == "К") {
-                    // Shift+R - против часовой стрелки.
-                    root.rotate-image(!e.modifiers.shift);
+                if action == "prev-image" || action == "next-image" {
+                    root.nav-image(action == "prev-image" ? -1 : 1);
                     return accept;
                 }
-                if (e.text == "h" || e.text == "H" || e.text == "р" || e.text == "Р") {
-                    root.flip-image(true);
+                if action == "copy-correction" { root.copy-correction(); return accept; }
+                if action == "paste-correction" { root.paste-correction(); return accept; }
+                if action == "copy-image" { root.copy-image(); return accept; }
+                if action == "save-direct" { root.save-direct-requested(); return accept; }
+                if action == "save-as" { root.save-requested(); return accept; }
+                if action == "undo-edit" { root.undo-edit(); return accept; }
+                if action == "redo-edit" { root.redo-edit(); return accept; }
+                if action == "rotate-cw" || action == "rotate-ccw" {
+                    root.rotate-image(action == "rotate-cw");
                     return accept;
                 }
-                if (e.text == "v" || e.text == "V" || e.text == "м" || e.text == "М") {
-                    root.flip-image(false);
+                if action == "flip-h" || action == "flip-v" {
+                    root.flip-image(action == "flip-h");
                     return accept;
                 }
-                if e.text == "1" {
-                    root.fit-selected(2);
+                if action == "zoom-100" { root.fit-selected(2); return accept; }
+                if action == "crop-toggle" { root.crop-toggle(); return accept; }
+                if action == "eyedropper-toggle" { root.eyedropper-toggle(); return accept; }
+                if action == "rename" { root.rename-requested(); return accept; }
+                if action == "delete-file" { root.delete-file(); return accept; }
+            }
+            if root.has-video {
+                if action == "cycle-audio" || action == "cycle-subtitles" {
+                    root.cycle-video-track(action == "cycle-audio");
                     return accept;
                 }
-                if (e.text == "x" || e.text == "X" || e.text == "ч" || e.text == "Ч") {
-                    root.crop-toggle();
+                if action == "cycle-sub-mode" { root.cycle-sub-mode(); return accept; }
+                if action == "video-diagnostics" { root.video-stats-open = !root.video-stats-open; return accept; }
+                if action == "snapshot" || action == "snapshot-source" {
+                    root.video-snapshot(action == "snapshot-source");
                     return accept;
                 }
-            }
-            if e.text == "o" || e.text == "O" || e.text == "о" || e.text == "О" {
-                root.open-file();
-                return accept;
-            }
-            if e.text == "c" || e.text == "C" || e.text == "с" || e.text == "С" {
-                root.settings-toggle();
-                return accept;
-            }
-            // I: панель «Характеристики медиа» (и русская раскладка: I - «ш»).
-            if e.text == "i" || e.text == "I" || e.text == "ш" || e.text == "Ш" {
-                root.info-toggle();
-                return accept;
-            }
-            if e.text == " " {
-                // Слайдшоу: Space ставит на паузу/возобновляет.
-                if root.slideshow-running {
-                    root.slideshow-toggle();
-                } else if root.has-audio || root.has-video {
-                    root.toggle-play();
-                }
-                return accept;
-            }
-            // ←/→ в режиме фото: предыдущее/следующее изображение папки.
-            // В аудио/видео - перемотка ±5 с (±30 с с Shift).
-            if e.text == Key.LeftArrow && root.has-image {
-                root.nav-image(-1);
-                return accept;
-            }
-            if e.text == Key.RightArrow && root.has-image {
-                root.nav-image(1);
-                return accept;
-            }
-            if e.text == Key.LeftArrow && (root.has-audio || root.has-video) {
-                let step = e.modifiers.shift ? 30.0 : 5.0;
-                root.seek-to(Math.max(root.playback-position() - step, 0.0));
-                return accept;
-            }
-            if e.text == Key.RightArrow && (root.has-audio || root.has-video) {
-                let step = e.modifiers.shift ? 30.0 : 5.0;
-                root.seek-to(Math.min(root.playback-position() + step, root.duration-sec));
-                return accept;
-            }
-            if e.text == Key.UpArrow {
-                root.set-volume(Math.min(root.volume + 0.1, 1.0));
-                return accept;
-            }
-            if e.text == Key.DownArrow {
-                root.set-volume(Math.max(root.volume - 0.1, 0.0));
-                return accept;
-            }
-            if e.text == "f" || e.text == "F" || e.text == "а" || e.text == "А" {
-                root.toggle-fullscreen();
-                return accept;
-            }
-            if e.text == Key.F11 {
-                root.toggle-fullscreen();
-                return accept;
-            }
-            // T: единая панель навигации по плейлисту - лента миниатюр
-            // в режиме фото, список треков в аудио (русская раскладка: T - «е»).
-            if (e.text == "t" || e.text == "T" || e.text == "е" || e.text == "Е") {
-                if root.has-image {
-                    root.filmstrip-toggle();
+                if action == "point-a" { root.video-set-point-a(); return accept; }
+                if action == "point-b" { root.video-set-point-b(); return accept; }
+                if action == "step-back" || action == "step-forward" {
+                    root.video-step(action == "step-back" ? -1 : 1);
                     return accept;
                 }
-                if root.has-audio {
-                    root.audio-list-toggle();
-                    return accept;
-                }
-            }
-            // F2: переименовать файл.
-            if root.has-image && e.text == Key.F2 {
-                root.rename-requested();
-                return accept;
-            }
-            // Delete: переместить файл в корзину.
-            if root.has-image && e.text == Key.Delete {
-                root.delete-file();
-                return accept;
-            }
-            if e.text == "m" || e.text == "M" || e.text == "ь" || e.text == "Ь" {
-                root.toggle-mute();
-                return accept;
-            }
-            if root.has-video && (e.text == "s" || e.text == "S" || e.text == "ы" || e.text == "Ы") {
-                root.cycle-sub-mode();
-                return accept;
-            }
-            if e.text == Key.PageUp {
-                root.step-folder(-1);
-                return accept;
-            }
-            if e.text == Key.PageDown {
-                root.step-folder(1);
-                return accept;
             }
             return reject;
         }

@@ -27,7 +27,10 @@ mod dialog;
 mod files;
 mod gallery;
 mod image_editor;
+mod input;
 mod inspector;
+mod profile;
+mod shortcuts;
 use inspector::{info_rows_to_text, refresh_info_panel};
 mod media;
 mod paths;
@@ -1229,9 +1232,12 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         .init();
     prof::mark("main: трассировка инициализирована");
     let load_start = Instant::now();
-    let (mut prefs_file, mut prefs, prefs_warning) =
+    let (prefs_file, mut prefs, mut prefs_warning) =
         storage::Store::<preferences::Preferences>::load(false);
     prefs.validate();
+    if shortcuts::sanitize(&mut prefs.shortcuts) {
+        prefs_warning = Some("Проверьте сочетания клавиш. Конфликты сброшены.".into());
+    }
     tracing::info!(target:"app", load_us = load_start.elapsed().as_micros() as u64, "preferences loaded");
     prefs.apply_video();
 
@@ -1322,16 +1328,25 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
 
     prof::mark("ui: begin Slint window");
     let ui = MainWindow::new()?;
-    if let Some(message) = prefs_warning {
-        ui.set_status_text(message.into());
-    }
     log_vm_rss("пустое окно");
     prof::mark("ui: окно Slint создано");
     if defer_device {
         early_video.replace(open_video());
     }
 
-    if tracing::enabled!(tracing::Level::DEBUG) {
+    ui.set_frameless(prefs.frameless);
+    ui.set_overlay_hud(prefs.overlay);
+    let profile = profile::Profile::new(&ui, prefs, prefs_file);
+    input::install(&ui, &profile);
+    let save_profile = profile.clone();
+    ui.global::<Options>().on_save(move || save_profile.save());
+    let overlay_profile = profile.clone();
+    ui.on_overlay_changed(move |overlay| overlay_profile.change(|p| p.overlay = overlay));
+    if let Some(message) = prefs_warning {
+        ui.global::<Options>().set_notice(message.clone().into());
+        ui.set_status_text(message.into());
+    }
+    if cli_kind == Some(router::MediaKind::Audio) && tracing::enabled!(tracing::Level::DEBUG) {
         std::thread::spawn(
             || tracing::debug!(device = ?audio::output::AudioOutput::default_device_name(), "default output"),
         );
@@ -3757,7 +3772,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     }
     {
         let weak = ui.as_weak();
+        let profile = profile.clone();
         ui.on_no_frame_changed(move |no_frame| {
+            profile.change(|p| p.frameless = no_frame);
             if let Some(ui) = weak.upgrade() {
                 ui.window()
                     .with_winit_window(|w| w.set_decorations(!no_frame));
@@ -6268,15 +6285,20 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     }
     {
         let weak = ui.as_weak();
+        let profile = profile.clone();
         ui.on_settings_quality_changed(move |i| {
+            profile.change(|p| p.quality = i.clamp(0, 2) as u8);
             let Some(ui) = weak.upgrade() else { return };
+            ui.set_quality_index(i.clamp(0, 2));
             settings::global().set_quality(settings::Quality::from_u8(i.clamp(0, 2) as u8));
             ui.window().request_redraw();
         });
     }
     {
         let weak = ui.as_weak();
+        let profile = profile.clone();
         ui.on_settings_deband_changed(move |v| {
+            profile.change(|p| p.deband = v);
             settings::global().set_deband(v);
             if let Some(ui) = weak.upgrade() {
                 ui.window().request_redraw();
@@ -6285,7 +6307,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     }
     {
         let weak = ui.as_weak();
+        let profile = profile.clone();
         ui.on_settings_dither_changed(move |v| {
+            profile.change(|p| p.dither = v);
             settings::global().set_dither(v);
             if let Some(ui) = weak.upgrade() {
                 ui.window().request_redraw();
@@ -6293,16 +6317,20 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         });
     }
     {
+        let profile = profile.clone();
         ui.on_settings_hwaccel_changed(move |v| {
+            profile.change(|p| p.hwaccel = v);
             // Применяется при следующем открытии/переоткрытии видео.
-            settings::global().set_hwaccel(v);
+            settings::global().set_hwaccel(v && std::env::var_os("KOMA_DECODER_SW").is_none());
         });
     }
     {
         let weak = ui.as_weak();
         let renderer = renderer.clone();
         let player = player.clone();
+        let profile = profile.clone();
         let project_mode = move |mode: settings::SubMode| {
+            profile.change(|p| p.sub_mode = mode as u8);
             let Some(ui) = weak.upgrade() else { return };
             ui.set_sub_mode_index(mode as u8 as i32);
             let pos = player.borrow().position_us().unwrap_or_default();
@@ -7542,6 +7570,11 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 tracing::info!(target: "app", "KOMA_PANEL=video_crop: кроп-оверлей видео");
             }
             "settings" => {
+                if let Ok(page) = std::env::var("KOMA_SETTINGS_PAGE")
+                    && let Ok(i) = page.parse::<i32>()
+                {
+                    ui.global::<Options>().set_page(i.clamp(0, 3));
+                }
                 ui.invoke_settings_toggle();
                 tracing::info!(target: "app", "KOMA_PANEL=settings: панель открыта на старте");
             }
@@ -7921,9 +7954,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     prof::mark("ui: entering event loop");
     let result = ui.run();
     player.borrow_mut().stop();
-    if let Err(error) = prefs_file.save(&prefs) {
-        tracing::warn!(%error, "saving preferences");
-    }
+    profile.finish();
     result?;
     Ok(())
 }

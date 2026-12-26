@@ -1,3 +1,5 @@
+import { Shortcuts } from "shortcuts.slint";
+
 // Контекстное меню по правой кнопке мыши (изображения и аудио):
 // компактное тёмное меню у курсора (с коррекцией, чтобы не вылезало за край
 // окна). Пункты вызывают те же коллбэки, что тулбар и горячие клавиши.
@@ -164,8 +166,8 @@ export component ContextMenu inherits Rectangle {
             if root.is-audio: VerticalLayout {
                 spacing: 2px;
 
-                CtxItem { label: "Открыть файл…"; hint: "O"; clicked => { root.open-file(); root.close-requested(); } }
-                CtxItem { label: root.playing ? "Пауза" : "Воспроизведение"; hint: "Space"; clicked => { root.toggle-play(); root.close-requested(); } }
+                CtxItem { label: "Открыть файл…"; hint: Shortcuts.hint("open-file"); clicked => { root.open-file(); root.close-requested(); } }
+                CtxItem { label: root.playing ? "Пауза" : "Воспроизведение"; hint: Shortcuts.hint("toggle-play"); clicked => { root.toggle-play(); root.close-requested(); } }
                 CtxItem { label: "Предыдущий трек"; clicked => { root.prev-track(); root.close-requested(); } }
                 CtxItem { label: "Следующий трек"; clicked => { root.next-track(); root.close-requested(); } }
                 Rectangle { height: 1px; background: #ffffff24; }
@@ -203,28 +205,26 @@ export component ContextMenu inherits Rectangle {
                 }
                 CtxItem {
                     label: "Список треков";
-                    hint: "T";
+                    hint: Shortcuts.hint("toggle-list");
                     active: root.list-open;
                     clicked => { root.toggle-list(); root.close-requested(); }
                 }
                 Rectangle { height: 1px; background: #ffffff24; }
                 CtxItem { label: "Показать в папке"; clicked => { root.show-folder(); root.close-requested(); } }
-                CtxItem { label: "Переименовать"; hint: "F2"; clicked => { root.rename(); root.close-requested(); } }
-                CtxItem { label: "Удалить в корзину"; hint: "Del"; clicked => { root.delete-file(); root.close-requested(); } }
                 Rectangle { height: 1px; background: #ffffff24; }
-                CtxItem { label: "Характеристики"; hint: "I"; clicked => { root.info(); root.close-requested(); } }
-                CtxItem { label: "Настройки"; hint: "C"; clicked => { root.settings(); root.close-requested(); } }
+                CtxItem { label: "Характеристики"; hint: Shortcuts.hint("info-toggle"); clicked => { root.info(); root.close-requested(); } }
+                CtxItem { label: "Настройки"; hint: Shortcuts.hint("settings-toggle"); clicked => { root.settings(); root.close-requested(); } }
             }
 
             // Меню видео-режима
             if root.is-video: VerticalLayout {
                 spacing: 2px;
 
-                CtxItem { label: "Открыть файл…"; hint: "O"; clicked => { root.open-file(); root.close-requested(); } }
-                CtxItem { label: root.playing ? "Пауза" : "Продолжить"; hint: "Space"; clicked => { root.toggle-play(); root.close-requested(); } }
-                if root.has-chapters: CtxItem { label: "Главы"; hint: "G"; clicked => { root.chapters(); root.close-requested(); } }
-                CtxItem { label: "Шаг +1 кадр"; hint: "."; clicked => { root.video-step-forward(); root.close-requested(); } }
-                CtxItem { label: "Шаг −1 кадр"; hint: ","; clicked => { root.video-step-back(); root.close-requested(); } }
+                CtxItem { label: "Открыть файл…"; hint: Shortcuts.hint("open-file"); clicked => { root.open-file(); root.close-requested(); } }
+                CtxItem { label: root.playing ? "Пауза" : "Продолжить"; hint: Shortcuts.hint("toggle-play"); clicked => { root.toggle-play(); root.close-requested(); } }
+                if root.has-chapters: CtxItem { label: "Главы"; hint: Shortcuts.hint("chapters"); clicked => { root.chapters(); root.close-requested(); } }
+                CtxItem { label: "Шаг +1 кадр"; hint: Shortcuts.hint("step-forward"); clicked => { root.video-step-forward(); root.close-requested(); } }
+                CtxItem { label: "Шаг −1 кадр"; hint: Shortcuts.hint("step-back"); clicked => { root.video-step-back(); root.close-requested(); } }
                 Rectangle { height: 1px; background: #ffffff24; }
                 CtxItem { label: "Скорость"; active: root.video-speed-open; clicked => { root.video-speed(); root.close-requested(); } }
                 CtxItem {
@@ -234,45 +234,45 @@ export component ContextMenu inherits Rectangle {
                 }
                 CtxItem { label: "Кроп видео"; active: root.video-crop-open; clicked => { root.video-crop(); root.close-requested(); } }
                 CtxItem { label: "Цвет видео"; active: root.video-color-open; clicked => { root.video-color(); root.close-requested(); } }
-                CtxItem { label: "Кадр с правками"; hint: "F12"; clicked => { root.video-snapshot(false); root.close-requested(); } }
-                CtxItem { label: "Исходный кадр"; hint: "Shift+F12"; clicked => { root.video-snapshot(true); root.close-requested(); } }
+                CtxItem { label: "Кадр с правками"; hint: Shortcuts.hint("snapshot"); clicked => { root.video-snapshot(false); root.close-requested(); } }
+                CtxItem { label: "Исходный кадр"; hint: Shortcuts.hint("snapshot-source"); clicked => { root.video-snapshot(true); root.close-requested(); } }
                 Rectangle { height: 1px; background: #ffffff24; }
-                CtxItem { label: "Следующая аудиодорожка"; hint: "A"; clicked => { root.video-cycle-track(true); root.close-requested(); } }
-                CtxItem { label: "Следующие субтитры"; hint: "U"; clicked => { root.video-cycle-track(false); root.close-requested(); } }
-                CtxItem { label: "Статистика"; hint: "D"; clicked => { root.video-diagnostics(); root.close-requested(); } }
-                CtxItem { label: "Режим субтитров"; hint: "S"; clicked => { root.video-toggle-subs(); root.close-requested(); } }
+                CtxItem { label: "Следующая аудиодорожка"; hint: Shortcuts.hint("cycle-audio"); clicked => { root.video-cycle-track(true); root.close-requested(); } }
+                CtxItem { label: "Следующие субтитры"; hint: Shortcuts.hint("cycle-subtitles"); clicked => { root.video-cycle-track(false); root.close-requested(); } }
+                CtxItem { label: "Статистика"; hint: Shortcuts.hint("video-diagnostics"); clicked => { root.video-diagnostics(); root.close-requested(); } }
+                CtxItem { label: "Режим субтитров"; hint: Shortcuts.hint("cycle-sub-mode"); clicked => { root.video-toggle-subs(); root.close-requested(); } }
                 Rectangle { height: 1px; background: #ffffff24; }
                 CtxItem { label: "Показать в папке"; clicked => { root.show-folder(); root.close-requested(); } }
                 Rectangle { height: 1px; background: #ffffff24; }
-                CtxItem { label: "Характеристики"; hint: "I"; clicked => { root.info(); root.close-requested(); } }
-                CtxItem { label: "Настройки"; hint: "C"; clicked => { root.settings(); root.close-requested(); } }
+                CtxItem { label: "Характеристики"; hint: Shortcuts.hint("info-toggle"); clicked => { root.info(); root.close-requested(); } }
+                CtxItem { label: "Настройки"; hint: Shortcuts.hint("settings-toggle"); clicked => { root.settings(); root.close-requested(); } }
             }
 
             // Меню режима изображений
             if !root.is-audio && !root.is-video: VerticalLayout {
                 spacing: 2px;
 
-                CtxItem { label: "Открыть файл…"; hint: "O"; clicked => { root.open-file(); root.close-requested(); } }
-                CtxItem { label: "Копировать изображение"; hint: "Ctrl+C"; clicked => { root.copy-image(); root.close-requested(); } }
+                CtxItem { label: "Открыть файл…"; hint: Shortcuts.hint("open-file"); clicked => { root.open-file(); root.close-requested(); } }
+                CtxItem { label: "Копировать изображение"; hint: Shortcuts.hint("copy-image"); clicked => { root.copy-image(); root.close-requested(); } }
                 Rectangle { height: 1px; background: #ffffff24; }
-                CtxItem { label: "Поворот +90°"; hint: "R"; clicked => { root.rotate-cw(); root.close-requested(); } }
-                CtxItem { label: "Поворот -90°"; hint: "Shift+R"; clicked => { root.rotate-ccw(); root.close-requested(); } }
+                CtxItem { label: "Поворот +90°"; hint: Shortcuts.hint("rotate-cw"); clicked => { root.rotate-cw(); root.close-requested(); } }
+                CtxItem { label: "Поворот -90°"; hint: Shortcuts.hint("rotate-ccw"); clicked => { root.rotate-ccw(); root.close-requested(); } }
                 CtxItem { label: "Вписать"; hint: "двойной клик"; clicked => { root.fit(); root.close-requested(); } }
-                CtxItem { label: "Масштаб 1:1"; hint: "1"; clicked => { root.zoom-100(); root.close-requested(); } }
+                CtxItem { label: "Масштаб 1:1"; hint: Shortcuts.hint("zoom-100"); clicked => { root.zoom-100(); root.close-requested(); } }
                 Rectangle { height: 1px; background: #ffffff24; }
-                CtxItem { label: "Кроп"; hint: "X"; clicked => { root.crop(); root.close-requested(); } }
+                CtxItem { label: "Кроп"; hint: Shortcuts.hint("crop-toggle"); clicked => { root.crop(); root.close-requested(); } }
                 CtxItem { label: "Ресайз"; clicked => { root.resize(); root.close-requested(); } }
                 CtxItem { label: "Цветокоррекция"; clicked => { root.color-requested(); root.close-requested(); } }
-                CtxItem { label: "Пипетка"; hint: "K"; clicked => { root.eyedropper(); root.close-requested(); } }
-                CtxItem { label: "Лента миниатюр"; hint: "T"; active: root.filmstrip-open; clicked => { root.filmstrip(); root.close-requested(); } }
+                CtxItem { label: "Пипетка"; hint: Shortcuts.hint("eyedropper-toggle"); clicked => { root.eyedropper(); root.close-requested(); } }
+                CtxItem { label: "Лента миниатюр"; hint: Shortcuts.hint("toggle-list"); active: root.filmstrip-open; clicked => { root.filmstrip(); root.close-requested(); } }
                 CtxItem { label: "Слайдшоу"; active: root.slideshow-running; clicked => { root.slideshow(); root.close-requested(); } }
                 Rectangle { height: 1px; background: #ffffff24; }
-                CtxItem { label: "Переименовать"; hint: "F2"; clicked => { root.rename(); root.close-requested(); } }
+                CtxItem { label: "Переименовать"; hint: Shortcuts.hint("rename"); clicked => { root.rename(); root.close-requested(); } }
                 CtxItem { label: "Показать в папке"; clicked => { root.show-folder(); root.close-requested(); } }
-                CtxItem { label: "Удалить в корзину"; hint: "Del"; clicked => { root.delete-file(); root.close-requested(); } }
+                CtxItem { label: "Удалить в корзину"; hint: Shortcuts.hint("delete-file"); clicked => { root.delete-file(); root.close-requested(); } }
                 Rectangle { height: 1px; background: #ffffff24; }
-                CtxItem { label: "Характеристики"; hint: "I"; clicked => { root.info(); root.close-requested(); } }
-                CtxItem { label: "Настройки"; hint: "C"; clicked => { root.settings(); root.close-requested(); } }
+                CtxItem { label: "Характеристики"; hint: Shortcuts.hint("info-toggle"); clicked => { root.info(); root.close-requested(); } }
+                CtxItem { label: "Настройки"; hint: Shortcuts.hint("settings-toggle"); clicked => { root.settings(); root.close-requested(); } }
             }
             }
         }
