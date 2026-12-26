@@ -37,6 +37,13 @@ def startup_marks(log, mode, row):
         row["backend"], row["format"] = decoded[0]
     marks = re.findall(r'elapsed_ms=(\d+) phase="([^"]+)"', text)
     row["phases_ms"] = {phase: int(ms) for ms, phase in marks}
+    # Keep repeated events and thread identity. Logging can interleave after
+    # the monotonic sample was taken. Do not derive acceptance from this list.
+    row["trace"] = [
+        dict(phase=phase, elapsed_us=int(us), thread=int(thread))
+        for phase, us, thread in re.findall(
+            r'phase="([^"]+)" elapsed_us=(\d+) thread=ThreadId\((\d+)\)', text)
+    ]
     for ms, phase in marks:
         if phase.startswith("ui: окно Slint создано"):
             row["main_to_slint_ms"] = int(ms)
@@ -280,13 +287,18 @@ def run_series(args, desktop, executables, media, file):
                         startup_marks(log, mode, row)
                     except (OSError, RuntimeError, ValueError) as exc:
                         row.setdefault("error", str(exc))
-                row["contaminated"] = any(row.get(k, 0) > args.max_background_cpu
-                                          for k in ("pre_cpu_pct", "background_cpu_pct"))
+                row["cpu_over_limit"] = [
+                    k for k in ("pre_cpu_pct", "background_cpu_pct")
+                    if row.get(k, 0) > args.max_background_cpu
+                ]
+                row["contaminated"] = bool(row["cpu_over_limit"])
                 pair.append(row)
-            valid = all("error" not in row and not row["contaminated"] for row in pair)
+            rejected_by = [row["build"] for row in pair if "error" in row or row["contaminated"]]
+            valid = not rejected_by
             accepted[mode] += valid
             for row in pair:
                 row["accepted"] = valid
+                row["rejected_by"] = rejected_by
                 print(json.dumps(row), file=file, flush=True)
                 print(row["log"], row.get("error", row.get("main_to_media_ms")), valid, flush=True)
             records.extend(pair)
@@ -350,6 +362,11 @@ def main():
         report["builds"][name] = dict(path=str(path), sha256=digest)
     with (args.output / "samples.jsonl").open("x", encoding="utf-8") as file:
         records = run_series(args, desktop, executables, media, file)
+    # Do not warm the media cache before the first observation.
+    report["fixture_sha256"] = {}
+    for path in (photo, movie):
+        with path.open("rb") as file:
+            report["fixture_sha256"][path.name] = hashlib.file_digest(file, "sha256").hexdigest()
     for name, build in report["builds"].items():
         build.update(build_summary(records, name))
     report["timings"] = report["builds"]["candidate"]["timings"]

@@ -53,6 +53,19 @@ class BenchTest(unittest.TestCase):
             self.assertEqual(bench.admit(desktop, self.args, row, 0.5), 0)
             self.assertEqual(row, {"pre_cpu_pct": 20, "extra_wait_s": 0.5})
 
+    def test_trace_keeps_interleaved_repeated_phases_separate(self):
+        log = self.args.output / "test.log"
+        log.write_text(SLINT + 'elapsed_ms=1 phase="open" elapsed_us=1901 thread=ThreadId(3)\n'
+                       'elapsed_ms=1 phase="open" elapsed_us=1620 thread=ThreadId(2)\n'
+                       + RENDER, encoding="utf-8")
+        row = {}
+        bench.startup_marks(log, "photo", row)
+        self.assertEqual(row["trace"], [
+            dict(phase="open", elapsed_us=1901, thread=3),
+            dict(phase="open", elapsed_us=1620, thread=2),
+        ])
+        self.assertEqual(row["main_to_media_ms"], 400)
+
     def series(self, measure):
         file = io.StringIO()
         with patch.object(bench, "measure", side_effect=measure), \
@@ -71,6 +84,10 @@ class BenchTest(unittest.TestCase):
         self.assertEqual([r["build"] for r in rows], ["baseline", "candidate",
                                                      "candidate", "baseline"])
         self.assertEqual([r["accepted"] for r in rows], [False, False, True, True])
+        self.assertEqual(rows[0]["cpu_over_limit"], ["background_cpu_pct"])
+        self.assertEqual(rows[1]["cpu_over_limit"], [])
+        self.assertEqual(rows[1]["rejected_by"], ["baseline"])
+        self.assertEqual(rows[2]["rejected_by"], [])
         report = bench.build_summary(rows, "baseline")
         self.assertEqual(report["counts"]["photo"]["contaminated"], 1)
         self.assertEqual(report["all_successful"]["photo"]["background_cpu_pct"]["max"], 80)
