@@ -23,7 +23,7 @@ use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, TryRecvError};
@@ -527,8 +527,32 @@ impl Default for VideoColorGfx {
     }
 }
 
+// Before the delayed timeline begins no cue is active, including cues at zero.
+fn subtitle_time(clock_us: u64, delay_ms: i32) -> Option<u64> {
+    clock_us.checked_add_signed(-i64::from(delay_ms) * 1000)
+}
+
+#[test]
+fn signed_subtitle_delay_tracks_media_clock_and_hides_zero_cues() {
+    use crate::media::subtitles::{build_ass_from_events, parse_srt};
+    let mut engine = SubtitleEngine::new().expect("init");
+    engine.set_mode(SubMode::PlainText);
+    let srt = "1
+00:00:00,000 --> 00:00:01,000
+First
+";
+    engine.set_external_file(build_ass_from_events(&parse_srt(srt)).into_bytes());
+    let mut cue = |now, delay| subtitle_time(now, delay).and_then(|t| engine.plain_text(t));
+    assert_eq!(cue(249_999, 250), None);
+    assert_eq!(cue(250_000, 250).as_deref(), Some("First"));
+    assert_eq!(cue(749_999, -250).as_deref(), Some("First"));
+    assert_eq!(cue(750_000, -250), None);
+    assert_eq!(cue(750_000, 0).as_deref(), Some("First"));
+}
+
 /// Источник кадров (хэндлы видеосессии, перенаправленные из main.rs).
 pub struct VideoSource {
+    pub subtitle_delay_ms: Arc<AtomicI32>,
     pub frame_rx: Receiver<FrameMsg>,
     pub serial: Arc<AtomicU64>,
     pub clock: Arc<AudioClock>,
@@ -1264,6 +1288,16 @@ impl VideoPass {
         if let Some(overlay) = subs.overlays.take() {
             self.pending_tex.push(overlay.atlas);
         }
+    }
+
+    // The usual UI tick stops while paused. Refresh the text projection
+    // directly on the command, leaving the decoder and playback clock alone.
+    pub fn paused_subtitle(&mut self, pos_us: u64, delay_ms: i32) -> Option<String> {
+        let subs = self.subs.as_mut()?;
+        subs.engine.set_mode(settings::global().sub_mode());
+        subs.plain_text =
+            subtitle_time(pos_us, delay_ms).and_then(|time| subs.engine.plain_text(time));
+        subs.plain_text.clone()
     }
 
     /// Чистый текст субтитров текущего кадра (PlainText — для Slint UI).
@@ -2070,6 +2104,15 @@ impl VideoPass {
             }
         }
 
+        let delay = self
+            .source
+            .as_ref()
+            .map_or(0, |src| src.subtitle_delay_ms.load(Ordering::Relaxed));
+        let Some(clock_us) = subtitle_time(clock_us, delay) else {
+            subs.plain_text = None;
+            self.drop_sub_overlays(gpu);
+            return Ok(());
+        };
         match mode {
             SubMode::Off => {
                 subs.plain_text = None;

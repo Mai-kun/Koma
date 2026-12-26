@@ -37,7 +37,7 @@ use core::ffi::{CStr, c_char, c_int};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -259,6 +259,7 @@ struct SessionInit {
 /// по каналу; декодирование выполняется в существующем потоке `player`
 /// (тот же `AudioOutput`/`AudioClock`), реализуя трейт [`AudioDecoder`].
 pub struct ChannelAudioDecoder {
+    delay_ms: Arc<AtomicI32>,
     base_us: i64,
     blocked_video: Arc<AtomicU64>,
     origin_us: i64,
@@ -291,9 +292,15 @@ pub struct ChannelAudioDecoder {
 }
 
 impl ChannelAudioDecoder {
-    pub fn new(init: AudioStreamInit, target_rate: u32, serial: Arc<AtomicU64>) -> Self {
+    fn new(
+        init: AudioStreamInit,
+        target_rate: u32,
+        serial: Arc<AtomicU64>,
+        delay_ms: Arc<AtomicI32>,
+    ) -> Self {
         let my_serial = serial.load(Ordering::Relaxed);
         Self {
+            delay_ms,
             base_us: init.base_us,
             blocked_video: init.blocked_video,
             origin_us: init.base_us,
@@ -549,8 +556,11 @@ impl AudioDecoder for ChannelAudioDecoder {
 
     fn seek(&mut self, pos_us: u64) -> Result<(), AudioError> {
         self.my_serial = self.serial.load(Ordering::Acquire);
+        // Positive delay plays earlier source samples at this media time. The
+        // DSP scales silence and PCM together after output-rate alignment.
         self.origin_us = self
             .base_us
+            .saturating_sub(i64::from(self.delay_ms.load(Ordering::Relaxed)) * 1000)
             .saturating_add(i64::try_from(pos_us).unwrap_or(i64::MAX));
         self.produced = 0;
         self.align_at = Some(self.origin_us);
@@ -577,6 +587,8 @@ impl AudioDecoder for ChannelAudioDecoder {
 
 /// Видеосессия: хэндл UI-потока над демультиплексором и декодерами.
 pub struct VideoSession {
+    audio_delay_ms: Arc<AtomicI32>,
+    pub subtitle_delay_ms: Arc<AtomicI32>,
     seek_us: Arc<AtomicU64>,
     error_rx: Receiver<String>,
     /// Очередь готовых кадров (потребитель — VideoPass в UI-потоке).
@@ -772,9 +784,15 @@ impl VideoSession {
             })?
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-        let audio_decoder = init
-            .audio
-            .map(|a| ChannelAudioDecoder::new(a, output_rate, Arc::clone(&serial)));
+        let audio_delay_ms = Arc::new(AtomicI32::new(0));
+        let audio_decoder = init.audio.map(|a| {
+            ChannelAudioDecoder::new(
+                a,
+                output_rate,
+                Arc::clone(&serial),
+                Arc::clone(&audio_delay_ms),
+            )
+        });
 
         tracing::info!(
             target: "video",
@@ -793,6 +811,8 @@ impl VideoSession {
         );
 
         Ok(Self {
+            audio_delay_ms,
+            subtitle_delay_ms: Arc::new(AtomicI32::new(0)),
             seek_us,
             error_rx,
             frame_rx,
@@ -810,6 +830,21 @@ impl VideoSession {
         })
     }
 
+    pub fn delays_ms(&self) -> (i32, i32) {
+        (
+            self.audio_delay_ms.load(Ordering::Relaxed),
+            self.subtitle_delay_ms.load(Ordering::Relaxed),
+        )
+    }
+
+    /// The UI owns both values and publishes changes before the seek serial.
+    pub fn set_delays_ms(&self, (audio, subtitles): (i32, i32)) {
+        self.audio_delay_ms
+            .store(audio.clamp(-2000, 2000), Ordering::Relaxed);
+        self.subtitle_delay_ms
+            .store(subtitles.clamp(-2000, 2000), Ordering::Relaxed);
+    }
+
     /// Перемотка: инкремент поколения + seek демультиплексора.
     pub fn seek(&self, pos_us: u64) {
         // Single UI producer. Publish the destination before invalidating queued work.
@@ -824,7 +859,12 @@ impl VideoSession {
                 break;
             }
         }
-        self.seek_us.store(pos_us, Ordering::Relaxed);
+        // Include delayed packets on the other side of a keyframe.
+        // The player clock and frame selector keep the requested position.
+        let (audio, subs) = self.delays_ms();
+        let preroll = audio.max(subs).max(0) as u64 * 1000;
+        self.seek_us
+            .store(pos_us.saturating_sub(preroll), Ordering::Relaxed);
         self.serial.fetch_add(1, Ordering::Release);
     }
 
@@ -3036,7 +3076,14 @@ mod tests {
             session.seek(i * 125_000);
         }
         let mut pcm = Vec::new();
-        for target in [7_000_000, 2_500_000, 11_500_000] {
+        for (target, delay_ms) in [
+            (7_000_000, 0),
+            (2_500_000, 0),
+            (11_500_000, 0),
+            (7_000_000, 250),
+            (7_000_000, -250),
+        ] {
+            session.set_delays_ms((delay_ms, 0));
             session.seek(target);
             audio.seek(target).unwrap();
             let generation = session.serial.load(Ordering::Acquire);
@@ -3074,10 +3121,12 @@ mod tests {
                 }
             }
             let last = last_pts.expect("no video");
-            let expected = 12_000_000 - target;
+            let expected = (12_000_000 - target)
+                .checked_add_signed(i64::from(delay_ms) * 1000)
+                .unwrap();
             let actual = audio_frames * 1_000_000 / 48_000;
             eprintln!(
-                "serial={generation} target={target} frames={count} last={last} audio_us={actual}"
+                "serial={generation} target={target} delay_ms={delay_ms} frames={count} last={last} audio_us={actual}"
             );
             assert!(session.is_ended());
             assert!(last.abs_diff(12_000_000) < 100_000);

@@ -17,7 +17,7 @@
 // Значения приходят из Rust (глобальные настройки), изменения уходят
 // коллбэками обратно.
 
-import { ComboBox, CheckBox, ScrollView } from "std-widgets.slint";
+import { ComboBox, CheckBox, ScrollView, LineEdit } from "std-widgets.slint";
 
 // Заголовок раздела.
 component SectionTitle inherits Text {
@@ -104,8 +104,44 @@ component HotkeyRow inherits HorizontalLayout {
     }
 }
 
+component DelayControl inherits HorizontalLayout {
+    in property <int> value;
+    in property <string> display: (root.value > 0 ? "+" : "") + root.value;
+    callback commit(string);
+    spacing: 4px;
+    height: 28px;
+    changed display => { entry.text = root.display; }
+    ActionButton {
+        label: "−50";
+        width: 40px;
+        clicked => { root.commit("" + (root.value - 50)); }
+    }
+    entry := LineEdit {
+        text: root.display;
+        horizontal-stretch: 1;
+        accepted => {
+            root.commit(self.text);
+            self.text = root.display;
+        }
+    }
+    ActionButton {
+        label: "+50";
+        width: 40px;
+        clicked => { root.commit("" + (root.value + 50)); }
+    }
+    ActionButton {
+        label: "Сброс";
+        width: 52px;
+        clicked => { root.commit("0"); entry.text = root.display; }
+    }
+}
+
 export component SettingsOverlay inherits Rectangle {
     in property <bool> open: false;
+    in property <bool> video;
+    in property <int> audio-delay-ms;
+    in property <int> subtitle-delay-ms;
+    callback delay-changed(bool,string);
     visible: self.opacity > 0.01;
     opacity: root.open ? 1.0 : 0.0;
     animate opacity { duration: 150ms; easing: ease-out; }
@@ -314,6 +350,25 @@ export component SettingsOverlay inherits Rectangle {
                         }
                     }
 
+                    if root.video: SectionTitle { text: "Задержка · ±2000 мс · плюс — позже"; }
+                    if root.video: Row {
+                        label: "Звук, мс";
+                        height: 28px;
+                        DelayControl {
+                            width: 100%;
+                            value: root.audio-delay-ms;
+                            commit(v) => { root.delay-changed(true, v); }
+                        }
+                    }
+                    if root.video: Row {
+                        label: "Субтитры, мс";
+                        height: 28px;
+                        DelayControl {
+                            width: 100%;
+                            value: root.subtitle-delay-ms;
+                            commit(v) => { root.delay-changed(false, v); }
+                        }
+                    }
                     SectionTitle { text: "Шейдеры и цветопередача"; }
                     Row {
                         label: "Пользовательские шейдеры (.glsl/.hook):";

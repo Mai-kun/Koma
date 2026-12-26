@@ -230,6 +230,9 @@ export component MainWindow inherits Window {
     in property <int> video-crop-ratio-index: 0;
     in property <bool> video-crop-busy: false;
     // Свойства панели настроек (проксирование в SettingsOverlay).
+    in property <int> audio-delay-ms;
+    in property <int> subtitle-delay-ms;
+    callback settings-delay-changed(bool,string);
     in property <[string]> audio-tracks: [];
     in-out property <int> audio-track-index: 0;
     in property <[string]> sub-tracks: [];
@@ -995,6 +998,10 @@ export component MainWindow inherits Window {
     // Панель настроек (оверлей поверх всего).
     SettingsOverlay {
         open: root.settings-open;
+        video: root.has-video;
+        audio-delay-ms: root.audio-delay-ms;
+        subtitle-delay-ms: root.subtitle-delay-ms;
+        delay-changed(audio, value) => { root.settings-delay-changed(audio, value); }
         frameless <=> root.frameless;
         overlay-hud <=> root.overlay-hud;
         audio-tracks <=> root.audio-tracks;

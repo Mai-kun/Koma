@@ -264,6 +264,9 @@ impl Player {
         &mut self,
         mut session: VideoSession,
     ) -> anyhow::Result<crate::media::video_dec::VideoInfo> {
+        if let Some(previous) = &self.video {
+            session.set_delays_ms(previous.delays_ms());
+        }
         // VideoPass releases the pause gate on the first frame.
         self.reset_track(true);
         let info = session.info.clone();

@@ -1430,12 +1430,16 @@ fn attach_video(
 ) {
     {
         if let Some(session) = p.video_session() {
+            let (audio, subtitles) = session.delays_ms();
+            ui.set_audio_delay_ms(audio);
+            ui.set_subtitle_delay_ms(subtitles);
             let clock = p.clock().expect("аудиовыход создан play_video").clone();
             renderer
                 .borrow_mut()
                 .video_pass_mut()
                 .set_source(render::video_pass::VideoSource {
                     frame_rx: session.frame_rx.clone(),
+                    subtitle_delay_ms: Arc::clone(&session.subtitle_delay_ms),
                     serial: Arc::clone(&session.serial),
                     clock,
                     // ВАЖНО: по наличию аудиопотока в контейнере (audio_decoder уже
@@ -6237,6 +6241,44 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let Some(ui) = weak.upgrade() else { return };
             let mode = settings::global().cycle_sub_mode();
             ui.set_sub_mode_index(mode as u8 as i32);
+            ui.window().request_redraw();
+        });
+    }
+    {
+        let player = Rc::clone(&player);
+        let renderer = Rc::clone(&renderer);
+        let start = Rc::clone(&start_video_timer);
+        let weak = ui.as_weak();
+        ui.on_settings_delay_changed(move |audio, value| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut player = player.borrow_mut();
+            let Some(session) = player.video_session() else { return };
+            let Ok(value) = value.trim().parse::<i32>() else { return };
+            let old = session.delays_ms();
+            session.set_delays_ms(if audio { (value, old.1) } else { (old.0, value) });
+            let new = session.delays_ms();
+            if new == old {
+                return;
+            }
+            ui.set_audio_delay_ms(new.0);
+            ui.set_subtitle_delay_ms(new.1);
+            let pos = player.position_us().unwrap_or(0);
+            tracing::info!(target:"video", audio_ms=new.0, subtitles_ms=new.1, pos_us=pos, "media delays");
+            if audio && player.video_has_audio() {
+                if let Err(err) = player.seek(pos) {
+                    ui.set_status_text(format!("Ошибка синхронизации: {err}").into());
+                    return;
+                }
+                let mut renderer = renderer.borrow_mut();
+                let pass = renderer.video_pass_mut();
+                pass.on_seek();
+                pass.on_sub_seek();
+                ui.set_subtitle_text(Default::default());
+                start();
+            } else if !audio && !ui.get_playing() {
+                let text = renderer.borrow_mut().video_pass_mut().paused_subtitle(pos, new.1);
+                ui.set_subtitle_text(text.unwrap_or_default().into());
+            }
             ui.window().request_redraw();
         });
     }
