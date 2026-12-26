@@ -965,11 +965,6 @@ impl ImagePass {
             "ImagePass: получено декодированное изображение"
         );
         self.is_cover_mode = img.path == "cover-art";
-        if self.is_cover_mode {
-            self.bg_mode = BgMode::Blur;
-        } else {
-            self.bg_mode = BgMode::default();
-        }
         // Миниатюра фона нового файла: старая уничтожается вместе с текстурой.
         self.set_bg_thumb(img.bg_thumb.take());
         self.hist_thumb = img.hist_thumb.take();
@@ -992,6 +987,16 @@ impl ImagePass {
 
     pub fn set_bg_mode(&mut self, mode: BgMode) {
         self.bg_mode = mode;
+    }
+
+    // Cover artwork and the empty window share this pass. They neither
+    // inherit nor replace the user's image viewing preference.
+    fn display_background(&self) -> BgMode {
+        if self.is_cover_mode || !self.has_image() {
+            BgMode::Blur
+        } else {
+            self.bg_mode
+        }
     }
 
     /// Прямоугольники стеклянных панелей (физ. пиксели, y вниз от верха).
@@ -1090,7 +1095,6 @@ impl ImagePass {
         self.pending = None;
         self.active = None;
         self.is_cover_mode = false;
-        self.bg_mode = BgMode::default();
         self.reset_edit_state();
         self.uploaded_key = None;
         self.set_bg_thumb(None);
@@ -1574,8 +1578,9 @@ impl ImagePass {
         let glass = core::mem::take(&mut self.pending_glass);
         // Пасс трансформации (цвет/резкость/виньетка/поворот) требует сцену:
         // тайлы идут в прозрачный слой, результат смешивается поверх фона.
-        let scene_needed =
-            !matches!(self.bg_mode, BgMode::Dark) || !glass.is_empty() || self.transform_needed();
+        let scene_needed = !matches!(self.display_background(), BgMode::Dark)
+            || !glass.is_empty()
+            || self.transform_needed();
 
         let (target_rt, screen_fbo) = if scene_needed {
             // Промежуточная сцена: рендер туда, композит на экран в конце.
@@ -1875,7 +1880,7 @@ impl ImagePass {
         vp_h: i32,
         target: Option<RenderTarget>,
     ) -> anyhow::Result<()> {
-        match self.bg_mode {
+        match self.display_background() {
             BgMode::Dark => {
                 // SAFETY: контекст current; обычная заливка.
                 unsafe {
@@ -2621,6 +2626,28 @@ mod tests {
     }
 
     // ----------------------- Состояние редактора -----------------------
+
+    #[test]
+    fn image_background_survives_navigation_without_affecting_cover_art() {
+        let mut pass = ImagePass::new();
+        pass.set_bg_mode(BgMode::Checker);
+        for (path, expected) in [
+            ("one.png", BgMode::Checker),
+            ("cover-art", BgMode::Blur),
+            ("two.png", BgMode::Checker),
+        ] {
+            pass.clear();
+            assert_eq!(pass.display_background(), BgMode::Blur);
+            pass.set_decoded(DecodedImage {
+                path: path.into(),
+                width: 10,
+                height: 8,
+                ..DecodedImage::default()
+            });
+            assert_eq!(pass.display_background(), expected);
+            assert_eq!(pass.bg_mode(), BgMode::Checker);
+        }
+    }
 
     /// ImagePass без GPU: set_decoded/restore_edit сбрасывают состояние,
     /// undo-снапшоты восстанавливают ориентацию/кроп/цвет/вид.

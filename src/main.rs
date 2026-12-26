@@ -28,6 +28,7 @@ mod equalizer;
 mod files;
 mod gallery;
 mod image_editor;
+mod image_preferences;
 mod input;
 mod inspector;
 mod profile;
@@ -4162,62 +4163,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             }
         });
     }
-    {
-        // Пикер «Свой цвет»: готовый hex (быстрые цвета, поле #RRGGBB).
-        let editor = Rc::clone(&editor);
-        let weak = ui.as_weak();
-        ui.on_bg_color_input(move |hex| {
-            let Some(ui) = weak.upgrade() else { return };
-            apply_bg_custom(&ui, &editor, hex.as_ref());
-        });
-    }
-    {
-        // Пикер «Свой цвет»: слайдер канала R/G/B (0..2), значение 0..1.
-        let editor = Rc::clone(&editor);
-        let weak = ui.as_weak();
-        ui.on_bg_slider_changed(move |ch, v| {
-            let Some(ui) = weak.upgrade() else { return };
-            let val = (v.clamp(0.0, 1.0) * 255.0).round() as i32;
-            let (mut r, mut g, mut b) = (ui.get_bg_r(), ui.get_bg_g(), ui.get_bg_b());
-            match ch {
-                0 => r = val,
-                1 => g = val,
-                _ => b = val,
-            }
-            let hex = format!("#{r:02X}{g:02X}{b:02X}");
-            apply_bg_custom(&ui, &editor, &hex);
-        });
-    }
-    {
-        // Режим фона (панель «Фон»): индекс 0..3 + hex «своего цвета»;
-        // подсветка чипов + каналы пикера синхронизируются с фактом.
-        let editor = Rc::clone(&editor);
-        let weak = ui.as_weak();
-        ui.on_bg_mode_changed(move |index, hex| {
-            let Some(ui) = weak.upgrade() else { return };
-            editor.borrow_mut().set_bg_mode(index, hex.as_ref());
-            ui.set_bg_mode_index(editor.borrow().bg_mode_index());
-            if let Some((r, g, b)) = editor.borrow().bg_custom_rgb() {
-                sync_bg_picker(&ui, r, g, b);
-            }
-        });
-    }
-    {
-        // Кнопка «Фон» в тулбаре: открыть панель и подсветить текущий режим.
-        let editor = Rc::clone(&editor);
-        let weak = ui.as_weak();
-        ui.on_bg_toggle_requested(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            let open = !ui.get_bg_open();
-            ui.set_bg_open(open);
-            if open {
-                ui.set_bg_mode_index(editor.borrow().bg_mode_index());
-                if let Some((r, g, b)) = editor.borrow().bg_custom_rgb() {
-                    sync_bg_picker(&ui, r, g, b);
-                }
-            }
-        });
-    }
+    image_preferences::install(&ui, &profile, &editor);
+    image_preferences::restore(&ui, &profile, &editor);
     {
         // Redo (Ctrl+Y / Ctrl+Shift+Z / кнопка «Повтор»).
         let editor = Rc::clone(&editor);
@@ -6479,9 +6426,12 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let start = Rc::clone(&start_slideshow);
         let pause = Rc::clone(&pause_slideshow);
         let weak = ui.as_weak();
+        let profile = profile.clone();
         ui.on_slideshow_interval_changed(move |index| {
             let Some(ui) = weak.upgrade() else { return };
             ui.set_slideshow_interval(index.clamp(0, 3));
+            profile.change(|p| p.slideshow = index.clamp(0, 3) as u8);
+            image_preferences::project(&ui, &profile);
             // Смена интервала на ходу: перезапуск с новым периодом.
             if ui.get_slideshow_running() {
                 pause();
@@ -6499,10 +6449,13 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let first_frame = Rc::clone(&first_frame);
         let start_aux = Rc::clone(&start_aux);
         let weak = ui.as_weak();
+        let profile = profile.clone();
         ui.on_filmstrip_toggle(move || {
             let Some(ui) = weak.upgrade() else { return };
             let open = !ui.get_filmstrip_open();
             ui.set_filmstrip_open(open);
+            profile.change(|p| p.filmstrip = open);
+            image_preferences::project(&ui, &profile);
             if open {
                 sync_filmstrip(&ui, &playlist, &thumbs);
                 if request_thumbs(
@@ -7049,6 +7002,23 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         });
     }
 
+    {
+        let options = ui.global::<Options>();
+        let profile = profile.clone();
+        let weak = ui.as_weak();
+        options.on_preference(move |id, value| {
+            let Some(ui) = weak.upgrade() else { return };
+            match id.as_str() {
+                "filmstrip" => ui.invoke_filmstrip_toggle(),
+                "background" => {
+                    let color = profile.read().bg_color.clone();
+                    ui.invoke_bg_mode_changed(value, color.into());
+                }
+                "slideshow" => ui.invoke_slideshow_interval_changed(value),
+                _ => {}
+            }
+        });
+    }
     ui.show()?;
 
     // Явный курсор по умолчанию на старте (Wayland может дать произвольный).
