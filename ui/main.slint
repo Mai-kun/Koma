@@ -92,6 +92,14 @@ export component MainWindow inherits Window {
     in property <bool> muted: false;
     // Чистый текст субтитров (режим Plain Text).
     in property <string> subtitle-text: "";
+    in-out property <bool> video-stats-open: false;
+    in property <string> video-stats-text;
+    out property <bool> video-stats-visible: root.is-video && root.video-stats-open
+        && !root.settings-open && !root.info-open && !root.video-crop-open;
+    callback video-stats-refresh(bool);
+    changed video-stats-visible => {
+        if root.video-stats-visible { root.video-stats-refresh(true); }
+    }
     // Автоскрытие HUD: true - панель управления видна.
     in-out property <bool> hud-visible: true;
     // Курсор над панелью управления, тулбаром/панелями редактора, лентой
@@ -941,6 +949,32 @@ export component MainWindow inherits Window {
             toggle-mute => root.toggle-mute();
             settings-requested => { root.settings-open = true; }
             info-requested => { root.info-toggle(); }
+        }
+    }
+
+    if root.video-stats-visible: Rectangle {
+        x: 14px;
+        y: 58px;
+        width: min(root.width - 28px, 342px);
+        height: 130px;
+        background: #e6151820;
+        border-width: 1px;
+        border-color: #34ffffff;
+        border-radius: 12px;
+        clip: true;
+        Text {
+            x: 14px; y: 10px;
+            text: root.playing ? "ВОСПРОИЗВЕДЕНИЕ   ·   D" : "ПАУЗА   ·   D";
+            color: #94d6ff;
+            font-size: 11px;
+            font-weight: 600;
+        }
+        Text {
+            x: 14px; y: 31px;
+            width: parent.width - 28px;
+            text: root.video-stats-text;
+            color: #f2f5fc;
+            font-size: 13px;
         }
     }
 
@@ -2278,6 +2312,13 @@ export component MainWindow inherits Window {
                 } else if !root.compare-active {
                     root.compare-hold(true);
                 }
+                return accept;
+            }
+            if root.has-video && !root.settings-open && !root.info-open
+                && !root.video-crop-open && !root.ctx-open
+                && !e.modifiers.control && !e.modifiers.meta && !e.modifiers.alt
+                && (e.text == "d" || e.text == "D" || e.text == "в" || e.text == "В") {
+                if !e.repeat { root.video-stats-open = !root.video-stats-open; }
                 return accept;
             }
             // F12: снимок кадра видео в PNG (рядом с видео или в Изображениях).

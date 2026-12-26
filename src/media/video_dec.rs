@@ -88,7 +88,7 @@ pub struct VideoInfo {
     pub height: u32,
     /// Длительность контейнера, мкс (если известна).
     pub duration_us: Option<u64>,
-    /// Частота кадров (avg_frame_rate, фолбэк r_frame_rate).
+    /// Оценка FFmpeg (av_guess_frame_rate).
     pub fps: f64,
     /// Есть ли аудиопоток в контейнере.
     pub has_audio: bool,
@@ -119,8 +119,14 @@ pub struct VideoInfo {
     pub pix_fmt: String,
     /// Общий битрейт контейнера, бит/с (если указан).
     pub bitrate_bps: Option<u64>,
-    /// Описание цветового пространства («SDR · BT.709 · sRGB», «HDR10», …).
-    pub color: String,
+    pub file_bytes: Option<u64>,
+    pub hw_requested: bool,
+    /// Stream tags, independent of renderer fallbacks and transferred surfaces.
+    pub matrix: String,
+    pub primaries: String,
+    pub transfer: String,
+    pub range: String,
+    pub chroma: String,
 }
 
 /// Дорожка контейнера для выбора в панели настроек.
@@ -1535,8 +1541,12 @@ fn demux_thread(
                 (*par).nb_coded_side_data,
                 av::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX,
             );
-            let rotation = if !sd.is_null() && !(*sd).data.is_null() {
-                av::av_display_rotation_get((*sd).data as *const i32)
+            let rotation = if !sd.is_null()
+                && !(*sd).data.is_null()
+                && (*sd).size >= std::mem::size_of::<[i32; 9]>()
+            {
+                let matrix = (*sd).data.cast::<[i32; 9]>().read_unaligned();
+                av::av_display_rotation_get(matrix.as_ptr())
             } else {
                 0.0
             };
@@ -1662,7 +1672,7 @@ fn demux_thread(
 
         // Метаданные для UI/рендера.
         // SAFETY: video_index валиден.
-        let (width, height, par_pix_fmt, par_primaries, par_trc, par_space) = unsafe {
+        let (width, height, par_pix_fmt, par_primaries, par_trc, par_space, par_range, par_chroma) = unsafe {
             let par = (*fmt.stream(video_index)).codecpar;
             (
                 (*par).width,
@@ -1671,6 +1681,8 @@ fn demux_thread(
                 (*par).color_primaries,
                 (*par).color_trc,
                 (*par).color_space,
+                (*par).color_range,
+                (*par).chroma_location,
             )
         };
         // Профиль/уровень кодека (панель «ⓘ») — из контекста декодера.
@@ -1760,7 +1772,14 @@ fn demux_thread(
                 let rate = unsafe { (*fmt.as_ptr()).bit_rate };
                 (rate > 0).then(|| u64::try_from(rate).unwrap_or(0))
             },
-            color: color_description(par_primaries, par_trc, par_space),
+            file_bytes: std::fs::metadata(path).ok().map(|m| m.len()),
+            hw_requested: opts.hwaccel,
+            // SAFETY: libavutil returns static names or null for unknown enum values.
+            matrix: unsafe { color_tag(av::av_color_space_name(par_space)) },
+            primaries: unsafe { color_tag(av::av_color_primaries_name(par_primaries)) },
+            transfer: unsafe { color_tag(av::av_color_transfer_name(par_trc)) },
+            range: unsafe { color_tag(av::av_color_range_name(par_range)) },
+            chroma: unsafe { color_tag(av::av_chroma_location_name(par_chroma)) },
         };
 
         Ok((
@@ -2300,44 +2319,16 @@ pub fn pix_fmt_name(fmt: c_int) -> String {
     }
 }
 
-/// Описание цветового пространства для панели «ⓘ»:
-/// «SDR · BT.709», «HDR10 · PQ · BT.2020», «HLG», «SDR» и т.п.
-fn color_description(
-    primaries: av::AVColorPrimaries,
-    trc: av::AVColorTransferCharacteristic,
-    space: av::AVColorSpace,
-) -> String {
-    // SAFETY: имена — статические строки FFmpeg (null — неизвестное значение).
-    let name_of = |s: *const c_char| -> String {
-        if s.is_null() {
-            String::new()
-        } else {
-            // SAFETY: NUL-терминированная статическая строка FFmpeg.
-            unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned()
-        }
-    };
-    let trc_s = name_of(unsafe { av::av_color_transfer_name(trc) });
-    let prim_s = name_of(unsafe { av::av_color_primaries_name(primaries) });
-    let hdr = match trc {
-        av::AVColorTransferCharacteristic::AVCOL_TRC_SMPTE2084 => "HDR10",
-        av::AVColorTransferCharacteristic::AVCOL_TRC_ARIB_STD_B67 => "HLG",
-        // sRGB и прочие SDR-кривые (bt.709/gamma).
-        _ => "SDR",
-    };
-    let mut parts = vec![hdr.to_string()];
-    if !prim_s.is_empty() && primaries != av::AVColorPrimaries::AVCOL_PRI_UNSPECIFIED {
-        parts.push(prim_s);
+/// SAFETY: name must be null or a NUL-terminated libavutil tag name.
+unsafe fn color_tag(name: *const c_char) -> String {
+    if name.is_null() {
+        return String::new();
     }
-    if !trc_s.is_empty()
-        && trc != av::AVColorTransferCharacteristic::AVCOL_TRC_UNSPECIFIED
-        && trc != av::AVColorTransferCharacteristic::AVCOL_TRC_IEC61966_2_1
-    {
-        parts.push(trc_s);
+    // SAFETY: guaranteed by caller.
+    match unsafe { CStr::from_ptr(name) }.to_str() {
+        Ok("unknown" | "unspecified" | "reserved") | Err(_) => String::new(),
+        Ok(value) => value.to_owned(),
     }
-    if space != av::AVColorSpace::AVCOL_SPC_UNSPECIFIED {
-        parts.push(name_of(unsafe { av::av_color_space_name(space) }));
-    }
-    parts.join(" · ")
 }
 
 /// Метаданные потока: заголовок/язык/кодек + аудио-параметры.
@@ -3171,6 +3162,13 @@ mod tests {
             ..Default::default()
         };
         let session = VideoSession::open(Path::new(&path), 48_000, opts).expect("video session");
+        assert_eq!(session.info.matrix, "bt709");
+        assert_eq!(session.info.primaries, "bt709");
+        assert_eq!(session.info.transfer, "iec61966-2-1");
+        assert_eq!(session.info.range, "tv");
+        assert_eq!(session.info.chroma, "left");
+        assert_eq!(session.info.bit_depth, 10);
+        assert!(session.info.file_bytes.is_some_and(|size| size > 0));
         let expected = if hwaccel {
             av::AVPixelFormat::AV_PIX_FMT_P010LE
         } else {

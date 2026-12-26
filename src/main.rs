@@ -728,6 +728,9 @@ fn build_info_rows(
             rows.push(info_row("Файл", file_name));
             rows.push(info_row("Путь", path.display().to_string()));
             if let Some(v) = video {
+                if let Some(size) = v.file_bytes {
+                    rows.push(info_row("Размер файла", fmt_size(size)));
+                }
                 if !v.container.is_empty() {
                     rows.push(info_row("Контейнер", v.container.clone()));
                 }
@@ -745,76 +748,69 @@ fn build_info_rows(
                     rows.push(info_row("Профиль", v.profile.clone()));
                 }
                 if v.level > 0 {
-                    rows.push(info_row("Уровень", format_level(v.level)));
+                    rows.push(info_row("Уровень (FFmpeg)", v.level.to_string()));
                 }
                 rows.push(info_row(
                     "Разрешение",
                     format!("{} × {} px", v.width, v.height),
                 ));
-                if v.sar > 0.0 && (v.sar - 1.0).abs() > 0.001 {
-                    rows.push(info_row(
-                        "SAR / DAR",
-                        format!(
-                            "{:.3} / {}",
-                            v.sar,
-                            aspect_ratio_str(
-                                (v.width as f64 * v.sar as f64).round() as u32,
-                                v.height
-                            )
-                        ),
-                    ));
-                } else {
-                    rows.push(info_row(
-                        "Соотношение сторон",
-                        aspect_ratio_str(v.width, v.height),
-                    ));
+                let (sar, dar) = video_aspect(v.width, v.height, v.sar, v.rotation_deg);
+                rows.push(info_row("SAR", sar));
+                rows.push(info_row("DAR с поворотом", dar));
+                if v.rotation_deg.is_finite() {
+                    rows.push(info_row("Поворот", format!("{:.1}°", v.rotation_deg)));
                 }
                 if v.fps > 0.0 {
-                    rows.push(info_row("Частота кадров", format!("{:.3} FPS", v.fps)));
+                    rows.push(info_row("Оценка частоты", format!("{:.3} FPS", v.fps)));
                 }
-                let pix = shown_pix_fmt.unwrap_or(v.pix_fmt.clone());
-                if !pix.is_empty() {
-                    let depth = if v.bit_depth > 0 {
-                        format!(" ({} бит)", v.bit_depth)
-                    } else {
-                        String::new()
-                    };
-                    rows.push(info_row("Пиксельный формат", format!("{pix}{depth}")));
+                rows.push(info_row("Формат потока", tag(&v.pix_fmt)));
+                if v.bit_depth > 0 {
+                    rows.push(info_row("Глубина", format!("{} бит", v.bit_depth)));
                 }
-                if !v.color.is_empty() {
-                    rows.push(info_row("Цветовое пространство", v.color.clone()));
-                }
-                rows.push(info_row("HDR-метаданные", v.hdr_meta.clone()));
+                rows.push(info_row(
+                    "Формат кадра",
+                    shown_pix_fmt.as_deref().unwrap_or("ожидание кадра"),
+                ));
                 if let Some(hw) = video_hw {
-                    rows.push(info_row("Декодирование", hw_status(hw)));
-                }
-                if v.rotation_deg.abs() > 0.5 {
-                    rows.push(info_row(
-                        "Поворот (метаданные)",
-                        format!("{}°", v.rotation_deg),
-                    ));
-                }
-
-                // ---- Аудиопоток текущей дорожки ----
-                if v.has_audio {
-                    rows.push(info_header("Аудиопоток"));
-                    if let Some(a) = audio {
-                        if !a.codec.is_empty() {
-                            rows.push(info_row("Кодек", a.codec.clone()));
-                        }
-                        rows.push(info_row(
-                            "Частота дискретизации",
-                            format!("{} Гц", a.sample_rate),
-                        ));
-                        rows.push(info_row("Каналы", fmt_channels(a.channels)));
-                        rows.push(info_row("Битрейт (примерно)", fmt_bitrate(a.bitrate())));
-                        for (label, value) in &a.tags {
-                            rows.push(info_row(label, value.clone()));
-                        }
+                    let status = if shown_pix_fmt.is_none() {
+                        "ожидание кадра".to_owned()
+                    } else if !hw && v.hw_requested {
+                        "Software (переход с HW)".to_owned()
                     } else {
-                        rows.push(info_row("Дорожка", "инициализируется…"));
-                    }
+                        hw_status(hw)
+                    };
+                    rows.push(info_row("Декодирование", status));
                 }
+                rows.push(info_header("Цвет потока"));
+                rows.push(info_row("Матрица", tag(&v.matrix)));
+                rows.push(info_row("Первичные цвета", tag(&v.primaries)));
+                rows.push(info_row("Передача", transfer_label(&v.transfer)));
+                rows.push(info_row("Диапазон", tag(&v.range)));
+                rows.push(info_row("Размещение цветности", tag(&v.chroma)));
+                rows.push(info_row("HDR-метаданные", v.hdr_meta.clone()));
+                rows.push(info_row("Цель вывода", "SDR · BT.709 / sRGB"));
+                rows.push(info_header("Выбор дорожек"));
+                rows.push(info_row(
+                    "Аудио",
+                    v.audio_index
+                        .map_or_else(|| "нет".to_string(), |i| format!("#{i}")),
+                ));
+                let source = v
+                    .external_name
+                    .as_ref()
+                    .map(|name| format!("Файл · {name}"))
+                    .or_else(|| v.sub_index.map(|i| format!("Встроенные · #{i}")))
+                    .unwrap_or_else(|| "нет".to_string());
+                rows.push(info_row("Субтитры", source));
+                rows.push(info_row(
+                    "Режим",
+                    match settings::global().sub_mode() {
+                        settings::SubMode::FullAss => "ASS",
+                        settings::SubMode::SimplifiedAss => "Упрощённый ASS",
+                        settings::SubMode::PlainText => "Текст",
+                        settings::SubMode::Off => "Выкл.",
+                    },
+                ));
 
                 // ---- Списки дорожек: аудио и субтитры (тип ASS/SRT/PGS) ----
                 if let Some(streams) = video_streams {
@@ -858,6 +854,18 @@ fn audio_track_desc(s: &media::video_dec::StreamInfo) -> String {
     if s.channels > 0 {
         parts.push(fmt_channels(s.channels));
     }
+    if !s.layout.is_empty() {
+        parts.push(s.layout.clone());
+    }
+    if s.bitrate_bps.is_some() {
+        parts.push(fmt_bitrate(s.bitrate_bps));
+    }
+    if s.is_default {
+        parts.push("по умолч.".into());
+    }
+    if s.is_forced {
+        parts.push("принуд.".into());
+    }
     if parts.is_empty() {
         format!("поток {}", s.index)
     } else {
@@ -865,13 +873,45 @@ fn audio_track_desc(s: &media::video_dec::StreamInfo) -> String {
     }
 }
 
-/// Уровень кодека в привычном виде (H.264/HEVC: 40 → «L4.0»; прочие — число).
-fn format_level(level: u32) -> String {
-    if (10..=620).contains(&level) && level.is_multiple_of(10) {
-        format!("L{}.{}", level / 10, level % 10)
+fn tag(value: &str) -> &str {
+    if value.is_empty() {
+        "не указано"
     } else {
-        format!("L{level}")
+        value
     }
+}
+
+fn transfer_label(transfer: &str) -> &str {
+    match transfer {
+        "smpte2084" => "HDR · PQ (SMPTE ST 2084)",
+        "arib-std-b67" => "HDR · HLG (ARIB STD-B67)",
+        other => tag(other),
+    }
+}
+
+fn video_aspect(w: u32, h: u32, sar: f32, degrees: f64) -> (String, String) {
+    let known = sar > 0.0 && sar.is_finite();
+    let width = (w as f64 * if known { sar as f64 } else { 1.0 }).round() as u32;
+    let dar = if video_tools::meta_quarters(degrees) % 2 == 1 {
+        aspect_ratio_str(h, width)
+    } else {
+        aspect_ratio_str(width, h)
+    };
+    if known {
+        (format!("{sar:.4}"), dar)
+    } else {
+        ("не указано".into(), format!("{dar} при SAR 1:1"))
+    }
+}
+
+#[test]
+fn inspector_distinguishes_transfer_and_rotated_display_aspect() {
+    assert_eq!(transfer_label(""), "не указано");
+    assert_eq!(transfer_label("bt2020-10"), "bt2020-10");
+    assert!(transfer_label("smpte2084").contains("PQ"));
+    assert!(transfer_label("arib-std-b67").contains("HLG"));
+    assert_eq!(video_aspect(720, 576, 16.0 / 15.0, 90.0).1, "3:4");
+    assert!(video_aspect(1920, 1080, 0.0, 0.0).1.contains("при SAR"));
 }
 
 /// Описание субтитровой дорожки: тип (ASS/SRT/PGS/…), язык, название.
@@ -896,6 +936,12 @@ fn sub_track_desc(s: &media::video_dec::StreamInfo) -> String {
     }
     if !s.title.is_empty() {
         parts.push(s.title.clone());
+    }
+    if s.is_default {
+        parts.push("по умолч.".into());
+    }
+    if s.is_forced {
+        parts.push("принуд.".into());
     }
     if parts.is_empty() {
         format!("поток {}", s.index)
@@ -1626,6 +1672,9 @@ fn video_tick(
     // Перерисовка под момент показа следующего кадра: ZERO - кадр «на время»
     // или гейт старта; положительная - ждём (следующий тик проверит снова).
     let delay = renderer.borrow_mut().video_pass_mut().redraw_delay();
+    if ui.get_video_stats_visible() {
+        ui.invoke_video_stats_refresh(delay.is_none() && !ui.get_playing());
+    }
     match delay {
         Some(d) if d.is_zero() => {
             // Slint 1.18 on Windows adds a refresh-period timer. Playback
@@ -2679,6 +2728,32 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             start();
         }
     };
+
+    // Reuse the playback tick. Paused sessions get an immediate sample on
+    // opening the overlay or completing a paused seek, without a new timer.
+    {
+        let weak = ui.as_weak();
+        let player = player.clone();
+        let renderer = renderer.clone();
+        let last = Cell::new(None::<Instant>);
+        ui.on_video_stats_refresh(move |force| {
+            if !force
+                && last
+                    .get()
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+            {
+                return;
+            }
+            let Some(ui) = weak.upgrade() else { return };
+            let hardware = player
+                .borrow()
+                .video_session()
+                .is_some_and(|s| s.hw_flag.load(Ordering::Relaxed));
+            let text = renderer.borrow().video_pass().diagnostics(hardware);
+            last.set(Some(Instant::now()));
+            ui.set_video_stats_text(text.into());
+        });
+    }
 
     // Запуск таймера перерисовки видео: стабильный Repeating-тик 8 мс.
     // `video_tick` запрашивает перерисовку под момент показа кадра

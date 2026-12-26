@@ -999,6 +999,8 @@ pub struct VideoPass {
     audio_deadline: Option<AudioDeadline>,
     /// Суммарно отброшено кадров (поздних/устаревших) — для лога.
     dropped: u64,
+    late_replacements: u64,
+    source_start_draw: u64,
     /// Логирован ли уже первый показ (диагностика запуска).
     first_displayed: bool,
     /// Субтитровый слой (libass + атлас-оверлеи).
@@ -1023,9 +1025,9 @@ pub struct VideoPass {
     user_pause: bool,
     /// Телеметрия: момент предыдущего `render` (интервалы BeforeRendering).
     last_render: Option<Instant>,
-    /// Телеметрия: длительность предыдущей отрисовки (мс) — признак того,
+    /// Телеметрия: длительность предыдущей отрисовки (мкс) — признак того,
     /// что пауза между `render` объясняется тяжёлым предыдущим кадром.
-    last_render_ms: u64,
+    last_render_us: u64,
     /// Фактический пиксельный формат показанного кадра (панель «ⓘ»):
     /// после переноса hw-кадров это NV12/P010, а не «vaapi» из codecpar.
     shown_pix_fmt: Option<String>,
@@ -1061,6 +1063,8 @@ impl VideoPass {
             wall_last: None,
             audio_deadline: None,
             dropped: 0,
+            late_replacements: 0,
+            source_start_draw: 0,
             first_displayed: false,
             subs: None,
             shot_at,
@@ -1070,7 +1074,7 @@ impl VideoPass {
             gate: None,
             user_pause: false,
             last_render: None,
-            last_render_ms: 0,
+            last_render_us: 0,
             shown_pix_fmt: None,
             edits: VideoEdits::default(),
             compare: false,
@@ -1343,6 +1347,50 @@ impl VideoPass {
         self.shown_pix_fmt.as_deref()
     }
 
+    /// Sample only on demand. PTS minus the live master can include time
+    /// since the previous submission. No presentation fence is implied.
+    pub fn diagnostics(&self, hardware: bool) -> String {
+        let Some(src) = &self.source else {
+            return String::new();
+        };
+        let quality = match settings::global().quality() {
+            settings::Quality::Fast => "Быстрый",
+            settings::Quality::Default => "Стандартный",
+            settings::Quality::High => "Высокий",
+        };
+        let backend = if self.last_shown_pts.is_none() {
+            "…"
+        } else if hardware {
+            crate::media::hwaccel::backend_name()
+        } else {
+            "software"
+        };
+        let master = if src.has_audio_stream && !src.clock.audio_ended() {
+            "Аудио"
+        } else {
+            "Таймер"
+        };
+        let now = src.clock.position_us() as f64 / 1000.;
+        let pts = self.last_shown_pts.map_or_else(
+            || "…".into(),
+            |us| {
+                let frame = us as f64 / 1000.;
+                format!("{frame:.1} мс   Δ {:+.1} мс", frame - now)
+            },
+        );
+        format!(
+            "{} · {backend} · {}\n{quality}   ×{:.2}   {master} {now:.1} мс\nPTS {pts}\nОчередь {} + {}   CPU {:.2} мс\nОтрисовки видео {}   Опоздания {}",
+            src.info.vcodec,
+            self.shown_pix_fmt().unwrap_or("…"),
+            src.clock.speed(),
+            self.queue.len(),
+            src.frame_rx.len(),
+            self.last_render_us as f64 / 1000.,
+            self.rendered - self.source_start_draw,
+            self.late_replacements,
+        )
+    }
+
     /// Уведомление о seek: сброс локальных `Instant`-часов и монотонности
     /// показа (позиция после seek может быть ниже прежней).
     pub fn on_seek(&mut self) {
@@ -1371,6 +1419,9 @@ impl VideoPass {
         self.tex_key = None;
         self.wall_last = None;
         self.dropped = 0;
+        self.late_replacements = 0;
+        // The diagnostic capture index itself remains process-wide.
+        self.source_start_draw = self.rendered;
         self.last_shown_pts = None;
         self.last_clock_us = None;
         self.audio_deadline = None;
@@ -1379,7 +1430,7 @@ impl VideoPass {
         self.gate = None;
         self.user_pause = false;
         self.last_render = None;
-        self.last_render_ms = 0;
+        self.last_render_us = 0;
         self.shown_pix_fmt = None;
         // Правки и шаг — состояние конкретного файла: сбрасываются вместе с
         // сессией (новое видео открывается с нейтральным стеком).
@@ -1591,11 +1642,11 @@ impl VideoPass {
             let head_late_us = head_pts_us.map_or(0, |p| clock_us.saturating_sub(p));
             let clock_stalled = self.last_clock_us == Some(clock_us);
             let head_stuck = head_pts_us.is_some() && head_late_us > LATE_WARN_US;
-            if clock_stalled || self.last_render_ms > SLOW_RENDER_MS || head_stuck {
+            if clock_stalled || self.last_render_us / 1000 > SLOW_RENDER_MS || head_stuck {
                 tracing::warn!(
                     target: "video",
                     gap_ms = gap.as_millis() as u64,
-                    render_ms = self.last_render_ms,
+                    render_ms = self.last_render_us / 1000,
                     queue = self.queue.len(),
                     clock_us,
                     head_pts_us = ?head_pts_us,
@@ -1769,6 +1820,7 @@ impl VideoPass {
             if let Some(idx) = due_index(self.queue.iter().map(|f| f.pts_us), clock_us) {
                 for old in self.queue.drain(0..idx) {
                     self.dropped += 1;
+                    self.late_replacements += 1;
                     tracing::trace!(target: "koma_frame", serial = old.serial, pts_us = old.pts_us, clock_us, "late replacement");
                     if self.dropped.is_multiple_of(DROP_LOG_EVERY) {
                         tracing::debug!(
@@ -1937,7 +1989,8 @@ impl VideoPass {
         // значит, что BeforeRendering съедает кадровые интервалы. Значение
         // запоминается: оно объясняет паузу до следующего `render` в логе
         // «сбой отрисовки».
-        let render_ms = t_render.elapsed().as_millis() as u64;
+        self.last_render_us = t_render.elapsed().as_micros() as u64;
+        let render_ms = self.last_render_us / 1000;
         if render_ms > SLOW_RENDER_MS {
             tracing::warn!(
                 target: "video",
@@ -1946,7 +1999,6 @@ impl VideoPass {
                 "видео: отрисовка затянулась"
             );
         }
-        self.last_render_ms = render_ms;
         self.last_render = Some(Instant::now());
 
         drop(guard);
@@ -2969,6 +3021,18 @@ mod tests {
             StepRequest::Previous(10_000).candidate(pts.into_iter()),
             Some(0)
         );
+    }
+
+    #[test]
+    fn diagnostics_reset_per_source_without_resetting_capture_index() {
+        let mut pass = VideoPass::new();
+        pass.rendered = 21;
+        pass.late_replacements = 3;
+        pass.clear();
+        assert_eq!(pass.rendered, 21);
+        assert_eq!(pass.source_start_draw, 21);
+        assert_eq!(pass.late_replacements, 0);
+        assert!(pass.diagnostics(false).is_empty());
     }
 
     #[test]
