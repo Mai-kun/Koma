@@ -1,8 +1,10 @@
 # Performance measurements
 
-## Wave 01.4 Windows protocol
+## Wave 02 and inherited Windows targets
 
-Record both builds' revisions, executable hashes, native prefix, hardware, driver, OS, display refresh rate, media, window size, renderer settings and logging in the [verification record](WAVE-01.4.md). Finish builds, encoding and stress runs before benchmarking. Leave unrelated processes alone. Record other load, including GPU and storage activity where available. Use a fresh output directory for each series.
+The [Wave 01.4 gate](WAVE-01.4.md) remains open. Authorization to work on video retained the startup, navigation, steady drop and clock targets. Use the preserved release from production commit `5d5dfe6` for Wave 02 comparisons. Record both builds' revisions, executable hashes, native prefix, hardware, driver, OS, display refresh rate, media, window size, renderer settings and logging in the [verification record](WAVE-02.md). Finish builds, encoding and stress runs before benchmarking. Leave unrelated processes alone. Record other load, including GPU and storage activity where available. Use a fresh output directory for each series.
+
+Keep the primary comparison neutral with live diagnostics hidden. Measure corrections separately on identical inputs, for example with `KOMA_VIDEO_EDITS=shadows=0.8,highlights=0.35,vignette=0.1,sepia=0.75`. These numbers are slider positions. Record first-use and steady render costs separately. The D overlay samples the latest CPU draw time and queue state. Use frame traces for distributions. Keep the 20 ms clock aim distinct from the maximum observed error. Report a missed target separately from a blocked admission or a confirmed code regression.
 
 ### Paired startup
 

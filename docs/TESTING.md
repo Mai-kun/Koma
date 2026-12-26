@@ -1,8 +1,8 @@
 # Testing Koma
 
-## Wave 01.4 application checks
+## Wave 02 application checks
 
-Use [the current verification record](WAVE-01.4.md) for results, [color verification](COLOR_PIPELINE.md) for the capture contract and [performance](PERFORMANCE.md) for paired startup runs, sustained playback and decoder throughput. The [Wave 01.3](WAVE-01.3.md), [Wave 01.2](WAVE-01.2.md) and [Wave 01.1](WAVE-01.1.md) reports and Wave 01 results below are historical. The locked package has no selectable project features. The local winit patch stays enabled.
+Use [the current verification record](WAVE-02.md) for results, [color verification](COLOR_PIPELINE.md) for the capture contract and [performance](PERFORMANCE.md) for paired startup runs, sustained playback and decoder throughput. The [Wave 01.4](WAVE-01.4.md), [Wave 01.3](WAVE-01.3.md), [Wave 01.2](WAVE-01.2.md) and [Wave 01.1](WAVE-01.1.md) reports and Wave 01 results below are historical. The locked package has no selectable project features. The local winit patch stays enabled.
 
 ### Linux hardware and clipboard
 
@@ -65,6 +65,31 @@ python -B scripts/check_seek_keys.py target/playing.log target/wave011/video/see
 ```
 
 Each generation's first draw must follow the prior playback clock by the requested ±5 s within 200 ms for key delivery and frame quantization. The clock must remain stationary between the two paused seeks and advance during the playing test. The test allows time for auto-hide. It cannot verify cursor placement or control visibility directly.
+
+### Video controls and variable frame rate
+
+Use a fresh output directory. Generate the 20 s fixture inside WSL with FFmpeg, libx264 and ffprobe. The generator limits encoding to two video workers. Run each desktop check on the prebuilt release in the staged Windows shell. The commands below assume the default WSL distribution has those tools.
+
+```powershell
+$mgr = Join-Path $env:LOCALAPPDATA 'BuildMgr/buildmgr.exe'
+. ./scripts/enter_msvc.ps1 target/wave011
+& $mgr run --agent codex wsl.exe -- python3 -B scripts/video_controls_fixture.py target/new-controls
+python -B scripts/check_video_controls.py target/new-controls target/new-controls/sw.log
+python -B scripts/check_video_controls.py target/new-controls target/new-controls/hw.log --hardware
+```
+
+The [fixture](../scripts/video_controls_fixture.py) has reordered H.264 frames separated by 40 or 80 ms, four chapters, two audio streams, two embedded subtitle tracks and a language-suffixed sidecar. The [desktop check](../scripts/check_video_controls.py) compares paused steps around the 5 s keyframe against decoded timestamps from ffprobe. It checks clock progression on resume, three returns to A and actual software YUV420P or D3D11VA NV12 decoding.
+
+For the short-packet regression, use the staged FFmpeg with libopus. With the manager on this workstation run `& $mgr run --agent codex ffmpeg -v error -n -nostdin -i target/wave011/video/seek.mkv -map 0:v:0 -map 0:a:0 -c:v copy -c:a libopus -frame_duration 2.5 -threads 1 target/new-controls/short.mkv`. Point KOMA_REPRO_FILE at the result and run `TEST_EXE koma_paused_short_packets --ignored --nocapture` with and without KOMA_DECODER_SW=1. The test seeks to seven seconds with +2,000 ms audio delay and caps consumption at 125 ms of media.
+
+Use the multitrack clip for these additional checks. Report each exercised path separately.
+
+- While paused and playing, cycle A through Off, stereo and delayed 44.1 kHz mono. Switch rapidly, then open a different file during a switch. Check position, pause intent, edits and the active stream in I. Verify U selects embedded French and the external sidecar and S changes display mode. Check signed offsets, direct entry, reset, seek, loop and rate changes. Confirm Off clears the subtitle.
+- Check G and Ctrl+PageUp/PageDown against the chapter table. Compare D with the logged clock and queue counters, then close it and measure paused idle. Drag the timeline rapidly and check for one committed seek per release.
+- Apply rotation and reflection, then resize and cancel a crop. Check that the previous crop survives. Apply another crop, change orientation, zoom and pan. Verify the adjusted F12 and source Shift+F12 PNG dimensions and marker orientation. Use `KOMA_NO_CLIPBOARD=1` during automation. Keep captures and fixtures outside Git.
+- Check 0.25×, 1× and 4× on audio-backed and silent media. Include paused speed changes, pitch enabled and disabled, short audio tails and playback after EOF. Verify the clock against elapsed time away from startup, transitions and buffering. Signal tests cannot establish audible quality for every input.
+
+For app-only visual evidence set `KOMA_DUMP_UI` to a new PNG path, `KOMA_DUMP_UI_FRAME=10` and `KOMA_PANEL` to one of `stats`, `chapters`, `settings`, `info`, `video_geo`, `video_crop` or `video_color`. Use a clip with chapters for that list. Check the resulting PNG for a fully visible panel before retaining it. Inspect upright ASS positioning over zoom, crop and reflection and check Plain Text and Off while paused. Keep diagnostic capture out of timing runs.
 
 ### Additional media checks
 
@@ -186,7 +211,7 @@ The NVIDIA run used Mesa 25.2.8 over WSL D3D12. EGL warned that DRI3 was unavail
 
 ## Original Wave 01 application acceptance checklist
 
-The historical timing goals and sample counts below apply to the original audit. Use [the current performance protocol](PERFORMANCE.md) for Wave 01.4.
+The historical timing goals and sample counts below apply to the original audit. Use [the current performance protocol](PERFORMANCE.md) for Wave 02.
 
 1. Set `KOMA_REPRO_FILE` to the generated clip. Run `cargo test --locked koma_decoder_monotonic -- --ignored --nocapture` with `KOMA_DECODER_SW=1`, then with that variable removed. This override now applies to the app and the three decoder tests. Confirm actual decoder, surface type, transferred format and side data. Run `koma_repro_pipeline` and `snapshot_first_frame` as separate ignored tests. The snapshot test expects a detailed file with a large PNG, so use a non-uniform sample for that test.
 2. Start the app with the same clip and a clean, neutral configuration. Disable ICC, custom hooks and corrections. `KOMA_SHOT=N` defaults to `koma-shot-N.ppm` in the system temporary directory. Use a free path. Sample patch interiors at native scale and compare against the table with a three-code per-channel tolerance for output quantization and dither. Measure raw PNG separately. Record actual metadata and inspect chroma edges with left and centered variants. Do not equate constant-patch results with spatial alignment.
