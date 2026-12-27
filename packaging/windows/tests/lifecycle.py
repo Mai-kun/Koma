@@ -81,7 +81,7 @@ require(second!=first, 'No directory swap detected')
 run('failed-restart', '--simulate-launch-failure', expected=1)
 require(snapshot(app)==original and app.stat().st_ino==second and not backup.exists(),
         'Launch failure did not restore the working installation')
-run('rollback-after-swap', '--simulate-failure', expected=1)
+run('rollback-after-swap-with-transient-sharing-violation', '--simulate-failure', expected=1)
 require(snapshot(app)==original and app.stat().st_ino==second and not backup.exists(), 'Rollback failed')
 # Interrupt the two directory moves at their boundary. Setup must first restore
 # the verified predecessor even if extraction of the new payload then fails.

@@ -266,6 +266,27 @@ static class Setup
         using (File.Open(Path.Combine(dir, "Koma.exe"), FileMode.Open, FileAccess.ReadWrite, FileShare.None)) {}
     }
 
+    // A transient sharing violation can leave the validated predecessor stranded
+    // between directory moves. Recheck ownership before one bounded recovery.
+    static void RestorePredecessor(bool simulateBusy)
+    {
+        try
+        {
+            if (simulateBusy) throw new IOException("Simulated sharing violation.", unchecked((int)0x80070020));
+            Directory.Move(previous, target);
+            return;
+        }
+        catch (Exception e)
+        {
+            int code = e.HResult & 0xffff;
+            if (!(e is IOException || e is UnauthorizedAccessException) ||
+                (code != 5 && code != 32 && code != 33)) throw;
+        }
+        Verify(previous);
+        Closed(previous);
+        Directory.Move(previous, target); // Never replace a racing destination.
+    }
+
     static void Apply(bool updating)
     {
         CheckParent();
@@ -275,7 +296,7 @@ static class Setup
         {
             Verify(previous);
             Closed(previous);
-            if (!Directory.Exists(target)) Directory.Move(previous, target);
+            if (!Directory.Exists(target)) RestorePredecessor(false);
         }
         Receipt old = Directory.Exists(target) ? Verify(target) : null;
         Require(!updating || old != null, "Installation was removed. Run setup manually.");
@@ -342,7 +363,7 @@ static class Setup
                 finally
                 {
                     if (published) Directory.Move(target, stage);
-                    if (old != null) Directory.Move(previous, target);
+                    if (old != null) RestorePredecessor(fail);
                 }
                 throw;
             }
