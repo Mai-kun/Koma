@@ -7142,6 +7142,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         current_media.clone(),
         playlist.clone(),
         fs_busy.clone(),
+        first_frame.clone(),
     );
 
     // Явный курсор по умолчанию на старте (Wayland может дать произвольный).
@@ -7177,6 +7178,13 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     // Restore once, when winit can supply the actual target monitor.
                     if let Some(ui) = eyedropper_ui.upgrade() {
                         window_profile.restore_window(&ui);
+                        #[cfg(any(windows, target_os = "linux"))]
+                        if matches!(ui.get_media_mode(), 2 | 3) {
+                            // Refresh after the first draw, outside the winit borrow.
+                            let _ = ui.as_weak().upgrade_in_event_loop(|ui| {
+                                ui.invoke_transport_refresh(true);
+                            });
+                        }
                     }
                     prof::mark("ui: первый кадр отрисован (RedrawRequested)");
                     // Фоновые задачи этапа 3 (строго после показа первого кадра).

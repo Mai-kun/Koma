@@ -82,6 +82,7 @@ pub fn install(
     source: CurrentMedia,
     _playlist: Rc<RefCell<Playlist>>,
     busy: Rc<Cell<bool>>,
+    mapped: Rc<Cell<bool>>,
 ) {
     let (tx, rx) = std::sync::mpsc::sync_channel(16);
     let commands = Commands {
@@ -120,6 +121,11 @@ pub fn install(
     let weak = ui.as_weak();
     ui.on_transport_refresh(move |force| {
         let Some(ui) = weak.upgrade() else { return };
+        // CLI playback may start before winit maps the native window. A
+        // missing HWND must never suppress controls for an entire file.
+        if !mapped.get() {
+            return;
+        }
         let mut slot = active.borrow_mut();
         let source = source.borrow();
         let Some((path, _)) = source
@@ -168,7 +174,14 @@ pub fn install(
         } else {
             *slot = None;
             #[cfg(windows)]
-            let hwnd = handle(&ui);
+            let hwnd = {
+                let hwnd = handle(&ui);
+                if hwnd == 0 {
+                    tracing::debug!("transport waiting for native window");
+                    return;
+                }
+                hwnd
+            };
             #[cfg(target_os = "linux")]
             let hwnd = 0;
             *slot = Some((
