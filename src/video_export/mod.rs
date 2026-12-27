@@ -159,13 +159,15 @@ pub struct Tools {
     ffprobe: PathBuf,
 }
 fn command(path: &Path) -> Command {
-    let mut cmd = Command::new(path);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new(path);
         cmd.creation_flags(0x08000000);
+        cmd
     }
-    cmd
+    #[cfg(not(windows))]
+    Command::new(path)
 }
 impl Tools {
     // Don't hand Windows a bare executable name. Only a sibling pair in an

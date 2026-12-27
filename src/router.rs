@@ -449,8 +449,10 @@ impl Playlist {
     /// Ordered, non-wrapping subset for prefetch. During an asynchronous
     /// playlist replacement the displayed file can differ from the cursor.
     pub fn image_window(&self, path: &Path, radius: usize) -> Vec<PathBuf> {
-        let Some(center) = Some(self.index)
-            .filter(|_| self.current().is_some_and(|item| item.path == path))
+        let Some(center) = self
+            .current()
+            .is_some_and(|item| item.path == path)
+            .then_some(self.index)
             .or_else(|| self.index_of(path))
         else {
             return Vec::new();
