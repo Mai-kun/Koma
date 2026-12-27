@@ -65,14 +65,51 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Attest only the approved installer, on a fresh runner without project code.
+  provenance:
+    needs: candidate
+    if: inputs.authorize_draft && github.ref_protected && github.repository == 'Mai-kun/Koma' && github.event.repository.private == false && startsWith(github.ref, 'refs/tags/v') && vars.KOMA_CLEARED_REVISION == github.sha
+    environment: koma-provenance
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: draft-inputs
+          path: stage
+      - name: Bind attestation to the reviewed installer
+        id: reviewed
+        shell: pwsh
+        env:
+          APPROVED: ${{ secrets.KOMA_APPROVED_SUMS_SHA256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF_NAME -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?\z') { throw 'Unexpected release tag' }
+          $name = "Koma-$($env:GITHUB_REF_NAME.Substring(1))-windows-x64-setup.exe"
+          if ((Get-FileHash stage/SHA256SUMS.txt).Hash -ne $env:APPROVED) { throw 'Unapproved checksum list' }
+          $file = Get-Item -LiteralPath "stage/$name"
+          if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Expected regular installer' }
+          $hash = (Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()
+          if (@(Get-Content stage/SHA256SUMS.txt) -cnotcontains "$hash  $name") { throw 'Installer mismatch' }
+          "installer=stage/$name" >> $env:GITHUB_OUTPUT
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ steps.reviewed.outputs.installer }}
+          create-storage-record: false
+
   # Require reviewer protection on this environment. No project code or
   # binary from the candidate runs with a write token or private signing key.
   draft:
-    needs: candidate
+    needs: provenance
     if: inputs.authorize_draft && github.ref_protected && github.repository == 'Mai-kun/Koma' && startsWith(github.ref, 'refs/tags/v')
     environment: koma-draft
     permissions:
       contents: write
+      attestations: read
     runs-on: windows-2022
     timeout-minutes: 15
     steps:
@@ -124,6 +161,10 @@ jobs:
             if ($lines -cnotcontains "$hash  $name") { throw "Checksum mismatch for $name" }
           }
           if ($m.installer -cne $names[0] -or $m.sha256 -ne (Get-FileHash $names[0]).Hash -or $m.size -ne (Get-Item $names[0]).Length) { throw 'Installer mismatch' }
+          gh attestation verify $names[0] --repo Mai-kun/Koma --deny-self-hosted-runners `
+            --signer-workflow Mai-kun/Koma/.github/workflows/release.yml --signer-digest $env:GITHUB_SHA `
+            --source-ref $env:GITHUB_REF --source-digest $env:GITHUB_SHA --predicate-type https://slsa.dev/provenance/v1
+          if ($LASTEXITCODE -ne 0) { throw 'Installer provenance failed' }
           [IO.File]::WriteAllBytes("$PWD/update-manifest.sig", $sig)
           $hash = (Get-FileHash update-manifest.sig).Hash.ToLowerInvariant()
           Add-Content SHA256SUMS.txt "$hash  update-manifest.sig" -Encoding utf8NoBOM

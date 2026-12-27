@@ -1,6 +1,8 @@
 """Draft identity checks use a tiny synthetic payload. No executable is run."""
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import tomllib
 import unittest
@@ -44,9 +46,30 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(len(manifest), 9)
         self.assertEqual(manifest["sha256"], sha256(self.setup))
         self.assertEqual(manifest["channel"], self.channel)
+        notes = (self.root / "valid/NOTES.md").read_text("utf8")
+        for expected in [sha256(self.setup), "Mai-kun/Koma/.github/workflows/release.yml",
+                         "refs/tags/v" + self.version, self.rev, "Smart App Control"]:
+            self.assertIn(expected, notes)
         with self.assertRaises(ValueError):
             prepare(self.root, self.root / "other", self.rev,
                     "stable" if self.channel == "preview" else "preview", "v" + self.version)
+
+    @unittest.skipUnless(shutil.which("pwsh"), "requires PowerShell 7.4+")
+    def test_review_rejects_mismatched_download_before_network(self):
+        setup = self.root / f"Koma-{self.version}-windows-x64-setup.exe"
+        setup.write_bytes(b"synthetic download")
+        for revision, version, failure in [
+                ("refs/heads/dev", self.version, "Require the reviewed version"),
+                (self.rev, self.version + "1", "Unexpected installer"),
+                (self.rev, self.version, "Installer digest mismatch")]:
+            with self.subTest(failure=failure):
+                result = subprocess.run(
+                    ["pwsh", "-NoProfile", "-File", "scripts/verify_installer.ps1",
+                     "-Installer", str(setup), "-Revision", revision,
+                     "-Version", version, "-ApprovedSha256", "0" * 64],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(failure.encode(), result.stdout)
 
     def test_reject_substitution(self):
         self.build(b"development")

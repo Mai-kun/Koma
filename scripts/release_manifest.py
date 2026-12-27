@@ -66,8 +66,13 @@ BUILD-INFO.json inside the package for runtime details.
 
 Installer size {setup.stat().st_size} bytes. Portable size {portable.stat().st_size} bytes.
 Update public XML SHA-256 {pin}.
-No Authenticode signature. Draft review requires a detached RSA signature
-for the update manifest. This workflow does not publish the release.
+No Authenticode signature. SmartScreen or Smart App Control may warn or
+block execution. Respect Windows security decisions. Do not bypass them.
+Installer SHA-256 {manifest['sha256']}.
+Required GitHub build provenance: Mai-kun/Koma/.github/workflows/release.yml
+at refs/tags/v{version}, commit {revision}. See the first-install guide:
+https://github.com/Mai-kun/Koma/blob/{revision}/docs/RELEASING.md#installer-provenance
+Every update requires an RSA-signed manifest.
 """
     (out / "NOTES.md").write_bytes(notes.encode())
     sums = "".join(f"{sha256(p)}  {p.name}\n" for p in sorted(out.iterdir()))

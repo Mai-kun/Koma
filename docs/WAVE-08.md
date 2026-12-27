@@ -28,3 +28,7 @@ Windows Sandbox started without the required VC++ runtime. The prerequisite reje
 | Linux | Packaging recipes account for preview precedence. Native desktop installation, Wayland, X11, VA-API, hardware recovery and long-session qualification remain open. WSL evidence has separate scope. |
 
 The historical Wave 01 through Wave 07 records remain in place. No stable version or further development wave is declared.
+
+## Initial installer decision
+
+The owner selected independently verified GitHub Artifact Attestations for the exact distributed installer. The [release workflow](RELEASING.md#installer-provenance) requires approved workflow and source identity, protected version tag and GitHub-hosted runner. Its prepublication checks were exercised locally. Hosted issuance, independent verification of public bytes and anonymous installation remain blocked. Neither internal candidate is attested. Authenticode is optional for the first RC. Windows warnings and blocks must be respected.
