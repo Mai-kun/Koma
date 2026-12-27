@@ -53,6 +53,12 @@ def run(name, *args, expected=0):
 
 
 print(json.dumps(dict(setup=exe.name, sha256=sha(exe), isolated=True)), flush=True)
+run('prerequisites', '--test-prerequisites')
+run('missing-runtime', '--simulate-missing-runtime', expected=1)
+require(not list(base.iterdir()), 'Prerequisite checks changed installation')
+# Windows PIDs are multiples of four. Simulate an already exited helper.
+run('removed-before-update', '--wait-helper', '2147483647', expected=1)
+require(not app.exists(), 'Update recreated removed installation')
 run('interrupted-extract', '--simulate-extract-failure', expected=1)
 run('install')
 receipt = json.loads((app / '.koma-install.json').read_bytes())
@@ -66,12 +72,23 @@ manifest.update({'MANIFEST.sha256':receipt['manifest'], 'Uninstall.exe':receipt[
 require(original==manifest and 'Koma.exe' in original, 'Payload integrity failed')
 print(json.dumps(dict(version=info['version'], revision=info['revision'], entries=len(original))), flush=True)
 first = app.stat().st_ino
+run('duplicate-update', '--wait-helper', '2147483647', expected=1)
+require(app.stat().st_ino==first and not backup.exists(), 'Duplicate update replaced the installation')
 run('reinstall-same-version')
 require(snapshot(app)==original==snapshot(backup) and backup.stat().st_ino==first, 'Reinstallation did not retain predecessor')
 second = app.stat().st_ino
 require(second!=first, 'No directory swap detected')
+run('failed-restart', '--simulate-launch-failure', expected=1)
+require(snapshot(app)==original and app.stat().st_ino==second and not backup.exists(),
+        'Launch failure did not restore the working installation')
 run('rollback-after-swap', '--simulate-failure', expected=1)
 require(snapshot(app)==original and app.stat().st_ino==second and not backup.exists(), 'Rollback failed')
+# Interrupt the two directory moves at their boundary. Setup must first restore
+# the verified predecessor even if extraction of the new payload then fails.
+app.rename(backup)
+run('recover-between-moves', '--simulate-extract-failure', expected=1)
+require(snapshot(app)==original and app.stat().st_ino==second and not backup.exists(),
+        'Interrupted installation lost its predecessor')
 extra = app / 'unrelated.txt'
 extra.write_bytes(b'preserve me')
 with_extra = snapshot(app)

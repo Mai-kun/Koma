@@ -7,11 +7,13 @@ using System.Drawing;
 using System.IO;
 using System.IO.Compression;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Koma Setup")]
 [assembly: AssemblyProduct("Koma")]
@@ -21,7 +23,7 @@ static class Setup
     static readonly Assembly Self = Assembly.GetExecutingAssembly();
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
     static string parent, target, previous;
-    static bool settings, silent, sandbox, remove, restart, fail, failExtraction, desktop, images, audio, video, defaults;
+    static bool settings, silent, sandbox, remove, restart, fail, failExtraction, failLaunch, desktop, images, audio, video, defaults;
 
     public sealed class Receipt
     {
@@ -32,6 +34,42 @@ static class Setup
     static void Require(bool ok, string detail)
     {
         if (!ok) throw new InvalidDataException(detail);
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    static extern IntPtr LoadLibraryExW(string path, IntPtr file, uint flags);
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    static extern bool FreeLibrary(IntPtr module);
+
+    // Test the system dependencies from runtime_pe.py without searching the
+    // installer folder, working directory or PATH. This cannot test a GL context.
+    static bool SystemLibrary(string name)
+    {
+        const uint LoadLibrarySearchSystem32 = 0x800;
+        var module = LoadLibraryExW(Path.Combine(Environment.SystemDirectory, name),
+                                    IntPtr.Zero, LoadLibrarySearchSystem32);
+        if (module == IntPtr.Zero) return false;
+        FreeLibrary(module);
+        return true;
+    }
+
+    static void CheckPrerequisites(bool simulateMissingRuntime)
+    {
+        int build;
+        var installed = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                                          "CurrentBuildNumber", null) as string;
+        Require(Environment.Is64BitOperatingSystem && Int32.TryParse(installed, out build) && build >= 19041,
+            "Koma needs Windows 10 x64 build 19041 or newer. Check Windows Update.");
+        object release = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full",
+                                           "Release", null);
+        Require(release is int && (int)release >= 528040,
+            "Install or repair Microsoft .NET Framework 4.8 or newer via Windows Update, then run setup again.");
+        Require(!simulateMissingRuntime && SystemLibrary("vcruntime140.dll"),
+            "Install or repair the Microsoft Visual C++ v14 x64 Redistributable, then run setup again.\n" +
+            "https://aka.ms/vc14/vc_redist.x64.exe");
+        Require(SystemLibrary("vulkan-1.dll") && SystemLibrary("opengl32.dll"),
+            "Koma needs the Vulkan loader and OpenGL. Install the latest graphics driver from Windows Update " +
+            "or your graphics card manufacturer, then run setup again.");
     }
 
     static void Plain(string path)
@@ -228,7 +266,7 @@ static class Setup
         using (File.Open(Path.Combine(dir, "Koma.exe"), FileMode.Open, FileAccess.ReadWrite, FileShare.None)) {}
     }
 
-    static void Apply()
+    static void Apply(bool updating)
     {
         CheckParent();
         Directory.CreateDirectory(parent);
@@ -240,6 +278,7 @@ static class Setup
             if (!Directory.Exists(target)) Directory.Move(previous, target);
         }
         Receipt old = Directory.Exists(target) ? Verify(target) : null;
+        Require(!updating || old != null, "Installation was removed. Run setup manually.");
         if (old != null) Closed(target);
         if (remove)
         {
@@ -262,7 +301,9 @@ static class Setup
         {
             if (old != null)
             {
-                Require(SemVer.Compare(next.version, old.version) >= 0, "Cannot downgrade Koma.");
+                int order = SemVer.Compare(next.version, old.version);
+                Require(order >= 0, "Cannot downgrade Koma.");
+                Require(!updating || order > 0, "This version is already installed.");
                 if (Directory.Exists(previous)) Retire(previous);
                 Closed(target);
                 Directory.Move(target, previous);
@@ -288,7 +329,11 @@ static class Setup
                         launch.EnvironmentVariables["KOMA_PANEL"] = "settings";
                         launch.EnvironmentVariables["KOMA_SETTINGS_PAGE"] = "0";
                     }
-                    Process.Start(launch);
+                    // Exercise the real CreateProcess failure path in a disposable install.
+                    // A regular executable cannot also be a working directory.
+                    if (failLaunch) launch.WorkingDirectory = launch.FileName;
+                    using (var started = Process.Start(launch))
+                        Require(started != null, "Windows could not start Koma.");
                 }
             }
             catch
@@ -326,7 +371,7 @@ static class Setup
                 ? "Your media, history and preferences will be preserved."
                 : "Close all Koma windows first. Your preferences will be preserved." });
             string[] labels = { "Create a desktop shortcut", "Images", "Audio", "Video",
-                "Open Windows Settings to confirm default apps", "Launch Koma after setup", "Open Koma settings to choose automatic updates" };
+                "Open Windows Settings to confirm default apps", "Launch Koma after setup", "Open Koma settings to review automatic updates" };
             var choices = new CheckBox[labels.Length];
             if (!remove && !sandbox)
                 for (int i = 0; i < labels.Length; ++i)
@@ -334,6 +379,9 @@ static class Setup
                     if (i == 1) page.Controls.Add(new Label { AutoSize = true, Text = upgrade
                         ? "Add to Open With and Default Apps. Existing registrations stay enabled."
                         : "Register Koma for Open With and Default Apps" });
+                    if (i == 6) page.Controls.Add(new Label { AutoSize = true,
+                        Text = "New profiles download verified updates automatically and install on safe exit.\n" +
+                               "Existing update preferences stay unchanged." });
                     choices[i] = new CheckBox { AutoSize = true, Text = labels[i], Checked = !upgrade && i >= 1 && i <= 3 };
                     page.Controls.Add(choices[i]);
                 }
@@ -365,6 +413,7 @@ static class Setup
         try
         {
             int pid = 0, helperPid = 0;
+            bool testPrerequisites = false, missingRuntime = false;
             silent = Array.IndexOf(args, "--silent") >= 0;
             parent = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs");
             for (int i = 0; i < args.Length; ++i)
@@ -379,13 +428,21 @@ static class Setup
                         break;
                     case "--simulate-failure": fail = true; break;
                     case "--simulate-extract-failure": failExtraction = true; break;
+                    case "--simulate-launch-failure": failLaunch = restart = true; break;
+                    case "--test-prerequisites": testPrerequisites = true; break;
+                    case "--simulate-missing-runtime": missingRuntime = true; break;
                     case "--wait-pid": pid = int.Parse(args[++i]); Require(pid > 0, "Invalid PID."); break;
                     case "--wait-helper": helperPid = int.Parse(args[++i]); Require(helperPid > 0, "Invalid helper PID."); break;
                     case "--restart": restart = true; break;
                     case "--uninstall": remove = true; break;
                     default: throw new ArgumentException("Unknown setup option.");
                 }
-            Require(!(fail || failExtraction) || sandbox, "Fault injection requires a test directory.");
+            Require(!(fail || failExtraction || failLaunch || testPrerequisites || missingRuntime) || sandbox,
+                    "Diagnostics require a test directory.");
+            if (Self.GetManifestResourceNames().Length == 0) remove = true;
+            Require(!remove || !(testPrerequisites || missingRuntime), "Use setup to test prerequisites.");
+            if (!remove) CheckPrerequisites(missingRuntime);
+            if (testPrerequisites) return 0;
             target = Path.Combine(parent, "Koma");
             previous = Path.Combine(parent, "Koma.previous");
             foreach (int wait in new[]{pid,helperPid}) if (wait != 0)
@@ -397,7 +454,6 @@ static class Setup
                 }
                 catch (ArgumentException) {} // Already exited.
             }
-            if (Self.GetManifestResourceNames().Length == 0) remove = true;
             Application.EnableVisualStyles();
             // A running image cannot delete itself. Relaunch the small helper from a
             // unique temporary file, outside the installation, before touching it.
@@ -415,7 +471,7 @@ static class Setup
             using (var gate = new Mutex(true, @"Local\org.koma.Koma.Setup", out acquired))
             {
                 Require(acquired, "Another Koma installation is in progress.");
-                Apply();
+                Apply(helperPid != 0);
             }
             if (!silent) MessageBox.Show(remove ? "Koma was removed." : "Koma is installed.", "Koma Setup");
             return 0;

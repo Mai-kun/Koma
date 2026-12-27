@@ -235,6 +235,52 @@ internal static class Shell
     }
 
 #if SHELL_TEST
+    // Test the package's complete router inventory independently of Selected().
+    // Each category must stand alone, and upgrading must keep prior choices.
+    static void CheckCategory(RegistryKey root, string dir, string category)
+    {
+        string[] lines = File.ReadAllLines(Path.Combine(dir, "extensions.txt"));
+        string associations = Capabilities + @"\FileAssociations";
+        string expected = "\"" + Path.Combine(dir, "Koma.exe") + "\" \"%1\"";
+        var all = new HashSet<string>();
+        int count = 0;
+        foreach (string line in lines)
+        {
+            string[] pair = line.Split(':');
+            if (pair.Length != 2 || !all.Add(pair[1]))
+                throw new IOException("Malformed or overlapping categories.");
+            if (pair[0] == category) count++;
+        }
+        if (count == 0) throw new IOException("Empty category " + category);
+        Register(root, dir, "0.1.1-rc.1", false, category == "image", category == "audio",
+                 category == "video", false, false);
+        Register(root, dir, "0.1.1-rc.2", false, false, false, false, true, false);
+        using (var key = root.OpenSubKey(associations))
+            if (key == null || key.ValueCount != count ||
+                !"0.1.1-rc.2".Equals(Read(root, Uninstall, "DisplayVersion")))
+                throw new IOException("Unexpected upgrade inventory.");
+        foreach (string line in lines)
+        {
+            string[] pair = line.Split(':');
+            string ext = "." + pair[1], progId = Id + ext;
+            bool selected = pair[0] == category;
+            if (!object.Equals(Read(root, associations, ext), selected ? progId : null) ||
+                !object.Equals(Read(root, Classes + ext + @"\OpenWithProgids", progId), selected ? "" : null) ||
+                !object.Equals(Read(root, Classes + progId + @"\shell\open\command", ""), selected ? expected : null))
+                throw new IOException("Incorrect registration for " + ext);
+        }
+        Register(root, dir, "", false, false, false, false, true, true);
+        foreach (string item in all)
+        {
+            string ext = "." + item;
+            if (Read(root, associations, ext) != null ||
+                Read(root, Classes + ext + @"\OpenWithProgids", Id + ext) != null ||
+                Read(root, Classes + Id + ext + @"\shell\open\command", "") != null)
+                throw new IOException("Residual registration for " + ext);
+        }
+        Console.WriteLine("{0}: {1} types, quoted commands, RC upgrade and removal PASS", category, count);
+    }
+
     // Compile this file alone. The real shell, per-extension user choices and
     // global registration keys stay untouched throughout this protocol test.
     static void Main(string[] args)
@@ -244,6 +290,10 @@ internal static class Shell
         using (var root = Registry.CurrentUser.CreateSubKey(test))
         try
         {
+            using (var key = root.CreateSubKey(Classes + ".mp4")) key.SetValue("", "Other.Player");
+            using (var key = root.CreateSubKey(Apps)) key.SetValue("Other.Player", "untouched");
+            foreach (string category in new[] {"image", "audio", "video"})
+                CheckCategory(root, dir, category);
             Register(root, dir, "0.0.1", true, true, false, false, false, false);
             string png = Classes + @".png\OpenWithProgids";
             string mp3 = Classes + @".mp3\OpenWithProgids";
@@ -275,6 +325,8 @@ internal static class Shell
             catch (IOException) { }
             Register(root, dir, "", false, false, false, false, true, true);
             if (Read(root, Apps, Id) != null || Read(root, Uninstall, "KomaOwner") != null ||
+                !"Other.Player".Equals(Read(root, Classes + ".mp4", "")) ||
+                !"untouched".Equals(Read(root, Apps, "Other.Player")) ||
                 Read(root, png, Id + ".png") != null || !"kept".Equals(Read(root, png, "Another.App")) ||
                 !"changed".Equals(Read(root, command, "")))
                 throw new IOException("Unsafe unregistration.");
