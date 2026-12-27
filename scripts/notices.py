@@ -17,6 +17,41 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "x86_64-pc-windows-msvc"
+NOTICES = ROOT / "packaging/licenses"
+SOURCES = tomllib.loads((NOTICES / "sources.toml").read_text("utf-8"))
+
+
+def pinned_texts(entries, upstream=""):
+    """Keep provenance even when several workspaces ship byte-identical notices."""
+    for path, digest in entries.items():
+        if not re.fullmatch("[a-f0-9]{64}", digest):
+            raise ValueError(f"Invalid notice digest for {path}")
+        data = (NOTICES / f"{digest}.txt").read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f"Notice digest mismatch for {path}")
+        if path.startswith("https://"):
+            label = f"License reference {path}" if upstream else path
+        else:
+            label = f"{upstream}/{path}"
+        yield label, data
+
+
+def supplemental_crate_texts(name, version, directory):
+    source = SOURCES["crates"].get(f"{name}@{version}")
+    if source is None:
+        return []
+    revision = json.loads((directory / ".cargo_vcs_info.json").read_bytes())["git"]["sha1"]
+    if revision != source["revision"]:
+        raise ValueError(f"Unreviewed source revision for {name} {version}")
+    upstream = f"https://raw.githubusercontent.com/{source['repository']}/{revision}"
+    texts = list(pinned_texts(source["texts"], upstream))
+    if name in ("gl_generator", "khronos_api", "zune-inflate"):
+        filename = "lib.rs" if name == "gl_generator" else "src/lib.rs"
+        header = (directory / filename).read_bytes().replace(b"\r\n", b"\n").partition(b"\n\n")[0]
+        if b"Copyright" not in header or len(header) > 1024:
+            raise ValueError(f"Unexpected license header for {name}")
+        texts.append((filename + " notice", header + b"\n"))
+    return texts
 
 
 def cargo(*args):
@@ -64,6 +99,7 @@ def rust_inputs():
                 raise ValueError(f"Unreviewed Rust package source for {key}")
             source = f"https://crates.io/crates/{key[0]}/{key[1]}"
             digest = checksums[key]
+            texts.extend(supplemental_crate_texts(*key, directory))
         role = "runtime graph" if key in runtime else "build or proc macro"
         relation = "direct" if package["id"] in direct else "transitive"
         yield dict(name=key[0], version=key[1], role=f"{role}, {relation}",
@@ -107,6 +143,8 @@ def native_inputs(files, cache):
                         # libass package lacks share/licenses. Keep its header notices.
                         header = package.extractfile(entry).read()
                         texts.append((entry.name + " notice", header[:header.index(b"*/") + 2]))
+        product = "ffmpeg" if archive.suffix == ".zip" else first["name"]
+        texts.extend(pinned_texts(SOURCES["native"].get(f"{product}@{version}", {})))
         for dll in dlls:
             yield dict(name=dll["name"], version=version, role="shipped DLL, package terms",
                        license=license_name, source=f"{first['url']} (cache {filename})",
@@ -117,11 +155,13 @@ def collect(out, prefix, pe, cache=None):
     components = []
     lines = [
         "Koma | Internal candidate only | Public distribution blocked",
-        "Declarations from Cargo and native packages. No choice of license is implied.",
+        "Third-party declarations from Cargo and native packages. Upstream terms retained.",
+        "Slint 1.18.1 uses the GPL-3.0-only alternative in this application.",
         "SHA-256 in sbom.json identifies each registry archive or individual DLL.",
         "Text references below use the SHA-256 of the supplied file in licenses/.",
-        "Unresolved: embedded libraries, missing notices, source delivery, Slint terms,",
-        "icon provenance, toolchain runtimes, patents and Koma's own license.",
+        "License reference denotes a publisher's standard text, separate from upstream notices.",
+        "Items for review include embedded libraries, attribution, source delivery,",
+        "Slint terms, third-party icons, toolchain runtimes and patents.",
         "FFmpeg contributors: https://ffmpeg.org/ | licenses and sources under review.",
         "",
     ]
@@ -144,10 +184,12 @@ def collect(out, prefix, pe, cache=None):
             lines.append("REVIEW REQUIRED - no packaged root license text found")
         for label, data in package["texts"]:
             filename = hashlib.sha256(data).hexdigest() + ".txt"
+            reference = f"{label} -> licenses/{filename}"
+            component["properties"].append({"name": "koma:notice", "value": reference})
             dest = folder / filename
             if not dest.exists():
                 dest.write_bytes(data)
-            lines.append(f"  {label} -> licenses/{filename}")
+            lines.append(f"  {reference}")
         lines.append("")
     sbom = dict(bomFormat="CycloneDX", specVersion="1.5", version=1, components=components)
     (out / "sbom.json").write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8", newline="\n")

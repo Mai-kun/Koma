@@ -1,0 +1,102 @@
+# Published crate revisions, with upstream file SHA-256 values.
+
+[crates."alloc-stdlib@0.2.4"]
+repository = "dropbox/rust-alloc-no-stdlib"
+revision = "ae42d22078b98549e987d2f03d12df7b984fde47"
+texts."LICENSE" = "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae"
+
+[crates."clipboard-win@5.4.3"]
+repository = "DoumanAsh/clipboard-win"
+revision = "ed27008ae5d1f10cfbb266de039f0fb35fd05a56"
+texts."LICENSE" = "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566"
+
+[crates."dasp_sample@0.11.0"]
+repository = "rustaudio/sample"
+revision = "97c3bb9b2363c0b46ac1633858bf1054fd02a980"
+texts."LICENSE-MIT" = "b1d6df41ed3aa96806e74c729444d7c121d90e6660a6aed01d298e03fde475a0"
+texts."LICENSE-APACHE" = "756c8d2ab2dc24f256e1455b5f03937f4933d83d7bc9f2d55009fc962377d512"
+texts."https://www.apache.org/licenses/LICENSE-2.0.txt" = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+
+[crates."ffmpeg-sys-next@9.1.1"]
+repository = "zmwangx/rust-ffmpeg-sys"
+revision = "e00477ba643ed6505a78da7234909f12d93776d5"
+texts."https://www.wtfpl.net/txt/copying/" = "96f17857f3eb28a7d93dad930bc099a3cb65a9a2afb37069bfd1ba5ec5964389"
+
+[crates."gl_generator@0.14.0"]
+repository = "brendanzab/gl-rs"
+revision = "ea503e8d5fb6d73c6030e6191ce738cd3bf3433e"
+texts."LICENSE" = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+
+[crates."khronos_api@3.1.0"]
+repository = "brendanzab/gl-rs"
+revision = "f150967b1c44ae888e6676f93f639ebc82771bdc"
+texts."LICENSE" = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+
+[crates."lofty@0.25.5"]
+repository = "Serial-ATA/lofty-rs"
+revision = "59a3f5ad28f982102fdfaf8f458efd9eafb38747"
+texts."LICENSE-APACHE" = "33ee463a651c2dd0417e68e97d97c811c7bb19280c2116bff9906fe8d2718551"
+texts."LICENSE-MIT" = "0884e92e74c08412d08bb7cbd121e3c09cbf2ae357972440b06f81b3305b0176"
+
+[crates."lofty_attr@0.13.0"]
+repository = "Serial-ATA/lofty-rs"
+revision = "5affdd9aea68e7b06d5e1a651bec7814882f44c7"
+texts."LICENSE-APACHE" = "33ee463a651c2dd0417e68e97d97c811c7bb19280c2116bff9906fe8d2718551"
+texts."LICENSE-MIT" = "0884e92e74c08412d08bb7cbd121e3c09cbf2ae357972440b06f81b3305b0176"
+
+[crates."lyon_algorithms@1.0.22"]
+repository = "nical/lyon"
+revision = "db98d26a1a90076a7a894262dcb51117eef643c8"
+texts."LICENSE-APACHE" = "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06"
+texts."LICENSE-MIT" = "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e"
+texts."https://www.apache.org/licenses/LICENSE-2.0.txt" = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+
+[crates."lyon_extra@1.1.0"]
+repository = "nical/lyon"
+revision = "56219c95c658d4f39de7b190d98e57d5773ba241"
+texts."LICENSE-APACHE" = "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06"
+texts."LICENSE-MIT" = "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e"
+texts."https://www.apache.org/licenses/LICENSE-2.0.txt" = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+
+[crates."lyon_geom@1.0.20"]
+repository = "nical/lyon"
+revision = "db98d26a1a90076a7a894262dcb51117eef643c8"
+texts."LICENSE-APACHE" = "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06"
+texts."LICENSE-MIT" = "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e"
+texts."https://www.apache.org/licenses/LICENSE-2.0.txt" = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+
+[crates."lyon_path@1.0.19"]
+repository = "nical/lyon"
+revision = "56219c95c658d4f39de7b190d98e57d5773ba241"
+texts."LICENSE-APACHE" = "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06"
+texts."LICENSE-MIT" = "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e"
+texts."https://www.apache.org/licenses/LICENSE-2.0.txt" = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+
+[crates."ogg_pager@0.8.0"]
+repository = "Serial-ATA/lofty-rs"
+revision = "0c9c8222fb78d870b3b7068645197cc16c63560d"
+texts."LICENSE-APACHE" = "33ee463a651c2dd0417e68e97d97c811c7bb19280c2116bff9906fe8d2718551"
+texts."LICENSE-MIT" = "0884e92e74c08412d08bb7cbd121e3c09cbf2ae357972440b06f81b3305b0176"
+
+[crates."rspolib@0.1.2"]
+repository = "mondeja/rspolib"
+revision = "8170d99ebad29d894712ccb3dc6d0be2198d3055"
+texts."LICENSE" = "4fe9b5fce8fd028261959d039d19ef66182be088ab48ffa97dbeaef7b35e39c3"
+
+[crates."taffy@0.10.1"]
+repository = "DioxusLabs/taffy"
+revision = "639f0acdd20f914f847abffbeaa903d66cae4882"
+texts."LICENSE.md" = "a7083ef3dd41a65eeb2162c2c091b0082e2724fb4c6ed029b363c7840d244ecd"
+
+[crates."zune-inflate@0.2.54"]
+repository = "etemesi254/zune-image"
+revision = "69502ce83fdfecdd0beefd677e2abb3781b29d98"
+texts."LICENSE.md" = "e870d7fd7819a9f0453c62798cb52ae95d148a8c91dc2de1d983f997143c72de"
+texts."LICENSE-ZLIB" = "7fa429541e55b1509909e058f2d21a37467e4958ec713b357f6e0cf9dc4ee352"
+texts."https://www.apache.org/licenses/LICENSE-2.0.txt" = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+
+[native."libass-9.dll@0.17.5-1"]
+"https://raw.githubusercontent.com/libass/libass/4a05d8127f525943ebf45fdc6497c9e665947f0d/COPYING" = "f7e30699d02798351e7f839e3d3bfeb29ce65e44efa7735c225464c4fd7dfe9c"
+
+[native."ffmpeg@n8.1.4-43-gfc652537fd"]
+"https://raw.githubusercontent.com/FFmpeg/FFmpeg/fc652537fd46691a7f29c9dcd2de4aaca45cec6f/COPYING.GPLv3" = "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
