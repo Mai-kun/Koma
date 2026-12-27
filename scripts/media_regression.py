@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 
 FFMPEG = ["ffmpeg", "-v", "error", "-n", "-filter_threads", "1"]
@@ -69,10 +70,12 @@ def run(root, binary, hardware):
         elif os.environ.get("KOMA_VAAPI_DEVICE"):
             variables["KOMA_VAAPI_DEVICE"] = os.environ["KOMA_VAAPI_DEVICE"]
         print(f"\n{'hw' if hw else 'sw'} {name} {fixture.name}", flush=True)
-        result = subprocess.run(
-            [binary, name, "--ignored", "--exact", "--nocapture"],
-            env=variables, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
-        )
+        with tempfile.TemporaryDirectory(prefix="koma-media-") as home:
+            variables["KOMA_HOME"] = str(Path(home).resolve())
+            result = subprocess.run(
+                [binary, name, "--ignored", "--exact", "--nocapture"],
+                env=variables, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
+            )
         print(result.stdout.decode("utf-8", errors="replace"), flush=True)
         result.check_returncode()
         if b"test result: ok. 1 passed;" not in result.stdout:
