@@ -30,6 +30,7 @@ pub enum AudioCommand {
     /// Подключить готовый декодер (аудиопоток из видео-контейнера: пакеты
     /// приходят из единого demux-потока, см. `video_dec::ChannelAudioDecoder`).
     LoadExternal(Box<dyn AudioDecoder>),
+    LoadPreparedMusic(Box<dyn AudioDecoder>),
     /// Перемотка, мкс.
     Seek(u64),
     /// Остановить текущий трек (кольцо осушается, пауза).
@@ -49,6 +50,7 @@ impl std::fmt::Debug for AudioCommand {
         let name = match self {
             Self::Load(p) => return write!(f, "Load({p:?})"),
             Self::LoadExternal(_) => "LoadExternal(<decoder>)",
+            Self::LoadPreparedMusic(_) => "LoadPreparedMusic(<decoder>)",
             Self::Seek(us) => return write!(f, "Seek({us})"),
             Self::Stop => "Stop",
             Self::Shutdown => "Shutdown",
@@ -182,7 +184,7 @@ impl PreparedOutput {
         clock.set_paused(true);
         let track_generation = clock.invalidate(0);
         let worker = DecodeWorker::spawn(producer, clock, dsp, output.sample_rate)?;
-        worker.send(track_generation, AudioCommand::LoadExternal(decoder))?;
+        worker.send(track_generation, AudioCommand::LoadPreparedMusic(decoder))?;
         Ok(Self {
             version,
             output,
@@ -216,6 +218,9 @@ pub struct Player {
     loop_points: Cell<(Option<u64>, Option<u64>)>,
     scan: Option<Receiver<anyhow::Result<Vec<OutputDevice>>>>,
     switch: Option<OutputSwitch>,
+    // Keep cancelled native calls in the budget until their threads return.
+    scan_slots: Arc<()>,
+    switch_slots: Arc<()>,
     recovery: Recovery,
     /// Активная видео-сессия (demux + декодеры + очередь кадров).
     video: Option<VideoSession>,
@@ -238,6 +243,8 @@ impl Player {
             loop_points: Cell::new((None, None)),
             scan: None,
             switch: None,
+            scan_slots: Arc::new(()),
+            switch_slots: Arc::new(()),
             recovery: Recovery::Ready,
             video: None,
         }
@@ -340,11 +347,13 @@ impl Player {
 
     pub fn refresh_outputs(&mut self) -> anyhow::Result<()> {
         if self.scan.is_none() {
+            let slot = Self::reserve_output_worker(&self.scan_slots)?;
             let (tx, rx) = crossbeam_channel::bounded(1);
             thread::Builder::new()
                 .name("audio-devices".into())
                 .spawn(move || {
                     let _ = tx.send(AudioOutput::devices());
+                    drop(slot);
                 })?;
             self.scan = Some(rx);
         }
@@ -384,6 +393,16 @@ impl Player {
         Ok(())
     }
 
+    // The UI is the only producer. Allow a replacement while its predecessor
+    // is retiring, even when navigation has discarded the old receiver.
+    fn reserve_output_worker(owner: &Arc<()>) -> anyhow::Result<Arc<()>> {
+        anyhow::ensure!(
+            Arc::strong_count(owner) < 3,
+            "дождитесь освобождения аудиоустройства"
+        );
+        Ok(owner.clone())
+    }
+
     fn start_switch(&mut self, id: Option<String>) -> anyhow::Result<()> {
         anyhow::ensure!(self.switch.is_none(), "дождитесь переключения аудиовыхода");
         let path = self
@@ -396,12 +415,14 @@ impl Player {
         // thread, including CPAL teardown and the decoder join.
         let (tx, ready) = crossbeam_channel::bounded(0);
         let (retire, old) = crossbeam_channel::bounded(1);
+        let slot = Self::reserve_output_worker(&self.switch_slots)?;
         thread::Builder::new()
             .name("audio-switch".into())
             .spawn(move || {
                 if tx.send(PreparedOutput::open(&path, id, dsp)).is_ok() {
                     drop(old.recv());
                 }
+                drop(slot);
             })?;
         self.switch = Some(OutputSwitch { ready, retire });
         Ok(())
@@ -832,6 +853,7 @@ fn decode_worker(
     output_rate: u32,
 ) {
     let mut current: Option<Box<dyn AudioDecoder>> = None;
+    let mut video = false;
     let mut dsp = DspProcessor::new(output_rate);
     let mut pending = Vec::new();
     let mut pending_off = 0;
@@ -878,9 +900,10 @@ fn decode_worker(
 
             loop_points = None;
             current = None;
+            video = matches!(cmd, AudioCommand::LoadExternal(_));
             let decoder = match cmd {
                 AudioCommand::Load(path) => audio_dec::open_decoder(&path, output_rate),
-                AudioCommand::LoadExternal(dec) => Ok(dec),
+                AudioCommand::LoadExternal(dec) | AudioCommand::LoadPreparedMusic(dec) => Ok(dec),
                 _ => continue,
             };
             match decoder {
@@ -949,18 +972,15 @@ fn decode_worker(
         if pending_off < pending.len() {
             publish(&mut producer, &pending, &mut pending_off, dsp.speed());
         }
-        if pending_off < pending.len() || producer.slots() == 0 {
-            thread::park_timeout(Duration::from_millis(if clock.is_paused() {
-                20
-            } else {
-                2
-            }));
-            continue;
-        }
-        if eof {
-            if producer.slots() == capacity && !clock.is_paused() {
+        let full = pending_off < pending.len() || producer.slots() == 0;
+        if full || eof {
+            if !full && producer.slots() == capacity && !clock.is_paused() {
                 clock.mark_audio_ended(generation);
                 events.send((generation, AudioEvent::Ended)).ok();
+            } else if clock.is_paused() && !video {
+                // Music resumes and all commands unpark the worker. Video
+                // can also start from the renderer's first-draw gate.
+                thread::park();
             } else {
                 thread::park_timeout(Duration::from_millis(if clock.is_paused() {
                     20
@@ -1099,6 +1119,22 @@ mod tests {
             assert!(player.poll_output().is_none());
             assert!(!player.output_pending());
         }
+    }
+
+    #[test]
+    fn navigation_cannot_forget_retiring_device_workers() {
+        let mut player = Player::new();
+        let first = Player::reserve_output_worker(&player.switch_slots).unwrap();
+        let _second = Player::reserve_output_worker(&player.switch_slots).unwrap();
+        let _scan = Player::reserve_output_worker(&player.scan_slots).unwrap();
+        let _other = Player::reserve_output_worker(&player.scan_slots).unwrap();
+        player.stop();
+        player.music = Some("unopened.flac".into());
+        assert!(player.select_output(None).is_err());
+        assert!(player.refresh_outputs().is_err());
+        assert!(!player.output_pending());
+        drop(first);
+        assert!(Player::reserve_output_worker(&player.switch_slots).is_ok());
     }
 
     #[test]
@@ -1243,6 +1279,51 @@ mod tests {
         tx.send((old, AudioEvent::OpenFailed("late".into())))
             .unwrap();
         assert_eq!(player.events().count(), 0);
+    }
+
+    #[test]
+    fn prepared_music_resumes_from_a_full_paused_ring() {
+        let mut player = Player::new();
+        let (producer, mut consumer) = rtrb::RingBuffer::new(4);
+        let clock = Arc::new(AudioClock::new());
+        clock.set_paused(true);
+        let generation = clock.invalidate(0);
+        player.clock = Some(clock.clone());
+        player.worker = Some(
+            DecodeWorker::spawn(producer, clock.clone(), DspSharedParams::new(), 48_000).unwrap(),
+        );
+        let dec = MockDecoder {
+            pos_us: 0,
+            sample_rate: 48_000,
+            seeks: Arc::new(Mutex::new(Vec::new())),
+        };
+        player
+            .send(generation, AudioCommand::LoadPreparedMusic(Box::new(dec)))
+            .unwrap();
+        player
+            .worker
+            .as_ref()
+            .unwrap()
+            .events
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        clock.acknowledge_drain(generation);
+        for paused in [true, false] {
+            if !paused {
+                player.resume();
+            }
+            for _ in 0..200 {
+                if consumer.slots() == 4 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(consumer.slots(), 4);
+            assert_eq!(clock.is_paused(), paused);
+            for _ in 0..4 {
+                assert!(consumer.pop().is_ok());
+            }
+        }
     }
 
     #[test]
