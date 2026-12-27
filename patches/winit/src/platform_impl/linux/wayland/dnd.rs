@@ -30,7 +30,9 @@
 
 use std::io::{ErrorKind, Read};
 use std::os::fd::AsFd;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+#[cfg(test)]
+use std::path::Path;
 
 use ahash::AHashMap;
 use sctk::data_device_manager::data_device::{DataDevice, DataDeviceHandler};
@@ -509,13 +511,14 @@ fn set_nonblocking(pipe: &ReadPipe) -> std::io::Result<()> {
 
 /// The first complete `file://` URI from a (possibly partial) URI list.
 fn first_file_uri(bytes: &[u8]) -> Option<PathBuf> {
-    let text = String::from_utf8_lossy(bytes);
-    text.lines().find_map(uri_to_path)
+    let text = std::str::from_utf8(bytes).ok()?;
+    let (complete, _) = text.rsplit_once('\n')?;
+    complete.lines().find_map(uri_to_path)
 }
 
 /// Parse the whole URI list: `file://` URIs only, `#` comments skipped.
 fn parse_uri_list(bytes: &[u8]) -> Vec<PathBuf> {
-    let text = String::from_utf8_lossy(bytes);
+    let Ok(text) = std::str::from_utf8(bytes) else { return Vec::new() };
     text.lines().filter_map(uri_to_path).collect()
 }
 
@@ -525,22 +528,17 @@ fn uri_to_path(line: &str) -> Option<PathBuf> {
     if line.is_empty() || line.starts_with('#') {
         return None;
     }
-    // `file://<host>/<path>` -> `<path>`; a remote host is still decoded
-    // (same behavior as the X11 backend).
     let rest = line.strip_prefix("file://")?;
-    let path_start = rest.find('/')?;
-    let path = percent_decode(&rest[path_start..]);
-    let path = Path::new(&path);
-    (!path.as_os_str().is_empty()).then(|| path.to_path_buf())
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    if !rest.starts_with('/') {
+        return None;
+    }
+    percent_decode(rest).map(PathBuf::from)
 }
 
 /// Minimal percent-decoding for URI paths (`%XX` -> byte; invalid sequences
 /// are kept as-is).
-fn percent_decode(input: &str) -> String {
-    if !input.contains('%') {
-        return input.to_string();
-    }
-
+fn percent_decode(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -556,7 +554,7 @@ fn percent_decode(input: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok().filter(|s| !s.contains('\0'))
 }
 
 /// Hex digit value, `None` for non-hex characters.
@@ -591,9 +589,16 @@ mod tests {
     }
 
     #[test]
+    fn local_utf8_only() {
+        assert!(parse_uri_list(b"file://remote/tmp/x\nfile:///tmp/%ff\n").is_empty());
+        assert!(parse_uri_list(b"file:///tmp/\xff").is_empty());
+        assert!(first_file_uri(b"file:///tmp/partial").is_none());
+    }
+
+    #[test]
     fn invalid_escapes_kept_verbatim() {
-        assert_eq!(percent_decode("/a%zzb"), "/a%zzb");
-        assert_eq!(percent_decode("/a%2"), "/a%2");
-        assert_eq!(percent_decode("/100%25.mkv"), "/100%.mkv");
+        assert_eq!(percent_decode("/a%zzb").unwrap(), "/a%zzb");
+        assert_eq!(percent_decode("/a%2").unwrap(), "/a%2");
+        assert_eq!(percent_decode("/100%25.mkv").unwrap(), "/100%.mkv");
     }
 }

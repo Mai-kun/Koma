@@ -10,7 +10,7 @@ pub fn which(bin: &str) -> bool {
 
 /// Percent-decoding (`%XX`) для путей из URI; `+` НЕ превращаем в пробел
 /// (это пути, не query-формы). Битые `%`-последовательности остаются как есть.
-pub fn percent_decode(s: &str) -> String {
+fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -18,6 +18,7 @@ pub fn percent_decode(s: &str) -> String {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
             && let Some(pair) = s.get(i + 1..i + 3)
+            && pair.bytes().all(|b| b.is_ascii_hexdigit())
             && let Ok(b) = u8::from_str_radix(pair, 16)
         {
             out.push(b);
@@ -27,7 +28,7 @@ pub fn percent_decode(s: &str) -> String {
             i += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok().filter(|s| !s.contains('\0'))
 }
 
 fn is_drive_path(path: &str) -> bool {
@@ -40,7 +41,7 @@ fn is_drive_path(path: &str) -> bool {
 /// Пустые строки, комментарии uri-list (`#…`) и прочие URI-схемы — `None`.
 pub fn uri_or_plain_path(line: &str) -> Option<String> {
     let line = line.trim();
-    if line.is_empty() || line.starts_with('#') {
+    if line.is_empty() || line.contains('\0') || line.starts_with('#') {
         return None;
     }
     if let Some(rest) = line.strip_prefix("file://") {
@@ -48,7 +49,11 @@ pub fn uri_or_plain_path(line: &str) -> Option<String> {
             .strip_prefix("localhost")
             .filter(|s| s.starts_with('/'))
             .unwrap_or(rest);
-        let decoded = percent_decode(rest);
+        // Decode the path only, never turn an encoded authority into a local path.
+        if !rest.starts_with('/') && !is_drive_path(rest) {
+            return None;
+        }
+        let decoded = percent_decode(rest)?;
         #[cfg(windows)]
         if let Some(path) = decoded.strip_prefix('/')
             && is_drive_path(path)
@@ -78,17 +83,39 @@ mod tests {
     #[test]
     fn percent_decode_utf8_and_spaces() {
         assert_eq!(
-            percent_decode("/home/u/pic%20name.png"),
+            percent_decode("/home/u/pic%20name.png").unwrap(),
             "/home/u/pic name.png"
         );
         assert_eq!(
-            percent_decode("/%D0%9C%D1%83%D0%B7%D1%8B%D0%BA%D0%B0/a.flac"),
+            percent_decode("/%D0%9C%D1%83%D0%B7%D1%8B%D0%BA%D0%B0/a.flac").unwrap(),
             "/Музыка/a.flac"
         );
         // '+' — литерал для путей.
-        assert_eq!(percent_decode("/tmp/a+b.png"), "/tmp/a+b.png");
+        assert_eq!(percent_decode("/tmp/a+b.png").unwrap(), "/tmp/a+b.png");
         // Битая последовательность — как есть.
-        assert_eq!(percent_decode("/tmp/1%ZZ.png"), "/tmp/1%ZZ.png");
+        assert_eq!(percent_decode("/tmp/1%ZZ.png").unwrap(), "/tmp/1%ZZ.png");
+    }
+
+    #[test]
+    fn invalid_paths_never_alias_valid_local_names() {
+        for input in [
+            "file:///tmp/%ff.png",
+            "file:///tmp/%C3.png",
+            "file:///tmp/%00.png",
+            "file://%2Ftmp%2Fx.png",
+            "file://localhost%2Ftmp/x",
+            "/tmp/bad\0file",
+        ] {
+            assert_eq!(uri_or_plain_path(input), None, "{input}");
+        }
+        assert_eq!(
+            uri_or_plain_path("file:///tmp/%EF%BF%BD.png").as_deref(),
+            Some("/tmp/�.png")
+        );
+        assert_eq!(
+            uri_or_plain_path("/tmp/%FF.png").as_deref(),
+            Some("/tmp/%FF.png")
+        );
     }
 
     #[test]
@@ -107,7 +134,7 @@ mod tests {
         );
         assert_eq!(uri_or_plain_path("https://example.com/x"), None);
         assert_eq!(uri_or_plain_path("file://remote/tmp/x"), None);
-        assert_eq!(percent_decode("/%a中"), "/%a中");
+        assert_eq!(percent_decode("/%a中").unwrap(), "/%a中");
         #[cfg(windows)]
         {
             assert_eq!(

@@ -95,6 +95,11 @@ pub(super) fn publish(
         Err(e) => return Err(e).context("Не удалось проверить путь сохранения"),
     }
 
+    #[cfg(target_os = "linux")]
+    StagedFile::probe_publication(target).context(
+        "Не удалось безопасно сохранить файл без перезаписи. Выберите другую папку с поддержкой RENAME_NOREPLACE",
+    )?;
+
     let mut path = PathBuf::new();
     let mut stage = StagedFile::write(target, |file, sibling| {
         ctl.check()?;
@@ -131,6 +136,46 @@ mod tests {
 
     fn output(mut file: &File) -> Result<()> {
         file.write_all(b"result")?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_publication_never_uses_the_selected_destination() {
+        let (dir, req) = fixture();
+        fs::write(&req.destination, b"existing").unwrap();
+        StagedFile::probe_publication(&req.destination).unwrap();
+        assert_eq!(fs::read(&req.destination).unwrap(), b"existing");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires KOMA_TEST_V9FS pointing at a disposable WSL mount without RENAME_NOREPLACE"]
+    fn unsupported_mount_rejects_before_encoding() -> Result<()> {
+        let root = PathBuf::from(std::env::var_os("KOMA_TEST_V9FS").context("KOMA_TEST_V9FS")?);
+        ensure!(root.is_absolute(), "Expected an absolute test directory");
+        let scratch = root.join(format!("publication-test-{}", std::process::id()));
+        fs::create_dir(&scratch)?;
+        let (dir, mut req) = fixture();
+        req.destination = scratch.join("movie.mp4");
+        let error = publish(
+            &req,
+            &Control::default(),
+            |_| panic!("unexpected encode"),
+            |_| panic!("unexpected inspection"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("RENAME_NOREPLACE"));
+        let cause = error.downcast_ref::<std::io::Error>().unwrap();
+        assert!(matches!(
+            cause.raw_os_error(),
+            Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
+        ));
+        assert_eq!(fs::read(&req.source.path)?, b"source");
+        fs::remove_dir(scratch)?;
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 

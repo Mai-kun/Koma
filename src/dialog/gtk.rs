@@ -240,9 +240,9 @@ impl Gtk {
                     while !node.is_null() {
                         let s = (*node).data as *mut c_char;
                         if !s.is_null() {
-                            out.push(PathBuf::from(
-                                CStr::from_ptr(s).to_string_lossy().into_owned(),
-                            ));
+                            if let Ok(name) = CStr::from_ptr(s).to_str() {
+                                out.push(PathBuf::from(name));
+                            }
                             g_free(s as *mut c_void);
                         }
                         node = (*node).next;
@@ -251,9 +251,9 @@ impl Gtk {
                 } else {
                     let s = get_filename(native);
                     if !s.is_null() {
-                        out.push(PathBuf::from(
-                            CStr::from_ptr(s).to_string_lossy().into_owned(),
-                        ));
+                        if let Ok(name) = CStr::from_ptr(s).to_str() {
+                            out.push(PathBuf::from(name));
+                        }
                         g_free(s as *mut c_void);
                     }
                 }
@@ -303,7 +303,7 @@ fn run_impl(
     let gtk = match Gtk::get() {
         Ok(g) => g,
         Err(err) => {
-            tracing::warn!(target: "app", error = %err, "диалог файлов недоступен");
+            tracing::warn!(target: "app", error = %err, "Установите zenity, kdialog или GTK 3 для выбора файлов");
             return Vec::new();
         }
     };

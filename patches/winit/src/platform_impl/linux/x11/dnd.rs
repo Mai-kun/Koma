@@ -146,24 +146,17 @@ impl Dnd {
     pub fn parse_data(&self, data: &mut [c_uchar]) -> Result<Vec<PathBuf>, DndDataParseError> {
         if !data.is_empty() {
             let mut path_list = Vec::new();
-            let decoded = percent_decode(data).decode_utf8()?.into_owned();
-            for uri in decoded.split("\r\n").filter(|u| !u.is_empty()) {
-                // The format is specified as protocol://host/path
-                // However, it's typically simply protocol:///path
-                let path_str = if uri.starts_with("file://") {
-                    let path_str = uri.replace("file://", "");
-                    if !path_str.starts_with('/') {
-                        // A hostname is specified
-                        // Supporting this case is beyond the scope of my mental health
-                        return Err(DndDataParseError::HostnameSpecified(path_str));
-                    }
-                    path_str
-                } else {
-                    // Only the file protocol is supported
-                    return Err(DndDataParseError::UnexpectedProtocol(uri.to_owned()));
-                };
-
-                let path = Path::new(&path_str).canonicalize()?;
+            // Split the wire format before decoding escaped CRLF within filenames.
+            let text = std::str::from_utf8(data)?;
+            for uri in text.lines().filter(|u| !u.is_empty() && !u.starts_with('#')) {
+                let rest = uri.strip_prefix("file://")
+                    .ok_or_else(|| DndDataParseError::UnexpectedProtocol(uri.to_owned()))?;
+                let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+                if !rest.starts_with('/') {
+                    return Err(DndDataParseError::HostnameSpecified(rest.to_owned()));
+                }
+                let path_str = percent_decode(rest.as_bytes()).decode_utf8()?;
+                let path = Path::new(path_str.as_ref()).canonicalize()?;
                 path_list.push(path);
             }
             Ok(path_list)

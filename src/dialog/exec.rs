@@ -57,7 +57,7 @@ fn zenity_dir(title: &str) -> anyhow::Result<Vec<PathBuf>> {
     if !out.status.success() {
         return Ok(Vec::new());
     }
-    Ok(parse_paths(&String::from_utf8_lossy(&out.stdout)))
+    Ok(parse_paths(std::str::from_utf8(&out.stdout)?))
 }
 
 /// kdialog: выбор папки.
@@ -68,7 +68,7 @@ fn kdialog_dir(title: &str) -> anyhow::Result<Vec<PathBuf>> {
     if !out.status.success() {
         return Ok(Vec::new());
     }
-    Ok(parse_paths(&String::from_utf8_lossy(&out.stdout)))
+    Ok(parse_paths(std::str::from_utf8(&out.stdout)?))
 }
 
 /// Есть ли исполняемый файл в PATH.
@@ -101,7 +101,7 @@ fn zenity_pick(
         // Отмена (exit 1) или ошибка — без результатов.
         return Ok(Vec::new());
     }
-    Ok(parse_paths(&String::from_utf8_lossy(&out.stdout)))
+    Ok(parse_paths(std::str::from_utf8(&out.stdout)?))
 }
 
 /// kdialog: `--getopenfilename . "шаблоны|Имя\n…"`, несколько — `--multiple`.
@@ -133,7 +133,7 @@ fn kdialog_pick(
         return Ok(Vec::new());
     }
     // --multiple возвращает строки путей или file://-URL — по одному в строке.
-    Ok(parse_paths(&String::from_utf8_lossy(&out.stdout)))
+    Ok(parse_paths(std::str::from_utf8(&out.stdout)?))
 }
 
 /// Разобрать вывод утилиты: по пути на строку; `file://`-URL декодируются.
@@ -172,7 +172,7 @@ fn zenity_save(
     if !out.status.success() {
         return Ok(Vec::new());
     }
-    Ok(parse_paths(&String::from_utf8_lossy(&out.stdout)))
+    Ok(parse_paths(std::str::from_utf8(&out.stdout)?))
 }
 
 /// kdialog: `--getsavefilename . "шаблоны|Имя"` (перезапись подтверждает сам).
@@ -201,7 +201,7 @@ fn kdialog_save(
     if !out.status.success() {
         return Ok(Vec::new());
     }
-    Ok(parse_paths(&String::from_utf8_lossy(&out.stdout)))
+    Ok(parse_paths(std::str::from_utf8(&out.stdout)?))
 }
 
 #[cfg(test)]

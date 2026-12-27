@@ -170,6 +170,24 @@ impl StagedFile {
         Self::write(target, |file, _| Ok(file.write_all(data)?))
     }
 
+    /// Exercise the actual no-replace operation on a disposable sibling.
+    /// Keep the guard after moving it so cleanup still verifies our inode.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn probe_publication(target: &Path) -> anyhow::Result<()> {
+        let mut probe = Self::bytes(target, &[])?;
+        let from = probe
+            .path
+            .as_deref()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let to = from.with_extension("probe");
+        anyhow::ensure!(to != target, "Выберите другое имя файла");
+        probe.check(from)?;
+        move_new(from, &to)?;
+        probe.path = Some(to.clone());
+        probe.check(&to)?;
+        Ok(())
+    }
+
     pub(crate) fn publish_new(&mut self, target: &Path) -> io::Result<()> {
         let path = self.path.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
         self.check(path)?;

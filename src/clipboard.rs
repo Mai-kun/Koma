@@ -150,7 +150,7 @@ fn read_text() -> Option<String> {
             if let Ok(out) = Command::new("wl-paste").arg("--type").arg(mime).output()
                 && out.status.success()
             {
-                let s = String::from_utf8_lossy(&out.stdout).into_owned();
+                let s = String::from_utf8(out.stdout).ok()?;
                 if !s.trim().is_empty() {
                     return Some(s);
                 }
@@ -165,7 +165,7 @@ fn read_text() -> Option<String> {
             if let Ok(out) = Command::new("xclip").args(args).output()
                 && out.status.success()
             {
-                let s = String::from_utf8_lossy(&out.stdout).into_owned();
+                let s = String::from_utf8(out.stdout).ok()?;
                 if !s.trim().is_empty() {
                     return Some(s);
                 }
