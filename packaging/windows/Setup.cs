@@ -53,6 +53,8 @@ static class Setup
         return true;
     }
 
+    const string Redistributable = "https://aka.ms/vc14/vc_redist.x64.exe";
+
     static void CheckPrerequisites(bool simulateMissingRuntime)
     {
         int build;
@@ -64,9 +66,18 @@ static class Setup
                                            "Release", null);
         Require(release is int && (int)release >= 528040,
             "Install or repair Microsoft .NET Framework 4.8 or newer via Windows Update, then run setup again.");
-        Require(!simulateMissingRuntime && SystemLibrary("vcruntime140.dll"),
-            "Install or repair the Microsoft Visual C++ v14 x64 Redistributable, then run setup again.\n" +
-            "https://aka.ms/vc14/vc_redist.x64.exe");
+        if (simulateMissingRuntime || !SystemLibrary("vcruntime140.dll"))
+        {
+            const string message = "Install or repair the Microsoft Visual C++ v14 x64 Redistributable, then run setup again.";
+            if (!silent && !sandbox)
+            {
+                if (MessageBox.Show(message + "\n\nOpen the Microsoft download in your browser?\n" + Redistributable,
+                        "Koma Setup", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
+                    Process.Start(new ProcessStartInfo(Redistributable) { UseShellExecute = true });
+                silent = true; // Already displayed the prerequisite error.
+            }
+            throw new InvalidOperationException(message + "\n" + Redistributable);
+        }
         Require(SystemLibrary("vulkan-1.dll") && SystemLibrary("opengl32.dll"),
             "Koma needs the Vulkan loader and OpenGL. Install the latest graphics driver from Windows Update " +
             "or your graphics card manufacturer, then run setup again.");
