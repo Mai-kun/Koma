@@ -216,12 +216,25 @@ fn retime(text: &str, req: &Request, origin: i64) -> Result<String> {
             n < 50_000 && block.len() <= 65_536,
             "Слишком много строк или слишком длинная реплика SRT"
         );
+        // Playback skips malformed lines and stops at whitespace-only lines.
+        // Do not publish a partial cue when the parser silently recovers.
+        let mut lines = block.trim().lines();
+        let mut timing = lines.next().unwrap_or_default();
+        if timing.trim().bytes().all(|b| b.is_ascii_digit()) {
+            timing = lines.next().unwrap_or_default();
+        }
+        ensure!(
+            timing.matches("-->").count() == 1
+                && lines.all(|line| !line.trim().is_empty() && !line.contains("-->")),
+            "Некорректная реплика SRT №{}",
+            n + 1
+        );
         let cues = parse_srt(block);
         let [cue] = cues.as_slice() else {
             anyhow::bail!("Некорректная реплика SRT №{}", n + 1);
         };
         ensure!(
-            cue.end_us > cue.start_us && !cue.text.contains("-->"),
+            cue.end_us > cue.start_us,
             "Проверьте границы реплики SRT №{}",
             n + 1
         );
@@ -277,6 +290,24 @@ mod tests {
         assert!(retime(text, &req, 900_000).is_err());
         assert!(retime("1\ninvalid\ntext", &req, 0).is_err());
         assert!(retime("1\n00:00:01,500 --> 00:00:01,100\ntext", &req, 0).is_err());
+    }
+
+    #[test]
+    fn reject_partial_cues_without_silently_discarding_text() {
+        let req = test_request(&std::env::current_exe().unwrap());
+        let timing = "00:00:00,100 --> 00:00:00,900";
+        for damaged in [
+            format!("1\nbad --> data\nLost\n2\n{timing}\nKept"),
+            format!("1\n{timing} --> invalid\nKept"),
+            format!("1\n{timing}\nKept\n \nLost"),
+        ] {
+            assert!(retime(&damaged, &req, 0).is_err());
+        }
+        let unnumbered = format!("{timing}\nOne\nTwo");
+        assert_eq!(
+            retime(&unnumbered, &req, 0).unwrap(),
+            format!("1\n{unnumbered}\n\n")
+        );
     }
 
     #[test]
