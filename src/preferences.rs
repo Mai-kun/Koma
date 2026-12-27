@@ -19,6 +19,10 @@ pub struct EqPreset {
 #[serde(default)]
 pub struct Preferences {
     pub version: u32,
+    pub update_policy: u8,
+    pub update_preview: bool,
+    pub update_weekly: bool,
+    pub last_update: u64,
     pub overlay: bool,
     pub frameless: bool,
     pub remember_window: bool,
@@ -54,6 +58,10 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             version: 1,
+            update_policy: 0,
+            update_preview: false,
+            update_weekly: false,
+            last_update: 0,
             overlay: true,
             frameless: false,
             remember_window: true,
@@ -130,6 +138,7 @@ impl Preferences {
     pub fn validate(&mut self) {
         let defaults = Self::default();
         for (index, max, fallback) in [
+            (&mut self.update_policy, 3, 0),
             (&mut self.quality, 2, defaults.quality),
             (&mut self.sub_mode, 3, defaults.sub_mode),
             (&mut self.background, 3, defaults.background),
@@ -174,6 +183,22 @@ impl Preferences {
         while self.shortcuts.len() > 128 {
             self.shortcuts.pop_last();
         }
+    }
+}
+
+#[test]
+fn existing_profiles_never_opt_into_installation() {
+    for data in [r#"{"version":1}"#, r#"{"version":1,"update_policy":99}"#] {
+        let mut p: Preferences = serde_json::from_str(data).unwrap();
+        p.validate();
+        assert_eq!(p.update_policy, 0);
+        assert!(!p.update_preview);
+        p.update_policy = 2;
+        p.update_weekly = true;
+        assert_eq!(
+            p,
+            serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap()
+        );
     }
 }
 

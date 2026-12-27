@@ -15,6 +15,18 @@ export global Options {
     in property <int> slideshow;
     in property <int> background;
     in property <string> audio-summary;
+    in property <bool> windows;
+    in property <string> current-version;
+    in property <string> last-check;
+    in property <string> update-status;
+    in property <int> update-policy;
+    in property <int> update-channel;
+    in property <int> update-interval;
+    in property <bool> update-busy;
+    in property <bool> update-available;
+    in property <bool> update-ready;
+    callback update-action(string, int);
+    callback update-result(string);
     callback shortcut(int, int);
     callback recent(int, int);
     callback preset(string, int);
@@ -333,6 +345,68 @@ export component SettingsOverlay inherits Rectangle {
                             ActionButton { label: "Открыть"; clicked => { Options.recent(recent-file.current-index, 0); } }
                             ActionButton { label: "Убрать"; clicked => { Options.recent(recent-file.current-index, 1); } }
                             ActionButton { label: "Очистить всё"; danger: true; clicked => { Options.recent(0, 2); } }
+                        }
+                    }
+                    if Options.windows: VerticalLayout {
+                        spacing: 9px;
+                        SectionTitle { text: "Приложения по умолчанию"; }
+                        ActionButton {
+                            label: "Сделать Koma приложением по умолчанию";
+                            clicked => { Options.update-action("defaults", 0); }
+                        }
+                        Note { text: "После установки Koma выберите нужные форматы и подтвердите выбор в параметрах Windows."; }
+
+                        SectionTitle { text: "Обновления Koma · " + Options.current-version; }
+                        Note { text: Options.last-check == "" ? "Обновления ещё не проверялись." : "Последняя проверка · " + Options.last-check; }
+                        Row {
+                            label: "Канал";
+                            ComboBox {
+                                width: 100%;
+                                enabled: !Options.update-busy;
+                                model: ["Стабильный", "Предварительные версии"];
+                                current-index: Options.update-channel;
+                                selected(value) => { Options.update-action("channel", self.current-index); }
+                            }
+                        }
+                        Row {
+                            label: "Обновлять";
+                            ComboBox {
+                                width: 100%;
+                                enabled: !Options.update-busy;
+                                model: ["Вручную", "Только уведомлять", "Скачивать и спрашивать", "Устанавливать при выходе"];
+                                current-index: Options.update-policy;
+                                selected(value) => { Options.update-action("policy", self.current-index); }
+                            }
+                        }
+                        if Options.update-policy == 3: Note {
+                            text: "Koma автоматически скачает обновление и установит его после обычного выхода из приложения.";
+                        }
+                        if Options.update-policy != 0: Row {
+                            label: "Проверять";
+                            ComboBox {
+                                width: 100%;
+                                enabled: !Options.update-busy;
+                                model: ["Раз в день", "Раз в неделю"];
+                                current-index: Options.update-interval;
+                                selected(value) => { Options.update-action("interval", self.current-index); }
+                            }
+                        }
+                        if Options.update-status != "": Note { text: Options.update-status; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ActionButton {
+                                label: Options.update-busy ? "Отменить" : "Проверить обновления";
+                                clicked => { Options.update-action(Options.update-busy ? "cancel" : "check", 0); }
+                            }
+                            if Options.update-available: ActionButton {
+                                label: "Что нового";
+                                clicked => { Options.update-action("notes", 0); }
+                            }
+                        }
+                        if Options.update-available && !Options.update-busy: ActionButton {
+                            label: Options.update-ready ? "Установить при выходе" : "Скачать обновление";
+                            active: true;
+                            clicked => { Options.update-action(Options.update-ready ? "install" : "download", 0); }
                         }
                     }
                 }

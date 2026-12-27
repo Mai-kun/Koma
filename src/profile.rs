@@ -57,6 +57,22 @@ impl Profile {
     pub fn project(&self, ui: &MainWindow) {
         let p = self.read();
         let options = ui.global::<Options>();
+        #[cfg(windows)]
+        {
+            options.set_update_policy(p.update_policy.into());
+            options.set_update_channel(i32::from(p.update_preview));
+            options.set_update_interval(i32::from(p.update_weekly));
+            options.set_last_check(if p.last_update == 0 {
+                Default::default()
+            } else {
+                let elapsed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+                    .saturating_sub(p.last_update);
+                format!("{} мин. назад", elapsed / 60).into()
+            });
+        }
         options.set_remember_window(p.remember_window);
         options.set_history(p.history);
         options.set_resume(p.history && p.resume);
@@ -247,6 +263,9 @@ impl Profile {
     }
 
     pub fn reset(self: &Rc<Self>, ui: &MainWindow) {
+        #[cfg(windows)]
+        ui.global::<Options>()
+            .invoke_update_action("reset".into(), 0);
         self.change(|p| *p = Preferences::default());
         *self.state.borrow_mut() = State::default();
         self.active.take();

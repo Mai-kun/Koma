@@ -52,6 +52,8 @@ mod settings;
 mod storage;
 #[cfg(any(windows, target_os = "linux"))]
 mod transport;
+#[cfg(windows)]
+mod updates;
 mod video_export;
 mod video_tools;
 
@@ -2036,7 +2038,11 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     let pending_leave = Rc::new(RefCell::new(None));
     let discarding = Rc::new(Cell::new(false));
     // Decide before moving the playlist cursor or invalidating the current document.
+    #[cfg(windows)]
+    let accepted_exit = Rc::new(Cell::new(false));
     let can_leave: Rc<dyn Fn(LeaveImage) -> bool> = {
+        #[cfg(windows)]
+        let accepted_exit = accepted_exit.clone();
         let history = Rc::clone(&audio_edit_history);
         let pending = Rc::clone(&pending_leave);
         let discard = Rc::clone(&discarding);
@@ -2074,6 +2080,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 ui.set_unsaved_open(true);
                 return false;
             }
+            #[cfg(windows)]
+            accepted_exit.set(matches!(action, LeaveImage::Close));
             true
         })
     };
@@ -7125,6 +7133,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         });
     }
     ui.show()?;
+    #[cfg(windows)]
+    let updates = updates::install(&ui, profile.clone());
     #[cfg(any(windows, target_os = "linux"))]
     transport::install(
         &ui,
@@ -7861,6 +7871,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     profile.checkpoint(player.borrow().position_us());
     player.borrow_mut().stop();
     profile.finish();
+    #[cfg(windows)]
+    updates.finish(&ui, result.is_ok() && accepted_exit.get());
     result?;
     Ok(())
 }
