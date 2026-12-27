@@ -34,6 +34,7 @@ mod image_mailbox;
 mod image_preferences;
 mod input;
 mod inspector;
+mod latest;
 mod profile;
 mod shortcuts;
 mod window_state;
@@ -1492,24 +1493,21 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     let spawn_playlist_scan = {
         let removed = Rc::clone(&removed_tracks);
         let tx = playlist_tx.clone();
+        let scan = latest::latest_worker("playlist-scan", move |(id, path): (u64, PathBuf)| {
+            let pl = router::Playlist::new_around(&path);
+            tracing::info!(target: "app", items = pl.len(), path = %path.display(), "фон. поток: плейлист собран");
+            let _ = tx.send((id, pl));
+        });
         let generation = Rc::clone(&playlist_generation);
         let pending = Rc::clone(&playlist_pending);
         Rc::new(move |path: PathBuf| {
             removed
                 .borrow_mut()
                 .retain(|p| p.parent() == path.parent() && *p != path);
-            let tx = tx.clone();
             let id = generation.get().wrapping_add(1);
             generation.set(id);
             pending.set(true);
-            std::thread::spawn(move || {
-                let pl = router::Playlist::new_around(&path);
-                tracing::info!(target: "app", items = pl.len(), path = %path.display(), "фон. поток: плейлист собран");
-                // Отправляем всегда; при переполнении канала (быстрое
-                // переключение треков) последний скан важнее - но ёмкость 2
-                // и опрос в каждом кадре переполнение практически исключают.
-                let _ = tx.send((id, pl));
-            });
+            scan((id, path));
         })
     };
 
@@ -1670,8 +1668,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let is_proxy = img.is_proxy;
             if is_cover {
                 let rgba = match img.pixels.as_ref() {
-                    render::image_edit::Pixels::U8(v) => v.clone(),
-                    other => other.to_rgba8(),
+                    render::image_edit::Pixels::U8(v) => std::borrow::Cow::Borrowed(v.as_slice()),
+                    other => std::borrow::Cow::Owned(other.to_rgba8()),
                 };
                 let pixel_buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
                     &rgba, img.width, img.height,
@@ -1885,20 +1883,20 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     // Декод обложки аудиотрека из памяти метаданных.
     let spawn_cover_decode = {
         let tx = decode_tx.clone();
+        let decode = latest::latest_worker("cover-decode", move |(id, cover): (u64, Vec<u8>)| {
+            let result = audio::tracklist::decode_cover(&cover);
+            prof::mark_once("decode: обложка декодирована");
+            if let Err(err) = &result {
+                tracing::warn!(target: "audio", error = %err, "декодирование обложки не удалось");
+            }
+            let _ = tx.send((id, result));
+        });
         let start_poll = start_poll.clone();
         let gen_counter = Arc::clone(&image_generation);
         Rc::new(move |cover: Vec<u8>| {
             let gen_id = gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
             start_poll();
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                let result = audio::tracklist::decode_cover(&cover);
-                prof::mark_once("decode: обложка декодирована");
-                if let Err(err) = &result {
-                    tracing::warn!(target: "audio", error = %err, "декодирование обложки не удалось");
-                }
-                let _ = tx.send((gen_id, result));
-            });
+            decode((gen_id, cover));
         })
     };
 
