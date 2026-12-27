@@ -116,3 +116,7 @@ Built-in defaults precede stored values. Explicit diagnostic overrides then affe
 ```
 
 For isolated tests see [Testing](TESTING.md). The [architecture guide](ARCHITECTURE.md) maps each file to its runtime owner.
+
+## Windows installation and updates
+
+Renaming the executable or extracting a new copy leaves the profile locations above unchanged. Update preferences use the existing version 1 validation and stale-writer protection. update_policy values 0 through 3 mean manual, notify, download for approval and install on ordinary exit. Missing or unsupported policy values default to manual. update_preview and update_weekly default to false. last_update is a Unix time in seconds, initially zero. Installation approval tickets do not persist. Stages use LocalAppData/Koma/Updates or an isolated absolute KOMA_HOME/Updates. See [UPDATES.md](UPDATES.md).

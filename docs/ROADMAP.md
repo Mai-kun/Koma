@@ -160,3 +160,9 @@ The [verification record](WAVE-01.1.md) supersedes the earlier evidence for the 
 ## Sequence after Wave 01
 
 Finish P0 verification first. Complete existing toolbars, inspector, A/B, tracks, geometry, gallery, editor, DSP and playlist behavior before splitting bindings by domain. Video export needs a separate immutable job design, capability checks, remux vs transcode semantics, cancellation, safe publication and output decode tests. Release work includes native Windows and Linux X11/Wayland runs, packaging, licenses, CI and regression budgets. macOS remains unverified. No release sign-off while P0 issues, unexplained regressions or data loss risks remain.
+
+## Wave 07 and first release
+
+The [Wave 07 matrix](WAVE-07.md) tracks Windows DLL provenance, portable ZIP, installer, file associations and SMTC separately from Linux build, Wayland, X11, dialogs, DnD, MPRIS, VA-API and packages. It also tracks filesystem and FFprobe compatibility, CI, licenses, clean-machine coverage, performance and reliability. Preserve P01–P10, R01–R09 and D01 until each has its own acceptance evidence.
+
+The first release requires a verified GitHub installer, authenticated automatic upgrades and supported default application selection. Before launch, resolve licensing and access, sign and verify releases, test real installation and recovery on disposable systems, close critical defects and run controlled performance gates. The recommended next review covers release candidates, UX polish, accessibility, localization consistency, documentation and owner decisions. No later wave starts automatically.

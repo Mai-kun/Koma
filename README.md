@@ -70,3 +70,7 @@ Use the video toolbar to change speed (0.25×–4×), adjust color, rotate, refl
 Press **Ctrl+E** or use **Экспорт** to set start and end times and save a new video. Quick copies compatible tracks or cuts eligible H.264 video at exact IDR boundaries. Advanced selects frames by timestamp and can apply edits, replace audio and add subtitles. Both modes require [FFmpeg and ffprobe](BUILDING.md#video-export-tools). See [formats and limits](docs/VIDEO_EXPORT.md).
 
 See [architecture](docs/ARCHITECTURE.md) for ownership, [design](docs/DESIGN.md) for the video color contract and [testing](docs/TESTING.md) for measurements and reproduction.
+
+## Local candidates
+
+See [distribution](docs/DISTRIBUTION.md) for portable use, per-user setup, Default Apps and native Linux recipes. The [Wave 07 record](docs/WAVE-07.md) distinguishes local verification from release readiness. GitHub installer availability, authenticated automatic updates and supported default-app selection are mandatory first-release gates. No public release is authorized.

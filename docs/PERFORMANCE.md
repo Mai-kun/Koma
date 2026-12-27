@@ -158,3 +158,7 @@ Koma starts CLI discovery only on demand. One worker runs probes or an export wi
 Advanced streams frames through FFmpeg with one filter thread and requested limits of two video codec threads and one audio encoder thread. Native libraries, drivers and muxers allocate additional memory. Complex RGB expressions can be slow. The UI samples the latest progress every 100 ms while a job is active and stops the timer on completion. Progress can reach 99% before probing and publication finish.
 
 For [Wave 05](WAVE-05.md) report elapsed time, output duration, throughput, cancellation latency and interaction under load. Separate Koma and child memory. Concurrent playback can contend for CPU, GPU and disk. These checks do not replace controlled startup, navigation or playback acceptance.
+
+## Wave 07
+
+See [package verification](WAVE-07.md). Keep startup at 250/350/500 ms, navigation at 10 ms, steady-state losses below 0.1% and the 20 ms clock aim. Short runs and loaded-host comparisons cannot replace admitted measurements. Update policies use a one-shot timer and a bounded helper outside startup. No acceptance target was relaxed.

@@ -1,0 +1,34 @@
+# Koma internal candidates
+
+Koma 0.1.0 uses the Cargo package version, identifier org.koma.Koma and the existing profile directories. The build target remains media-player. User-facing binaries are Koma.exe and koma. Local packages are unsigned and intended only for internal verification. See [Wave 07 results](WAVE-07.md), [licensing](LICENSE_REVIEW.md), [updates](UPDATES.md) and [draft release controls](RELEASING.md).
+
+## Windows x64
+
+Use Windows 10 build 19041 or newer as the intended baseline, with the x64 Visual C++ v14 runtime, .NET Framework 4.8, a compatible graphics driver including the Vulkan loader and working OpenGL. The minimum OS is a packaging policy, not a tested minimum. Windows system components and redistributables must be supplied by a trusted platform or vendor installation. Do not copy DLLs from another PC.
+
+- For an installed profile, run setup as the user, with all Koma windows closed. It targets LocalAppData/Programs/Koma and creates a Start Menu shortcut. Desktop and file type groups are selectable. Setup can launch Koma Settings to choose an update policy. Installation does not enable automatic replacement.
+- For portable use, extract the complete ZIP into a new trusted local directory. Run Koma.exe. It has no installation registration. Portable refers to installation only. Both variants use the same [profile](CONFIGURATION.md). Keep personal files outside the installation.
+- Choose Images, Audio and Video independently. Each selected router extension gets a separate ProgID, Open With and a per-user RegisteredApplications capability. The shell quotes a single file argument. For multiple files launch separate processes. Extension recognition cannot guarantee decoding a particular stream. The installer and the General settings action can open [Windows Default Apps](https://learn.microsoft.com/en-us/windows/apps/develop/launch/launch-default-apps-settings). Select Koma and confirm your preferences in Windows. If the direct link is unavailable, find Koma under Apps → Default apps. Rerun setup to add groups. Upgrades preserve existing selections. Setup never changes UserChoice.
+- Remove via Installed Apps or Uninstall.exe. Setup verifies ownership before removing package files and matching shell entries. Modified installations may require restoring original files first. The profile and media remain. A small temporary removal executable may remain outside the installation after self-removal.
+- Use Settings for update checks. Installation requires the installed variant. With no trusted release channel the check fails closed. Keep using the current working package. Never bypass Windows reputation controls.
+
+The portable ZIP contains the MSVC Rust executable, the private playback DLL closure, the update helper, extension list, notices, license inventory, CycloneDX SBOM, build record and manifest. There is no bundled export CLI. Playback does not need external commands. For video export or compressed audio export, supply a compatible trusted FFmpeg installation separately. The [export guide](VIDEO_EXPORT.md) describes discovery and restrictions.
+
+## Rebuild and verify
+
+Use the staged MSVC prefix and the exact locked release from [BUILDING.md](../BUILDING.md). Use a clean production checkout, retain the build log and hash of the release executable and run in PowerShell 7 from the repository root. The orchestrator calls BuildMgr for each local compiler and packaging stage. Do not nest it. A fresh output is required.
+
+```powershell
+. ./scripts/enter_msvc.ps1 target/wave011
+$env:KOMA_HOME = "$PWD/target/isolated-candidate-home"
+$revision = git rev-parse HEAD
+./scripts/candidate.ps1 -Revision $revision -Prefix target/wave011 -Out target/candidate
+```
+
+The PE audit resolves direct and delay imports, checks x64 and compares DLLs with hashed source archives. Verify the matched modules of a live process too. The builder checks file hashes and license references and rereads the ZIP. Setup embeds this same archive and a separate removal executable. Inspect BUILD-INFO.json and MANIFEST.sha256 after extraction. Revision metadata is only reliable when the build came from this checkout. The workflow does not attest a reused developer binary.
+
+Test the installer without touching real shell registration using `python -B packaging/windows/tests/lifecycle.py SETUP_EXE FRESH_SCRATCH_DIR`. This checks the actual extracted file set, rollback, profile sentinels, refusal to delete unknown files and removal. For controlled integration, use a fresh Windows account or VM with no toolchain, verify real shortcut and default selection through Windows, then upgrade and uninstall. A sanitized PATH on a development machine cannot establish that gate.
+
+## Linux x86_64
+
+Use [native recipes](../packaging/linux/README.md) to stage a single-file desktop entry, icon, documentation and application. The Arch template requires a revision and a source hash. The Debian recipe derives dependencies from the actual ELF and declares runtime-loaded desktop libraries separately. Use the desktop environment’s Open With or preferred applications controls to select defaults explicitly. A session bus is needed for MPRIS. Missing optional tools do not require a background service. WSLg and XWayland observations cover only those environments. No macOS, ARM, universal glibc or AppImage support is claimed.

@@ -144,3 +144,7 @@ See [timing and publication](DESIGN.md#offline-video-boundary), [resource limits
 Unknown extension sniffing can still perform synchronous I/O. Diagnostic capture reads the current framebuffer synchronously, then encodes and writes on a worker. The UI can wait for initial file setup. The early 48 kHz session can require reopening for a different audio output rate. A hardware open has a 1.5 s budget. A late native call retains its worker and further opens can fall back to software. Session drop signals cancellation. FFmpeg I/O interruption is cooperative and retiring workers count against the worker limit. Verify actual frame transfers during rapid switches.
 
 Seek generations cover packets, frames, embedded subtitle events and EOF. Demux uses a shared timeline origin and discards stale staging. Verify audible alignment, cues crossing a seek, proxy wakeups and teardown separately. See the [audit](ROADMAP.md) and [prior Linux verification](WAVE-01.3.md#linux-abi-hardware-and-shutdown).
+
+## Native integrations
+
+src/transport.rs maps bounded external intents to existing Slint commands after checking the active media generation and modal state. Windows uses a window-associated SMTC session. Linux sends snapshots to a D-Bus worker. Image-only operation needs neither session. Local playback state remains authoritative. See [update ownership](UPDATES.md) for the separate worker and shutdown contract.
