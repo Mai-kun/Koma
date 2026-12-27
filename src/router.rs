@@ -33,6 +33,12 @@ pub(crate) const VIDEO_EXTS: &[&str] = &[
     "3gp", "vob",
 ];
 
+/// A lossy label must never become the path for a subsequent file action.
+pub fn media_path_text(path: &Path) -> anyhow::Result<&str> {
+    path.to_str()
+        .ok_or_else(|| anyhow::anyhow!("Путь к файлу содержит недопустимые символы Unicode"))
+}
+
 /// Классификация файла: по расширению, для неизвестных расширений — magic
 /// bytes. `None` — файл не похож ни на один поддерживаемый медиаформат.
 pub fn classify(path: &Path) -> Option<MediaKind> {
@@ -118,7 +124,7 @@ pub fn scan_playlist(path: &Path) -> Vec<MediaFile> {
         for entry in entries.flatten() {
             // Keep bare file names bare so the original selection still matches.
             let p = parent.join(entry.file_name());
-            if !p.is_file() {
+            if p.to_str().is_none() || !p.is_file() {
                 continue;
             }
             if let Some(kind) = classify(&p) {
@@ -658,6 +664,25 @@ mod tests {
         assert_eq!(window("0"), ["0", "2", "4"].map(PathBuf::from));
         assert_eq!(window("9998"), ["9994", "9996", "9998"].map(PathBuf::from));
         assert!(window("gone").is_empty());
+    }
+
+    #[test]
+    #[cfg(any(windows, unix))]
+    fn invalid_native_name_cannot_alias_a_unicode_path() {
+        #[cfg(unix)]
+        let invalid = {
+            use std::os::unix::ffi::OsStrExt;
+            std::ffi::OsStr::from_bytes(b"\xff.png").to_owned()
+        };
+        #[cfg(windows)]
+        let invalid = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[0xd800, 46, 112, 110, 103])
+        };
+        let path = PathBuf::from(invalid);
+        assert!(media_path_text(&path).is_err());
+        let alias = path.to_string_lossy();
+        assert_eq!(media_path_text(Path::new(alias.as_ref())).unwrap(), "�.png");
     }
 
     #[test]

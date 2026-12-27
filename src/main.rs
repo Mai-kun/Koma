@@ -1307,7 +1307,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     // (результат уходит в общий канал, UI заберёт его первым poll-тиком).
     let image_generation = Arc::new(AtomicU64::new(0));
     let (decode_tx, decode_rx) = crossbeam_channel::bounded::<(u64, DecodeResult)>(4);
-    let cli_arg = std::env::args().nth(1).map(PathBuf::from);
+    let cli_arg = std::env::args_os().nth(1).map(PathBuf::from);
+    if let Some(path) = &cli_arg {
+        router::media_path_text(path)?;
+    }
     let cli_kind = cli_arg.as_deref().and_then(router::classify);
     let early_decode = cli_kind == Some(router::MediaKind::Image);
     prof::mark("main: CLI classified");

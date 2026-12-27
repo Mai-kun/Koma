@@ -338,6 +338,7 @@ pub struct EditSnapshot {
 /// Вызывается ТОЛЬКО из рабочего потока (инвариант №3: UI/рендер-поток
 /// не читает диск и не декодирует).
 pub fn decode_image_file(path: &Path) -> anyhow::Result<DecodedImage> {
+    let label = crate::router::media_path_text(path)?;
     let t_dec = Instant::now();
     // Файл читается целиком в рабочем потоке: размер и EXIF снимаются из
     // уже прочитанных байт (без повторных обращений к диску), декод - из
@@ -375,7 +376,7 @@ pub fn decode_image_file(path: &Path) -> anyhow::Result<DecodedImage> {
         .and_then(|m| m.modified())
         .map(format_mtime)
         .unwrap_or_default();
-    let mut decoded = decode_raster(&bytes, &path.display().to_string())?;
+    let mut decoded = decode_raster(&bytes, label)?;
     drop(bytes);
     decoded.file_version = version;
     decoded.file_size = file_size;
