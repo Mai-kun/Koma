@@ -25,6 +25,42 @@ fn helper(op: &str, preview: bool) -> std::io::Result<Command> {
         .args([op, VERSION, if preview { "preview" } else { "stable" }]);
     Ok(c)
 }
+fn show_guide(ui: &MainWindow, name: &str) {
+    // Open only known files from the package with the system text viewer.
+    let result = std::env::current_exe().and_then(|exe| {
+        let path = exe.with_file_name(name);
+        let root = std::env::var_os("SystemRoot").ok_or(std::io::ErrorKind::NotFound)?;
+        Command::new(std::path::PathBuf::from(root).join("System32/notepad.exe"))
+            .arg(path)
+            .spawn()
+    });
+    if result.is_err() {
+        ui.global::<Options>()
+            .set_notice(format!("Откройте {name} в папке Koma").into());
+    }
+}
+
+fn update_error(message: &str) -> &'static str {
+    match message {
+        "Repository private or release unavailable." => {
+            "Выпуск недоступен на GitHub. Повторите проверку позже."
+        }
+        "Invalid update signature."
+        | "Installer hash mismatch."
+        | "Invalid installer hash or length." => {
+            "Подлинность обновления не подтверждена. Установка заблокирована."
+        }
+        "Update signing identity unavailable." => "В этой сборке нет ключа проверки обновлений.",
+        "Отменено" => "Загрузка или проверка отменена.",
+        "Unsupported Windows build." => {
+            "Для этого обновления требуется более новая версия Windows."
+        }
+        _ => {
+            "Не удалось проверить или загрузить обновление. Проверьте соединение и повторите попытку."
+        }
+    }
+}
+
 fn run(
     mut cmd: Command,
     stop: Arc<AtomicBool>,
@@ -97,12 +133,15 @@ impl Updates {
         }
         if ok && s.approve && !s.ticket.is_empty() {
             let opt = ui.global::<Options>();
-            if let Ok(mut cmd) = helper("install", opt.get_update_channel() == 1) {
-                let _ = cmd
-                    .arg(&s.version)
-                    .args(&s.ticket)
-                    .arg(std::process::id().to_string())
-                    .spawn();
+            if let Err(error) =
+                helper("install", opt.get_update_channel() == 1).and_then(|mut cmd| {
+                    cmd.arg(&s.version)
+                        .args(&s.ticket)
+                        .arg(std::process::id().to_string())
+                        .spawn()
+                })
+            {
+                tracing::warn!(%error, "update helper launch failed");
             }
         }
     }
@@ -151,15 +190,28 @@ pub fn install(ui: &MainWindow, profile: Rc<Profile>) -> Updates {
     opt.on_update_action(move |action: SharedString, value| {
         let Some(ui) = weak.upgrade() else { return };
         let o = ui.global::<Options>();
-        let mut s = state.borrow_mut();
         let op = action.as_str();
+        if op == "help" || op == "notices" {
+            show_guide(
+                &ui,
+                if op == "help" {
+                    "README.txt"
+                } else {
+                    "THIRD-PARTY-NOTICES.txt"
+                },
+            );
+            return;
+        }
+        let mut s = state.borrow_mut();
         if op == "reset" {
             timer.stop();
             s.approve = false;
+            o.set_update_approved(false);
             s.version.clear();
             s.ticket.clear();
             o.set_update_available(false);
             o.set_update_ready(false);
+            o.set_update_status("".into());
             if let Some(stop) = &s.stop {
                 stop.store(true, Ordering::Release);
             }
@@ -203,12 +255,14 @@ pub fn install(ui: &MainWindow, profile: Rc<Profile>) -> Updates {
                 profile.project(&ui);
                 if op == "policy" {
                     s.approve = false;
+                    o.set_update_approved(false);
                     if !s.ticket.is_empty() {
                         o.set_update_status("Установка отложена".into());
                     }
                 }
                 if op == "channel" {
                     s.approve = false;
+                    o.set_update_approved(false);
                     s.ticket.clear();
                     s.version.clear();
                     o.set_update_ready(false);
@@ -222,6 +276,7 @@ pub fn install(ui: &MainWindow, profile: Rc<Profile>) -> Updates {
             }
             "install" if !s.ticket.is_empty() => {
                 s.approve = !s.approve;
+                o.set_update_approved(s.approve);
                 o.set_update_status(
                     if s.approve {
                         "Установка после обычного выхода. Нажмите ещё раз для отмены."
@@ -244,6 +299,7 @@ pub fn install(ui: &MainWindow, profile: Rc<Profile>) -> Updates {
             cmd.arg(&s.version);
         }
         s.approve = false;
+        o.set_update_approved(false);
         s.ticket.clear();
         if !download {
             o.set_update_available(false);
@@ -293,6 +349,7 @@ pub fn install(ui: &MainWindow, profile: Rc<Profile>) -> Updates {
         } else if let Some(ticket) = msg.strip_prefix("ready ") {
             s.ticket = ticket.split_whitespace().map(str::to_owned).collect();
             s.approve = profile.read().update_policy == 3;
+            o.set_update_approved(s.approve);
             o.set_update_ready(true);
             format!(
                 "{} · {}",
@@ -304,7 +361,7 @@ pub fn install(ui: &MainWindow, profile: Rc<Profile>) -> Updates {
                 }
             )
         } else {
-            format!("Ошибка · {}", msg.trim_start_matches("error "))
+            update_error(msg.trim_start_matches("error ")).to_owned()
         };
         drop(s);
         o.set_update_status(status.into());

@@ -25,6 +25,7 @@ export global Options {
     in property <bool> update-busy;
     in property <bool> update-available;
     in property <bool> update-ready;
+    in property <bool> update-approved;
     callback update-action(string, int);
     callback update-result(string);
     callback shortcut(int, int);
@@ -51,6 +52,7 @@ component SectionTitle inherits Text {
 // Кнопка-строка (Загрузить…/Сбросить/Убрать).
 component ActionButton inherits Rectangle {
     in property <string> label;
+    in property <string> description: root.label;
     in property <bool> enabled: true;
     in property <bool> danger: false;
     in property <bool> active: false;
@@ -62,9 +64,25 @@ component ActionButton inherits Rectangle {
     border-radius: 6px;
     background: !root.enabled ? #1a1a26
         : root.active ? #263c66 : ta.has-hover ? #2a2a42 : #1e1e2c;
-    border-width: 1px;
+    accessible-role: button;
+    accessible-label: root.description;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    border-width: nav.has-focus ? 2px : 1px;
     border-color: !root.enabled ? #2f364a
-        : root.active ? #6d9cff : ta.has-hover && root.danger ? #e05555 : #2f364a;
+        : nav.has-focus ? #c1d9ff : root.active ? #6d9cff
+        : ta.has-hover && root.danger ? #e05555 : #2f364a;
+
+    nav := FocusScope {
+        enabled: root.enabled && !Shortcuts.recording;
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == " " {
+                if !ev.repeat { root.clicked(); }
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     ta := TouchArea {
         enabled: root.enabled;
@@ -193,20 +211,29 @@ export component SettingsOverlay inherits Rectangle {
 
     // Карточка: адаптивные размеры - при любом размере окна ничего не
     // вылезает за границы.
-    Rectangle {
+    FocusScope {
+        enabled: root.open;
+        key-pressed(ev) => {
+            if ev.text == Key.Escape {
+                if Shortcuts.recording { Shortcuts.capture("", false, false, false); }
+                else if root.confirming { root.confirming = false; }
+                else { root.close(); }
+                return accept;
+            }
+            return reject;
+        }
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2 + (root.open ? 0px : 10px);
         animate y { duration: 150ms; easing: ease-out; }
         width: min(580px, parent.width - 20px);
         height: min(660px, parent.height - 20px);
-        border-radius: 14px;
-        // rgba(18, 20, 28, 0.96): видео под карточкой не просвечивает.
-        background: #12141cf5;
-        border-width: 1px;
-        border-color: #2f364a;
-
-        // Поглощает клики внутри панели (не пропускает к занавесу).
-        TouchArea {}
+        Rectangle {
+            border-radius: 14px;
+            background: #12141cf5;
+            border-width: 1px;
+            border-color: #2f364a;
+            TouchArea {}
+        }
 
         VerticalLayout {
             padding: 18px;
@@ -226,25 +253,12 @@ export component SettingsOverlay inherits Rectangle {
                     vertical-alignment: center;
                     horizontal-stretch: 1;
                 }
-                Rectangle {
+                ActionButton {
                     width: 28px;
-                    height: 28px;
-                    border-radius: 7px;
-                    background: close-ta.has-hover ? #e055554d : #ffffff12;
-                    border-width: 1px;
-                    border-color: close-ta.has-hover ? #e05555 : #2f364a;
-
-                    close-ta := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.close(); }
-                    }
-                    Text {
-                        text: "×";
-                        color: #d8d8e4;
-                        font-size: 15px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
+                    label: "×";
+                    description: "Закрыть настройки";
+                    danger: true;
+                    clicked => { root.close(); }
                 }
             }
 
@@ -263,10 +277,12 @@ export component SettingsOverlay inherits Rectangle {
 
             if root.open && Options.page == 0: ScrollView {
                 vertical-stretch: 1;
-                VerticalLayout {
+                content-height: general-layout.preferred-height;
+                general-layout := VerticalLayout {
                     alignment: start;
-                    spacing: 9px;
-                    padding-right: 10px;
+                    spacing: 8px;
+                    padding-right: 14px;
+                    padding-bottom: 18px;
                     SectionTitle { text: "Окно"; }
                     Row {
                         label: "Рамка окна:";
@@ -348,13 +364,13 @@ export component SettingsOverlay inherits Rectangle {
                         }
                     }
                     if Options.windows: VerticalLayout {
-                        spacing: 9px;
+                        spacing: 8px;
                         SectionTitle { text: "Приложения по умолчанию"; }
                         ActionButton {
                             label: "Сделать Koma приложением по умолчанию";
                             clicked => { Options.update-action("defaults", 0); }
                         }
-                        Note { text: "После установки Koma выберите нужные форматы и подтвердите выбор в параметрах Windows."; }
+                        Note { text: "Выберите форматы и подтвердите выбор в параметрах Windows."; }
 
                         SectionTitle { text: "Обновления Koma · " + Options.current-version; }
                         Note { text: Options.last-check == "" ? "Обновления ещё не проверялись." : "Последняя проверка · " + Options.last-check; }
@@ -363,7 +379,7 @@ export component SettingsOverlay inherits Rectangle {
                             ComboBox {
                                 width: 100%;
                                 enabled: !Options.update-busy;
-                                model: ["Стабильный", "Предварительные версии"];
+                                model: ["Стабильный", "Предварительный (RC)"];
                                 current-index: Options.update-channel;
                                 selected(value) => { Options.update-action("channel", self.current-index); }
                             }
@@ -373,13 +389,13 @@ export component SettingsOverlay inherits Rectangle {
                             ComboBox {
                                 width: 100%;
                                 enabled: !Options.update-busy;
-                                model: ["Вручную", "Только уведомлять", "Скачивать и спрашивать", "Устанавливать при выходе"];
+                                model: ["Вручную", "Только уведомлять", "Скачивать и спрашивать", "Автоустановка при выходе"];
                                 current-index: Options.update-policy;
                                 selected(value) => { Options.update-action("policy", self.current-index); }
                             }
                         }
                         if Options.update-policy == 3: Note {
-                            text: "Koma автоматически скачает обновление и установит его после обычного выхода из приложения.";
+                            text: "Koma скачает и проверит обновление, затем установит его при обычном выходе.";
                         }
                         if Options.update-policy != 0: Row {
                             label: "Проверять";
@@ -404,9 +420,24 @@ export component SettingsOverlay inherits Rectangle {
                             }
                         }
                         if Options.update-available && !Options.update-busy: ActionButton {
-                            label: Options.update-ready ? "Установить при выходе" : "Скачать обновление";
+                            label: !Options.update-ready ? "Скачать обновление"
+                                : Options.update-approved ? "Отменить установку при выходе" : "Установить при выходе";
                             active: true;
                             clicked => { Options.update-action(Options.update-ready ? "install" : "download", 0); }
+                        }
+                        SectionTitle { text: "О программе Koma · " + Options.current-version; }
+                        Note { text: "Лицензия Koma — GPL-3.0-only. Сторонние компоненты имеют собственные лицензии."; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ActionButton {
+                                label: "Справка";
+                                clicked => { Options.update-action("help", 0); }
+                            }
+                            ActionButton {
+                                label: "Лицензии";
+                                description: "Лицензии сторонних компонентов";
+                                clicked => { Options.update-action("notices", 0); }
+                            }
                         }
                     }
                 }

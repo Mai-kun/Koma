@@ -273,11 +273,9 @@ impl Profile {
     }
 
     // Only after the event loop returns. Never wait for the filesystem on an input path.
-    pub fn finish(&self) {
+    pub fn finish(&self) -> bool {
         self.timer.stop();
-        if let Some(job) = self.writer.take() {
-            let _ = job.join();
-        }
+        let joined = self.writer.take().is_none_or(|job| job.join().is_ok());
         let snapshot = self.read().clone();
         let state = self.state.borrow().clone();
         if let Err(error) = self
@@ -287,6 +285,16 @@ impl Profile {
             .save(&snapshot, &state)
         {
             tracing::warn!(%error, "saving preferences at shutdown");
+            return false;
         }
+        #[cfg(windows)]
+        let joined = joined
+            && self
+                .store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .preferences
+                .current_for_install();
+        joined
     }
 }

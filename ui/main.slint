@@ -994,14 +994,14 @@ export component MainWindow inherits Window {
             has-loop-b: root.audio-has-loop-b;
             loop-b-sec: root.audio-loop-b-sec;
 
-            open-requested => root.open-file();
+            open-requested => { if !root.transport-blocked { root.open-file(); } }
             toggle-play => root.toggle-play();
             next-track => root.next-track();
             prev-track => root.prev-track();
             seek-to(sec) => root.seek-to(sec);
             set-volume(v) => root.set-volume(v);
             toggle-mute => root.toggle-mute();
-            settings-requested => { root.settings-toggle(); }
+            settings-requested => { if !root.transport-blocked { root.settings-toggle(); } }
             info-requested => { root.info-toggle(); }
         }
     }
@@ -2402,6 +2402,9 @@ export component MainWindow inherits Window {
             }
             let action = Shortcuts.resolve(e.text, e.modifiers.control || e.modifiers.meta,
                 e.modifiers.shift, e.modifiers.alt, e.repeat, root.media-mode);
+            if root.settings-open && (e.text == Key.Tab || e.text == Key.Backtab) {
+                return reject;
+            }
             if root.settings-open || root.info-open {
                 if root.settings-open && action == "settings-toggle" { root.settings-toggle(); }
                 else if root.info-open && action == "info-toggle" { root.info-toggle(); }

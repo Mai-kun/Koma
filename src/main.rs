@@ -1299,6 +1299,15 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     let load_start = Instant::now();
     let (prefs_file, mut prefs, mut prefs_warning) =
         storage::Store::<preferences::Preferences>::load(false);
+    #[cfg(windows)]
+    let prefs_file = {
+        let mut file = prefs_file;
+        file.first_install(&mut prefs, env!("CARGO_PKG_VERSION_PRE"), || {
+            std::env::current_exe()
+                .is_ok_and(|exe| exe.with_file_name(".koma-install.json").is_file())
+        });
+        file
+    };
     prefs.validate();
     if shortcuts::sanitize(&mut prefs.shortcuts) {
         prefs_warning = Some("Проверьте сочетания клавиш. Конфликты сброшены.".into());
@@ -7878,9 +7887,13 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     export.shutdown();
     profile.checkpoint(player.borrow().position_us());
     player.borrow_mut().stop();
+    #[cfg(not(windows))]
     profile.finish();
     #[cfg(windows)]
-    updates.finish(&ui, result.is_ok() && accepted_exit.get());
+    {
+        let saved = profile.finish();
+        updates.finish(&ui, saved && result.is_ok() && accepted_exit.get());
+    }
     result?;
     Ok(())
 }

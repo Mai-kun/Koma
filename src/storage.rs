@@ -85,7 +85,7 @@ fn read<T: DeserializeOwned + Default>(path: &Path) -> Result<(Option<FileVersio
 pub struct Store<T> {
     path: Option<PathBuf>,
     stamp: Option<FileVersion>,
-    last: T,
+    last: Option<T>,
 }
 
 impl<T: Default + Clone + PartialEq + Serialize + DeserializeOwned> Store<T> {
@@ -104,7 +104,7 @@ impl<T: Default + Clone + PartialEq + Serialize + DeserializeOwned> Store<T> {
                 Self {
                     path: Some(path),
                     stamp,
-                    last: value.clone(),
+                    last: Some(value.clone()),
                 },
                 value,
                 None,
@@ -118,7 +118,7 @@ impl<T: Default + Clone + PartialEq + Serialize + DeserializeOwned> Store<T> {
                     Self {
                         path: None,
                         stamp: None,
-                        last: T::default(),
+                        last: None,
                     },
                     T::default(),
                     Some(message),
@@ -132,7 +132,7 @@ impl<T: Default + Clone + PartialEq + Serialize + DeserializeOwned> Store<T> {
             .path
             .as_deref()
             .context("Исходный файл не прочитан. Сохранение отключено")?;
-        if self.last == *value {
+        if self.last.as_ref() == Some(value) {
             return Ok(());
         }
         let parent = path.parent().context("Не найден каталог настроек")?;
@@ -161,8 +161,32 @@ impl<T: Default + Clone + PartialEq + Serialize + DeserializeOwned> Store<T> {
                 FileVersion::read(path)?
             }
         });
-        self.last = value.clone();
+        self.last = Some(value.clone());
         Ok(())
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Store<crate::preferences::Preferences> {
+    /// An unchanged snapshot can become stale while a second instance opts out.
+    pub fn current_for_install(&self) -> bool {
+        matches!((&self.path, self.stamp), (Some(path), Some(stamp))
+            if FileVersion::read(path).is_ok_and(|actual| actual == stamp))
+    }
+
+    /// Apply installation defaults only to an absent, writable preferences document.
+    /// Keep a first explicit opt-out even if it equals the legacy default.
+    pub fn first_install(
+        &mut self,
+        prefs: &mut crate::preferences::Preferences,
+        prerelease: &str,
+        installed: impl FnOnce() -> bool,
+    ) {
+        if self.path.is_some() && self.stamp.is_none() && installed() {
+            prefs.update_policy = 3;
+            prefs.update_preview = !prerelease.is_empty();
+            self.last = None;
+        }
     }
 }
 
@@ -173,6 +197,41 @@ mod tests {
 
     fn open(path: &Path) -> (Store<Preferences>, Preferences, Option<String>) {
         Store::open(Ok(path.to_owned()), "preferences.json")
+    }
+
+    #[test]
+    fn installed_update_defaults_preserve_manual_choices_and_unreadable_profiles() {
+        let dir = test_dir();
+        let path = dir.join("preferences.json");
+        let (mut store, mut p, _) = open(&path);
+        store.first_install(&mut p, "rc.1", || false);
+        assert_eq!(p.update_policy, 0);
+        store.first_install(&mut p, "rc.1", || true);
+        assert_eq!(p.update_policy, 3);
+        assert!(p.update_preview);
+        store.save(&p).unwrap();
+        assert!(store.current_for_install());
+        let (mut second, _, _) = open(&path);
+        second.save(&Preferences::default()).unwrap();
+        store.save(&p).unwrap();
+        assert!(!store.current_for_install());
+        let (mut store, mut p, _) = open(&path);
+        store.first_install(&mut p, "rc.2", || panic!("existing profile"));
+        assert_eq!(p, Preferences::default());
+        fs::write(&path, r#"{"version":2}"#).unwrap();
+        let (mut store, mut p, error) = open(&path);
+        assert!(error.is_some());
+        store.first_install(&mut p, "", || panic!("unreadable profile"));
+        assert_eq!(p.update_policy, 0);
+        let (mut store, mut p, _) = open(&dir.join("stable.json"));
+        store.first_install(&mut p, "", || true);
+        assert_eq!(p.update_policy, 3);
+        assert!(!p.update_preview);
+        store.save(&Preferences::default()).unwrap();
+        let (mut store, mut p, _) = open(&dir.join("stable.json"));
+        store.first_install(&mut p, "", || panic!("explicit first-run opt-out"));
+        assert_eq!(p.update_policy, 0);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
