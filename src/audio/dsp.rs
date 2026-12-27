@@ -500,6 +500,15 @@ pub struct WsolaTimeStretch {
 }
 
 impl WsolaTimeStretch {
+    // The overlap search advances by two frames. Preserve the first
+    // clamped candidate and the original grid, skipping repeated zeros.
+    fn candidates(target: usize, radius: usize) -> impl Iterator<Item = usize> {
+        let first = radius.saturating_sub(target) / 2 * 2;
+        (first..=2 * radius)
+            .step_by(2)
+            .map(move |i| (target + i).saturating_sub(radius))
+    }
+
     pub fn new(sample_rate: u32) -> Self {
         // ~20-25 мс окно (например 1024 сэмплов на 48 кГц)
         let window_size = if sample_rate >= 44100 { 1024 } else { 512 };
@@ -570,11 +579,8 @@ impl WsolaTimeStretch {
             }
 
             // Поиск наилучшей фазы (наибольшей похожести формы волны)
-            let mut best_delta = 0isize;
+            let mut opt_frame = target_frame;
             let mut best_corr = -1.0e12_f32;
-
-            let search_min = -(max_delta as isize);
-            let search_max = max_delta as isize;
 
             let prev_start = hop_s * 2; // вторая половина предыдущего окна
             // Match on the stronger channel. Silence on the left would
@@ -591,12 +597,7 @@ impl WsolaTimeStretch {
                 energy[1] += frame[1] * frame[1];
             }
             let channel = usize::from(energy[1] > energy[0]);
-            for delta in (search_min..=search_max).step_by(2) {
-                let cand_frame = (target_frame as isize + delta).max(0) as usize;
-                if cand_frame + win > self.input_buf.len() / 2 {
-                    continue;
-                }
-
+            for cand_frame in Self::candidates(target_frame, max_delta) {
                 let mut corr = 0.0_f32;
                 let cand_base = cand_frame * 2 + channel;
                 for i in (0..hop_s).step_by(4) {
@@ -607,11 +608,10 @@ impl WsolaTimeStretch {
 
                 if corr > best_corr {
                     best_corr = corr;
-                    best_delta = delta;
+                    opt_frame = cand_frame;
                 }
             }
 
-            let opt_frame = (target_frame as isize + best_delta).max(0) as usize;
             let opt_base = opt_frame * 2;
 
             // Сдвигаем overlap_buf влево на hop_s кадров
@@ -1144,6 +1144,20 @@ mod tests {
             assert!(!s.is_nan());
             assert!(!s.is_infinite());
             assert!(s.abs() <= 1.0, "sample exceeded 1.0: {s}");
+        }
+    }
+
+    #[test]
+    fn wsola_preserves_candidate_order_and_tie_breaks() {
+        for radius in [64usize, 128] {
+            for target in [0, 1, 2, radius - 1, radius, radius + 1] {
+                let mut reference: Vec<_> = (-(radius as isize)..=radius as isize)
+                    .step_by(2)
+                    .map(|delta| (target as isize + delta).max(0) as usize)
+                    .collect();
+                reference.dedup();
+                assert!(WsolaTimeStretch::candidates(target, radius).eq(reference));
+            }
         }
     }
 
