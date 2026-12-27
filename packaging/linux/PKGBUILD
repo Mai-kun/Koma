@@ -1,0 +1,28 @@
+# Internal candidate only. Instantiate from the checked source as in README.md.
+pkgname=koma
+pkgver=@VERSION@.r@REV@
+pkgrel=1
+pkgdesc='Koma local media player and editor (internal test candidate)'
+arch=('x86_64')
+license=('LicenseRef-Unspecified')
+depends=(glibc gcc-libs alsa-lib ffmpeg libplacebo libass fontconfig libglvnd
+         libx11 libxkbcommon libxkbcommon-x11 libxcursor libxrandr libxi wayland hicolor-icon-theme)
+makedepends=(cargo clang pkgconf)
+optdepends=('zenity: file dialogs' 'kdialog: file dialogs' 'gtk3: fallback dialogs'
+            'wl-clipboard: Wayland clipboard' 'xclip: X11 clipboard'
+            'xdg-utils: file manager integration' 'libva: hardware decoding')
+source=("koma-@REV@.tar")
+sha256sums=('@SHA256@')
+
+prepare() {
+    cargo fetch --locked --target x86_64-unknown-linux-gnu
+}
+
+build() {
+    CARGO_TARGET_DIR="$srcdir/target" cargo build --frozen --release
+}
+
+package() {
+    sh packaging/linux/install.sh "$srcdir/stage" "$srcdir/target/release/media-player"
+    cp -a "$srcdir/stage/usr" "$pkgdir/"
+}

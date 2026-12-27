@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Koma
+GenericName=Media Player
+Comment=View images and play or edit local media
+Exec=koma %f
+TryExec=koma
+Icon=org.koma.Koma
+Terminal=false
+Categories=AudioVideo;Player;
+MimeType=image/jpeg;image/png;image/webp;image/bmp;audio/flac;audio/mpeg;audio/ogg;audio/x-wav;video/mp4;video/x-matroska;video/webm;
