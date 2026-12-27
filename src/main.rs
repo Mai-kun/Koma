@@ -25,6 +25,7 @@ mod batch;
 mod clipboard;
 mod dialog;
 mod equalizer;
+mod export_tools;
 mod export_ui;
 mod files;
 mod gallery;

@@ -108,8 +108,8 @@ pub(super) fn configure(
     );
     if req.chapters || !req.whole() {
         ensure!(
-            format["start_time"] == "0.000000",
-            "Для копирования глав или обрезки контейнер должен начинаться с нуля"
+            zero_origin(format),
+            "FFprobe не подтвердил нулевое начало контейнера. Проверьте версию инструментов или выберите перекодирование"
         );
     }
     if !req.whole() {
@@ -321,4 +321,16 @@ mod tests {
         r.edits.flip_v = true;
         assert!(eligible(&r).is_err());
     }
+}
+
+fn zero_origin(format: &Value) -> bool {
+    format["start_time"] == "0.000000"
+}
+
+#[test]
+fn incompatible_probe_origin_stays_ineligible() {
+    use serde_json::json;
+    assert!(zero_origin(&json!({"start_time":"0.000000"})));
+    assert!(!zero_origin(&json!({"start_time":"-0.021000"})));
+    assert!(!zero_origin(&json!({})));
 }

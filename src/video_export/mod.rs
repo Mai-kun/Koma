@@ -18,7 +18,7 @@ mod process;
 mod publication;
 
 use crate::{files::FileVersion, video_tools::VideoEdits};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -170,26 +170,12 @@ fn command(path: &Path) -> Command {
     Command::new(path)
 }
 impl Tools {
-    // Don't hand Windows a bare executable name. Only a sibling pair in an
-    // absolute PATH entry is eligible, never an implicit current directory.
     fn locate() -> Result<Self> {
-        let cwd = std::env::current_dir()?.canonicalize()?;
-        let exe = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
-        for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
-            if !dir.is_absolute() || !dir.join(exe("ffmpeg")).is_file() {
-                continue;
-            }
-            if dir.canonicalize().is_ok_and(|path| path != cwd) {
-                let ffprobe = dir.join(exe("ffprobe"));
-                if ffprobe.is_file() {
-                    return Ok(Self {
-                        ffmpeg: dir.join(exe("ffmpeg")),
-                        ffprobe,
-                    });
-                }
-            }
-        }
-        bail!("Нужны ffmpeg и ffprobe из одного каталога в PATH")
+        let dir = crate::export_tools::locate(true)?;
+        Ok(Self {
+            ffmpeg: crate::export_tools::binary(&dir, "ffmpeg"),
+            ffprobe: crate::export_tools::binary(&dir, "ffprobe"),
+        })
     }
     fn ffmpeg(&self) -> Command {
         let mut cmd = command(&self.ffmpeg);

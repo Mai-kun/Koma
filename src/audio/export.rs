@@ -79,8 +79,8 @@ impl Default for AudioExportOptions {
     }
 }
 
-fn ffmpeg() -> Command {
-    let mut command = Command::new("ffmpeg");
+fn ffmpeg(dir: &Path) -> Command {
+    let mut command = Command::new(crate::export_tools::binary(dir, "ffmpeg"));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -90,8 +90,8 @@ fn ffmpeg() -> Command {
     command
 }
 
-fn cli_listing(option: &str) -> io::Result<String> {
-    let result = ffmpeg().arg(option).output()?;
+fn cli_listing(dir: &Path, option: &str) -> io::Result<String> {
+    let result = ffmpeg(dir).arg(option).output()?;
     if !result.status.success() {
         return Err(io::Error::other(format!(
             "ffmpeg {option}: {}",
@@ -148,11 +148,11 @@ fn compressed_formats(
     formats
 }
 
-fn cli_formats() -> io::Result<Vec<(AudioExportFormat, &'static str, &'static str)>> {
+fn cli_formats(dir: &Path) -> io::Result<Vec<(AudioExportFormat, &'static str, &'static str)>> {
     Ok(compressed_formats(
-        &cli_listing("-encoders")?,
-        &cli_listing("-muxers")?,
-        &cli_listing("-protocols")?,
+        &cli_listing(dir, "-encoders")?,
+        &cli_listing(dir, "-muxers")?,
+        &cli_listing(dir, "-protocols")?,
     ))
 }
 
@@ -162,7 +162,7 @@ pub fn get_available_export_formats() -> Vec<AudioExportFormat> {
         AudioExportFormat::Wav24,
         AudioExportFormat::Wav32Float,
     ];
-    match cli_formats() {
+    match crate::export_tools::locate(false).and_then(|dir| cli_formats(&dir)) {
         Ok(available) => formats.extend(available.into_iter().map(|(format, _, _)| format)),
         Err(err) => tracing::warn!(%err, "ffmpeg CLI unavailable for compressed export"),
     }
@@ -551,11 +551,12 @@ where
                         | AudioExportFormat::Mp3
                         | AudioExportFormat::Aac
                         | AudioExportFormat::Ogg => {
-                            let (_, encoder, muxer) = cli_formats()?
+                            let dir = crate::export_tools::locate(false)?;
+                            let (_, encoder, muxer) = cli_formats(&dir)?
                                 .into_iter()
                                 .find(|(format, _, _)| *format == options.format)
                                 .ok_or_else(|| anyhow::anyhow!("Энкодер ffmpeg недоступен"))?;
-                            let mut cmd = ffmpeg();
+                            let mut cmd = ffmpeg(&dir);
                             cmd.args(["-v", "error", "-f", "wav", "-i", "pipe:0", "-c:a", encoder]);
                             if options.format != AudioExportFormat::Flac {
                                 cmd.arg("-b:a").arg(format!("{}k", options.bitrate_kbps));
@@ -703,7 +704,7 @@ mod tests {
             let target = dir.join(format!("экспорт-{format:?}.{}", format.extension()));
             export_fixture(&source, &target, format, false, false).unwrap();
             assert!(
-                ffmpeg()
+                ffmpeg(&crate::export_tools::locate(false).unwrap())
                     .args(["-v", "error", "-xerror", "-i"])
                     .arg(&target)
                     .args(["-map", "0:a:0", "-f", "null", "-"])
