@@ -34,6 +34,9 @@ uses the included DLLs. No external tools are downloaded automatically.
 Use the separate Koma setup executable for per-user installation and
 updates. Windows requires your consent to change default applications.
 Keep personal files outside the installation directory.
+
+Koma-owned code and original assets are licensed under GPL-3.0-only.
+See LICENSE.txt and THIRD-PARTY-NOTICES.txt. No warranty is provided.
 """
 
 
@@ -88,6 +91,7 @@ def runtime(args):
                 revision=args.revision, target="x86_64-pc-windows-msvc", profile="release",
                 signed=False, public_distribution=False, bundled_cli=False, runtime=pe)
     files["BUILD-INFO.json"] = (json.dumps(info, indent=2, sort_keys=True) + "\n").encode()
+    files["LICENSE.txt"] = (ROOT / "LICENSE").read_bytes()
     files["README.txt"] = README.encode()
     files["KomaUpdate.exe"] = args.updater.read_bytes()
     files["extensions.txt"] = extensions()

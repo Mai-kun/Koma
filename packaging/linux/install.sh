@@ -10,6 +10,7 @@ id=org.koma.Koma
 install -Dm755 -- "$2" "$usr/bin/koma"
 install -Dm644 packaging/linux/$id.desktop "$usr/share/applications/$id.desktop"
 install -Dm644 packaging/assets/Koma.svg "$usr/share/icons/hicolor/scalable/apps/$id.svg"
+install -Dm644 LICENSE "$usr/share/licenses/koma/LICENSE"
 install -Dm644 patches/winit/LICENSE "$usr/share/licenses/koma/winit-LICENSE"
 install -Dm644 README.md "$usr/share/doc/koma/README.md"
 install -m644 docs/CONFIGURATION.md docs/VIDEO_EXPORT.md docs/LICENSE_REVIEW.md "$usr/share/doc/koma/"

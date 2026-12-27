@@ -74,3 +74,7 @@ See [architecture](docs/ARCHITECTURE.md) for ownership, [design](docs/DESIGN.md)
 ## Local candidates
 
 See [distribution](docs/DISTRIBUTION.md) for portable use, per-user setup, Default Apps and native Linux recipes. The [Wave 07 record](docs/WAVE-07.md) distinguishes local verification from release readiness. GitHub installer availability, authenticated automatic updates and supported default-app selection are mandatory first-release gates. No public release is authorized.
+
+## License
+
+Koma-owned code and original artwork are licensed under [GNU GPL version 3 only](LICENSE), without warranty. Third-party components retain their own licenses. See [distribution obligations](docs/LICENSE_REVIEW.md). This license does not grant rights to third-party codecs or media.
