@@ -1,0 +1,163 @@
+"""Collect internal Windows candidate notices from the exact local inputs.
+
+Run after Cargo has built the application. No downloads or build commands.
+The caller supplies the verified PE inventory produced by runtime_pe.py.
+"""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import tarfile
+import tomllib
+import zipfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGET = "x86_64-pc-windows-msvc"
+
+
+def cargo(*args):
+    return subprocess.check_output(
+        ["cargo", *args, "--locked", "--offline"], cwd=ROOT, encoding="utf-8"
+    )
+
+
+def tree(edges):
+    lines = cargo("tree", "--prefix", "none", "--target", TARGET, "-e", edges)
+    return set(re.findall(r"^([\w-]+) v(\S+)", lines, re.MULTILINE))
+
+
+def rust_inputs():
+    # Metadata alone can also resolve inactive optional crates (e.g. Skia).
+    all_crates = tree("normal,build")
+    runtime = tree("normal,no-proc-macro")
+    metadata = json.loads(cargo("metadata", "--format-version", "1",
+                                "--filter-platform", TARGET))
+    root = metadata["resolve"]["root"]
+    direct = next(n["dependencies"] for n in metadata["resolve"]["nodes"] if n["id"] == root)
+    lock = tomllib.loads((ROOT / "Cargo.lock").read_text("utf-8"))
+    checksums = {(p["name"], p["version"]): p["checksum"]
+                 for p in lock["package"] if "checksum" in p}
+    for package in metadata["packages"]:
+        key = package["name"], package["version"]
+        if key not in all_crates:
+            continue
+        all_crates.remove(key)
+        if package["id"] == root:
+            continue
+        directory = Path(package["manifest_path"]).parent
+        texts = []
+        for path in sorted(directory.iterdir()):
+            if not re.match("licen[cs]e|copying|notice|copyright|unlicense", path.name, re.I):
+                continue
+            for entry in sorted(path.rglob("*")) if path.is_dir() else [path]:
+                if entry.is_file() and entry.resolve().is_relative_to(directory.resolve()):
+                    texts.append((entry.relative_to(directory).as_posix(), entry.read_bytes()))
+        if directory.resolve() == ROOT / "patches/winit":
+            source = "patches/winit (modified Wayland drag and drop)"
+            digest = None
+        else:
+            if package["source"] != "registry+https://github.com/rust-lang/crates.io-index":
+                raise ValueError(f"Unreviewed Rust package source for {key}")
+            source = f"https://crates.io/crates/{key[0]}/{key[1]}"
+            digest = checksums[key]
+        role = "runtime graph" if key in runtime else "build or proc macro"
+        relation = "direct" if package["id"] in direct else "transitive"
+        yield dict(name=key[0], version=key[1], role=f"{role}, {relation}",
+                   license=package["license"], source=source, digest=digest, texts=texts)
+    if all_crates:
+        raise ValueError(f"Cargo metadata missing {sorted(all_crates)}")
+
+
+def native_inputs(files, cache):
+    archives = {}
+    for item in files:
+        if item["source"] is not None:
+            archives.setdefault(item["archive"], []).append(item)
+    for filename, dlls in sorted(archives.items()):
+        archive = cache / filename
+        first = dlls[0]
+        if archive.name != filename:
+            raise ValueError("Invalid archive basename")
+        with archive.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != first["archive_sha256"]:
+                raise ValueError(f"Unexpected digest for {filename}")
+        if archive.suffix == ".zip":
+            with zipfile.ZipFile(archive) as package:
+                text, = [p for p in package.namelist() if p.endswith("/LICENSE.txt")]
+                texts = [(text.split("/")[-1], package.read(text))]
+            version = first["url"].split("ffmpeg-")[-1].split("-win64")[0]
+            license_name = "LGPL-3.0-or-later (FFmpeg only, embedded libraries under review)"
+        else:
+            with tarfile.open(archive, "r:zst") as package:
+                info = package.extractfile(".PKGINFO").read().decode()
+                version = re.search(r"^pkgver = (.+)$", info, re.M)[1]
+                license_name = ", ".join(re.findall(r"^license = (.+)$", info, re.M))
+                texts = []
+                for entry in package:
+                    if not entry.isfile():
+                        continue
+                    if entry.name.startswith("ucrt64/share/licenses/"):
+                        texts.append((entry.name.removeprefix("ucrt64/share/licenses/"),
+                                      package.extractfile(entry).read()))
+                    elif entry.name in ("ucrt64/include/ass/ass.h", "ucrt64/include/ass/ass_types.h"):
+                        # libass package lacks share/licenses. Keep its header notices.
+                        header = package.extractfile(entry).read()
+                        texts.append((entry.name + " notice", header[:header.index(b"*/") + 2]))
+        for dll in dlls:
+            yield dict(name=dll["name"], version=version, role="shipped DLL, package terms",
+                       license=license_name, source=f"{first['url']} (cache {filename})",
+                       digest=dll["sha256"], texts=texts)
+
+
+def collect(out, prefix, pe, cache=None):
+    components = []
+    lines = [
+        "Koma | Internal candidate only | Public distribution blocked",
+        "Declarations from Cargo and native packages. No choice of license is implied.",
+        "SHA-256 in sbom.json identifies each registry archive or individual DLL.",
+        "Text references below use the SHA-256 of the supplied file in licenses/.",
+        "Unresolved: embedded libraries, missing notices, source delivery, Slint terms,",
+        "icon provenance, toolchain runtimes, patents and Koma's own license.",
+        "FFmpeg contributors: https://ffmpeg.org/ | licenses and sources under review.",
+        "",
+    ]
+    folder = out / "licenses"
+    folder.mkdir(parents=True, exist_ok=False)
+    inventory = json.loads(pe.read_text("utf-8-sig"))
+    native = native_inputs(inventory["files"], cache or prefix / "packages")
+    for package in [*rust_inputs(), *native]:
+        name, version = package["name"], package["version"]
+        license_name = package["license"] or "NOASSERTION"
+        component = dict(type="library", name=name, version=version,
+                         licenses=[{"license": {"name": license_name}}],
+                         properties=[{"name": "koma:scope", "value": package["role"]},
+                                     {"name": "koma:source", "value": package["source"]}])
+        if package["digest"]:
+            component["hashes"] = [{"alg": "SHA-256", "content": package["digest"]}]
+        components.append(component)
+        lines += [f"{name} {version} ({package['role']})", package["source"], license_name]
+        if not package["texts"]:
+            lines.append("REVIEW REQUIRED - no packaged root license text found")
+        for label, data in package["texts"]:
+            filename = hashlib.sha256(data).hexdigest() + ".txt"
+            dest = folder / filename
+            if not dest.exists():
+                dest.write_bytes(data)
+            lines.append(f"  {label} -> licenses/{filename}")
+        lines.append("")
+    sbom = dict(bomFormat="CycloneDX", specVersion="1.5", version=1, components=components)
+    (out / "sbom.json").write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8", newline="\n")
+    (out / "THIRD-PARTY-NOTICES.txt").write_text("\n".join(lines), encoding="utf-8", newline="\n")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("prefix", type=Path)
+    parser.add_argument("pe", type=Path)
+    parser.add_argument("--cache", type=Path)
+    collect(**vars(parser.parse_args()))
