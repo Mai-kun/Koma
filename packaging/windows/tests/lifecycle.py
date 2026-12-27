@@ -38,7 +38,7 @@ base = root / 'Koma тест 07'
 base.mkdir()
 app, backup = base / 'Koma', base / 'Koma.previous'
 env = {k:v for k,v in os.environ.items() if not k.startswith('KOMA_')}
-env.update(KOMA_HOME=str(home), PATH=os.pathsep.join([env['SystemRoot'] + r'\System32', env['SystemRoot']]))
+env.update(KOMA_HOME=str(home), PATH=os.pathsep.join([os.environ['SystemRoot'] + r'\System32', os.environ['SystemRoot']]))
 
 
 def run(name, *args, expected=0):
