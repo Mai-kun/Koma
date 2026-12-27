@@ -512,6 +512,23 @@ fn decode_raster(bytes: &[u8], label: &str) -> anyhow::Result<DecodedImage> {
         .ok_or_else(|| anyhow::anyhow!("{label}: нет заголовка изображения"))?;
     let (width, height) = header.dimensions();
     check_frame_size(width, height, header.depth())?;
+    // Both decoders allocate the declared raster before detecting EOF.
+    // Reject impossible payloads first. This is only a lower bound, so the
+    // decoder still validates the header, opcodes and actual sample count.
+    let pixels = width * height; // bounded by check_frame_size
+    let minimum = match format {
+        // QOI has a 14-byte header, 8-byte trailer and runs of at most 62.
+        ImageFormat::QOI => 22 + pixels.div_ceil(62),
+        // zune-ppm supports binary PGM, PPM, PAM and PFM.
+        ImageFormat::PPM => {
+            pixels * decoder.out_colorspace().num_components() * header.depth().size_of()
+        }
+        _ => 0,
+    };
+    anyhow::ensure!(
+        bytes.len() >= minimum,
+        "{label}: неполные данные изображения"
+    );
     // zune-farbfeld 0.5.2 compares the u16 sample count to a byte count.
     // The payload is already packed RGBA, in big-endian order.
     let img = if format == ImageFormat::Farbfeld {
@@ -2555,6 +2572,22 @@ mod tests {
         };
         assert_eq!(pixels, &[0x1234, 1, 65535, 0x8001]);
         assert!(decode_image_bytes(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn impossible_rasters_fail_before_pixel_allocation() {
+        let short = b"qoif\0\0\0?\0\0\0\x01\x04\0\xfd\0\0\0\0\0\0\0\x01";
+        for bytes in [short.as_slice(), b"P6\n128 128\n255\nabc"] {
+            let Err(error) = decode_image_bytes(bytes) else {
+                panic!("truncated raster accepted")
+            };
+            assert!(error.to_string().contains("неполные данные"), "{error}");
+        }
+        let mut complete = short.to_vec();
+        complete.insert(15, 0xc0);
+        assert_eq!(decode_image_bytes(&complete).unwrap().width, 63);
+        let rgb = decode_image_bytes(b"P6\n1 1\n255\nabc").unwrap();
+        assert_eq!(rgb.pixels.to_rgba8(), b"abc\xff");
     }
 
     #[test]
