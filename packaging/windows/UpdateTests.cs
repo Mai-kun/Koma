@@ -22,12 +22,15 @@ internal static class UpdateTests
         throw new Exception("Unexpected acceptance: " + name);
     }
 
-    static string Release(string version, bool preview = false)
+    static string Release(string version, bool preview = false, int setup = 512,
+                          int manifest = 512, int signature = 384)
     {
         var assets = Array.ConvertAll(new[] {
             "Koma-" + version + "-windows-x64-setup.exe",
             "update-manifest.json", "update-manifest.sig"
-        }, name => new { name, state = "uploaded", size = 512 });
+        }, name => new { name, state = "uploaded",
+            size = name == "update-manifest.sig" ? signature :
+                   name == "update-manifest.json" ? manifest : setup });
         return new JavaScriptSerializer().Serialize(new {
             draft = false, tag_name = "v" + version, prerelease = preview, assets
         });
@@ -53,6 +56,28 @@ internal static class UpdateTests
 
     static void Discovery()
     {
+        const string first = "0.1.1-rc.1", second = "0.1.1-rc.2";
+        const string installer = "Koma-0.1.1-rc.2-windows-x64-setup.exe";
+        string pair = "[" + Release(second, true, 105731072) + "," + Release(first, true) + "]";
+        Check(GitHub.Select(pair, "preview", first) == second, "upgrade from RC1 to RC2");
+        Check(GitHub.Select(pair, "stable", first) == null, "stable ignores RC2");
+        Check(GitHub.Select(pair, "preview", second) == null, "RC2 is current");
+        Check(GitHub.ReleasePage(1).AbsoluteUri ==
+              "https://api.github.com/repos/Mai-kun/Koma/releases?per_page=100&page=1",
+              "public anonymous release endpoint");
+        Reject(() => GitHub.ReleasePage(5), "pagination cap");
+        Check(GitHub.AssetUri(second, installer).AbsoluteUri ==
+              "https://github.com/Mai-kun/Koma/releases/download/v0.1.1-rc.2/" + installer,
+              "installer bound to approved release");
+        Reject(() => GitHub.AssetUri(first, installer), "different release installer");
+        Reject(() => GitHub.AssetUri(second, "../" + installer), "relative path");
+        foreach (var bad in new[] {
+            Release(second, true, setup: 255), Release(second, true, setup: 536870913),
+            Release(second, true, signature: 383), Release(second, true, signature: 1025),
+            Release(second, true, manifest: 16385)
+        })
+            Reject(() => GitHub.Select("[" + bad + "]", "preview", first), "asset size");
+
         string stable = Release("1.10.0"), list = "[" + stable + "]";
         string mixed = "[" + Release("2.0.0-rc.1", true) + "," + stable + "," +
                        Release("1.2.0") + ",{\"draft\":true,\"tag_name\":\"v3.0.0\"}]";

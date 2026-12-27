@@ -11,6 +11,8 @@ internal static class GitHub
 {
     const string Repo = "Mai-kun/Koma";
     const int JsonLimit = 4 * 1024 * 1024;
+    const string Manifest = "update-manifest.json", Signature = "update-manifest.sig";
+    const int ManifestLimit = 16384, SignatureLimit = 1024, SetupLimit = 512 * 1024 * 1024;
     public sealed class Release
     {
         public string tag_name { get; set; }
@@ -36,8 +38,12 @@ internal static class GitHub
 
     static string[] Names(string version)
     {
-        return new[] { "Koma-" + version + "-windows-x64-setup.exe",
-                       "update-manifest.json", "update-manifest.sig" };
+        return new[] { "Koma-" + version + "-windows-x64-setup.exe", Manifest, Signature };
+    }
+
+    static int AssetLimit(string name)
+    {
+        return name == Manifest ? ManifestLimit : name == Signature ? SignatureLimit : SetupLimit;
     }
 
     static Release[] Parse(string json)
@@ -87,6 +93,11 @@ internal static class GitHub
                 if (asset == null || asset.name != name) continue;
                 if (asset.state != "uploaded" || asset.size <= 0)
                     throw new InvalidDataException("Unfinished release asset: " + name);
+                // The API is only a preflight. The signed manifest and downloaded
+                // file still determine the exact installer length and identity.
+                if (asset.size > AssetLimit(name) || (name == Signature && asset.size < 384) ||
+                    (name != Manifest && name != Signature && asset.size < 256))
+                    throw new InvalidDataException("Invalid release asset size: " + name);
                 matches++;
             }
             if (matches != 1) throw new InvalidDataException("Missing or duplicate asset: " + name);
@@ -99,15 +110,20 @@ internal static class GitHub
         return Eligible(Choose(Parse(json), channel, current, null));
     }
 
+    internal static Uri ReleasePage(int page)
+    {
+        if (page < 1 || page > 4) throw new InvalidDataException("Unexpected release page.");
+        return new Uri("https://api.github.com/repos/" + Repo + "/releases?per_page=100&page=" + page);
+    }
+
     public static string Latest(string channel, string current)
     {
         Release best = null;
         for (int page = 1; page <= 4; page++)
         {
-            var url = "https://api.github.com/repos/" + Repo + "/releases?per_page=100&page=" + page;
             using (var buffer = new MemoryStream())
             {
-                Read(new Uri(url), false, buffer, JsonLimit, null);
+                Read(ReleasePage(page), false, buffer, JsonLimit, null);
                 var rows = Parse(new UTF8Encoding(false, true).GetString(buffer.ToArray()));
                 best = Choose(rows, channel, current, best);
                 if (rows.Length < 100) return Eligible(best);
@@ -116,14 +132,20 @@ internal static class GitHub
         throw new InvalidDataException("Release list exceeds the supported page limit.");
     }
 
-    public static void Fetch(string version, string name, Stream output, long limit, Action<long> progress)
+    internal static Uri AssetUri(string version, string name)
     {
         CheckVersion(version);
-        if (Array.IndexOf(Names(version), name) < 0 || limit <= 0 || limit > 512L * 1024 * 1024)
+        if (Array.IndexOf(Names(version), name) < 0)
             throw new InvalidDataException("Unexpected release asset.");
-        var url = "https://github.com/" + Repo + "/releases/download/v" +
-                  Uri.EscapeDataString(version) + "/" + Uri.EscapeDataString(name);
-        Read(new Uri(url), true, output, limit, progress);
+        return new Uri("https://github.com/" + Repo + "/releases/download/v" +
+                       Uri.EscapeDataString(version) + "/" + Uri.EscapeDataString(name));
+    }
+
+    public static void Fetch(string version, string name, Stream output, long limit, Action<long> progress)
+    {
+        if (limit <= 0 || limit > AssetLimit(name))
+            throw new InvalidDataException("Unexpected release asset limit.");
+        Read(AssetUri(version, name), true, output, limit, progress);
     }
 
     internal static bool AssetHost(Uri uri)
@@ -144,7 +166,7 @@ internal static class GitHub
             request.AllowAutoRedirect = false;
             request.Timeout = request.ReadWriteTimeout = 15000;
             request.Accept = asset ? "application/octet-stream" : "application/vnd.github+json";
-            if (!asset) request.Headers["X-GitHub-Api-Version"] = "2022-11-28";
+            if (!asset) request.Headers["X-GitHub-Api-Version"] = "2026-03-10";
             try
             {
                 using (var timer = new Timer(_ => request.Abort(), null,
