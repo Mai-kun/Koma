@@ -294,6 +294,16 @@ fn try_hardware<T: Send + 'static, L: Send + 'static>(
         .spawn(move || {
             if let Ok(Some(done)) = retired.recv() {
                 let _ = done.join();
+                // Native TLS cleanup and releasing the last device lease may
+                // outlive the caller. Don't enter another driver call then.
+                // The caller owns the only sender until it returns.
+                if matches!(retired.try_recv(), Err(crossbeam_channel::TryRecvError::Disconnected)) {
+                    return None;
+                }
+                if start.elapsed() >= budget {
+                    let _ = tx.send(Err(AvError::new(-1, "hw open timeout")));
+                    return None;
+                }
             }
             let keep = Cell::new(None);
             if tx.send(open(&keep)).is_err() {
@@ -631,6 +641,42 @@ mod tests {
             42
         );
         worker.lock().unwrap().take().unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn cancellation_during_previous_lease_release_skips_new_open() {
+        struct Lease(std::sync::Arc<AtomicBool>, crossbeam_channel::Receiver<()>);
+        impl Drop for Lease {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+                self.1.recv_timeout(DEVICE_BUDGET).unwrap();
+            }
+        }
+        let quit = std::sync::Arc::new(AtomicBool::new(false));
+        let (release, gate) = crossbeam_channel::bounded(1);
+        let lease = Lease(quit.clone(), gate);
+        let previous = std::thread::spawn(move || Some(lease));
+        let start = Instant::now();
+        while !previous.is_finished() {
+            assert!(start.elapsed() < DEVICE_BUDGET);
+            std::thread::yield_now();
+        }
+        let worker = Mutex::new(Some(previous));
+        let result = try_hardware(&worker, &quit, DEVICE_BUDGET, |_| -> Result<(), AvError> {
+            panic!("cancelled successor entered the driver")
+        });
+        assert!(result.unwrap_err().message.contains("cancelled"));
+        release.send(()).unwrap();
+        assert!(
+            worker
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .join()
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
