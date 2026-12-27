@@ -1,6 +1,6 @@
 # Linux x86_64 internal candidates
 
-These are local evaluation builds. The project license is undecided. See the [license review](../../docs/LICENSE_REVIEW.md). No public metadata feed, AppImage or universal Linux ABI is supplied. The recipes use system libraries, including the graphics stack. Rebuild on the intended distribution. Use a current Rust compiler and the [native prerequisites](../../BUILDING.md). Install a suitable GPU driver, fonts and an ALSA endpoint. Optional CLI export requires compatible FFmpeg tools. The desktop entry accepts one local file and registers a subset of the router's MIME types without assigning defaults.
+These are local evaluation builds. Koma uses GPL-3.0-only. Redistribution review remains open. See the [license review](../../docs/LICENSE_REVIEW.md). No public metadata feed, AppImage or universal Linux ABI is supplied. The recipes use system libraries, including the graphics stack. Rebuild on the intended distribution. Use a current Rust compiler and the [native prerequisites](../../BUILDING.md). Install a suitable GPU driver, fonts and an ALSA endpoint. Optional CLI export requires compatible FFmpeg tools. The desktop entry accepts one local file and registers a subset of the router's MIME types without assigning defaults.
 
 Run from the root of a clean checkout in a disposable Linux build environment. The commands below are native Linux examples. On the managed Windows workstation the lead wraps local WSL builds and package creation separately in BuildMgr with bounded Linux workers. Run Git and prebuilt smoke checks directly.
 
@@ -12,7 +12,7 @@ Prepare a fresh working directory on a native Linux filesystem. The source tar h
 set -eu
 out=$(mktemp -d)
 rev=$(git rev-parse HEAD)
-version=$(git show HEAD:Cargo.toml | sed -n 's/^version = "\([0-9.]*\)"$/\1/p' | head -1)
+version=$(git show HEAD:Cargo.toml | sed -En 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)(-rc\.[0-9]+)?"$/\1\2/p' | head -1 | sed 's/-rc\./rc/')
 test -n "$version"
 git archive --format=tar --output="$out/koma-$rev.tar" "$rev"
 digest=$(sha256sum "$out/koma-$rev.tar" | cut -d' ' -f1)
@@ -20,7 +20,7 @@ git show "$rev:packaging/linux/PKGBUILD" | sed "s/@VERSION@/$version/g;s/@REV@/$
 (cd "$out" && makepkg --cleanbuild)
 ```
 
-Inspect the archive with `pacman -Qip` and `pacman -Qlp` before local installation with `pacman -U`. Remove with `pacman -R koma`. The unspecified license marker records a pending decision. Revision hashes distinguish local builds and do not provide chronological upgrade ordering.
+Inspect the archive with `pacman -Qip` and `pacman -Qlp` before local installation with `pacman -U`. Remove with `pacman -R koma`. Revision hashes distinguish local builds and do not provide chronological upgrade ordering.
 
 ## Ubuntu 24.04 amd64
 
