@@ -1210,6 +1210,21 @@ enum LeaveImage {
     Close,
 }
 
+impl LeaveImage {
+    // Keep the event loop draining progress until the coordinator reports
+    // Finished after joining its writers, including on cancellation.
+    fn waits_for_batch(&self, running: bool) -> bool {
+        running && matches!(self, Self::Close)
+    }
+}
+
+#[test]
+fn batch_holds_close_but_allows_navigation_until_finished() {
+    assert!(LeaveImage::Close.waits_for_batch(true));
+    assert!(!LeaveImage::Step(1).waits_for_batch(true));
+    assert!(!LeaveImage::Close.waits_for_batch(false));
+}
+
 fn main() -> anyhow::Result<()> {
     // Условный ноль времени старта: первая строка main(). Далее все фазы
     // старта фиксируются лёгкими метками prof::mark (breakdown печатается
@@ -1733,6 +1748,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 pl.inherit_playback(&old);
                 drop(old);
                 *poll_playlist.borrow_mut() = pl;
+                if ui.get_batch_open() {
+                    ui.invoke_batch_refresh();
+                }
                 sync_filmstrip(&ui, &poll_playlist, &poll_thumbs);
                 if request_thumbs(
                     &poll_playlist,
@@ -2038,7 +2056,11 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 ui.global::<ExportPanel>().set_close_prompt(true);
                 return false;
             }
-            if busy.get() || editor.borrow().is_busy() || ui.get_audio_export_exporting() {
+            if busy.get()
+                || editor.borrow().is_busy()
+                || ui.get_audio_export_exporting()
+                || action.waits_for_batch(ui.get_batch_running())
+            {
                 ui.set_status_text("Дождитесь завершения операции".into());
                 return false;
             }
@@ -3063,6 +3085,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let profile = profile.clone();
         let file_busy = fs_busy.clone();
         let playlist_generation = playlist_generation.clone();
+        let playlist_pending = playlist_pending.clone();
         let source = Rc::clone(&current_media);
         let removed = Rc::clone(&removed_tracks);
         let outputs = Rc::clone(&outputs);
@@ -3146,6 +3169,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 pl.inherit_playback(&old);
                 drop(old);
                 *playlist.borrow_mut() = pl;
+                if ui.get_batch_open() {
+                    ui.invoke_batch_refresh();
+                }
                 // Панель «Треки»: новый плейлист - мгновенная пересборка
                 // (имена файлов) и заявки метаданных окна.
                 if ui.get_audio_list_open() {
@@ -6884,10 +6910,12 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let weak_upd = weak.clone();
         let bf_for_update = Rc::clone(&batch_files);
         let pl_for_update = Rc::clone(&playlist);
+        let scan_pending = Rc::clone(&playlist_pending);
         let update: Rc<dyn Fn(i32)> = Rc::new(move |source_index: i32| {
             let Some(ui) = weak_upd.upgrade() else { return };
             let n = match source_index {
                 1 => bf_for_update.borrow().len(),
+                _ if scan_pending.get() => 0,
                 _ => pl_for_update
                     .borrow()
                     .items()
@@ -6896,6 +6924,15 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     .count(),
             };
             ui.set_batch_file_count(n as i32);
+        });
+        ui.on_batch_refresh({
+            let weak = weak.clone();
+            let update = update.clone();
+            move || {
+                if let Some(ui) = weak.upgrade() {
+                    update(ui.get_batch_source_index());
+                }
+            }
         });
 
         ui.on_batch_pick_files({
@@ -6932,6 +6969,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     return;
                 }
                 let source = ui.get_batch_source_index();
+                update(source);
+                if ui.get_batch_file_count() == 0 {
+                    return;
+                }
                 let files: Vec<PathBuf> = match source {
                     1 => batch_files.borrow().clone(),
                     _ => playlist
@@ -6942,7 +6983,6 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         .map(|m| m.path.clone())
                         .collect(),
                 };
-                update(source);
                 if files.is_empty() {
                     ui.set_status_text("Пакет: нет изображений для обработки".into());
                     return;

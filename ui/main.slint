@@ -553,6 +553,9 @@ export component MainWindow inherits Window {
     callback open-map();
     callback copy-coords();
     callback batch-start();
+    callback batch-refresh();
+    changed batch-open => { if root.batch-open { root.batch-refresh(); } }
+    changed batch-source-index => { if root.batch-open { root.batch-refresh(); } }
     callback batch-cancel();
     callback batch-pick-dir();
     callback batch-pick-files();
