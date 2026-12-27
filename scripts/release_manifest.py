@@ -31,10 +31,14 @@ def prepare(candidate, out, revision, channel, tag):
         shutil.copyfile(candidate / name, asset)
     notices = out / "THIRD-PARTY-NOTICES.txt"
     shutil.copyfile(candidate / "notices" / notices.name, notices)
+    public = Path("packaging/windows/update-public.xml")
+    pin = sha256(public)
     with zipfile.ZipFile(portable) as archive:
         info = json.loads(archive.read("Koma/BUILD-INFO.json"))
         if (archive.testzip() or archive.comment != revision.encode()
                 or info["revision"] != revision or info["version"] != version
+                or info["update_public_sha256"] != pin or info["repository"] != "Mai-kun/Koma"
+                or archive.read("Koma/KomaUpdate.exe").count(public.read_bytes()) != 1
                 or info["target"] != "x86_64-pc-windows-msvc"
                 or archive.read("Koma/" + notices.name) != notices.read_bytes()):
             raise ValueError("Portable metadata or notices do not match")
@@ -46,12 +50,16 @@ def prepare(candidate, out, revision, channel, tag):
                     size=setup.stat().st_size, sha256=sha256(setup))
     (out / "update-manifest.json").write_bytes(
         (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode())
-    pin = sha256(Path("public.xml")) if Path("public.xml").exists() else "unconfigured"
+    # Setup embeds the exact ZIP as its payload. Reject stale or substituted builds.
+    if setup.read_bytes().count(portable.read_bytes()) != 1:
+        raise ValueError("Installer and reviewed portable payload differ")
     notes = f"""Koma {version} · {channel} · {revision}
 
 Windows x64, build 19041 or newer. Requires .NET Framework 4.8, Microsoft
 VC++ v14 x64 runtime, Vulkan loader and OpenGL drivers. The per-user setup
 supports upgrades. Windows requires consent for final default selection.
+New installations check daily, download verified updates and install on
+safe exit. Release candidates follow Preview. Change this in Settings.
 The portable ZIP runs without installation. Video and compressed audio
 export require separately supplied FFmpeg tools. See the notices and
 BUILD-INFO.json inside the package for runtime details.

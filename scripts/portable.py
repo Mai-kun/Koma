@@ -19,17 +19,23 @@ Unsigned internal test candidate. Public distribution is blocked.
 
 Extract the entire ZIP into a new trusted folder. Keep all DLLs beside
 Koma.exe. Open Koma.exe and press O to select a file, or drop a local
-file onto the window. Use disposable copies when testing edits.
+file onto the window. Press C to open Settings. Under General, choose Default Apps and confirm
+the desired file types in Windows. Setup registers selected groups.
+
+New installed profiles check GitHub daily, download verified updates and
+install at safe exit. RC builds use Preview. Choose Manual or Notify in
+Settings to opt out. Installation requires the installed version.
+Use disposable copies when testing edits.
 
 Requires a working OpenGL driver, Vulkan loader and Microsoft Visual C++
 v14 x64 runtime. Preferences and session data use your Windows profile.
 Removing the extracted folder leaves that profile and your media intact.
 
 Video and compressed audio export need separate trusted command-line tools.
-Set KOMA_TOOLS_DIR to an absolute directory containing ffmpeg.exe and
-ffprobe.exe from the same supported build, then restart Koma. Use a
-different directory from the application's working directory. Playback
-uses the included DLLs. No external tools are downloaded automatically.
+Install FFmpeg and FFprobe together using a trusted distribution that
+adds them to PATH, then restart Koma. Alternatively use KOMA_TOOLS_DIR
+with an absolute path. Keep extra files outside the installation folder.
+Playback uses the included DLLs. No external tools are downloaded automatically.
 
 Use the separate Koma setup executable for per-user installation and
 updates. Windows requires your consent to change default applications.
@@ -87,7 +93,10 @@ def runtime(args):
         files[name] = data
 
     package = tomllib.loads((ROOT / "Cargo.toml").read_text("utf8"))["package"]
-    info = dict(product="Koma", id="org.koma.Koma", version=package["version"],
+    key = (ROOT / "packaging/windows/update-public.xml").read_bytes()
+    if args.trust_sha256 != digest(key) or args.updater.read_bytes().count(key) != 1:
+        raise ValueError("Update helper does not contain the approved trust anchor")
+    info = dict(update_public_sha256=digest(key), repository="Mai-kun/Koma", product="Koma", id="org.koma.Koma", version=package["version"],
                 revision=args.revision, target="x86_64-pc-windows-msvc", profile="release",
                 signed=False, public_distribution=False, bundled_cli=False, runtime=pe)
     files["BUILD-INFO.json"] = (json.dumps(info, indent=2, sort_keys=True) + "\n").encode()
@@ -122,6 +131,7 @@ def main():
     parser.add_argument("revision")
     parser.add_argument("--exe", type=Path, default=ROOT / "target/release/media-player.exe")
     parser.add_argument("--cache", type=Path)
+    parser.add_argument("--trust-sha256", required=True)
     parser.add_argument("--updater", type=Path, required=True)
     args = parser.parse_args()
     if not re.fullmatch("[a-f0-9]{40}", args.revision):
