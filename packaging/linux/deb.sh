@@ -6,8 +6,8 @@ test "$(dpkg --print-architecture)" = amd64
 case "$3" in *[!0-9a-f]*) exit 2;; esac
 test "${#3}" -eq 40
 case "$4" in /*.deb) ;; *) exit 2;; esac
-version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml | head -1)
-test -n "$version"
+version=$(sed -n 's/^version = "\([0-9.]*\)"[[:space:]]*$/\1/p' Cargo.toml | head -1)
+test -n "$version" || { echo "Missing numeric Cargo package version" >&2; exit 1; }
 sh packaging/linux/install.sh "$1" "$2"
 work=$(mktemp -d -- "$(dirname "$4")/.koma-deb-XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
