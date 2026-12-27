@@ -1,0 +1,429 @@
+// Build twice with the .NET Framework compiler. The small uninstaller has
+// no payload. Setup embeds it and the exact portable archive as resources.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.IO.Compression;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+
+[assembly: AssemblyTitle("Koma Setup")]
+[assembly: AssemblyProduct("Koma")]
+static class Setup
+{
+    const string Manifest = "MANIFEST.sha256", Marker = ".koma-install.json", Uninstaller = "Uninstall.exe";
+    static readonly Assembly Self = Assembly.GetExecutingAssembly();
+    static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+    static string parent, target, previous;
+    static bool settings, silent, sandbox, remove, restart, fail, failExtraction, desktop, images, audio, video, defaults;
+
+    public sealed class Receipt
+    {
+        public string owner, manifest, uninstaller, version;
+        public bool sandbox, desktop, images, audio, video;
+    }
+
+    static void Require(bool ok, string detail)
+    {
+        if (!ok) throw new InvalidDataException(detail);
+    }
+
+    static void Plain(string path)
+    {
+        Require((File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0,
+            "Koma Setup cannot use links or junctions. " + path);
+    }
+
+    static void CheckParent()
+    {
+        for (var dir = new DirectoryInfo(parent); dir != null; dir = dir.Parent)
+            if (dir.Exists) Plain(dir.FullName);
+    }
+
+    static string Hash(string path)
+    {
+        Plain(path);
+        using (var stream = File.OpenRead(path))
+        using (var sha = SHA256.Create())
+            return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
+    }
+
+    // The portable contract has root files and one directory for licenses.
+    // No directory entries, alternate streams, relative segments or devices.
+    static void Allow(string name)
+    {
+        Require(Regex.IsMatch(name, @"\A(?:licenses/[a-f0-9]{64}\.txt|[a-zA-Z0-9_-][a-zA-Z0-9_+.-]{0,100}[a-zA-Z0-9])\z")
+             && !Regex.IsMatch(name, @"\A(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)", RegexOptions.IgnoreCase)
+             && !name.Equals(Uninstaller, StringComparison.OrdinalIgnoreCase), "Invalid package path.");
+    }
+
+    static string VersionOf(string root)
+    {
+        var path = Path.Combine(root, "BUILD-INFO.json");
+        Plain(path);
+        var info = Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(path));
+        Require((string)info["id"] == "org.koma.Koma" && (string)info["target"] == "x86_64-pc-windows-msvc",
+            "Expected Koma for Windows x64.");
+        string version = (string)info["version"];
+        SemVer.Compare(version, version);
+        return version;
+    }
+
+    // Verify exact membership, including unexpected empty directories. Never
+    // let the manifest direct recursive deletion or grant ownership of a link.
+    static Receipt Verify(string root, Dictionary<string,string> files = null)
+    {
+        Plain(root);
+        string marker = Path.Combine(root, Marker), manifest = Path.Combine(root, Manifest);
+        Plain(marker);
+        var receipt = Json.Deserialize<Receipt>(File.ReadAllText(marker));
+        Require(receipt.owner == "org.koma.Koma" && receipt.sandbox == sandbox
+                && receipt.manifest == Hash(manifest) && receipt.version == VersionOf(root),
+                "The folder is not an intact Koma installation.");
+        var expected = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        expected.Add(Marker, Hash(marker));
+        expected.Add(Manifest, receipt.manifest);
+        expected.Add(Uninstaller, receipt.uninstaller);
+        foreach (var line in File.ReadLines(manifest))
+        {
+            Require(Regex.IsMatch(line, @"\A[a-f0-9]{64}  "), "Invalid file manifest.");
+            var name = line.Substring(66);
+            Allow(name);
+            expected.Add(name, line.Substring(0, 64));
+        }
+        foreach (string name in new[] {"BUILD-INFO.json", "extensions.txt", "Koma.exe"})
+            Require(expected.ContainsKey(name), "Missing " + name);
+        foreach (string dir in Directory.GetDirectories(root))
+        {
+            Plain(dir);
+            Require(Path.GetFileName(dir) == "licenses" && Directory.GetDirectories(dir).Length == 0
+                    && Directory.GetFiles(dir).Length > 0, "Unexpected folder. " + dir);
+        }
+        foreach (string path in Paths(root))
+        {
+            string key = path.Substring(root.Length + 1).Replace('\\', '/');
+            Require(expected.ContainsKey(key) && expected[key] == Hash(path),
+                "Unexpected or modified file. Move personal files outside the installation. " + key);
+            if (files != null) files.Add(path, expected[key]);
+            expected.Remove(key);
+        }
+        Require(expected.Count == 0, "The installation is incomplete.");
+        return receipt;
+    }
+
+    static IEnumerable<string> Paths(string root)
+    {
+        foreach (var path in Directory.GetFiles(root)) yield return path;
+        var licenses = Path.Combine(root, "licenses");
+        if (!Directory.Exists(licenses)) yield break;
+        Plain(licenses);
+        foreach (var path in Directory.GetFiles(licenses)) yield return path;
+    }
+
+    static void Retire(string root)
+    {
+        var files = new Dictionary<string, string>();
+        Verify(root, files);
+        foreach (var file in files)
+        {
+            Plain(root);
+            Plain(Path.GetDirectoryName(file.Key));
+            Require(Hash(file.Key) == file.Value, "A file changed during removal.");
+            File.Delete(file.Key);
+        }
+        string licenses = Path.Combine(root, "licenses");
+        if (Directory.Exists(licenses)) Directory.Delete(licenses);
+        Directory.Delete(root);
+    }
+
+    static void WriteNew(Stream input, string path, long length, Dictionary<string,string> created)
+    {
+        var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        try
+        {
+            using (output)
+            {
+                var buffer = new byte[65536];
+                int n;
+                while ((n = input.Read(buffer, 0, buffer.Length)) != 0)
+                {
+                    length -= n;
+                    Require(length >= 0, "Oversized installer entry.");
+                    output.Write(buffer, 0, n);
+                }
+                Require(length == 0, "Truncated installer entry.");
+            }
+        }
+        finally { created.Add(path, Hash(path)); }
+    }
+
+    static Receipt Extract(string stage)
+    {
+        var created = new Dictionary<string,string>();
+        try { return Extract(stage, created); }
+        catch
+        {
+            // Partial extractions do not yet have a valid receipt. Never use
+            // recursive removal or delete an unknown/replaced stage entry.
+            if (Directory.Exists(stage))
+            {
+                CheckParent();
+                Plain(stage);
+                foreach (var file in created)
+                {
+                    Plain(Path.GetDirectoryName(file.Key));
+                    if (File.Exists(file.Key) && Hash(file.Key) == file.Value) File.Delete(file.Key);
+                }
+                var licenses = Path.Combine(stage, "licenses");
+                if (Directory.Exists(licenses)) { Plain(licenses); Directory.Delete(licenses); }
+                Directory.Delete(stage);
+            }
+            throw;
+        }
+    }
+
+    static Receipt Extract(string stage, Dictionary<string,string> created)
+    {
+        Directory.CreateDirectory(stage);
+        Plain(stage);
+        var licenses = Directory.CreateDirectory(Path.Combine(stage, "licenses"));
+        Plain(licenses.FullName);
+        long remaining = 1024L * 1024 * 1024;
+        using (var data = Self.GetManifestResourceStream("payload"))
+        using (var zip = new ZipArchive(data, ZipArchiveMode.Read))
+        {
+            Require(zip.Entries.Count <= 4096, "Invalid installer entry count.");
+            foreach (var entry in zip.Entries)
+            {
+                Require(entry.FullName.StartsWith("Koma/", StringComparison.Ordinal) &&
+                        entry.Length >= 0 && entry.Length <= remaining, "Invalid installer entry.");
+                remaining -= entry.Length;
+                string name = entry.FullName.Substring(5);
+                Allow(name);
+                using (var input = entry.Open()) WriteNew(input, Path.Combine(stage, name), entry.Length, created);
+                if (failExtraction) throw new IOException("Simulated extraction failure.");
+            }
+        }
+        string helper = Path.Combine(stage, Uninstaller);
+        using (var data = Self.GetManifestResourceStream("uninstaller")) WriteNew(data, helper, data.Length, created);
+        var receipt = new Receipt {
+            owner = "org.koma.Koma", sandbox = sandbox, version = VersionOf(stage),
+            manifest = Hash(Path.Combine(stage, Manifest)), uninstaller = Hash(helper),
+            desktop = desktop, images = images, audio = audio, video = video
+        };
+        using (var data = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(Json.Serialize(receipt))))
+            WriteNew(data, Path.Combine(stage, Marker), data.Length, created);
+        return Verify(stage);
+    }
+
+    static void Closed(string dir)
+    {
+        // A mapped executable cannot be opened for writing. Do not stop other processes.
+        using (File.Open(Path.Combine(dir, "Koma.exe"), FileMode.Open, FileAccess.ReadWrite, FileShare.None)) {}
+    }
+
+    static void Apply()
+    {
+        CheckParent();
+        Directory.CreateDirectory(parent);
+        // An interrupted swap may have moved the previous install out of the way.
+        if (Directory.Exists(previous))
+        {
+            Verify(previous);
+            Closed(previous);
+            if (!Directory.Exists(target)) Directory.Move(previous, target);
+        }
+        Receipt old = Directory.Exists(target) ? Verify(target) : null;
+        if (old != null) Closed(target);
+        if (remove)
+        {
+            Require(old != null, "Koma is not installed.");
+            if (!sandbox) Shell.Remove(target);
+            if (Directory.Exists(previous)) Retire(previous);
+            Retire(target);
+            return;
+        }
+        if (old != null)
+        {
+            desktop |= old.desktop;
+            images |= old.images;
+            audio |= old.audio;
+            video |= old.video;
+        }
+        string stage = Path.Combine(parent, "Koma-stage-" + Guid.NewGuid().ToString("N"));
+        var next = Extract(stage);
+        try
+        {
+            if (old != null)
+            {
+                Require(SemVer.Compare(next.version, old.version) >= 0, "Cannot downgrade Koma.");
+                if (Directory.Exists(previous)) Retire(previous);
+                Closed(target);
+                Directory.Move(target, previous);
+            }
+            bool published = false;
+            var undo = new Stack<Action>();
+            try
+            {
+                Directory.Move(stage, target);
+                published = true;
+                if (fail) throw new IOException("Simulated interrupted installation.");
+                if (!sandbox)
+                {
+                    Shell.Install(target, next.version, desktop, images, audio, video, defaults, old != null, undo);
+                }
+                if (restart)
+                {
+                    var launch = new ProcessStartInfo(Path.Combine(target, "Koma.exe")) {
+                        UseShellExecute = false, WorkingDirectory = target
+                    };
+                    if (settings)
+                    {
+                        launch.EnvironmentVariables["KOMA_PANEL"] = "settings";
+                        launch.EnvironmentVariables["KOMA_SETTINGS_PAGE"] = "0";
+                    }
+                    Process.Start(launch);
+                }
+            }
+            catch
+            {
+                try { Shell.Rollback(undo); }
+                finally
+                {
+                    if (published) Directory.Move(target, stage);
+                    if (old != null) Directory.Move(previous, target);
+                }
+                throw;
+            }
+        }
+        finally { if (Directory.Exists(stage)) Retire(stage); }
+        // Keep one verified predecessor through restart, until the next upgrade or removal.
+    }
+
+    static bool Confirm()
+    {
+        bool upgrade = Directory.Exists(target) || Directory.Exists(previous);
+        string verb = remove ? "Uninstall" : upgrade ? "Upgrade" : "Install";
+        using (var form = new Form {
+            Text = "Koma Setup", Icon = Icon.ExtractAssociatedIcon(Self.Location),
+            StartPosition = FormStartPosition.CenterScreen, FormBorderStyle = FormBorderStyle.FixedDialog,
+            MinimizeBox = false, MaximizeBox = false, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink
+        })
+        {
+            var page = new FlowLayoutPanel { AutoSize = true, Padding = new Padding(18),
+                FlowDirection = FlowDirection.TopDown, WrapContents = false };
+            form.Controls.Add(page);
+            page.Controls.Add(new Label { AutoSize = true, Font = new Font("Segoe UI", 16),
+                Text = verb + " Koma for this account" });
+            page.Controls.Add(new Label { Text = target, AutoSize = true, UseMnemonic = false });
+            page.Controls.Add(new Label { AutoSize = true, Text = remove
+                ? "Your media, history and preferences will be preserved."
+                : "Close all Koma windows first. Your preferences will be preserved." });
+            string[] labels = { "Create a desktop shortcut", "Images", "Audio", "Video",
+                "Open Windows Settings to confirm default apps", "Launch Koma after setup", "Open Koma settings to choose automatic updates" };
+            var choices = new CheckBox[labels.Length];
+            if (!remove && !sandbox)
+                for (int i = 0; i < labels.Length; ++i)
+                {
+                    if (i == 1) page.Controls.Add(new Label { AutoSize = true, Text = upgrade
+                        ? "Add to Open With and Default Apps. Existing registrations stay enabled."
+                        : "Register Koma for Open With and Default Apps" });
+                    choices[i] = new CheckBox { AutoSize = true, Text = labels[i], Checked = !upgrade && i >= 1 && i <= 3 };
+                    page.Controls.Add(choices[i]);
+                }
+            var buttons = new FlowLayoutPanel { AutoSize = true };
+            var accept = new Button { AutoSize = true, Text = verb, DialogResult = DialogResult.OK };
+            var cancel = new Button { AutoSize = true, Text = "Cancel", DialogResult = DialogResult.Cancel };
+            buttons.Controls.Add(accept);
+            buttons.Controls.Add(cancel);
+            form.CancelButton = cancel;
+            page.Controls.Add(buttons);
+            if (form.ShowDialog() != DialogResult.OK) return false;
+            if (!remove && !sandbox)
+            {
+                desktop = choices[0].Checked;
+                images = choices[1].Checked;
+                audio = choices[2].Checked;
+                video = choices[3].Checked;
+                defaults = choices[4].Checked;
+                settings = choices[6].Checked;
+                restart = choices[5].Checked || settings;
+            }
+            return true;
+        }
+    }
+
+    [STAThread]
+    static int Main(string[] args)
+    {
+        try
+        {
+            int pid = 0, helperPid = 0;
+            silent = Array.IndexOf(args, "--silent") >= 0;
+            parent = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs");
+            for (int i = 0; i < args.Length; ++i)
+                switch (args[i])
+                {
+                    case "--silent": break;
+                    case "--test-root":
+                        sandbox = true;
+                        parent = args[++i];
+                        Require(Regex.IsMatch(parent, @"^[A-Za-z]:[\\/]") && Directory.Exists(parent), "Invalid test directory.");
+                        parent = Path.GetFullPath(parent);
+                        break;
+                    case "--simulate-failure": fail = true; break;
+                    case "--simulate-extract-failure": failExtraction = true; break;
+                    case "--wait-pid": pid = int.Parse(args[++i]); Require(pid > 0, "Invalid PID."); break;
+                    case "--wait-helper": helperPid = int.Parse(args[++i]); Require(helperPid > 0, "Invalid helper PID."); break;
+                    case "--restart": restart = true; break;
+                    case "--uninstall": remove = true; break;
+                    default: throw new ArgumentException("Unknown setup option.");
+                }
+            Require(!(fail || failExtraction) || sandbox, "Fault injection requires a test directory.");
+            target = Path.Combine(parent, "Koma");
+            previous = Path.Combine(parent, "Koma.previous");
+            foreach (int wait in new[]{pid,helperPid}) if (wait != 0)
+            {
+                try
+                {
+                    using (var p = Process.GetProcessById(wait))
+                        Require(p.WaitForExit(120000), "Please close Koma before updating.");
+                }
+                catch (ArgumentException) {} // Already exited.
+            }
+            if (Self.GetManifestResourceNames().Length == 0) remove = true;
+            Application.EnableVisualStyles();
+            // A running image cannot delete itself. Relaunch the small helper from a
+            // unique temporary file, outside the installation, before touching it.
+            if (remove && String.Equals(Self.Location, Path.Combine(target, Uninstaller), StringComparison.OrdinalIgnoreCase))
+            {
+                string helper = Path.Combine(Path.GetTempPath(), "Koma-remove-" + Guid.NewGuid().ToString("N") + ".exe");
+                File.Copy(Self.Location, helper, false);
+                string options = "--uninstall --wait-pid " + Process.GetCurrentProcess().Id
+                    + (sandbox ? " --test-root \"" + parent.TrimEnd('\\') + "\"" : "") + (silent ? " --silent" : "");
+                Process.Start(new ProcessStartInfo(helper, options) { WorkingDirectory = Path.GetTempPath(), UseShellExecute = false });
+                return 0;
+            }
+            if (!silent && !Confirm()) return 2;
+            bool acquired;
+            using (var gate = new Mutex(true, @"Local\org.koma.Koma.Setup", out acquired))
+            {
+                Require(acquired, "Another Koma installation is in progress.");
+                Apply();
+            }
+            if (!silent) MessageBox.Show(remove ? "Koma was removed." : "Koma is installed.", "Koma Setup");
+            return 0;
+        }
+        catch (Exception e)
+        {
+            if (!silent || (!sandbox && Array.IndexOf(args,"--wait-helper") >= 0)) MessageBox.Show(e.Message, "Koma Setup", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return 1;
+        }
+    }
+}
