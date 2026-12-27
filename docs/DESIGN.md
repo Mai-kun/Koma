@@ -111,4 +111,6 @@ For playback restoration, an absolute local path locates a candidate. A matching
 
 ## Offline video boundary
 
-[Export readiness](EXPORT_READINESS.md) describes the source probe, immutable operation choices, timing and publication contract for review. The live rendering context, playback queues and UI properties stay with the active session. Wave 04 adds no video export command.
+A [video export request](VIDEO_EXPORT.md) owns the source identity established during playback open, separately stamped external inputs, selected streams, trim interval, accepted edit snapshot, output policies and destination. The worker verifies the signed origin by rescaling the selected video's start ticks to microseconds with nearest rounding and ties away from zero. Quick checks exact packet boundaries by rational comparison. Advanced trims decoded presentation timestamps and retimes audio and cues to the same selection.
+
+The worker launches tools by absolute path with structured arguments and restricts source protocols and demuxers. For subtitle burn-in it uses a generated relative scratch filename. User paths and cue text stay outside the filter expression. `StagedFile::write` supplies the seekable output handle. Only a verified stage can reach `publish_new`. Cancellation stops the owned child and waits for cleanup. See [publication limits](VIDEO_EXPORT.md#verification-and-publication) and the [original design proposal](EXPORT_READINESS.md).

@@ -140,3 +140,11 @@ Video regression controls passed for frame order, loops and Main 10 color. Susta
 ## Wave 04 performance · NOT TESTED
 
 The owner requested a report before the queued desktop measurements. No candidate samples, rejections, admissions, load-time figures, startup comparisons, idle or navigation results are available. No equivalence or regression conclusion follows. The Wave 03 preserved baseline measured 10.51 ms versus 10.64 ms for that wave under load. None of its startup pairs qualified. Previous controlled startup medians were 346, 352 and 578 ms. Keep image, software video and hardware video targets at 250, 350 and 500 ms, cached navigation at 10 ms, steady drops below 0.1% and the clock aim at 20 ms. Wave 06 retains controlled acceptance.
+
+## Video export resources
+
+Koma starts CLI discovery only on demand. One worker runs probes or an export with bounded pipe readers. It retains up to 8 KiB of diagnostic tail, 512 KiB per capability listing and 2 MiB per media probe. IDR inspection admits packets up to 8 MiB. SubRip processing limits input and generated text to 4 MiB each, with up to 50,000 input cues of 64 KiB each. Embedded subtitle extraction can read the entire source and has a 120-second limit.
+
+Advanced streams frames through FFmpeg with one filter thread and requested limits of two video codec threads and one audio encoder thread. Native libraries, drivers and muxers allocate additional memory. Complex RGB expressions can be slow. The UI samples the latest progress every 100 ms while a job is active and stops the timer on completion. Progress can reach 99% before probing and publication finish.
+
+For [Wave 05](WAVE-05.md) report elapsed time, output duration, throughput, cancellation latency and interaction under load. Separate Koma and child memory. Concurrent playback can contend for CPU, GPU and disk. These checks do not replace controlled startup, navigation or playback acceptance.

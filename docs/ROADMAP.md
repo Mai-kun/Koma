@@ -1,5 +1,30 @@
 # Koma development roadmap
 
+## Wave 05 implementation
+
+[Wave 05](WAVE-05.md) records verification decisions, failures and platform coverage. The [video export guide](VIDEO_EXPORT.md) describes the supported combinations. The earlier plans and results below preserve the history of each wave.
+
+| Area | Scope and remaining work |
+| --- | --- |
+| Wave 04 integration | Windows release and desktop gate exposed a restart geometry failure. Restoration moved to the first native redraw and the seven-process restart check passed on the corrected development build and final release. |
+| Quick Export | Whole-file remux with compatible tracks. Partial copy requires verified H.264 IDR boundaries and video only. |
+| Accurate trim | Advanced uses presentation timestamps and retains variable frame spacing. Extend sparse timing and long-GOP coverage. |
+| Software export | Trial-gated OpenH264, Kvazaar, libvpx VP9 and libaom AV1 profiles. |
+| Hardware encoding | NVIDIA H.264 and HEVC passed separate worker trials on the GTX 1660 SUPER. Other backends and physical device loss remain open. |
+| Geometry | Applied crop, quarter-turns, reflections, resize and fixed display aspect. Window-dependent Fill is excluded. |
+| Color processing | Eleven SDR point adjustments. Sharpening and display-matched rendering remain unsupported. |
+| HDR | PQ FFV1 packet copy verified in MKV. No HDR encode or tone mapping. |
+| Audio | One track, removal or replacement. Advanced supports mono and stereo with pitch-changing speed and signed offsets. |
+| Subtitles and chapters | Advanced SubRip conversion or burn-in. Chapter retention is restricted to compatible whole-file MKV copies. ASS, fonts and bitmaps remain open. |
+| Output safety | Version checks and exclusive publication. Extend failure testing on slow storage, disk exhaustion and interrupted writes. |
+| Export UI | Session-local trim and export panel, progress and cancellation. A separate export-frame preview remains deferred. |
+| Performance | Controlled startup, cached navigation and high-rate playback acceptance remain open. |
+| Platforms | Windows evidence only for this wave. WSL2 timeouts, native Linux and Wayland remain open. |
+
+For Wave 06, repeat controlled measurements on a quiet host. Keep median first render at or below 250 ms for images, 350 ms for software video and 500 ms for hardware video, cached navigation at or below 10 ms and representative steady drops below 0.1%. Profile the slow per-pixel RGB filter on representative material and compare against the pre-encode grid before changing it. Measure Koma and encoder memory separately during longer jobs, delayed cancellation and concurrent high-rate playback. Investigate Linux shutdown timeouts and verify dialog, child and stage cleanup on native desktops. Physical HDR, audio disconnect and GPU loss still need dedicated hardware tests.
+
+Keep timeline hover thumbnails, display-matched GPU capture, persistent user playlists, local M3U/M3U8 interchange, named image and video adjustment presets, an offer-to-resume dialog and further application decomposition on the backlog.
+
 ## Wave 04 review snapshot
 
 The owner authorized [architecture and persistence](WAVE-04.md) and later requested the report before further testing. Earlier sequencing decisions below are historical. The independent architecture review found no remaining critical issue. Configuration and storage passed targeted checks. Commands and configurable shortcuts are integrated. Final acceptance for these areas and cross-mode restoration awaits separate Windows application launches and UI verification. WSL2 compilation was interrupted by request. Retain the Linux timeout and physical platform gaps.

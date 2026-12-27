@@ -10,6 +10,8 @@ Read [BUILDING.md](BUILDING.md) and [docs/TESTING.md](docs/TESTING.md) before ch
 
 For video controls, use the [session and clock contracts](docs/DESIGN.md#video-navigation-and-synchronization). Keep pending work tied to its source session and seek serial. Verify real frame order on VFR media, preserve the two [PNG capture modes](docs/COLOR_PIPELINE.md) and check paused idle with diagnostics hidden.
 
+For [video export](docs/VIDEO_EXPORT.md), freeze verified inputs, absolute stream indices, interval and accepted edits before dispatch. Keep CLI discovery and encoding off startup, UI and playback workers. Preserve seekable stage ownership and exclusive publication. Exercise [packet identity, decoded timestamps and cancellation](docs/TESTING.md#wave-05-video-export) on disposable media.
+
 For [still images](docs/COLOR_PIPELINE.md#still-images), apply orientation once before proxy creation and verify export with an independent decoder. For [music edits](docs/DESIGN.md#music-editing-and-export), test the submitted revision, failed publication, replay after path replacement and paused output changes. Use [disposable fixtures](docs/TESTING.md#wave-03-media-checks).
 
 Preserve [revision and output safeguards](docs/DESIGN.md#image-revisions-and-file-publication). Exercise mutations only on disposable copies. For [Windows startup comparisons](docs/PERFORMANCE.md), run the prebuilt release directly on an unobstructed desktop. Keep the fixture set, native prefix and polling intervals fixed. Record actual decoder and transfer format, failures and missing coverage in the current wave’s verification record. Preserve [prior results](docs/WAVE-01.2.md).

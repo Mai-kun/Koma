@@ -1,5 +1,28 @@
 # Testing Koma
 
+## Wave 05 video export
+
+Use [the video export guide](VIDEO_EXPORT.md) and [verification record](WAVE-05.md). Enter the staged Windows shell and use a fresh directory. Set `$testExe` to the prebuilt test executable reported by the locked suite. Run generation under BuildMgr on this workstation. The independent checks below run directly.
+
+```powershell
+$mgr = Join-Path $env:LOCALAPPDATA 'BuildMgr\buildmgr.exe'
+. ./scripts/enter_msvc.ps1 target/wave011
+$python = python -c "import sys; print(sys.executable)"
+$env:KOMA_HOME = Join-Path $PWD 'target/new-wave05/profile'
+$env:KOMA_TEST_VIDEO_EXPORT = Join-Path $PWD 'target/new-wave05/media'
+& $mgr run --agent codex $python -B scripts/wave05_fixtures.py generate $env:KOMA_TEST_VIDEO_EXPORT
+& $testExe quick_copy_cases detect_staged_encoders rgb_filters_match_point_math staged_advanced_cases --ignored --test-threads=1 --nocapture
+$dir = $env:KOMA_TEST_VIDEO_EXPORT
+python -B scripts/wave05_fixtures.py check "$dir/copy.mp4" "$dir/Копия [1–3].mp4" --copy --start 1 --end 3
+python -B scripts/wave05_fixtures.py check "$dir/vfr.mkv" "$dir/remux.mkv" --copy --audio 1 --sub 1 --chapters 2
+python -B scripts/wave05_fixtures.py check "$dir/vfr.mkv" "$dir/out-vfr-soft.mp4" --start .5 --end 2.5 --audio 1 --sub 1
+python -B scripts/wave05_fixtures.py check "$dir/cfr.mp4" "$dir/out-replace.mp4" --start .5 --end 2.5 --audio replace --sub external
+```
+
+The ignored cases target the staged CLI with OpenH264 and VP9. The Python checker uses track ordinals starting at zero for the generated sources. The application maps absolute container stream indices. The checker buffers thumbnails and PCM only for these four-second fixtures. Compare frame identities, presentation spacing, decode order, stream and color tags, duration, audio bursts, clipped subtitle text and source hashes. Quick must also match selected compressed packet hashes. Use a matching `--transform` reference on unrotated input for geometry. Check burn-in separately by comparing caption regions at cue boundaries.
+
+Run the release application directly with a fresh absolute KOMA_HOME and disposable media. Open Ctrl+E at normal and narrow sizes. Exercise a rejected cut, a full copy and an Advanced trim. Hide progress, switch files and change edits. Verify that the result still matches the submitted input and edits. Cancel during processing and close with a job active. Check for child exit, stale progress, leftover stages and changed input hashes. Exercise racing destination creation, changed sources, exchanged stages and write failure on disposable copies only. Repeat the [original Main 10 application captures](COLOR_PIPELINE.md#application-checks) separately.
+
 ## Wave 02 application checks
 
 Use [the current verification record](WAVE-02.md) for results, [color verification](COLOR_PIPELINE.md) for the capture contract and [performance](PERFORMANCE.md) for paired startup runs, sustained playback and decoder throughput. The [Wave 01.4](WAVE-01.4.md), [Wave 01.3](WAVE-01.3.md), [Wave 01.2](WAVE-01.2.md) and [Wave 01.1](WAVE-01.1.md) reports and Wave 01 results below are historical. The locked package has no selectable project features. The local winit patch stays enabled.

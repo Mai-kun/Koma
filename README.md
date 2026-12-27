@@ -1,8 +1,8 @@
 # Koma
 
-Koma is a Rust desktop media player with a Slint interface. It displays images, plays audio and video, and includes image adjustments, audio tools, subtitles and PNG video snapshots. The executable is named `media-player`. Video export is planned.
+Koma is a Rust desktop media player with a Slint interface. It displays images, plays audio and video, and includes image adjustments, audio tools, subtitles, PNG video snapshots and video trimming and conversion. The executable is named `media-player`.
 
-**Development status** — [Wave 04](docs/WAVE-04.md) adds [persistent preferences, shortcuts and opt-in playback recovery](docs/CONFIGURATION.md). [Wave 03](docs/WAVE-03.md) covers images and music. [Wave 02](docs/WAVE-02.md) covers the video player. The [roadmap](docs/ROADMAP.md) retains open performance and release checks. Use disposable copies for editing, saving, renaming or deleting. Keep backups. Codec availability depends on the native build.
+**Development status** — [Wave 05](docs/WAVE-05.md) covers [video export](docs/VIDEO_EXPORT.md). [Wave 04](docs/WAVE-04.md) adds [persistent preferences, shortcuts and opt-in playback recovery](docs/CONFIGURATION.md). [Wave 03](docs/WAVE-03.md) covers images and music. [Wave 02](docs/WAVE-02.md) covers the video player. The [roadmap](docs/ROADMAP.md) retains open performance and release checks. Use disposable copies for editing, saving, renaming or deleting. Keep backups. Codec availability depends on the native build.
 
 ## Run
 
@@ -33,6 +33,7 @@ Use **C** or the gear on the empty window. General includes appearance, image vi
 | Cycle video audio track, subtitle track, subtitle display mode | A, U, S |
 | Chapter list, previous or next chapter | G, Ctrl+PageUp / Ctrl+PageDown |
 | Toggle video statistics | D |
+| Trim and export video | Ctrl+E |
 | Hold to compare with the original | Backslash |
 | Adjusted video PNG, source raster PNG | F12, Shift+F12 |
 | Image rotation, flip, crop | R or Shift+R, H / V, X |
@@ -42,7 +43,7 @@ Use **C** or the gear on the empty window. General includes appearance, image vi
 | Save image over source, Save As | Ctrl+S, Ctrl+Shift+S |
 | Rename image, move image to trash | F2, Delete |
 
-These bindings come from `ui/main.slint`. Focus and active tools affect shortcut handling. Drag the timeline to preview a time, then release to seek. Frame stepping pauses playback. A/B repeat starts when both markers form a range of at least 100 ms. Use the repeat control for the current file or the playlist.
+The shortcut registry in `src/shortcuts.rs` supplies these defaults. Focus and active tools affect shortcut handling. Drag the timeline to preview a time, then release to seek. Frame stepping pauses playback. A/B repeat starts when both markers form a range of at least 100 ms. Use the repeat control for the current file or the playlist.
 
 ### Images
 
@@ -63,5 +64,7 @@ Playback supports more inputs than the waveform and export tools, which require 
 Open Settings to select tracks, turn audio or subtitles off, or change synchronization by up to two seconds. Positive values delay the selected stream in media time. Matching sidecars such as `clip.ass`, `clip.eng.srt` and `clip.pt-BR.ssa` belong beside `clip.mkv`. Bitmap subtitles are unsupported.
 
 Use the video toolbar to change speed (0.25×–4×), adjust color, rotate, reflect, zoom or crop. Apply commits a crop to the current view. Escape cancels the draft. These changes leave the video file untouched. F12 includes the crop, orientation and supported color edits. Shift+F12 keeps the original decoded dimensions. Both PNGs omit subtitles and controls. See [capture details](docs/COLOR_PIPELINE.md).
+
+Press **Ctrl+E** or use **Экспорт** to set start and end times and save a new video. Quick copies compatible tracks or cuts eligible H.264 video at exact IDR boundaries. Advanced selects frames by timestamp and can apply edits, replace audio and add subtitles. Both modes require [FFmpeg and ffprobe](BUILDING.md#video-export-tools). See [formats and limits](docs/VIDEO_EXPORT.md).
 
 See [architecture](docs/ARCHITECTURE.md) for ownership, [design](docs/DESIGN.md) for the video color contract and [testing](docs/TESTING.md) for measurements and reproduction.

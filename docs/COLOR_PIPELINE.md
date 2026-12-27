@@ -56,3 +56,13 @@ For the generated neutral clip run `python scripts/check_main10.py CAPTURE.png` 
 ## Saved renderer choices
 
 Quality, debanding, dithering and subtitle mode seed the live settings before a video opens. External display ICC and user shader paths are [bounded preferences](CONFIGURATION.md). The reader drops superseded results on selection changes. The GL owner still parses and destroys resources. Use a fresh isolated profile for neutral comparisons. Saved image background choices leave decoded and exported pixels unchanged.
+
+## Video file export
+
+[Quick](VIDEO_EXPORT.md#quick-packet-copy) compares the probed video codec, raster, pixel format, matrix, primaries, transfer, range, chroma location, display matrix, mastering, content light and Dolby Vision configuration records across the remux. Stream-level checks cannot establish per-frame metadata retention or physical HDR behavior.
+
+Advanced accepts limited-range 8-bit YUV 4:2:0 with left chroma or YUV 4:4:4, BT.709 primaries, BT.709 or sRGB transfer and a BT.709 or SMPTE 170M matrix. Missing values default to limited range, left chroma, BT.709 primaries and transfer. An absent matrix uses BT.709 at source width ≥1280 or height >576, otherwise SMPTE 170M. PQ and HLG identify HDR. BT.2020 primaries alone can also describe wide-gamut SDR. Both groups, full range, higher bit depths and unsupported stream side data are rejected for transcoding.
+
+After geometry, active adjustments use encoded source-transfer RGB. The order follows `ColorAdjustment::transform_rgb` with exposure, contrast, brightness, saturation, shadows, highlights, temperature, tint, gamma, sepia and output-relative vignette. Independent channel operations use `lutrgb`. Cross-channel or spatial effects use a combined `geq` expression with a final clamp. Active sharpening blocks export. No display ICC, user hooks, tone mapping or UI layers are applied. The final conversion produces limited-range left-sited 8-bit YUV 4:2:0. Optional subtitle burn follows grading. Frame properties and encoder options carry the chosen tags, checked again after muxing.
+
+Test the formulas on matching opaque RGB inputs before encoding with a two-code per-channel tolerance. Check decoded lossy output independently. Chroma resampling, display transfer, scaling and compression can all change pixels. A playback screenshot cannot establish export parity.

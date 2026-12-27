@@ -60,7 +60,7 @@ Pointer, toolbar or menu ──────────────────�
 | Responsibility | Owner and boundary |
 | --- | --- |
 | User choice | `src/preferences.rs::Preferences` defines defaults and limits. `src/profile.rs::Profile` belongs to the window through `Rc`. Slint `Options` exposes values and input callbacks. Explicit changes update the profile. Runtime overrides and fallback results remain separate. |
-| Application recovery | `src/history.rs::State` holds the optional geometry and bounded recents. `src/window_state.rs` captures accepted close requests before Winit hides the window. Restore uses monitor bounds and scale after show. |
+| Application recovery | `src/history.rs::State` holds the optional geometry and bounded recents. `src/window_state.rs` captures accepted close requests before Winit hides the window. Restore uses monitor bounds and scale at the first RedrawRequested event, when the native window exists. |
 | Playback and edits | `Player`, `VideoSession`, `ImageEditor` and the edit histories keep their own clocks, generations, revisions and resources. `VideoPrefs` belongs to a particular open video. `src/image_preferences.rs` applies viewing choices separately from image edits. `src/equalizer.rs` projects accepted gains to controls and saved curves. |
 | Renderer configuration | `Preferences::apply_video` seeds the existing atomics. `src/resources.rs` reads selected files on a worker with one pending replacement. A generation check on the event loop rejects obsolete results after Clear. The GL owner consumes dirty CPU data and creates or destroys native objects while current. |
 | Publication | `src/storage.rs::Store<T>` handles both JSON documents. Paths, source versions and last committed values belong to the store. A one-shot timer coalesces changes and one writer receives owned snapshots. A weak window handle returns errors to the event loop. No serializer or lock enters the CPAL callback. |
@@ -118,13 +118,21 @@ Supported embedded text codecs are ASS, SSA, SubRip, plain text and MOV text. Au
 
 The embedded subtitle rebuild log holds up to 8,192 cues or 4 MiB of dialogue. It discards older batches and rebuilds the libass track as needed. Lines over 256 KiB are skipped. A draw visits up to 4,096 libass bitmap nodes and copies up to 16 MiB of coverage data into owned storage. The atlas is bounded to 4,096 pixels per axis. Pathological scripts can therefore lose cues or bitmap parts. These limits apply to Koma's buffers and do not bound all native font or subtitle allocations.
 
+## Video export ownership
+
+`src/export_ui.rs::Panel` owns the session-bound form, cached CLI capabilities and one active job. `ui/video_export.slint` projects choices, status and cancellation. The current session identity and track-switch timer guard submission. The form translates rows to absolute stream indices and clones accepted edits. A job ID identifies progress and the single joined result after a file switch.
+
+`src/video_export` uses one external FFmpeg backend. This isolates encoding failures, supports builds whose playback libraries omit encoders and reuses the seekable output strategy of compressed music export. The worker owns its controls, child, pipe readers and stages. It shares no playback queues, CPAL work, native decoder pools or GL objects. The UI prevents concurrent audio and video exports. Shutdown requests cancellation and joins the worker. Native file dialogs or blocked system calls can delay shutdown.
+
+See [timing and publication](DESIGN.md#offline-video-boundary), [resource limits](PERFORMANCE.md#video-export-resources) and the [operating guide](VIDEO_EXPORT.md).
+
 ## Extending the application
 
 1. **Command.** Identify the owner of the mutation. Reuse its Slint callback or add one with the minimum required arguments. Route toolbar and menu through it. Keep dirty-state and session checks in the operation.
 2. **Setting.** Choose user preference, restorable state or runtime-only data. For a saved field add the typed default, validation and missing-field test in `preferences.rs` or `history.rs`. Document its stable key and effect boundary. Incompatible changes require a version and migration plan in `storage.rs`.
 3. **Shortcut.** Give the command a stable ID in `shortcuts::ACTIONS`, select overlapping scopes deliberately and set repeat policy. Dispatch the ID in the application focus handler. Use `Shortcuts.hint` or `tip` for labels. Check default collisions, reassignment, unassignment, text focus and modal cancellation.
 4. **Persisted choice.** Project the loaded choice at its owner's initialization boundary. On a user action, apply the validated value and update `Profile::change`. Release any `RefCell` borrow before invoking another callback. Cover reset and temporary overrides. Avoid copying a whole live session back to JSON.
-5. **Session operation.** Carry the current source identity, seek serial or edit revision through any bounded worker. Reject late completions and retire native resources on their owner thread. For eventual video export see [the design handoff](EXPORT_READINESS.md).
+5. **Session operation.** Carry the current source identity, seek serial or edit revision through any bounded worker. Reject late completions and retire native resources on their owner thread. For offline video work see [export ownership](#video-export-ownership).
 6. **Regression.** Exercise the production handler or state transition in its module. Add a disposable fixture when a real decoder, file or output is needed. Use `scripts/check_preferences.py` for Windows process boundaries and isolated profiles. Follow [Testing](TESTING.md) and record failed as well as successful runs.
 
 ## Where implementation falls short

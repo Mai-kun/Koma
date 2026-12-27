@@ -1,6 +1,6 @@
 # Video export readiness
 
-Wave 04 design handoff for a future Wave 05 decision. Koma currently saves video frames as PNG. It has no video file export path. The following worker contract and checks are proposals.
+Historical Wave 04 proposal. At that point Koma saved individual frames as PNG. See [video export](VIDEO_EXPORT.md) for the implemented contract and [Wave 05](WAVE-05.md) for verification. The sections below preserve the original design discussion.
 
 ## What to freeze at submission
 

@@ -69,6 +69,8 @@ Select an action on Keys, click Assign, then press the chord. Escape cancels. Re
 
 The authoritative ID, scope, default and repeat list is `src/shortcuts.rs::ACTIONS`. IDs are stable strings such as `open-file`, `volume-down` and `snapshot-source`. Each override holds one chord. Unknown action IDs are inert. Invalid or conflicting known assignments read from disk fall back to defaults. Use optional modifiers in order `Ctrl+Shift+Alt+` and then A–Z, 0–9, comma, period, brackets, minus, equals, Space, Left, Right, Up, Down, PageUp, PageDown, Home, End, Insert, Delete or F1–F12. Meta maps to Ctrl. Logical key text depends on the platform and layout. The resolver handles Russian aliases and selected control codes. Escape, crop confirmation and press/release Compare remain tool gestures. Modal controls and focused text fields take priority. No global keyboard hook runs.
 
+The video-only `video-export` action defaults to Ctrl+E and ignores repeats. It uses the same assignment, reset and focus rules as other shortcuts. The trim interval, external inputs, destination, encoder choices and job progress stay in memory. Tool discovery adds no preference keys. See [video export](VIDEO_EXPORT.md).
+
 ## State matrix
 
 All rows below live in `state.json` and use the same schema and migration rules. File paths and clocks describe past opens. Launching with no file does not reopen anything.
