@@ -22,6 +22,10 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 120
     steps:
+      - name: Require a protected release tag before requesting write access
+        if: inputs.authorize_draft && !github.ref_protected
+        shell: pwsh
+        run: throw 'Draft creation requires an existing protected tag. Use read-only preparation for review.'
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
@@ -37,7 +41,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          if (!$env:PUBLIC_XML -or $env:PUBLIC_XML -notmatch '^<RSAKeyValue><Modulus>[a-zA-Z0-9+/=]+</Modulus><Exponent>[a-zA-Z0-9+/=]+</Exponent></RSAKeyValue>$') {
+          if (!$env:PUBLIC_XML -or $env:PUBLIC_XML -cnotmatch '\A<RSAKeyValue><Modulus>[a-zA-Z0-9+/=]+</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>\z') {
             throw 'Configure public-only KOMA_UPDATE_PUBLIC_XML'
           }
           if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($env:PUBLIC_XML))) -ne $env:KEY_PIN) { throw 'Unexpected key' }
@@ -47,7 +51,14 @@ jobs:
           . ./scripts/ci_windows.ps1
           ./scripts/candidate.ps1 -Revision $revision -Prefix target/msvc -Out target/candidate -Trust public.xml
           python -B scripts/release_manifest.py target/candidate target/draft $revision $env:CHANNEL $env:GITHUB_REF_NAME
+      # Readers of a public repository can download workflow artifacts too.
+      # No upload on dry runs. Bind the independent binary clearance to this commit.
+      - name: Require distribution clearance
+        if: inputs.authorize_draft && vars.KOMA_CLEARED_REVISION != github.sha
+        shell: pwsh
+        run: throw 'Require reviewed binary distribution clearance for this revision.'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: inputs.authorize_draft && github.ref_protected && vars.KOMA_CLEARED_REVISION == github.sha
         with:
           name: draft-inputs
           path: target/draft
@@ -58,7 +69,7 @@ jobs:
   # binary from the candidate runs with a write token or private signing key.
   draft:
     needs: candidate
-    if: inputs.authorize_draft
+    if: inputs.authorize_draft && github.ref_protected && github.repository == 'Mai-kun/Koma' && startsWith(github.ref, 'refs/tags/v')
     environment: koma-draft
     permissions:
       contents: write
@@ -82,6 +93,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:PUBLIC_XML -cnotmatch '\A<RSAKeyValue><Modulus>[a-zA-Z0-9+/=]+</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>\z') { throw 'Expected a public verification key' }
           $pub = [Text.Encoding]::UTF8.GetBytes($env:PUBLIC_XML)
           if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($pub)) -ne $env:KEY_PIN) { throw 'Unexpected key' }
           if ((Get-FileHash SHA256SUMS.txt).Hash -ne $env:APPROVED) { throw 'No approval for these artifacts' }
@@ -94,10 +106,19 @@ jobs:
           }
           $m = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
           if ($m.repository -cne 'Mai-kun/Koma' -or $m.revision -cne $env:GITHUB_SHA -or $m.channel -cne $env:CHANNEL -or
-              "v$($m.version)" -cne $env:GITHUB_REF_NAME -or $m.version -cnotmatch '^[0-9][A-Za-z0-9.+-]*$') { throw 'Candidate mismatch' }
+              $m.arch -cne 'x64' -or $m.minimumBuild -ne 19041 -or
+              "v$($m.version)" -cne $env:GITHUB_REF_NAME -or $m.version -cnotmatch '\A[0-9][A-Za-z0-9.+-]*\z') { throw 'Candidate mismatch' }
           $stem = "Koma-$($m.version)-windows-x64"
           $names = @("$stem-setup.exe","$stem-portable.zip","THIRD-PARTY-NOTICES.txt","update-manifest.json","NOTES.md")
-          $lines = Get-Content SHA256SUMS.txt
+          $expected = $names + 'SHA256SUMS.txt'
+          $entries = @(Get-ChildItem -Force)
+          if ($entries.Count -ne $expected.Count) { throw 'Unexpected draft contents' }
+          foreach ($item in $entries) {
+            if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                $expected -cnotcontains $item.Name) { throw 'Unexpected draft entry' }
+          }
+          $lines = @(Get-Content SHA256SUMS.txt)
+          if ($lines.Count -ne $names.Count) { throw 'Unexpected checksum count' }
           foreach ($name in $names) {
             $hash = (Get-FileHash -LiteralPath $name).Hash.ToLowerInvariant()
             if ($lines -cnotcontains "$hash  $name") { throw "Checksum mismatch for $name" }
@@ -109,4 +130,15 @@ jobs:
           $assets = $names + @("update-manifest.sig","SHA256SUMS.txt")
           $flags = @('--draft','--verify-tag','--repo','Mai-kun/Koma','--target',$env:GITHUB_SHA,'--notes-file','NOTES.md','--title',"Koma $($m.version)")
           if ($env:CHANNEL -eq 'preview') { $flags += '--prerelease' }
+          # --verify-tag only checks existence. Resolve the live ref again after review.
+          $tag = [Uri]::EscapeDataString($env:GITHUB_REF_NAME)
+          $ref = gh api "repos/Mai-kun/Koma/git/ref/tags/$tag" | ConvertFrom-Json
+          if ($ref.ref -cne "refs/tags/$env:GITHUB_REF_NAME") { throw 'Unexpected tag' }
+          $object = $ref.object
+          if ($object.type -ceq 'tag') {
+            $annotation = gh api "repos/Mai-kun/Koma/git/tags/$($object.sha)" | ConvertFrom-Json
+            if ($annotation.tag -cne $env:GITHUB_REF_NAME) { throw 'Unexpected annotated tag' }
+            $object = $annotation.object
+          }
+          if ($object.type -cne 'commit' -or $object.sha -cne $env:GITHUB_SHA) { throw 'Release tag moved' }
           gh release create $env:GITHUB_REF_NAME @flags @assets
