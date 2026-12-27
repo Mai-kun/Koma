@@ -1,5 +1,18 @@
 //! Offline video jobs. No player, Slint, GL or decoder references cross this boundary.
+mod audio;
+mod caps;
+mod color;
 mod copy;
+mod encoder;
+mod geometry;
+mod grade;
+mod job;
+mod subtitle;
+mod transcode;
+
+pub use caps::Caps;
+pub use encoder::{Encoder, Encoding};
+pub use job::{Completion, Job};
 mod probe;
 mod process;
 mod publication;
@@ -79,6 +92,8 @@ pub struct Request {
     pub end: i64,
     pub edits: VideoEdits,
     pub container: Container,
+    pub encoding: Option<Encoding>,
+    pub audio_kbps: u32,
     pub rate: f64,
     pub audio: Audio,
     pub audio_ms: i32,
@@ -155,7 +170,7 @@ fn command(path: &Path) -> Command {
 impl Tools {
     // Don't hand Windows a bare executable name. Only a sibling pair in an
     // absolute PATH entry is eligible, never an implicit current directory.
-    pub fn locate() -> Result<Self> {
+    fn locate() -> Result<Self> {
         let cwd = std::env::current_dir()?.canonicalize()?;
         let exe = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
         for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
@@ -215,32 +230,61 @@ fn verify_output(
     if soft {
         probe::stream(&output, 1 + usize::from(audio), "subtitle")?;
     }
-    copy::verify_side_data(original, video)?;
-    for key in [
-        "codec_name",
-        "width",
-        "height",
-        "pix_fmt",
-        "color_space",
-        "color_primaries",
-        "color_transfer",
-        "color_range",
-        "chroma_location",
-    ] {
-        ensure!(
-            original[key] == video[key],
-            "При копировании изменилось поле {key}. Выберите другой контейнер."
-        );
-    }
-    if !req.whole() {
-        let duration = output["format"]["duration"]
-            .as_str()
-            .context("Нет длительности")?
-            .parse::<f64>()?;
-        ensure!(
-            video["start_pts"] == 0 && (duration * 1e6 - req.output_us() as f64).abs() <= 1000.0,
-            "Контейнер изменил границы копирования. Выберите перекодирование"
-        );
+    if let Some(enc) = req.encoding {
+        transcode::verify(req, original, video, enc)?;
+        if audio {
+            let sound = probe::stream(&output, 1, "audio")?;
+            ensure!(
+                sound["codec_name"]
+                    == if req.container == Container::Webm {
+                        "opus"
+                    } else {
+                        "aac"
+                    }
+                    && sound["sample_rate"] == "48000",
+                "Ошибка формата звука"
+            );
+        }
+        if soft {
+            let codec = match req.container {
+                Container::Mkv => "subrip",
+                Container::Mp4 => "mov_text",
+                Container::Webm => "webvtt",
+            };
+            ensure!(
+                probe::stream(&output, 1 + usize::from(audio), "subtitle")?["codec_name"] == codec,
+                "Не сохранены субтитры"
+            );
+        }
+    } else {
+        copy::verify_side_data(original, video)?;
+        for key in [
+            "codec_name",
+            "width",
+            "height",
+            "pix_fmt",
+            "color_space",
+            "color_primaries",
+            "color_transfer",
+            "color_range",
+            "chroma_location",
+        ] {
+            ensure!(
+                original[key] == video[key],
+                "При копировании изменилось поле {key}. Выберите другой контейнер."
+            );
+        }
+        if !req.whole() {
+            let duration = output["format"]["duration"]
+                .as_str()
+                .context("Нет длительности")?
+                .parse::<f64>()?;
+            ensure!(
+                video["start_pts"] == 0
+                    && (duration * 1e6 - req.output_us() as f64).abs() <= 1000.0,
+                "Контейнер изменил границы копирования. Выберите перекодирование"
+            );
+        }
     }
     if req.chapters {
         ensure!(
@@ -276,7 +320,27 @@ fn verify_output(
     Ok(())
 }
 
-pub fn export(tools: &Tools, req: &Request, ctl: &Control) -> Result<()> {
+impl Caps {
+    /// Recompute cheap eligibility on form changes. File reads and packet
+    /// inspection stay on the worker, even when the form remains open.
+    pub fn eligible(&self, req: &Request, w: u32, h: u32, rotation: f64) -> Result<()> {
+        req.validate()?;
+        self.check(req)?;
+        match req.encoding {
+            Some(enc) => {
+                let (_, size) = geometry::plan(&req.edits, w, h, rotation, enc.size)?;
+                grade::filters(req.edits.color)?;
+                enc.validate(req.container, size)
+            }
+            None => copy::eligible(req),
+        }
+    }
+    pub fn run(&self, req: &Request, ctl: &Control) -> Result<()> {
+        self.check(req)?;
+        export(&self.tools, req, ctl)
+    }
+}
+fn export(tools: &Tools, req: &Request, ctl: &Control) -> Result<()> {
     req.validate()?;
     ctl.check()?;
     req.verify_inputs()?;
@@ -294,9 +358,19 @@ pub fn export(tools: &Tools, req: &Request, ctl: &Control) -> Result<()> {
                 "-filter_threads",
                 "1",
             ]);
-            copy::configure(&mut cmd, tools, req, &source, ctl)?;
+            let subs = match req.encoding {
+                Some(enc) => transcode::configure(&mut cmd, tools, req, &source, ctl, enc)?,
+                None => {
+                    copy::configure(&mut cmd, tools, req, &source, ctl)?;
+                    None
+                }
+            };
             cmd.args(["-f", req.container.muxer()]);
-            process::encode(&mut cmd, file, ctl, Duration::MAX)
+            process::encode(&mut cmd, file, ctl, Duration::MAX)?;
+            if let Some(subs) = subs {
+                subs.verify()?;
+            }
+            Ok(())
         },
         |path| verify_output(tools, req, &source, path, ctl).context("Проверка результата"),
     )?;
@@ -317,6 +391,8 @@ fn test_request(path: &Path) -> Request {
         edits: VideoEdits::default(),
         container: Container::Mp4,
         rate: 1.0,
+        encoding: None,
+        audio_kbps: 128,
         audio: Audio::None,
         audio_ms: 0,
         sub: Sub::None,
@@ -327,6 +403,8 @@ fn test_request(path: &Path) -> Request {
     }
 }
 
+#[cfg(test)]
+mod cases;
 #[cfg(test)]
 mod tests {
     use super::*;

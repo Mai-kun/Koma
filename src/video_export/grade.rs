@@ -1,0 +1,190 @@
+//! Point corrections on opaque SDR RGB after geometry, before subtitle burn-in.
+//! Match ColorAdjustment::transform_rgb and gfx.rs. The surrounding chain owns
+//! the YUV matrix and range conversions. Never apply the display ICC or hooks.
+use crate::render::image_edit::ColorAdjustment;
+use crate::video_tools::{COLOR_FIELDS, color_field_value};
+use anyhow::{Result, ensure};
+
+pub(super) fn filters(c: ColorAdjustment) -> Result<Vec<String>> {
+    if c.is_neutral() {
+        return Ok(Vec::new());
+    }
+    ensure!(
+        c.sharpen == 0.0,
+        "Резкость при экспорте видео не поддерживается. Сбросьте резкость."
+    );
+    ensure!(
+        (0..COLOR_FIELDS).all(|i| color_field_value(&c, i).is_finite())
+            && (0.25..=4.0).contains(&c.gamma)
+            && (-3.0..=3.0).contains(&c.exposure),
+        "Недопустимые параметры цветокоррекции"
+    );
+
+    let slope = c.exposure.exp2() * c.contrast;
+    let offset = c.brightness;
+    let gain = [
+        1.0 + 0.25 * c.temperature,
+        1.0 - 0.25 * c.tint,
+        1.0 - 0.25 * c.temperature,
+    ];
+    let exponent = c.gamma.recip();
+    let channels = ["r", "g", "b"];
+    if c.saturation == 1.0
+        && c.shadows == 0.0
+        && c.highlights == 0.0
+        && c.filter == 0.0
+        && c.vignette == 0.0
+    {
+        // Independent channel transformations need only three 256-entry tables.
+        let lut = channels
+            .iter()
+            .zip(gain)
+            .map(|(ch, k)| {
+                format!("{ch}='round(255*pow(max(0,(val/255*{slope}+({offset}))*{k}),{exponent}))'")
+            })
+            .collect::<Vec<_>>()
+            .join(":");
+        return Ok(vec!["format=rgb24".into(), format!("lutrgb={lut}")]);
+    }
+
+    // One expression per output component. Separate integer filters would clip
+    // values before the highlights, sepia and vignette stages. Each expression
+    // initializes its own scratch slots 0..2 (RGB), 3..4 (raw and bounded
+    // luma), 5 (shadows/highlights gain) and 6 (pixel-center vignette).
+    let mut expr = String::new();
+    for (i, ch) in channels.iter().enumerate() {
+        expr.push_str(&format!("st({i},{ch}(X,Y)/255*{slope}+({offset}));"));
+    }
+    expr.push_str("st(3,ld(0)*0.2126+ld(1)*0.7152+ld(2)*0.0722);st(4,clip(ld(3),0,1));");
+    expr.push_str(&format!(
+        "st(5,(1+0.75*({})*(1-ld(4))^2)*(1+0.75*({})*ld(4)^2));",
+        c.shadows, c.highlights
+    ));
+    for (i, k) in gain.into_iter().enumerate() {
+        expr.push_str(&format!(
+            "st({i},pow(max(0,(ld(3)+(ld({i})-ld(3))*{})*ld(5)*{k}),{exponent}));",
+            c.saturation
+        ));
+    }
+    expr.push_str(&format!(
+        "st(6,1+({})*((2*X+1-W)^2+(2*Y+1-H)^2)/(W^2+H^2));",
+        c.vignette
+    ));
+    let mut geq = String::from("geq=interpolation=nearest");
+    let sepia = [
+        [0.393, 0.769, 0.189],
+        [0.349, 0.686, 0.168],
+        [0.272, 0.534, 0.131],
+    ];
+    for (i, (ch, [r, g, b])) in channels.iter().zip(sepia).enumerate() {
+        let mix = format!("ld(0)*{r}+ld(1)*{g}+ld(2)*{b}");
+        geq.push_str(&format!(
+            ":{ch}='{expr}round(clip((ld({i})+({mix}-ld({i}))*{})*ld(6),0,1)*255)'",
+            c.filter
+        ));
+    }
+    Ok(vec!["format=gbrp".into(), geq])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::video_export::{Control, Tools, process};
+
+    #[test]
+    fn neutral_bypasses_rgb_and_unsupported_edits_fail_closed() {
+        let neutral = ColorAdjustment::default();
+        assert!(filters(neutral).unwrap().is_empty());
+        assert!(
+            filters(ColorAdjustment {
+                sharpen: 0.1,
+                ..neutral
+            })
+            .is_err()
+        );
+        assert!(
+            filters(ColorAdjustment {
+                filter: f32::NAN,
+                ..neutral
+            })
+            .is_err()
+        );
+        assert!(
+            filters(ColorAdjustment {
+                gamma: 0.,
+                ..neutral
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg lavfi, lutrgb, geq and rawvideo"]
+    fn rgb_filters_match_point_math() -> Result<()> {
+        let tools = Tools::locate()?;
+        let frame = |vf: &str| {
+            let mut cmd = tools.ffmpeg();
+            cmd.args([
+                "-filter_threads",
+                "1",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=s=128x80",
+                "-vf",
+                vf,
+                "-pix_fmt",
+                "rgb24",
+                "-frames:v",
+                "1",
+                "-threads",
+                "1",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ]);
+            process::capture(
+                &mut cmd,
+                &Control::default(),
+                128 * 80 * 3,
+                std::time::Duration::from_secs(10),
+            )
+        };
+        let input = frame("null")?;
+        assert_eq!(input.len(), 128 * 80 * 3);
+        let simple = ColorAdjustment {
+            brightness: -0.12,
+            contrast: 0.82,
+            exposure: 0.95,
+            gamma: 2.1,
+            temperature: 0.47,
+            tint: -0.62,
+            ..Default::default()
+        };
+        let combined = ColorAdjustment {
+            saturation: 2.8,
+            shadows: 0.55,
+            highlights: -0.8,
+            filter: 0.64,
+            vignette: -0.6,
+            ..simple
+        };
+        for c in [simple, combined] {
+            let output = frame(&filters(c)?.join(","))?;
+            assert_eq!(output.len(), input.len());
+            let mut max_error = 0;
+            for (i, rgb) in input.as_chunks::<3>().0.iter().enumerate() {
+                let v =
+                    c.vignette_factor((i % 128) as f32 + 0.5, (i / 128) as f32 + 0.5, 128., 80.);
+                let reference = c.transform_rgb(rgb.map(|x| f32::from(x) / 255.), v);
+                for (j, value) in reference.into_iter().enumerate() {
+                    max_error =
+                        max_error.max(output[3 * i + j].abs_diff((255. * value).round() as u8));
+                }
+            }
+            eprintln!("RGB {c:?} max error {max_error} codes");
+            assert!(max_error <= 2);
+        }
+        Ok(())
+    }
+}
