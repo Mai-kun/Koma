@@ -433,7 +433,7 @@ pub fn make_proxy_image(mut decoded: DecodedImage) -> DecodedImage {
             decoded.is_proxy = true;
             decoded.proxy_width = pw;
             decoded.proxy_height = ph;
-            decoded.pixels = Arc::new(Pixels::U8(dst.buffer().to_vec()));
+            decoded.pixels = Arc::new(Pixels::U8(dst.into_vec()));
         }
     }
     decoded

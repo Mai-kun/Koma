@@ -440,6 +440,33 @@ impl Playlist {
         self.items.iter().position(|m| m.path == path)
     }
 
+    /// Ordered, non-wrapping subset for prefetch. During an asynchronous
+    /// playlist replacement the displayed file can differ from the cursor.
+    pub fn image_window(&self, path: &Path, radius: usize) -> Vec<PathBuf> {
+        let Some(center) = Some(self.index)
+            .filter(|_| self.current().is_some_and(|item| item.path == path))
+            .or_else(|| self.index_of(path))
+        else {
+            return Vec::new();
+        };
+        let image = |item: &MediaFile| (item.kind == MediaKind::Image).then(|| item.path.clone());
+        let mut paths: Vec<_> = self.items[..center]
+            .iter()
+            .rev()
+            .filter_map(image)
+            .take(radius)
+            .collect();
+        paths.reverse();
+        paths.push(path.to_owned());
+        paths.extend(
+            self.items[center + 1..]
+                .iter()
+                .filter_map(image)
+                .take(radius),
+        );
+        paths
+    }
+
     /// Все элементы плейлиста (лента миниатюр).
     pub fn items(&self) -> &[MediaFile] {
         &self.items
@@ -605,6 +632,32 @@ mod tests {
         std::fs::write(&p, b"hello world this is text").unwrap();
         assert_eq!(classify(&p), None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn image_window_skips_other_media_and_handles_a_stale_cursor() {
+        let playlist = Playlist {
+            items: (0..10_000)
+                .map(|i| MediaFile {
+                    path: PathBuf::from(i.to_string()),
+                    kind: if i % 2 == 0 {
+                        MediaKind::Image
+                    } else {
+                        MediaKind::Audio
+                    },
+                })
+                .collect(),
+            index: 5000,
+            ..Default::default()
+        };
+        let window = |p: &str| playlist.image_window(Path::new(p), 2);
+        assert_eq!(
+            window("5000"),
+            ["4996", "4998", "5000", "5002", "5004"].map(PathBuf::from)
+        );
+        assert_eq!(window("0"), ["0", "2", "4"].map(PathBuf::from));
+        assert_eq!(window("9998"), ["9994", "9996", "9998"].map(PathBuf::from));
+        assert!(window("gone").is_empty());
     }
 
     #[test]

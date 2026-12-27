@@ -831,17 +831,11 @@ fn spawn_prefetch(
     else {
         return;
     };
-    let paths: Vec<PathBuf> = {
-        let pl = playlist.borrow();
-        pl.items()
-            .iter()
-            .filter(|m| m.kind == router::MediaKind::Image)
-            .map(|m| m.path.clone())
-            .collect()
-    };
+    const RADIUS: usize = 2;
+    let paths = playlist.borrow().image_window(&cur, RADIUS);
     // Новое поколение: задачи прошлых переключений перестают быть нужными при смене фото.
     cache.prepare_for_target(&cur);
-    let neighbors = cache.missing_neighbors(&paths, &cur, 2);
+    let neighbors = cache.missing_neighbors(&paths, &cur, RADIUS);
     if !neighbors.is_empty() {
         tracing::debug!(target: "app", count = neighbors.len(), current = %cur.display(), "предзагрузка: задачи соседей (+1, +2, -1, -2)");
     }

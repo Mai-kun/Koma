@@ -936,7 +936,7 @@ pub fn resize_pixels(
             let src = fir::images::ImageRef::new(width, height, v, fir::PixelType::U8x4)?;
             let mut dst = fir::images::Image::new(dst_w, dst_h, fir::PixelType::U8x4);
             resizer.resize(&src, &mut dst, &options)?;
-            Ok(Pixels::U8(dst.buffer().to_vec()))
+            Ok(Pixels::U8(dst.into_vec()))
         }
         Pixels::U16(v) => {
             let src = fir::images::ImageRef::new(
@@ -1018,11 +1018,10 @@ pub fn blurred_thumbnail(
     let options = fir::ResizeOptions::default()
         .resize_alg(fir::ResizeAlg::Interpolation(fir::FilterType::Bilinear));
     fir::Resizer::new().resize(&src, &mut dst, &options)?;
-    let small = dst.buffer().to_vec();
 
     // Радиус блюра пропорционален миниатюре; 3 прохода box ≈ гауссиана.
     let radius = (tw.max(th) / 32).clamp(2, 8) as usize;
-    let mut buf = small;
+    let mut buf = dst.into_vec();
     for _ in 0..3 {
         box_blur_pass(&mut buf, tw as usize, th as usize, radius, true);
         box_blur_pass(&mut buf, tw as usize, th as usize, radius, false);
