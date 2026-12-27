@@ -242,3 +242,5 @@ Opening the export panel first triggers version and capability checks on a worke
 ## Candidate builds
 
 Follow the [distribution recipe](docs/DISTRIBUTION.md) after the locked release. Windows packaging uses PowerShell 7.4+, .NET Framework 4.8 x64 csc and Python 3.14+ for Zstandard archives. These build tools are separate from the application runtime. Use [native recipes](packaging/linux/README.md) for Arch or Ubuntu 24.04. Linux builds now use the locked zbus dependency for session controls. Hosted workflows and private release controls are described in [RELEASING.md](docs/RELEASING.md).
+
+For Windows distribution use a fresh staged PowerShell session. After the development checks and before the managed locked release build, dot-source `. ./scripts/release_paths.ps1`. This remaps local Rust source paths for the workspace and profile, including Cargo dependencies. It changes compilation fingerprints, so allow a full release build. Do not mix existing Rust flags into this profile. Inspect the built executable and prebuilt DLLs for residual build paths independently. See [release controls](docs/RELEASING.md).

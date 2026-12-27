@@ -60,5 +60,6 @@ cargo check --locked --all-targets
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 python -B -m unittest discover -s scripts
+. ./scripts/release_paths.ps1
 cargo build --locked --release
 Get-FileHash -LiteralPath target/release/media-player.exe
