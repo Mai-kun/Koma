@@ -70,7 +70,17 @@ component PickerFormatRow inherits Rectangle {
 
 export component MainWindow inherits Window {
     background: transparent;
-    title: "media-player";
+    title: "Koma";
+    icon: @image-url("../packaging/assets/Koma.svg");
+    callback transport-command();
+    callback transport-refresh(bool);
+    out property <bool> transport-blocked: root.unsaved-open || root.export-modal || root.settings-open
+        || root.audio-export-open || root.audio-tags-open || root.audio-edit-open || root.video-crop-open
+        || root.batch-open || root.rename-open || root.save-open || root.overwrite-open || root.edit-busy;
+    changed playing => { root.transport-refresh(true); }
+    changed media-mode => { root.transport-refresh(true); }
+    changed duration-sec => { root.transport-refresh(true); }
+    changed position-sec => { if !root.playing { root.transport-refresh(true); } }
     // Кастомное имя: `no-frame` - встроенное свойство Window.
     in-out property <bool> frameless: false;
     no-frame: root.frameless;

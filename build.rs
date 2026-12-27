@@ -56,6 +56,7 @@ fn main() -> Result<()> {
 
     let target = std::env::var("TARGET")?;
     if target.ends_with("windows-msvc") {
+        windows_resources()?;
         // Slint window construction overflows the default 1 MiB main stack.
         // Reserve virtual space only. The linker keeps the default commit size.
         println!("cargo:rustc-link-arg-bins=/STACK:8388608");
@@ -211,5 +212,78 @@ fn generate_bindings(include_dirs: &[String]) -> Result<()> {
     ass.write_to_file(out_dir.join("libass_bindings.rs"))
         .context("запись libass_bindings.rs")?;
 
+    Ok(())
+}
+
+fn windows_resources() -> Result<()> {
+    use std::{env, fs, process::Command};
+
+    println!("cargo:rerun-if-changed=packaging/assets/Koma.ico");
+    println!("cargo:rerun-if-env-changed=KOMA_RC");
+    let rc = if let Some(path) = env::var_os("KOMA_RC") {
+        let path = PathBuf::from(path);
+        anyhow::ensure!(path.is_absolute(), "KOMA_RC must be absolute");
+        path
+    } else {
+        let bin = PathBuf::from(
+            env::var_os("ProgramFiles(x86)").context("Set KOMA_RC to the Windows SDK rc.exe")?,
+        )
+        .join("Windows Kits/10/bin");
+        fs::read_dir(bin)?
+            .filter_map(|entry| entry.ok().map(|e| e.path().join("x64/rc.exe")))
+            .filter(|file| file.is_file())
+            .max()
+            .context("Install the Windows SDK or set KOMA_RC to rc.exe")?
+    };
+    let out = PathBuf::from(env::var_os("OUT_DIR").context("Missing OUT_DIR")?);
+    let source = out.join("Koma.rc");
+    let resource = out.join("Koma.res");
+    let version = env!("CARGO_PKG_VERSION");
+    let numbers = format!(
+        "{},{},{},0",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH")
+    );
+    fs::write(
+        &source,
+        format!(
+            r#"1 ICON "packaging/assets/Koma.ico"
+1 VERSIONINFO
+FILEVERSION {numbers}
+PRODUCTVERSION {numbers}
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "Koma\0"
+      VALUE "FileVersion", "{version}\0"
+      VALUE "InternalName", "org.koma.Koma\0"
+      VALUE "OriginalFilename", "Koma.exe\0"
+      VALUE "ProductName", "Koma\0"
+      VALUE "ProductVersion", "{version}\0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+"#
+        ),
+    )?;
+    let status = Command::new(rc)
+        .args(["/nologo", "/fo"])
+        .arg(&resource)
+        .arg(source)
+        .status()?;
+    anyhow::ensure!(
+        status.success(),
+        "Windows resource compilation failed: {status}"
+    );
+    println!("cargo:rustc-link-arg-bins={}", resource.display());
     Ok(())
 }

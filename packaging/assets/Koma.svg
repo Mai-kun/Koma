@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Koma</title>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="#192743"/>
+  <path d="M56 52H88V106L146 52H192L112 128L192 204H146L88 150V204H56Z" fill="#f3f6ff"/>
+  <path d="M151 94L211 128L151 162Z" fill="#53e5c4"/>
+</svg>

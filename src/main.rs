@@ -50,6 +50,8 @@ mod resources;
 mod router;
 mod settings;
 mod storage;
+#[cfg(any(windows, target_os = "linux"))]
+mod transport;
 mod video_export;
 mod video_tools;
 
@@ -3355,6 +3357,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 underruns_last.set(underruns);
             }
 
+            ui.invoke_transport_refresh(false);
             // Таймлайн - только когда HUD видим и трек играет.
             if ui.get_playing()
                 && !ui.get_has_video()
@@ -7122,6 +7125,14 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         });
     }
     ui.show()?;
+    #[cfg(any(windows, target_os = "linux"))]
+    transport::install(
+        &ui,
+        image_generation.clone(),
+        current_media.clone(),
+        playlist.clone(),
+        fs_busy.clone(),
+    );
 
     // Явный курсор по умолчанию на старте (Wayland может дать произвольный).
     ui.window().with_winit_window(|w| {

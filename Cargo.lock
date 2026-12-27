@@ -2726,6 +2726,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
+ "windows",
+ "zbus",
  "zune-core",
  "zune-image",
 ]
