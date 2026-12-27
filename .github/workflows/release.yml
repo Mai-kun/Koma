@@ -1,0 +1,112 @@
+name: Prepare Koma draft
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        type: choice
+        options: [stable, preview]
+        required: true
+      authorize_draft:
+        description: Authorize a draft after owner licensing and artifact review
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency: draft-${{ github.ref }}
+
+jobs:
+  candidate:
+    if: github.repository == 'Mai-kun/Koma' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.14'
+      - name: Verify and assemble candidate
+        shell: pwsh
+        env:
+          KEY_PIN: ${{ vars.KOMA_PUBLIC_SHA256 }}
+          PUBLIC_XML: ${{ vars.KOMA_UPDATE_PUBLIC_XML }}
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (!$env:PUBLIC_XML -or $env:PUBLIC_XML -notmatch '^<RSAKeyValue><Modulus>[a-zA-Z0-9+/=]+</Modulus><Exponent>[a-zA-Z0-9+/=]+</Exponent></RSAKeyValue>$') {
+            throw 'Configure public-only KOMA_UPDATE_PUBLIC_XML'
+          }
+          if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($env:PUBLIC_XML))) -ne $env:KEY_PIN) { throw 'Unexpected key' }
+          [IO.File]::WriteAllText("$PWD/public.xml", $env:PUBLIC_XML)
+          $revision = git rev-parse HEAD
+          if ($revision -cne $env:GITHUB_SHA) { throw 'Unexpected revision' }
+          . ./scripts/ci_windows.ps1
+          ./scripts/candidate.ps1 -Revision $revision -Prefix target/msvc -Out target/candidate -Trust public.xml
+          python -B scripts/release_manifest.py target/candidate target/draft $revision $env:CHANNEL $env:GITHUB_REF_NAME
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: draft-inputs
+          path: target/draft
+          if-no-files-found: error
+          retention-days: 7
+
+  # Require reviewer protection on this environment. No project code or
+  # binary from the candidate runs with a write token or private signing key.
+  draft:
+    needs: candidate
+    if: inputs.authorize_draft
+    environment: koma-draft
+    permissions:
+      contents: write
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: draft-inputs
+          path: stage
+      - name: Verify reviewed files and create draft only
+        shell: pwsh
+        working-directory: stage
+        env:
+          PUBLIC_XML: ${{ vars.KOMA_UPDATE_PUBLIC_XML }}
+          KEY_PIN: ${{ vars.KOMA_PUBLIC_SHA256 }}
+          APPROVED: ${{ secrets.KOMA_APPROVED_SUMS_SHA256 }}
+          SIGNATURE: ${{ secrets.KOMA_MANIFEST_SIGNATURE }}
+          CHANNEL: ${{ inputs.channel }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $pub = [Text.Encoding]::UTF8.GetBytes($env:PUBLIC_XML)
+          if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($pub)) -ne $env:KEY_PIN) { throw 'Unexpected key' }
+          if ((Get-FileHash SHA256SUMS.txt).Hash -ne $env:APPROVED) { throw 'No approval for these artifacts' }
+          $rsa = [Security.Cryptography.RSA]::Create()
+          $rsa.FromXmlString($env:PUBLIC_XML)
+          $sig = [Convert]::FromBase64String($env:SIGNATURE)
+          $bytes = [IO.File]::ReadAllBytes("$PWD/update-manifest.json")
+          if ($rsa.KeySize -lt 3072 -or !$rsa.VerifyData($bytes, $sig, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)) {
+            throw 'Invalid offline signature'
+          }
+          $m = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
+          if ($m.repository -cne 'Mai-kun/Koma' -or $m.revision -cne $env:GITHUB_SHA -or $m.channel -cne $env:CHANNEL -or
+              "v$($m.version)" -cne $env:GITHUB_REF_NAME -or $m.version -cnotmatch '^[0-9][A-Za-z0-9.+-]*$') { throw 'Candidate mismatch' }
+          $stem = "Koma-$($m.version)-windows-x64"
+          $names = @("$stem-setup.exe","$stem-portable.zip","THIRD-PARTY-NOTICES.txt","update-manifest.json","NOTES.md")
+          $lines = Get-Content SHA256SUMS.txt
+          foreach ($name in $names) {
+            $hash = (Get-FileHash -LiteralPath $name).Hash.ToLowerInvariant()
+            if ($lines -cnotcontains "$hash  $name") { throw "Checksum mismatch for $name" }
+          }
+          if ($m.installer -cne $names[0] -or $m.sha256 -ne (Get-FileHash $names[0]).Hash -or $m.size -ne (Get-Item $names[0]).Length) { throw 'Installer mismatch' }
+          [IO.File]::WriteAllBytes("$PWD/update-manifest.sig", $sig)
+          $hash = (Get-FileHash update-manifest.sig).Hash.ToLowerInvariant()
+          Add-Content SHA256SUMS.txt "$hash  update-manifest.sig" -Encoding utf8NoBOM
+          $assets = $names + @("update-manifest.sig","SHA256SUMS.txt")
+          $flags = @('--draft','--verify-tag','--repo','Mai-kun/Koma','--target',$env:GITHUB_SHA,'--notes-file','NOTES.md','--title',"Koma $($m.version)")
+          if ($env:CHANNEL -eq 'preview') { $flags += '--prerelease' }
+          gh release create $env:GITHUB_REF_NAME @flags @assets
