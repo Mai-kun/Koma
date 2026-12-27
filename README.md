@@ -73,7 +73,7 @@ See [architecture](docs/ARCHITECTURE.md) for ownership, [design](docs/DESIGN.md)
 
 ## Local candidates
 
-See [distribution](docs/DISTRIBUTION.md) for portable use, per-user setup, Default Apps and native Linux recipes. The [Wave 07 record](docs/WAVE-07.md) distinguishes local verification from release readiness. GitHub installer availability, authenticated automatic updates and supported default-app selection are mandatory first-release gates. No public release is authorized.
+See [distribution](docs/DISTRIBUTION.md) for portable use, per-user setup, Default Apps and native Linux recipes. The [Wave 07 record](docs/WAVE-07.md) distinguishes local verification from release readiness. GitHub installer availability, authenticated automatic updates and supported default-app selection are mandatory first-release gates. Public release remains gated. See [Wave 08](docs/WAVE-08.md) for current evidence and the [Windows guide](docs/DISTRIBUTION.md) for installed defaults.
 
 ## License
 

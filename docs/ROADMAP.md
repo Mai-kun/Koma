@@ -166,3 +166,12 @@ Finish P0 verification first. Complete existing toolbars, inspector, A/B, tracks
 The [Wave 07 matrix](WAVE-07.md) tracks Windows DLL provenance, portable ZIP, installer, file associations and SMTC separately from Linux build, Wayland, X11, dialogs, DnD, MPRIS, VA-API and packages. It also tracks filesystem and FFprobe compatibility, CI, licenses, clean-machine coverage, performance and reliability. Preserve P01–P10, R01–R09 and D01 until each has its own acceptance evidence.
 
 The first release requires a verified GitHub installer, authenticated automatic upgrades and supported default application selection. Before launch, resolve licensing and access, sign and verify releases, test real installation and recovery on disposable systems, close critical defects and run controlled performance gates. The recommended next review covers release candidates, UX polish, accessibility, localization consistency, documentation and owner decisions. No later wave starts automatically.
+
+## Wave 08 · Windows preview qualification
+
+See [Wave 08](WAVE-08.md) for what was actually tested. Retain all earlier functionality, restrictions and deferred features.
+
+* Two Windows x64 internal builds, default update policy for new installed profiles, pinned production verifier, protected release checks and local upgrade verification are implemented. Daily use and public preview qualification remain blocked. Every distributed version needs authenticated metadata.
+* Preserve the private remote until exposure review and an explicitly authorized history disposition. Koma-owned work uses GPL-3.0-only. Complete native source and rights review, independent installer bootstrap and hosted release controls before any distribution.
+* Demonstrate both actual releases, anonymous retrieval and automatic safe-exit upgrade on a separate clean Windows desktop. Confirm Explorer and Windows consent, upgrade, removal and retained data. Keep automatic update and user-choice controls accessible.
+* Retain P01–P10, R01–R09 and D01. Stable acceptance still needs controlled timing, hardware and long-session verification. Native Linux desktop, VA-API and Linux distribution remain independently unqualified. No stable release or subsequent wave is implied.

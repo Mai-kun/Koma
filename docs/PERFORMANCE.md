@@ -162,3 +162,9 @@ For [Wave 05](WAVE-05.md) report elapsed time, output duration, throughput, canc
 ## Wave 07
 
 See [package verification](WAVE-07.md). Keep startup at 250/350/500 ms, navigation at 10 ms, steady-state losses below 0.1% and the 20 ms clock aim. Short runs and loaded-host comparisons cannot replace admitted measurements. Update policies use a one-shot timer and a bounded helper outside startup. No acceptance target was relaxed.
+
+## Wave 08 · Windows RC2
+
+The two quiet-host checks consumed 60.23 seconds. Across 12 five-second windows the aggregate CPU range was 28.98–99.19%. No 60-second run was launched. All three diagnostic startup pairs were rejected. At 800×600 on the 144 Hz GTX 1660 SUPER desktop, Wave 07 and RC2 respectively recorded 437 and 788 ms for the image, 1068 and 529 ms for software video, 934 and 1078 ms for D3D11VA. These are isolated first-media render observations under contention. They cannot establish a change or an accepted median.
+
+For 24 cached navigation totals per build in alternating order, the Wave 07 median, nearest-rank p95 and maximum were 12.305, 21.69 and 21.70 ms. RC2 recorded 9.965, 11.65 and 11.76 ms. Estimated background CPU exceeded 75% in all four processes. Treat the results as diagnostic. No threshold is waived. All six controlled targets remain open. See [Wave 08](WAVE-08.md).

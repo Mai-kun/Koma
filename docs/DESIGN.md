@@ -122,3 +122,5 @@ The worker launches tools by absolute path with structured arguments and restric
 ## System actions
 
 OS playback actions target the current session and remain subject to modal and unsaved-edit checks. Updates never initiate a close or cancel active media work. Only a successful guarded close can authorize the pending installer. Default app selection always belongs to the user. See [distribution](DISTRIBUTION.md).
+
+The empty window exposes Settings alongside Open. Settings actions have keyboard focus outlines and semantic labels. General groups Default Apps, channel, policy, verification status, pending installation and About. Keep cancellation distinct from disabling future checks. The OS owns final default-app consent. The interface remains primarily Russian. Accessibility semantics require separate assistive-technology qualification.

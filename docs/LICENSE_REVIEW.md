@@ -47,3 +47,7 @@ These are 15 upstream collections and one standard reference. Zero missing text 
 - Inspect all embedded SVGs under `ui/icons` and the package icon for provenance and attribution. No standalone application font assets were identified in the initial tracked tree. System font lookup, font libraries, subtitle attachments and any embedded toolkit resources require separate checks. Do not bundle arbitrary fonts from the workstation.
 
 Recheck the inventory when Cargo features, the lock, native archives, icons, toolchains or installer payload change. A manifest hash verifies file identity only. Open licensing questions and missing source materials remain release gates.
+
+## Wave 08 provenance check
+
+The Windows graph includes 340 registry archives verified against the lockfile plus vendored Winit. For FFmpeg, all 223 file payloads including the seven playback DLLs matched the upstream Windows LGPL x64 shared artifact at [autobuild-2026-12-19-13-21](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-12-19-13-21). The upstream archive SHA-256 was 39079964544096420d8584e7fe4e2f793b41b161adf771b3de2b38ae926c18bb. The staged container had different bytes. The build recipe snapshot was 0b392d468c422feddf541738819e53fcc5a857c4. Matching payloads and recording recipes improves provenance. It does not complete the exact corresponding-source set or clear all linked components, applicable codec rights or redistribution territories. Keep binary distribution blocked.

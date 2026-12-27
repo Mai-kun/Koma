@@ -182,7 +182,7 @@ No successful Koma launch means no before/after startup, idle, frame pacing, res
 From the repository on this Windows workstation, use balanced BuildMgr. Set up compatible native headers and libraries using [BUILDING.md](../BUILDING.md) first.
 
 ```powershell
-$mgr = '%LOCALAPPDATA%/BuildMgr/buildmgr.exe'
+$mgr = Join-Path $env:LOCALAPPDATA 'BuildMgr/buildmgr.exe'
 & $mgr run --agent codex cargo check --locked
 & $mgr run --agent codex cargo test --locked
 & $mgr run --agent codex cargo clippy --locked --all-targets -- -D warnings
@@ -287,3 +287,9 @@ Run the locked test suite, including preferences, storage, shortcuts, window_sta
 ## Wave 07 packages
 
 Use [DISTRIBUTION.md](DISTRIBUTION.md) and [UPDATES.md](UPDATES.md). Run python -B -m unittest discover -s scripts. Compile packaging/windows/UpdateTests.cs with GitHub.cs, Trust.cs and SemVer.cs as in scripts/candidate.ps1. Compile Shell.cs with SHELL_TEST and Microsoft.CSharp to test the installed extension list against a unique temporary registry key. Never point tests at a real profile, registration or installation. Test-only offline helpers replace GitHub.cs with tests/Offline.cs, define UPDATE_TEST and embed a public key from tests/TestSigner.cs. Keep those helpers out of all packages. Use separate disposable roots and verify the installed hashes before and after each failure.
+
+## Windows release gates
+
+Run the locked checks, prebuilt fixtures and color probes in the staged environment. Run `python -B -m unittest discover -s scripts` and `./scripts/sign_update.ps1 -Action SelfTest`. Run the candidate workflow described in [distribution](DISTRIBUTION.md) and `python -B packaging/windows/tests/lifecycle.py SETUP FRESH_DIRECTORY`. This last test uses an isolated setup root. Verify prerequisites, missing runtime, delayed helper after uninstall, duplicate update, interrupted extraction, creation failure on restart, interrupted swaps, rollback, refusal of unrelated files and preservation at uninstall. Test SHELL_TEST only in its synthetic registry tree.
+
+Production requires fresh Windows without developer tooling or private credentials. Obtain RC1 anonymously from the approved public release, authenticate it independently, install and check Start Menu, Installed Apps, Explorer, Open With and consent for each category. Leave update preferences untouched. Verify that RC2 arrives through the real feed, stays pending during unsaved edits and export and installs on normal exit. Compare embedded versions, preserved files, history, shortcuts, presets and associations, then verify restart, playback, export and uninstall. Repeat negative authentication and downgrade cases with isolated lab keys. An offline feed cannot complete the production test. See [Wave 08](WAVE-08.md).
