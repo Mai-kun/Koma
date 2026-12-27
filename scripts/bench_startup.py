@@ -72,6 +72,13 @@ def startup_marks(log, mode, row):
         if mode == "hw":
             window = text.find('phase="ui: окно Slint создано')
             device = text.find('phase="video: device open started"')
+            # Threads can log out of order after taking monotonic samples.
+            windows = [m["elapsed_us"] for m in row["trace"]
+                       if m["phase"].startswith("ui: окно Slint создано")]
+            devices = [m["elapsed_us"] for m in row["trace"]
+                       if m["phase"] == "video: device open started"]
+            if windows and devices:
+                window, device = min(windows), min(devices)
             if window < 0 or device <= window:
                 raise RuntimeError(f"Expected Slint window creation before D3D11 open in {log}")
 

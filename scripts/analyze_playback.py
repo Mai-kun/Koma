@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 import re
 import statistics
+import subprocess
 
 
 def validate_backend(text, mode):
@@ -21,6 +22,48 @@ def distribution(values):
     data = sorted(values)
     return dict(n=len(data), median=statistics.median(data),
                 p95=data[math.ceil(.95 * len(data)) - 1], maximum=data[-1])
+
+
+def audit_identities(text, expected, start, end):
+    """Match the fixture's presentation timestamps, independently of draw clock."""
+    ids = [pts for pts in expected if start <= pts < end]
+    if not ids or ids != sorted(set(ids)):
+        raise ValueError("Missing or non-unique source frame identities")
+    drawn, late = [], []
+    serials = set()
+    for line in text.splitlines():
+        if "koma_frame:" not in line:
+            continue
+        if "stale generation" in line:
+            raise ValueError("Stale generation in continuous playback")
+        if "video underlay" not in line and "late replacement" not in line:
+            continue
+        fields = dict(re.findall(r"(\w+)=(-?\d+)", line))
+        serials.add(fields.get("serial"))
+        pts = int(fields["pts_us"])
+        if start <= pts < end:
+            if "late replacement" in line:
+                late.append(pts)
+            elif not drawn or drawn[-1] != pts:
+                drawn.append(pts)
+    if len(serials) != 1 or None in serials or drawn != sorted(drawn):
+        raise ValueError("Discontinuous frame identities")
+    observed = set(drawn + late)
+    return dict(expected=len(ids), drawn=len(drawn), late=late,
+                missing=sorted(set(ids) - observed), unexpected=sorted(observed - set(ids)),
+                duplicates=len(drawn) + len(late) - len(observed))
+
+
+def source_pts(clip):
+    # Fixed Matroska controls have a zero origin and millisecond PTS.
+    result = subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+        "stream=time_base,start_pts:frame=best_effort_timestamp", "-of", "json", clip])
+    data = json.loads(result)
+    stream, = data["streams"]
+    if stream["time_base"] != "1/1000" or stream["start_pts"] != 0:
+        raise ValueError("Unexpected fixture time base or origin")
+    return [int(frame["best_effort_timestamp"]) * 1000 for frame in data["frames"]]
 
 
 def analyze(text, start, end):

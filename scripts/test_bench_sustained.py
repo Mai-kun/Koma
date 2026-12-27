@@ -33,6 +33,41 @@ class SustainedTest(unittest.TestCase):
             guard = bench.preflight(desktop, "sw", budget, log)
         return guard, [json.loads(line) for line in log.getvalue().splitlines()]
 
+    def test_identity_audit_detects_sparse_trace_and_boundary_losses(self):
+        from analyze_playback import audit_identities
+        line = "koma_frame: video underlay serial=1 pts_us=2 clock_us=2\n"
+        trace = line * 2 + "koma_frame: late replacement serial=1 pts_us=4 clock_us=5\n"
+        audit = audit_identities(trace, [1, 2, 3, 4, 5], 2, 5)
+        self.assertEqual(audit, dict(expected=3, drawn=1, late=[4], missing=[3],
+                                     unexpected=[], duplicates=0))
+        with self.assertRaises(ValueError):
+            audit_identities(trace + line.replace("serial=1", "serial=2"), [2], 2, 5)
+
+    def test_missing_source_frame_prevents_pass(self):
+        row = dict(guard=dict(quiet=True), runner=dict(exit=0), cpu=dict(background_pct=5),
+                   metrics=dict(changed_pts=1, drops=0, unclassified=0),
+                   identities=dict(expected=3600, late=[], missing=[3], duplicates=0, unexpected=[]))
+        bench.classify(row)
+        self.assertFalse(row["admitted"])
+        self.assertIn("validation_failed", row["reasons"])
+
+    def test_skip_loaded_cases_without_launching(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            out = root / "results"
+            for name in ("koma", "1280x720-60.mkv", "1920x1080-60.mkv"):
+                (root / name).touch()
+            args = ["bench", str(out), d, "--exe", str(root / "koma"), "--require-quiet"]
+            with patch("sys.argv", args), patch.object(bench, "Desktop"), \
+                    patch.object(bench, "source_pts", return_value=[0]), \
+                    patch.object(bench, "preflight", return_value=dict(quiet=False, waited_s=30)), \
+                    patch.object(bench, "invoke") as launch:
+                self.assertEqual(bench.main(), 2)
+                launch.assert_not_called()
+            self.assertEqual(len((out / "results.jsonl").read_text().splitlines()), 4)
+
     def test_hot_sample_resets_streak(self):
         guard, records = self.simulate([10, 23] + [22] * 6, 50)
         self.assertTrue(guard["quiet"])
@@ -45,7 +80,8 @@ class SustainedTest(unittest.TestCase):
 
     def test_admission_is_independent_of_drop_rate(self):
         row = dict(guard=dict(quiet=True), runner=dict(exit=0), cpu=dict(background_pct=25),
-                   metrics=dict(changed_pts=999, drops=1))
+                   metrics=dict(changed_pts=999, drops=1, unclassified=0),
+                   identities=dict(expected=1001, late=[1], missing=[], unexpected=[], duplicates=0))
         bench.classify(row)
         self.assertTrue(row["admitted"])
         self.assertFalse(row["below_drop_limit"])

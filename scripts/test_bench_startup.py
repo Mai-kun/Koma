@@ -42,6 +42,16 @@ class BenchTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bench.startup_marks(log, "hw", {})
 
+    def test_device_order_uses_monotonic_time_across_threads(self):
+        log = self.args.output / "test.log"
+        window = SLINT.rstrip() + " elapsed_us=300000 thread=ThreadId(1)\n"
+        device = DEVICE.rstrip() + " elapsed_us=305000 thread=ThreadId(2)\n"
+        log.write_text(device + window + HW + RENDER, encoding="utf-8")
+        bench.startup_marks(log, "hw", {})
+        log.write_text(window + device.replace("305000", "299000") + HW + RENDER, encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            bench.startup_marks(log, "hw", {})
+
     def test_host_accounting_and_admission(self):
         self.assertEqual(bench.cpu_load((100, 200), (150, 300)), 50)
         self.assertEqual(bench.cpu_load((100, 200), (150, 300), 15), 35)

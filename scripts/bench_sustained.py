@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 
+from analyze_playback import audit_identities, source_pts
 from bench_startup import Desktop, cpu_load
 
 SAMPLE_SECONDS = 5
@@ -55,7 +56,10 @@ def invoke(script, args, destination):
 
 def classify(row):
     reasons = []
-    if row["runner"]["exit"] or "cpu" not in row or "metrics" not in row:
+    ids = row.get("identities", {})
+    if (row["runner"]["exit"] or "cpu" not in row or "metrics" not in row
+            or row["metrics"]["unclassified"] != 0
+            or not ids or ids["missing"] or ids["unexpected"] or ids["duplicates"]):
         reasons.append("validation_failed")
     if not row["guard"]["quiet"]:
         reasons.append("no_quiet_preflight")
@@ -64,7 +68,9 @@ def classify(row):
     row.update(reasons=reasons, admitted=not reasons)
     if "metrics" in row:
         m = row["metrics"]
-        row["below_drop_limit"] = 1000 * m["drops"] < m["drops"] + m["changed_pts"]
+        row["below_drop_limit"] = (
+            1000 * m["drops"] < m["drops"] + m["changed_pts"]
+            and bool(ids) and 1000 * len(ids["late"]) < ids["expected"])
 
 
 def main():
@@ -72,19 +78,30 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("media", type=Path)
     parser.add_argument("--exe", type=Path, default=Path("target/release/media-player.exe"))
+    parser.add_argument("--preflight-budget-s", type=int, default=1200)
+    parser.add_argument("--require-quiet", action="store_true",
+                        help="Skip a launch if the six-sample preflight fails")
     args = parser.parse_args()
+    if not 0 <= args.preflight_budget_s <= 1200:
+        parser.error("Preflight budget must be 0..1200 seconds")
     out = args.output
     cases = [(mode, args.media / f"{size}-60.mkv")
              for size in ("1280x720", "1920x1080") for mode in ("sw", "hw")]
     desktop = Desktop()
     files = dict.fromkeys([args.exe, *(clip for _, clip in cases)])
     metadata = dict(sha256={str(path): digest(path) for path in files},
-                    preflight_budget_s=1200, max_host_pct=HOST_LIMIT,
+                    preflight_budget_s=args.preflight_budget_s, require_quiet=args.require_quiet, max_host_pct=HOST_LIMIT,
                     required_consecutive_samples=STREAK, sample_s=SAMPLE_SECONDS,
                     max_background_pct=BACKGROUND_LIMIT, media_interval_s=[2, 62],
                     cpu_interval_s=64)
     out.mkdir(parents=True, exist_ok=False)
     (out / "settings.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    # Decode once per input before admission, outside the measurement.
+    sources = {}
+    for _, clip in cases:
+        if clip not in sources:
+            sources[clip] = source_pts(clip)
+            (out / f"{clip.stem}.pts.json").write_text(json.dumps(sources[clip]), encoding="utf-8")
     remaining = metadata["preflight_budget_s"]
     rows = []
     with (out / "preflight.jsonl").open("x", encoding="utf-8") as history, \
@@ -95,7 +112,14 @@ def main():
             # Share the remaining preflight allowance evenly, carrying unused time forward.
             guard = preflight(desktop, key, remaining / (len(cases) - index), history)
             remaining = max(0, remaining - guard["waited_s"])
-            row = dict(case=key, guard=guard, launch_unix_s=time.time())
+            if args.require_quiet and not guard["quiet"]:
+                row = dict(case=key, guard=guard, launched=False, admitted=False,
+                           reasons=["no_quiet_preflight"])
+                print(json.dumps(row), file=results, flush=True)
+                print(json.dumps(row), flush=True)
+                rows.append(row)
+                continue
+            row = dict(case=key, guard=guard, launched=True, launch_unix_s=time.time())
             row["runner"] = invoke("bench_playback", [dest, clip, "--mode", mode, "--exe", args.exe],
                                    out / f"{key}.runner.log")
             trace = dest / f"{key}.log"
@@ -107,6 +131,12 @@ def main():
                 row["analysis"] = invoke("analyze_playback", ["--seconds", 60, trace], stats)
                 if row["analysis"]["exit"] == 0:
                     row["metrics"] = json.loads(stats.read_text(encoding="utf-8"))
+                    try:
+                        row["identities"] = audit_identities(
+                            trace.read_text(encoding="utf-8", errors="replace"),
+                            sources[clip], 2_000_000, 62_000_000)
+                    except (KeyError, ValueError) as error:
+                        row["identity_error"] = str(error)
             classify(row)
             print(json.dumps(row), file=results, flush=True)
             print(json.dumps(row), flush=True)
