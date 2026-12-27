@@ -47,29 +47,57 @@ pub(super) fn filters(c: ColorAdjustment) -> Result<Vec<String>> {
         return Ok(vec!["format=rgb24".into(), format!("lutrgb={lut}")]);
     }
 
-    // One expression per output component. Separate integer filters would clip
-    // values before the highlights, sepia and vignette stages. Each expression
-    // initializes its own scratch slots 0..2 (RGB), 3..4 (raw and bounded
-    // luma), 5 (shadows/highlights gain) and 6 (pixel-center vignette).
-    let mut expr = String::new();
-    for (i, ch) in channels.iter().enumerate() {
-        expr.push_str(&format!("st({i},{ch}(X,Y)/255*{slope}+({offset}));"));
+    // geq evaluates each plane separately. Only sepia needs all three
+    // corrected channels. Preserve the lower gamma clamp and round only once.
+    let masked = c.shadows != 0.0 || c.highlights != 0.0;
+    let luma = masked || c.saturation != 1.0;
+    let mut setup = String::new();
+    let raw = channels.map(|ch| format!("({ch}(X,Y)/255*{slope}+({offset}))"));
+    if luma {
+        for (i, value) in raw.iter().enumerate() {
+            setup.push_str(&format!("st({i},{value});"));
+        }
+        setup.push_str("st(3,ld(0)*0.2126+ld(1)*0.7152+ld(2)*0.0722);");
     }
-    expr.push_str("st(3,ld(0)*0.2126+ld(1)*0.7152+ld(2)*0.0722);st(4,clip(ld(3),0,1));");
-    expr.push_str(&format!(
-        "st(5,(1+0.75*({})*(1-ld(4))^2)*(1+0.75*({})*ld(4)^2));",
-        c.shadows, c.highlights
-    ));
-    for (i, k) in gain.into_iter().enumerate() {
-        expr.push_str(&format!(
-            "st({i},pow(max(0,(ld(3)+(ld({i})-ld(3))*{})*ld(5)*{k}),{exponent}));",
-            c.saturation
-        ));
+    if masked {
+        setup.push_str("st(4,clip(ld(3),0,1));");
+        let mut factors = Vec::new();
+        if c.shadows != 0.0 {
+            factors.push(format!("(1+0.75*({})*(1-ld(4))^2)", c.shadows));
+        }
+        if c.highlights != 0.0 {
+            factors.push(format!("(1+0.75*({})*ld(4)^2)", c.highlights));
+        }
+        setup.push_str(&format!("st(5,{});", factors.join("*")));
     }
-    expr.push_str(&format!(
-        "st(6,1+({})*((2*X+1-W)^2+(2*Y+1-H)^2)/(W^2+H^2));",
-        c.vignette
-    ));
+    let corrected = |i: usize| {
+        let mut value = if c.saturation != 1.0 {
+            format!("(ld(3)+(ld({i})-ld(3))*{})", c.saturation)
+        } else if luma {
+            format!("ld({i})")
+        } else {
+            raw[i].clone()
+        };
+        if masked {
+            value.push_str("*ld(5)");
+        }
+        if gain[i] != 1.0 {
+            value.push_str(&format!("*{}", gain[i]));
+        }
+        if exponent != 1.0 {
+            value = format!("pow(max(0,{value}),{exponent})");
+        } else if c.filter != 0.0 {
+            // At gamma one, negative inputs can still affect the other
+            // channels via sepia. Preserve the existing geq clamp.
+            value = format!("max(0,{value})");
+        }
+        value
+    };
+    if c.filter != 0.0 {
+        for i in 0..3 {
+            setup.push_str(&format!("st({i},{});", corrected(i)));
+        }
+    }
     let mut geq = String::from("geq=interpolation=nearest");
     let sepia = [
         [0.393, 0.769, 0.189],
@@ -77,11 +105,19 @@ pub(super) fn filters(c: ColorAdjustment) -> Result<Vec<String>> {
         [0.272, 0.534, 0.131],
     ];
     for (i, (ch, [r, g, b])) in channels.iter().zip(sepia).enumerate() {
-        let mix = format!("ld(0)*{r}+ld(1)*{g}+ld(2)*{b}");
-        geq.push_str(&format!(
-            ":{ch}='{expr}round(clip((ld({i})+({mix}-ld({i}))*{})*ld(6),0,1)*255)'",
-            c.filter
-        ));
+        let mut value = if c.filter == 0.0 {
+            corrected(i)
+        } else {
+            let mix = format!("ld(0)*{r}+ld(1)*{g}+ld(2)*{b}");
+            format!("(ld({i})+({mix}-ld({i}))*{})", c.filter)
+        };
+        if c.vignette != 0.0 {
+            value.push_str(&format!(
+                "*(1+({})*((2*X+1-W)^2+(2*Y+1-H)^2)/(W^2+H^2))",
+                c.vignette
+            ));
+        }
+        geq.push_str(&format!(":{ch}='{setup}round(clip({value},0,1)*255)'"));
     }
     Ok(vec!["format=gbrp".into(), geq])
 }
@@ -169,7 +205,31 @@ mod tests {
             vignette: -0.6,
             ..simple
         };
-        for c in [simple, combined] {
+        for c in [
+            simple,
+            combined,
+            ColorAdjustment {
+                saturation: 2.8,
+                ..Default::default()
+            },
+            ColorAdjustment {
+                highlights: -0.5,
+                ..simple
+            },
+            ColorAdjustment {
+                shadows: 0.32,
+                vignette: -0.65,
+                ..Default::default()
+            },
+            ColorAdjustment {
+                vignette: 0.5,
+                ..Default::default()
+            },
+            ColorAdjustment {
+                filter: 0.64,
+                ..Default::default()
+            },
+        ] {
             let output = frame(&filters(c)?.join(","))?;
             assert_eq!(output.len(), input.len());
             let mut max_error = 0;
