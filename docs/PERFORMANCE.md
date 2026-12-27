@@ -1,5 +1,15 @@
 # Performance measurements
 
+## Wave 06 admission and frame coverage
+
+See [Wave 06](WAVE-06.md) for the comparison revisions, blocked cells and diagnostic results. Before a large series, check the desktop and require six consecutive five-second aggregate host samples at or below 22%. Keep the paired startup checks below. Share a bounded waiting allowance across preflight, extra startup waits and sustained cases. Stop early when the workstation stays loaded.
+
+```powershell
+python -B -u scripts/bench_sustained.py target/new-quiet-matrix target/wave013/media --require-quiet --preflight-budget-s 780
+```
+
+The runner decodes source timestamps with FFprobe outside the timed interval. Use the zero-origin Matroska fixtures with unique millisecond timestamps. Reconcile distinct underlay PTS and genuinely late replacements by source time over [2, 62) seconds, including decisions across interval boundaries. Retain the clock-window denominator as well. Both drop ratios must be strictly below 0.1%. Missing, duplicate or unexpected identities invalidate coverage. Record the full internal absolute clock difference distribution, including the maximum against 20 ms. Client pixels and underlays cannot establish physical scanout or endpoint latency.
+
 ## Wave 02 and inherited Windows targets
 
 The [Wave 01.4 gate](WAVE-01.4.md) remains open. Authorization to work on video retained the startup, navigation, steady drop and clock targets. Use the preserved release from production commit `5d5dfe6` for Wave 02 comparisons. Record both builds' revisions, executable hashes, native prefix, hardware, driver, OS, display refresh rate, media, window size, renderer settings and logging in the [verification record](WAVE-02.md). Finish builds, encoding and stress runs before benchmarking. Leave unrelated processes alone. Record other load, including GPU and storage activity where available. Use a fresh output directory for each series.

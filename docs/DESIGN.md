@@ -36,6 +36,8 @@ Shift+F12 takes the decoded raster before any crop, metadata orientation, user t
 
 ## Image revisions and file publication
 
+The batch panel refreshes the source count when opened, when scanning completes and when the source changes. Submission rechecks the selection. Normal close stays blocked through cancellation until the coordinator reports completion after joining its writers. A progress count cannot establish that stages have been released.
+
 An edit snapshot shares its pixels through an Arc. Baking creates a distinct buffer even at unchanged dimensions. Undo and redo each count shared buffers once against a 256 MiB budget and keep the latest step even when oversized. This budget excludes the active image, saved checkpoint, caches and concurrent jobs. Proxy upgrades must match the source version and dimensions.
 
 The original is the decoded, [oriented image](COLOR_PIPELINE.md#still-images). A filmstrip preview cannot supply an edit snapshot. Rotation and reflection bake a new raster on a worker. A crop draft belongs to the revision and applied crop at the start of the drag. Cancel drops the draft, and a geometry change invalidates it. Fit, zoom and pan affect viewing only. Before a direct save replaces a source needed by proxy history, the worker obtains its full original pixels. Undo can then show the original without decoding the replacement file.
@@ -75,6 +77,8 @@ Compressed export also requires the CLI's `fd` output protocol. The worker pipes
 Saving tags is a separate source replacement. Lofty edits the primary tag on a staged copy, then reads it back and checks the editable fields and pictures before replacement. Empty fields remove values. Changed track and disc numbers must be positive integers up to 65,535. Unsupported fields can make the save fail. The check covers the displayed fields and primary artwork, leaving other metadata fidelity dependent on the format and library.
 
 ## Timing and cancellation
+
+A hardware opener can spend its remaining budget joining the previous device lease. Recheck abandonment and the deadline after that join, before entering native creation. A call already inside the driver retains its worker and ownership until it returns.
 
 At startup, release the clock in `AfterRendering` when the initial frame was already due. A positive first timestamp needs the clock to run earlier. Keep the two-second escape for a missing frame and respect user pause. On Windows, request a due redraw through Winit to avoid a second timer in Slint 1.18. Rendering and swap still follow Slint's normal path.
 

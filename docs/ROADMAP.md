@@ -1,5 +1,27 @@
 # Koma development roadmap
 
+## Wave 06 engineering decision
+
+[Verification and limitations](WAVE-06.md) support platform integration with explicit debt. Release sign-off remains open.
+
+| Area | Result and next requirement |
+|---|---|
+| Startup | No admitted Windows pairs. Repeat the three unchanged targets on a quiet machine. |
+| Gallery | Observed 9.24 ms for cached steps. Confirm under controlled load and tie cache-miss logging to the selected content. |
+| Pacing and clock | Short primary controls accounted for every source frame. Verify 60 seconds per cell and investigate late controls and clock outliers. |
+| GPU | Main 10 and still parity probes passed on the fixtures. Measure GPU duration, presentation and the signed sepia edge separately. |
+| Real-time audio | Reduced WSOLA search work. Measure callback deadlines, endpoint latency and disconnect recovery. |
+| Export | Sparse grade faster, still slow. Keep IDR-only partial copies, no HDR transcode or sharpening, and verify Linux toolchains. |
+| Idle | Paused music can park. Trace wakeups and paused video CPU over longer intervals. |
+| Memory | Worker counts bounded in changed paths. Extend the 90-switch study to longer RAM and VRAM runs. |
+| Hardware recovery | Abandoned opens checked after teardown. Physical loss and permanently stuck native calls remain open. |
+| Linux | Reproduce VA timeouts on native hosts, test filesystem publication and FFprobe origin differences. |
+| Data safety | Batch close guarded. Verify real storage exhaustion, power loss and remaining destructive races on disposable volumes. |
+| Malformed media | Added payload, subtitle and native path checks. Expand the bounded decoder corpus. |
+| Platform coverage | Verify native Linux X11 and Wayland, WSLg separately, HDR and physical A/V timing. |
+
+For Wave 07, prioritize clean-machine dependency and CLI checks, third-party licensing, distribution, signatures and reproducible release gates. Preserve the deferred feature list below, including hover thumbnails, display-matched screenshots, authored playlists and interchange, named adjustments, resume prompt and further decomposition. No new wave started.
+
 ## Wave 05 implementation
 
 [Wave 05](WAVE-05.md) records verification decisions, failures and platform coverage. The [video export guide](VIDEO_EXPORT.md) describes the supported combinations. The earlier plans and results below preserve the history of each wave.

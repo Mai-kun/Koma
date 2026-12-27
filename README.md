@@ -1,5 +1,7 @@
 # Koma
 
+[Wave 06](docs/WAVE-06.md) records Windows performance, export and reliability checks. Complex SDR grades can still be slow. Controlled performance and native Linux release checks remain open.
+
 Koma is a Rust desktop media player with a Slint interface. It displays images, plays audio and video, and includes image adjustments, audio tools, subtitles, PNG video snapshots and video trimming and conversion. The executable is named `media-player`.
 
 **Development status** — [Wave 05](docs/WAVE-05.md) covers [video export](docs/VIDEO_EXPORT.md). [Wave 04](docs/WAVE-04.md) adds [persistent preferences, shortcuts and opt-in playback recovery](docs/CONFIGURATION.md). [Wave 03](docs/WAVE-03.md) covers images and music. [Wave 02](docs/WAVE-02.md) covers the video player. The [roadmap](docs/ROADMAP.md) retains open performance and release checks. Use disposable copies for editing, saving, renaming or deleting. Keep backups. Codec availability depends on the native build.

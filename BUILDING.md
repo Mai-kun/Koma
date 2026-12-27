@@ -233,6 +233,8 @@ The player uses the Serde and serde_json versions in Cargo.lock. No additional n
 
 ## Video export tools
 
+Run publication checks on a filesystem that supports exclusive rename. In [Wave 06](docs/WAVE-06.md) the WSL Windows mount rejected Linux `renameat2(RENAME_NOREPLACE)`. A Linux temporary volume supported it. Check the FFprobe version as well as FFmpeg. Different reported stream origins can change eligibility for packet copy.
+
 [Video export](docs/VIDEO_EXPORT.md) requires trusted `ffmpeg` and `ffprobe` executables in the same absolute PATH directory. Koma skips the current directory and relative entries. Put the intended pair first, including when using the staged Windows DLL prefix. Check both tools in the launch shell. Playback libraries and the historical stripped builds give no assurance of CLI encoding support. No additional native link dependency is required.
 
 Opening the export panel first triggers version and capability checks on a worker. FFmpeg needs file input, seekable `fd` and `pipe` output, the null muxer and at least one of mp4, matroska or webm. For Advanced, use a recent full build with lavfi, display rotation override, filter time bases, passthrough timestamps and the requested codecs and filters. Subtitle burn-in requires the subtitles filter with libass. Verify against the [runtime matrix](docs/WAVE-05.md). Successful discovery is cached in the window. Restart after changing tools or drivers.

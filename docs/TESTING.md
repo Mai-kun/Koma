@@ -1,5 +1,18 @@
 # Testing Koma
 
+## Wave 06 hardening
+
+Run the locked suite and the Python regressions from the root with a disposable absolute `KOMA_HOME`. In the staged Windows shell use the [performance procedure](PERFORMANCE.md#wave-06-admission-and-frame-coverage) for release observations. Keep the [Wave 05 fixture matrix](#wave-05-video-export), real device and [profile restart checks](#wave-04-profiles). Use separate output folders for each run.
+
+```powershell
+python -B -m unittest discover -s scripts
+python -B scripts/check_preferences.py target/new-restart target/wave011/video/seek.mkv target/wave03/fixtures/audio/01.flac
+python -B scripts/check_video_controls.py target/wave02/multitrack target/new-sw.log
+python -B scripts/check_video_controls.py target/wave02/multitrack target/new-hw.log --hardware
+```
+
+On disposable copies, open the batch panel before and after a scan, check its count, start work and request window close during progress. Require the window to stay open until cancellation drains. Compare all inputs, published files and residual stages. Use tiny truncated QOI and binary Netpbm controls alongside valid boundary files. Exercise native cancellation during previous lease teardown and output reservations across navigation. Keep delayed driver simulations separate from physical faults.
+
 ## Wave 05 video export
 
 Use [the video export guide](VIDEO_EXPORT.md) and [verification record](WAVE-05.md). Enter the staged Windows shell and use a fresh directory. Set `$testExe` to the prebuilt test executable reported by the locked suite. Run generation under BuildMgr on this workstation. The independent checks below run directly.

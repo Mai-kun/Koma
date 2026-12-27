@@ -1,5 +1,7 @@
 # Working on Koma
 
+For [controlled performance](docs/PERFORMANCE.md), bound quiet-host admission before long runs. Use `--require-quiet` and a shared `--preflight-budget-s` for sustained playback. Keep rejected observations and decoded source identities with the evidence. Never count skipped cases as passes.
+
 Read [BUILDING.md](BUILDING.md) and [docs/TESTING.md](docs/TESTING.md) before changing native code. These rules supersede the legacy AGENT.md. Keep the numbering for source references.
 
 1. Slint winit/FemtoVG and libplacebo share one current GL context (GLES 3.0 baseline). Keep the root transparent. Draw the underlay in BeforeRendering, guard every libplacebo call there with GlStateGuard, and restore GL state on every exit. Keep redraws event-driven.

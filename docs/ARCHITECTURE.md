@@ -77,6 +77,8 @@ On event-loop return the application checkpoints playback, stops the player and 
 
 ## Image selection and caches
 
+Playlist scans and full cover loads each use a lazy worker with one replaceable pending job. An in-flight read can delay the next request. Completion still requires a matching generation. Neighbor selection checks the current path against the cursor and falls back to searching by identity. It copies at most five paths including the current image. This bounds copies even when finding the neighbors requires scanning a large mixed folder.
+
 The folder scanner orders names naturally and breaks ties by path. The foreground image worker takes the latest pending request from a single slot in `ImageMailbox`. The UI checks the selection generation on completion. During a switch it clears the file target. A filmstrip thumbnail can fill the window but cannot become an editable revision. A failed decode can restore one retained clean snapshot and rescan its folder. This recovery does not preserve edits the user discarded.
 
 | Work | Bound and ownership |
@@ -89,6 +91,8 @@ The folder scanner orders names naturally and breaks ties by path. The foregroun
 These are separate budgets. A proxy still costs a full decode, and the active image, undo history, renderer, previews and concurrent jobs can all retain memory. Path-based caches can show an earlier version after external edits. The application does not continuously watch the folder.
 
 ## Music playback and output
+
+Each player reserves up to two output open or retirement tasks and separately up to two device scans. Dropping a receiver leaves the reservation with the worker until it returns. A paused music decoder can park on a full ring or at EOF. Commands and resume wake it. Video retains timed waits for the independent first-draw gate.
 
 `src/media/audio_dec.rs` tries Symphonia first. An unsupported format at open can enter the lazy FFmpeg decoder. I/O errors and failures during playback propagate to the player. The Symphonia path duplicates mono, uses speaker positions for multichannel downmix, omits LFE and resamples stereo to the output rate with linear interpolation. The fallback uses libswresample. At EOF the worker drains the resampler and rate processor before reporting the end of playback.
 

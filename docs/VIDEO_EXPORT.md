@@ -50,12 +50,16 @@ Advanced produces limited-range 8-bit SDR YUV 4:2:0. [Color policy](COLOR_PIPELI
 
 ### Sound, subtitles and chapters
 
+Separate SRT cues with blank lines. Koma rejects malformed timing blocks and merged cues to avoid silently publishing partial subtitles.
+
 - Choose no audio, one embedded track or a local replacement containing exactly one audio stream. Replacement time zero aligns with video time zero, even when trimming. Advanced accepts mono or stereo, resamples to 48 kHz and encodes AAC for MP4/MKV or Opus for WebM at 64–256 kb/s. It trims excess audio and pads short audio with silence to the selected output sample count. Codec priming and padding can affect decoded length.
 - Choose 0.5×, 1×, 1.5× or 2×. Speed changes pitch. Separate audio and subtitle shifts accept ±60,000 ms in source time. Positive values delay a track before speed conversion. Koma excludes playback speed, delays, device, mute, volume, EQ and pitch preferences.
 - Select an embedded SubRip track or an external UTF-8 SRT timed from video zero. Cues crossing a boundary are clipped, retimed and rounded to milliseconds. Empty selections fail. Soft output uses MOV text in MP4, SubRip in MKV and WebVTT in WebM. Koma requests three-letter language tags and default/forced flags where available. External SRT uses an undetermined language.
 - Burn-in uses FFmpeg's subtitles filter after grading at the output size, independent of toolbar position. Styling and font selection can differ from playback. ASS/SSA, embedded fonts, bitmap subtitles and Advanced chapter retention are unsupported.
 
 ## Verification and publication
+
+See [Wave 06](WAVE-06.md) for updated grading costs, cancellation checks and Linux limitations. A destination must support exclusive publication. A toolchain reporting a negative origin can make a packet copy ineligible even if another version accepts the same file.
 
 The worker reopens local inputs and checks the selected stream kinds and video origin. It excludes cover art and timed thumbnails. Only the submitted paths, versions, tracks and edits participate. Later viewing or editing cannot redirect the job.
 

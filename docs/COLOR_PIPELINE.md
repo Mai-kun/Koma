@@ -59,6 +59,8 @@ Quality, debanding, dithering and subtitle mode seed the live settings before a 
 
 ## Video file export
 
+Wave 06 specializes FFmpeg expressions for the active corrections. A plane only needs its own corrected channel when sepia is off. Active luminance masks still use source RGB. Seven pre-encode grids matched the reference on the tested builds. The existing gamma-one negative-channel edge remains. For saturated red at saturation 2.8 and sepia 0.64, export and the still shader clamp before mixing while the CPU reference and video shader can retain signed channels. Do not extrapolate ordinary fixture parity to this range.
+
 [Quick](VIDEO_EXPORT.md#quick-packet-copy) compares the probed video codec, raster, pixel format, matrix, primaries, transfer, range, chroma location, display matrix, mastering, content light and Dolby Vision configuration records across the remux. Stream-level checks cannot establish per-frame metadata retention or physical HDR behavior.
 
 Advanced accepts limited-range 8-bit YUV 4:2:0 with left chroma or YUV 4:4:4, BT.709 primaries, BT.709 or sRGB transfer and a BT.709 or SMPTE 170M matrix. Missing values default to limited range, left chroma, BT.709 primaries and transfer. An absent matrix uses BT.709 at source width ≥1280 or height >576, otherwise SMPTE 170M. PQ and HLG identify HDR. BT.2020 primaries alone can also describe wide-gamut SDR. Both groups, full range, higher bit depths and unsupported stream side data are rejected for transcoding.
