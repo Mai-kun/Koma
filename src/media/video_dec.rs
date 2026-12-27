@@ -186,6 +186,9 @@ fn chapter_times_share_origin_and_ignore_bad_tables() {
 /// Метаданные видеопотока (для UI и рендера).
 #[derive(Debug, Clone)]
 pub struct VideoInfo {
+    /// Absolute container index and the signed origin used by demux_thread.
+    pub video_index: usize,
+    pub origin_us: i64,
     pub source_version: Option<crate::files::FileVersion>,
     pub external_names: Vec<String>,
     pub external_name: Option<String>,
@@ -1861,6 +1864,8 @@ fn demux_thread(
             .to_string()
         };
         let info = VideoInfo {
+            video_index,
+            origin_us: base_us,
             source_version: source_version.filter(|v| v.verify(path).is_ok()),
             external_name: external.as_ref().map(|sub| sub.name.clone()),
             external_names,

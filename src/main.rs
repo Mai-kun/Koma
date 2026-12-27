@@ -25,6 +25,7 @@ mod batch;
 mod clipboard;
 mod dialog;
 mod equalizer;
+mod export_ui;
 mod files;
 mod gallery;
 mod history;
@@ -47,7 +48,7 @@ mod resources;
 mod router;
 mod settings;
 mod storage;
-pub mod video_export;
+mod video_export;
 mod video_tools;
 
 use slint::{Model, SharedString};
@@ -2033,6 +2034,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             if pending.borrow().is_some() {
                 return false;
             }
+            if matches!(action, LeaveImage::Close) && ui.global::<ExportPanel>().get_busy() {
+                ui.global::<ExportPanel>().set_close_prompt(true);
+                return false;
+            }
             if busy.get() || editor.borrow().is_busy() || ui.get_audio_export_exporting() {
                 ui.set_status_text("Дождитесь завершения операции".into());
                 return false;
@@ -2807,6 +2812,14 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     // replacement off-thread while the original session continues playing.
     // The CLI opener slot is free after initial adoption and is joined by
     // finish_workers even if the window closes during a switch.
+    let switching = Rc::new(slint::Timer::default());
+    let export = export_ui::install(
+        &ui,
+        player.clone(),
+        video_prefs.clone(),
+        video_history.clone(),
+        switching.clone(),
+    );
     let reopen_video: Rc<dyn Fn()> = {
         let toast = show_toast.clone();
         let player = Rc::clone(&player);
@@ -2815,7 +2828,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let history = Rc::clone(&video_history);
         let start = Rc::clone(&start_video_timer);
         let weak = ui.as_weak();
-        let timer = Rc::new(slint::Timer::default());
+        let timer = switching;
         let next = Rc::new(RefCell::new(None::<TrackChange>));
         let active = Rc::new(RefCell::new(None::<TrackChange>));
         Rc::new(move || {
@@ -5865,6 +5878,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             if ui.get_audio_export_exporting() {
                 return;
             }
+            if ui.global::<ExportPanel>().get_busy() {
+                ui.set_audio_export_status("Дождитесь завершения экспорта видео".into());
+                return;
+            }
             let out_path = PathBuf::from(ui.get_audio_export_path().as_str());
             let formats = export_formats.borrow();
             let fmt_idx = ui.get_audio_export_selected_format() as usize;
@@ -7537,6 +7554,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         tracing::info!(target: "app", spec, "KOMA_VIDEO_EDITS: правки видео на старте");
     }
 
+    if std::env::var("KOMA_PANEL").as_deref() == Ok("video_export") && ui.get_has_video() {
+        ui.global::<ExportPanel>().invoke_open_panel();
+    }
+
     // ---- Диагностический env-хук: KOMA_VIDEO_SPEED=0.25..4.0 ----
     // Скорость воспроизведения на старте (проверка WSOLA/ресемпла и
     // деления wall_delay без ввода; тулбар/поповер отражают значение).
@@ -7789,6 +7810,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
 
     prof::mark("ui: entering event loop");
     let result = ui.run();
+    export.shutdown();
     profile.checkpoint(player.borrow().position_us());
     player.borrow_mut().stop();
     profile.finish();

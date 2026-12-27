@@ -166,6 +166,13 @@ pub const ACTIONS: &[Action] = &[
         &["Ctrl+PageDown"],
         true,
     ),
+    action(
+        "video-export",
+        "Обрезка и экспорт видео",
+        VIDEO,
+        &["Ctrl+E"],
+        false,
+    ),
     action("snapshot", "Снимок кадра", VIDEO, &["F12"], false),
     action(
         "snapshot-source",
@@ -350,6 +357,38 @@ pub fn sanitize(map: &mut Bindings) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_export_is_scoped_and_rebindable() {
+        let mut map = Bindings::new();
+        for mode in 0..3 {
+            assert_eq!(resolve(&map, "e", true, false, false, false, mode), "");
+        }
+        assert_eq!(
+            resolve(&map, "\u{5}", true, false, false, false, 3),
+            "video-export"
+        );
+        assert_eq!(resolve(&map, "e", true, false, false, true, 3), "");
+        assign(&mut map, "video-export", Some("F6")).unwrap();
+        assert_eq!(resolve(&map, "e", true, false, false, false, 3), "");
+        assert_eq!(
+            resolve(
+                &map,
+                &char::from(Key::F6).to_string(),
+                false,
+                false,
+                false,
+                false,
+                3
+            ),
+            "video-export"
+        );
+        assign(&mut map, "video-export", None).unwrap();
+        assert_eq!(
+            resolve(&map, "e", true, false, false, false, 3),
+            "video-export"
+        );
+    }
 
     #[test]
     fn every_default_is_unambiguous_within_its_modes() {

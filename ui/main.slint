@@ -15,6 +15,8 @@
 
 import { Shortcuts } from "shortcuts.slint";
 export { Shortcuts }
+import { ExportPanel, VideoExportDialog, ExportBadge } from "video_export.slint";
+export { ExportPanel }
 import { TitleBar } from "titlebar.slint";
 import { ListView } from "std-widgets.slint";
 import { Hud } from "hud.slint";
@@ -1580,6 +1582,7 @@ export component MainWindow inherits Window {
         reset-edits => root.video-reset-edits();
         compare-hold(on) => root.video-compare-hold(on);
         snapshot => root.video-snapshot(false);
+        export-video => ExportPanel.open-panel();
     }
 
     // Тултипы кнопок видео-тулбара (тот же рендер, что у аудио).
@@ -2234,6 +2237,7 @@ export component MainWindow inherits Window {
         video-crop => { root.video-crop-toggle(); }
         video-color => { root.video-color-open = !root.video-color-open; }
         video-snapshot(source) => root.video-snapshot(source);
+        video-export => ExportPanel.open-panel();
         video-toggle-subs => root.cycle-sub-mode();
         video-cycle-track(audio) => root.cycle-video-track(audio);
         video-diagnostics => { root.video-stats-open = !root.video-stats-open; }
@@ -2256,6 +2260,28 @@ export component MainWindow inherits Window {
         settings => { root.ctx-open = false; root.settings-toggle(); }
     }
 
+    // Export is independent of the current playback mode after submission.
+    property <bool> export-modal: ExportPanel.opened || ExportPanel.close-prompt;
+    changed export-modal => {
+        if root.export-modal {
+            root.video-speed-open = false;
+            root.video-geo-open = false;
+            root.video-color-open = false;
+            if root.video-compare-active { root.video-compare-hold(false); }
+        } else {
+            app-keys.focus();
+        }
+    }
+    if !root.export-modal && (ExportPanel.busy || ExportPanel.published || ExportPanel.failed)
+            && !root.ctx-open && !root.settings-open && !root.info-open
+            && !root.audio-export-open && !root.audio-tags-open && !root.unsaved-open
+            && !root.save-open && !root.overwrite-open && !root.resize-open
+            && !root.rename-open && !root.batch-open && !root.eyedropper-picked: ExportBadge {
+        x: parent.width - self.width - 12px;
+        y: 48px;
+    }
+    if root.export-modal: VideoExportDialog { width: 100%; height: 100%; }
+
     // Key resolution is shared with the settings editor and all shortcut labels.
     // The overlay stack still owns cancellation and tool-specific input.
     changed settings-open => { if !root.settings-open { app-keys.focus(); } }
@@ -2274,6 +2300,13 @@ export component MainWindow inherits Window {
             }
             if root.unsaved-open {
                 if e.text == Key.Escape { root.unsaved-choice(0); }
+                return accept;
+            }
+            if root.export-modal {
+                if e.text == Key.Escape {
+                    if ExportPanel.close-prompt { ExportPanel.confirm-close(false); }
+                    else { ExportPanel.dismiss(); }
+                }
                 return accept;
             }
             if self.recording {
@@ -2456,6 +2489,7 @@ export component MainWindow inherits Window {
                     return accept;
                 }
                 if action == "cycle-sub-mode" { root.cycle-sub-mode(); return accept; }
+                if action == "video-export" { ExportPanel.open-panel(); return accept; }
                 if action == "video-diagnostics" { root.video-stats-open = !root.video-stats-open; return accept; }
                 if action == "snapshot" || action == "snapshot-source" {
                     root.video-snapshot(action == "snapshot-source");

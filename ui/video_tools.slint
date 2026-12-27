@@ -341,6 +341,7 @@ export component VideoToolbar inherits Rectangle {
     callback reset-edits();
     callback compare-hold(bool);
     callback snapshot();
+    callback export-video();
 
     out property <bool> ui-hover: bar-ta.has-hover;
     out property <length> speed-btn-abs-x: spd-btn.absolute-position.x;
@@ -388,6 +389,7 @@ export component VideoToolbar inherits Rectangle {
         btn-redo.has-hover ? btn-redo.tooltip :
         btn-clear.has-hover ? btn-clear.tooltip :
         btn-cmp.has-hover ? "Показать оригинал (удерживать \\)" :
+        btn-export.has-hover ? btn-export.tooltip :
         btn-cam.has-hover ? btn-cam.tooltip : "";
 
     out property <length> active-tooltip-center-x:
@@ -405,6 +407,7 @@ export component VideoToolbar inherits Rectangle {
         btn-redo.has-hover ? (bar-flick.x + bar-flick.content-x + btn-redo.x + btn-redo.width / 2) :
         btn-clear.has-hover ? (bar-flick.x + bar-flick.content-x + btn-clear.x + btn-clear.width / 2) :
         btn-cmp.has-hover ? (bar-flick.x + bar-flick.content-x + btn-cmp.x + btn-cmp.width / 2) :
+        btn-export.has-hover ? (bar-flick.x + bar-flick.content-x + btn-export.x + btn-export.width / 2) :
         btn-cam.has-hover ? (bar-flick.x + bar-flick.content-x + btn-cam.x + btn-cam.width / 2) : 0px;
 
     bar-flick := Flickable {
@@ -416,6 +419,13 @@ export component VideoToolbar inherits Rectangle {
 
         bar-layout := HorizontalLayout {
             spacing: root.bar-max-width < 740px ? 3px : 6px;
+
+            btn-export := VideoPillButton {
+                label: "Экспорт";
+                tooltip: Shortcuts.tip("Обрезка и экспорт видео", "video-export");
+                clicked => root.export-video();
+            }
+            VideoSep {}
 
             // Пошагово: −1 / +1 кадр (пауза включается автоматически).
             btn-back := VideoToolButton {
