@@ -1,0 +1,127 @@
+//! Validate the stream identities from playback against a fresh local demux.
+use super::{Audio, Control, Request, Sub, Tools, process};
+use anyhow::{Context, Result, ensure};
+use serde_json::Value;
+use std::{path::Path, time::Duration};
+
+// Keep playlist, concat and image sequence demuxers out even for local files.
+pub(super) const FORMATS: &str = "mov,matroska,webm,avi,mpegts,mpeg,flv,flac,wav,srt,aac,mp3,ogg";
+
+pub(super) fn inspect(tools: &Tools, path: &Path, ctl: &Control) -> Result<Value> {
+    ensure!(
+        path.is_absolute(),
+        "Нужен абсолютный путь к локальному файлу"
+    );
+    let mut cmd = tools.ffprobe();
+    cmd.args(["-protocol_whitelist", "file", "-format_whitelist", FORMATS])
+        .args([
+            "-show_streams",
+            "-show_format",
+            "-show_chapters",
+            "-of",
+            "json",
+            "-i",
+        ])
+        .arg(path);
+    let bytes = process::capture(&mut cmd, ctl, 2 * 1024 * 1024, Duration::from_secs(30))?;
+    let data: Value =
+        serde_json::from_slice(&bytes).context("Не удалось прочитать ответ ffprobe")?;
+    ensure!(
+        data["streams"].as_array().is_some_and(|s| !s.is_empty()) && data["format"].is_object(),
+        "ffprobe не нашёл дорожек или контейнера"
+    );
+    Ok(data)
+}
+
+pub(super) fn stream<'a>(probe: &'a Value, index: usize, kind: &str) -> Result<&'a Value> {
+    let mut found = probe["streams"]
+        .as_array()
+        .context("Отсутствует список дорожек")?
+        .iter()
+        .filter(|s| s["index"].as_u64() == Some(index as u64));
+    let s = found
+        .next()
+        .with_context(|| format!("Нет дорожки №{index}"))?;
+    ensure!(
+        found.next().is_none() && s["codec_type"] == kind && s["codec_name"].is_string(),
+        "Не удалось подтвердить дорожку №{index} ({kind})"
+    );
+    if kind == "video" {
+        let flags = &s["disposition"];
+        ensure!(
+            flags["attached_pic"] == 0 && flags["timed_thumbnails"] != 1,
+            "Нельзя экспортировать обложку или миниатюры как видео"
+        );
+    }
+    Ok(s)
+}
+
+// Match demux_thread's av_rescale_q to AV_TIME_BASE_Q (nearest, ties away
+// from zero). i64 ticks × positive i32 numerator × 10^6 fits i128.
+pub(super) fn origin(stream: &Value) -> Result<i64> {
+    let (num, den) = stream["time_base"]
+        .as_str()
+        .and_then(|s| s.split_once('/'))
+        .context("Нет шкалы времени дорожки")?;
+    let (num, den) = (num.parse::<i32>()?, den.parse::<i32>()?);
+    ensure!(num > 0 && den > 0, "Некорректная шкала времени дорожки");
+    let Some(pts) = stream.get("start_pts") else {
+        return Ok(0);
+    };
+    let ticks = pts.as_i64().context("Некорректное начало дорожки")?;
+    let us = i128::from(ticks) * i128::from(num) * 1_000_000;
+    let den = i128::from(den);
+    i64::try_from((us + us.signum() * (den / 2)) / den).context("Время вне допустимого диапазона")
+}
+
+pub(super) fn validate(req: &Request, probe: &Value) -> Result<()> {
+    let video = stream(probe, req.video, "video")?;
+    ensure!(
+        origin(video)? == req.origin,
+        "Начало видеодорожки изменилось. Откройте файл заново"
+    );
+    if let Audio::Embedded(i) = req.audio {
+        stream(probe, i, "audio")?;
+    }
+    if let Sub::Embedded(i) = req.sub {
+        stream(probe, i, "subtitle")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn absolute_indices_exclude_cover_duplicates_and_type_changes() {
+        let input = json!({"streams": [
+            {"index": 1, "codec_type": "video", "codec_name": "png", "disposition": {"attached_pic": 1}},
+            {"index": 4, "codec_type": "video", "codec_name": "h264", "disposition": {"attached_pic": 0}},
+            {"index": 5, "codec_type": "audio", "codec_name": "aac"},
+            {"index": 5, "codec_type": "audio", "codec_name": "aac"},
+            {"index": 7, "codec_type": "subtitle", "codec_name": "subrip", "disposition": {"forced": 1}}
+        ]});
+        assert_eq!(stream(&input, 4, "video").unwrap()["codec_name"], "h264");
+        assert_eq!(
+            stream(&input, 7, "subtitle").unwrap()["disposition"]["forced"],
+            1
+        );
+        assert!(stream(&input, 0, "video").is_err());
+        assert!(stream(&input, 1, "video").is_err());
+        assert!(stream(&input, 4, "audio").is_err());
+        assert!(stream(&input, 5, "audio").is_err());
+    }
+
+    #[test]
+    fn signed_origin_uses_exact_ticks_and_checks_range() {
+        let at = |pts: i64, base: &str| origin(&json!({"time_base":base,"start_pts":pts}));
+        assert_eq!(at(30720, "1/10240").unwrap(), 3_000_000);
+        assert_eq!(at(-1, "1/128").unwrap(), -7813);
+        assert_eq!(at(1, "1/128").unwrap(), 7813);
+        assert_eq!(origin(&json!({"time_base":"1/1000"})).unwrap(), 0);
+        assert!(at(i64::MAX, "1/1").is_err());
+        assert!(at(1, "1/0").is_err());
+    }
+}

@@ -47,6 +47,7 @@ mod resources;
 mod router;
 mod settings;
 mod storage;
+pub mod video_export;
 mod video_tools;
 
 use slint::{Model, SharedString};
