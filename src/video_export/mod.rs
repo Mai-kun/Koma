@@ -17,6 +17,7 @@ mod probe;
 mod process;
 mod publication;
 
+use crate::paths::background_command as command;
 use crate::{files::FileVersion, video_tools::VideoEdits};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -157,17 +158,6 @@ impl Control {
 pub struct Tools {
     ffmpeg: PathBuf,
     ffprobe: PathBuf,
-}
-fn command(path: &Path) -> Command {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = Command::new(path);
-        cmd.creation_flags(0x08000000);
-        cmd
-    }
-    #[cfg(not(windows))]
-    Command::new(path)
 }
 impl Tools {
     fn locate() -> Result<Self> {

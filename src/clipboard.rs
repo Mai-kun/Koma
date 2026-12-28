@@ -10,8 +10,8 @@
 //! `xclip` (X11/XWayland). Поддерживаются `text/uri-list` (`file://…` с
 //! percent-encoding) и обычные пути — разбор в [`crate::paths`].
 
+use crate::paths::background_command;
 use std::path::PathBuf;
-use std::process::Command;
 
 /// Первый существующий медиапуть из буфера обмена (или `None`).
 pub fn paste_path() -> Option<PathBuf> {
@@ -78,9 +78,14 @@ $b.CopyTo($ms);\
 $img = [System.Drawing.Image]::FromStream($ms);\
 [System.Windows.Forms.Clipboard]::SetImage($img);\
 ";
-    match Command::new("powershell")
+    let Some(root) = std::env::var_os("SystemRoot") else {
+        return false;
+    };
+    let shell = PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    match background_command(shell)
         .args([
             "-NoProfile",
+            "-NonInteractive",
             "-STA",
             "-Command",
             "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing;",
@@ -113,7 +118,7 @@ fn platform_copy_image(_png: &[u8]) -> bool {
 /// wait не блокирует UI, а зомби не остаётся).
 fn spawn_copy(args: &[&str], payload: &[u8]) -> bool {
     use std::io::Write;
-    match Command::new(args[0])
+    match background_command(args[0])
         .args(&args[1..])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -147,7 +152,10 @@ fn read_text() -> Option<String> {
         // Wayland: сначала mime text/uri-list (файловые менеджеры), затем
         // общий текст (обычный путь из терминала).
         for mime in ["text/uri-list", "text/plain;charset=utf-8", "text/plain"] {
-            if let Ok(out) = Command::new("wl-paste").arg("--type").arg(mime).output()
+            if let Ok(out) = background_command("wl-paste")
+                .arg("--type")
+                .arg(mime)
+                .output()
                 && out.status.success()
             {
                 let s = String::from_utf8(out.stdout).ok()?;
@@ -162,7 +170,7 @@ fn read_text() -> Option<String> {
             &["-selection", "clipboard", "-o", "-t", "text/uri-list"][..],
             &["-selection", "clipboard", "-o"][..],
         ] {
-            if let Ok(out) = Command::new("xclip").args(args).output()
+            if let Ok(out) = background_command("xclip").args(args).output()
                 && out.status.success()
             {
                 let s = String::from_utf8(out.stdout).ok()?;

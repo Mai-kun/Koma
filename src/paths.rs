@@ -1,6 +1,22 @@
 //! Небольшие утилиты путей и окружения (кроссплатформенные, без зависимостей).
 
 use std::path::PathBuf;
+use std::process::Command;
+
+/// Non-interactive helpers must never allocate a console beside the GUI.
+/// Leave redirection, cancellation and ownership of the child to each caller.
+pub(crate) fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut command = Command::new(program);
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    }
+    #[cfg(not(windows))]
+    Command::new(program)
+}
 
 /// Есть ли исполняемый файл с именем `bin` в PATH.
 pub fn which(bin: &str) -> bool {
@@ -79,6 +95,36 @@ pub fn first_existing_file(text: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn background_child_keeps_pipes_without_a_console() {
+        const CHILD: &str = "KOMA_TEST_BACKGROUND_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetConsoleWindow() -> *mut std::ffi::c_void;
+            }
+            // SAFETY: this parameterless query returns a borrowed HWND or null.
+            assert!(unsafe { GetConsoleWindow() }.is_null());
+            println!("helper-output");
+            eprintln!("helper-diagnostic");
+            return;
+        }
+
+        let out = background_command(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args([
+                "--exact",
+                "paths::tests::background_child_keeps_pipes_without_a_console",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("helper-output"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("helper-diagnostic"));
+    }
 
     #[test]
     fn percent_decode_utf8_and_spaces() {

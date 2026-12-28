@@ -198,7 +198,7 @@ mod tests {
     fn timeout_and_capture_real_child() {
         // Only enumerate tests. This never runs the application or another test.
         let ctl = Control::default();
-        let mut cmd = super::super::command(&std::env::current_exe().unwrap());
+        let mut cmd = super::super::command(std::env::current_exe().unwrap());
         cmd.arg("--list");
         let error = capture(&mut cmd, &ctl, 1024 * 1024, Duration::ZERO).unwrap_err();
         assert!(error.to_string().contains("время ожидания"));

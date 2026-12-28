@@ -102,12 +102,7 @@ impl Default for AudioExportOptions {
 }
 
 fn ffmpeg(dir: &Path) -> Command {
-    let mut command = Command::new(crate::export_tools::binary(dir, "ffmpeg"));
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
+    let mut command = crate::paths::background_command(crate::export_tools::binary(dir, "ffmpeg"));
     command.args(["-hide_banner", "-nostdin"]);
     command
 }

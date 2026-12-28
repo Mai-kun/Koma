@@ -580,10 +580,14 @@ fn platform_open_url(url: &str) -> bool {
 
 #[cfg(windows)]
 fn platform_open_url(url: &str) -> bool {
-    std::process::Command::new("cmd")
-        .args(["/c", "start", "", url])
-        .spawn()
-        .is_ok()
+    // Delegate the link directly to the interactive shell. Preserve query
+    // characters such as & without an intermediate command interpreter.
+    std::env::var_os("SystemRoot").is_some_and(|root| {
+        std::process::Command::new(PathBuf::from(root).join("explorer.exe"))
+            .arg(url)
+            .spawn()
+            .is_ok()
+    })
 }
 
 #[cfg(test)]

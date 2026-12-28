@@ -1,3 +1,7 @@
+// Keep debug builds attached to a terminal. Packaged GUI launches must not
+// allocate a console. Explicitly redirected diagnostic streams still work.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 //! Точка входа media-player (Этап 2: аудио, роутер медиа, HUD).
 //!
 //! Поднимает окно Slint (`background: transparent` - инвариант AGENT.md №1),

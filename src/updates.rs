@@ -3,7 +3,6 @@ use super::{MainWindow, Options, profile::Profile};
 use slint::{ComponentHandle, SharedString};
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader};
-use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::{
@@ -21,8 +20,9 @@ fn now() -> u64 {
 }
 fn helper(op: &str, profile: &Profile) -> std::io::Result<Command> {
     let channel = profile.read().update_channel(env!("CARGO_PKG_VERSION_PRE"));
-    let mut c = Command::new(std::env::current_exe()?.with_file_name("KomaUpdate.exe"));
-    c.creation_flags(0x08000000).args([op, VERSION, channel]);
+    let exe = std::env::current_exe()?.with_file_name("KomaUpdate.exe");
+    let mut c = crate::paths::background_command(exe);
+    c.args([op, VERSION, channel]);
     Ok(c)
 }
 fn show_guide(ui: &MainWindow, name: &str) {
