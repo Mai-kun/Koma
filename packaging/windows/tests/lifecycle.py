@@ -129,7 +129,8 @@ if info['bundled_cli']:
     # point itself, even when file-by-file hash checks would otherwise pass.
     moved = root / 'saved-tools'
     tools.rename(moved)
-    shell = Path(env['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    # Windows os.environ folds key case, the filtered child dictionary does not.
+    shell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
     subprocess.run([shell, '-NoProfile', '-NonInteractive', '-Command',
                     'New-Item -ItemType Junction -Path $env:JUNCTION -Target $env:DEST | Out-Null'],
                    env=dict(env, JUNCTION=str(tools), DEST=str(moved)), check=True)
