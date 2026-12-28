@@ -35,7 +35,12 @@ For Cargo, rust/ contains original .crate archives for the active Windows
 dependency graph including proc macros and build scripts. Compare checksums
 with Cargo.lock and place the archives in the crates.io subdirectory of
 CARGO_HOME/registry/cache before running cargo build --locked --release in
-the staged environment. Cargo may need index metadata or other target entries.
+the staged environment. For codec_profile system use -ProfileName system in
+build_controlled.ps1 and add --no-default-features --features windows-system-codecs
+to Cargo. Koma.tar includes scripts/system_codecs.py and scripts/mf which register
+and implement the Windows adapters added to FFmpeg by Koma contributors on
+2026-12-28 for the modified GPL build. Cargo may need index
+metadata or other target entries.
 
 Copy native/ files to the new prefix's packages directory to seed its cache.
 For the GitHub snapshots named by 40 hex digits remove the added .tar.gz suffix.
@@ -172,7 +177,7 @@ def receipts(files, prefix, pe):
             files[f"build/{mode}/{name}"] = generated(directory / name)
         profile = record["profiles"][mode]
         args = files[f"build/{mode}/configure.args"].decode().splitlines()
-        if args != profile["configure"] or features(directory, mode) != profile["enabled"]:
+        if args != profile["configure"] or features(directory, mode, pe.get("codec_profile", "development")) != profile["enabled"]:
             raise ValueError(f"Stale {mode} FFmpeg configuration")
 
 
@@ -207,11 +212,11 @@ def native(files, prefix, pe, caches, offline):
     return dict(packages=used, archives=sources)
 
 
-def rust(files, cache, offline):
+def rust(files, cache, offline, system=False):
     home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
     caches = [cache, *sorted((home / "registry/cache").glob("index.crates.io-*"))]
     crates = {}
-    for row in notices.rust_inputs():
+    for row in notices.rust_inputs(system):
         if row["digest"] is None:  # Patched winit is tracked by Koma.
             continue
         name = row["name"]
@@ -287,7 +292,7 @@ def collect(out, prefix, pe, exe, commit=None, cache=None, offline=False, notice
               ROOT / "target/final/msys/metadata", ROOT / "target/controlled/codec-src"]
     index = dict(revision=revision, target=notices.TARGET,
                  native=native(files, prefix, inventory, caches, offline),
-                 crates=rust(files, cache, offline))
+                 crates=rust(files, cache, offline, inventory.get("codec_profile") == "system"))
     files["sources.json"] = (json.dumps(index, indent=2, sort_keys=True) + "\n").encode()
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         git_tar = Path(tmp) / "Koma.tar"
@@ -296,7 +301,11 @@ def collect(out, prefix, pe, exe, commit=None, cache=None, offline=False, notice
         with tarfile.open(git_tar, "r:") as tree:
             if tree.pax_headers.get("comment") != revision:
                 raise ValueError("Unexpected Git source archive revision")
-            for name in ("Cargo.lock", "LICENSE", "patches/winit/Cargo.toml",
+            adapters = ("scripts/system_codecs.py", "scripts/mf/koma_mf.h", "scripts/mf/koma_mf.c",
+                        "scripts/mf/koma_audio.c", "scripts/mf/koma_video.c")
+            if inventory.get("codec_profile") != "system":
+                adapters = ()
+            for name in (*adapters, "Cargo.lock", "LICENSE", "patches/winit/Cargo.toml",
                          "scripts/controlled_native.py", "scripts/controlled_ffmpeg.sh",
                          "scripts/controlled_placebo.py", "scripts/placebo-sources.json",
                          "scripts/controlled-packages.json", "scripts/msvc-packages.json",

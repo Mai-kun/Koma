@@ -71,6 +71,12 @@ Invoke-KomaBuild $csc ($updater + @('packaging/windows/Update.cs',"/out:$Out/Kom
 & $python -B scripts/runtime_pe.py target/release/media-player.exe $Prefix --output "$Out/pe.json"
 & $python -B scripts/notices.py "$Out/notices" $Prefix "$Out/pe.json"
 Invoke-KomaBuild $python (@('-B','scripts/portable.py',$Out,$Prefix,"$Out/pe.json","$Out/notices",$Revision,'--updater',"$Out/KomaUpdate.exe") + $pin)
+if ((Get-Content -Raw -LiteralPath "$Out/pe.json" | ConvertFrom-Json).codec_profile -eq 'system') {
+    [IO.Compression.ZipFile]::ExtractToDirectory("$Out/Koma-windows-x64-portable-$short.zip","$Out/inspection")
+    & $python -B scripts/codec_audit.py "$Out/inspection/Koma" "$Out/pe.json" |
+        Set-Content -LiteralPath "$Out/codec-audit.json" -Encoding utf8NoBOM
+    if ($LASTEXITCODE -ne 0) { throw 'Codec registry verification failed' }
+}
 $setup = $compiler + @('/target:winexe','/r:System.Drawing.dll','/r:System.IO.Compression.dll',
     '/r:Microsoft.CSharp.dll','packaging/windows/Setup.cs','packaging/windows/Shell.cs')
 Invoke-KomaBuild $csc ($setup + "/out:$Out/Uninstall.exe")

@@ -94,14 +94,19 @@ def controlled_build(prefix):
     marker = direct(prefix / "controlled.json")
     if not marker.exists():
         return None
-    from controlled_native import recipe_digest
+    from controlled_native import features, recipe_digest
 
     record = json.loads(marker.read_bytes())
-    if not isinstance(record, dict) or record.get("recipe_sha256") != recipe_digest():
+    profile = record.get("codec_profile", "development") if isinstance(record, dict) else None
+    if profile not in ("system", "development") or record.get("recipe_sha256") != recipe_digest(profile):
         raise ValueError("Controlled native recipe changed")
     built = record.get("built")
     if not isinstance(built, dict) or not built.keys() <= BUILT:
         raise ValueError("Invalid controlled build paths")
+    if profile == "system":
+        for mode in ("playback", "tools"):
+            if features(prefix / ("build-" + mode), mode, profile) != record["profiles"][mode]["enabled"]:
+                raise ValueError(f"{mode} native feature inventory changed")
     return built
 
 
@@ -143,8 +148,10 @@ def verify_archives(files, cache, built=None):
                     attach(key, hashlib.sha256(archive.read(member)).hexdigest(), name, digest, ff["url"])
     else:
         controlled = pins("controlled-packages.json")
-        packages.update({row["url"]: row["sha256"] for row in controlled.values()
-                         if row["url"].startswith(UCRT)})
+        packages.update({row["url"]: row["sha256"] for name, row in controlled.items()
+                         if row["url"].startswith(UCRT) and
+                         (name not in {"openh264", "kvazaar"} or
+                          any(name in key.lower() for key in pending))})
         # Source archives contain no PE bytes. Bind each locally built image to
         # its own recorded hash and verify the corresponding pinned source.
         for source, keys in (
@@ -222,6 +229,15 @@ def inventory(exe: Path, prefix: Path, cache: Path | None = None, *, include_too
         result["tools"] = _closure(None, prefix)
         files = files + result["tools"]["files"]
     verify_archives(files, cache or direct(prefix / "packages"), built)
+    if built is not None:
+        profile = json.loads((prefix / "controlled.json").read_bytes()).get("codec_profile", "development")
+        if profile == "system":
+            if "Koma-MF-v1".encode("utf-16le") not in exe.read_bytes():
+                raise ValueError("Expected Windows system codec application build")
+            if any("openh264" in i["name"].lower() or "kvazaar" in i["name"].lower()
+                   for i in files):
+                raise ValueError("Unapproved codec DLL in system profile")
+            result["codec_profile"] = profile
     return result
 
 

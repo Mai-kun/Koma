@@ -21,7 +21,7 @@ if ((Get-FileHash -LiteralPath $llvm).Hash -ne '94AF030060D88CC17E9F00EF1663EBDC
 }
 & 7z.exe x $llvm "-o$scratch" 'lib\clang\18\include\*' -r -y
 
-./scripts/build_controlled.ps1 -Prefix $prefix -ClangHeaders "$scratch/lib/clang/18/include"
+./scripts/build_controlled.ps1 -ProfileName system -Prefix $prefix -ClangHeaders "$scratch/lib/clang/18/include"
 . ./scripts/enter_msvc.ps1 $prefix
 
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
@@ -37,10 +37,11 @@ foreach ($header in 'stdint.h','stdarg.h') {
 }
 $env:BINDGEN_EXTRA_CLANG_ARGS = '-isystem "' + $vcInclude + '" ' + $env:BINDGEN_EXTRA_CLANG_ARGS
 cargo fmt --all -- --check
-cargo check --locked --all-targets
-cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
+$features = @('--no-default-features','--features','windows-system-codecs')
+cargo check --locked --all-targets @features
+cargo test --locked @features
+cargo clippy --locked --all-targets @features -- -D warnings
 python -B -m unittest discover -s scripts
 . ./scripts/release_paths.ps1
-cargo build --locked --release
+cargo build --locked --release @features
 Get-FileHash -LiteralPath target/release/media-player.exe

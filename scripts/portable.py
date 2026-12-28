@@ -115,6 +115,8 @@ def runtime(args):
     pe = combined_inventory(args.exe, args.prefix, args.cache)
     if pe != json.loads(args.pe.read_bytes()):
         raise ValueError("PE inventory changed since audit")
+    if os.getenv("KOMA_CLEARED_REVISION") and pe.get("codec_profile") != "system":
+        raise ValueError("Public builds require the Windows system codec profile")
     files = images(pe, args.exe, args.prefix)
     native = {(name, digest(data)) for name, data in files.items() if name != "Koma.exe"}
 
@@ -151,8 +153,14 @@ def runtime(args):
                  [pe] + ([pe["tools"]] if "tools" in pe else []))
     status = ("Unsigned Windows build. Verify the installer attestation before installing."
               if info["public_distribution"] else "Internal test candidate. Public distribution is blocked.")
+    export = BUNDLED if "tools" in pe else EXTERNAL
+    if pe.get("codec_profile") == "system":
+        export += """
+H.264 (8-bit), HEVC and AAC use installed Windows codecs. Windows N needs
+Media Feature Pack. HEVC requires a compatible decoder. Hi10P is unsupported.
+Export availability depends on the installed encoders and graphics driver."""
     files["README.txt"] = README.format(status=status, vulkan=", Vulkan loader" if vulkan else "",
-                                        export=BUNDLED if "tools" in pe else EXTERNAL).encode()
+                                        export=export).encode()
     files["KomaUpdate.exe"] = updater
     files["extensions.txt"] = extensions()
     files["MANIFEST.sha256"] = "".join(

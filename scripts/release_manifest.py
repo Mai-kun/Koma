@@ -73,6 +73,8 @@ def prepare(candidate, out, revision, channel, tag, *, require_public=False):
         info = json.loads(archive.read("Koma/BUILD-INFO.json"))
         if require_public and info.get("public_distribution") is not True:
             raise ValueError("Internal package cannot be uploaded")
+        if require_public and info["runtime"].get("codec_profile") != "system":
+            raise ValueError("Public package requires the system codec profile")
         if (archive.testzip() or archive.comment != revision.encode()
                 or info["revision"] != revision or info["version"] != version
                 or info["update_public_sha256"] != pin or info["repository"] != "Mai-kun/Koma"
@@ -94,6 +96,10 @@ def prepare(candidate, out, revision, channel, tag, *, require_public=False):
     # Setup embeds the exact ZIP as its payload. Reject stale or substituted builds.
     if setup.read_bytes().count(portable.read_bytes()) != 1:
         raise ValueError("Installer and reviewed portable payload differ")
+    system = info["runtime"].get("codec_profile") == "system"
+    codecs = ("Windows N requires Media Feature Pack. H.264 (8-bit), HEVC and AAC use installed "
+              "Windows codecs. HEVC may be unavailable. Hi10P is unsupported. Export options "
+              "depend on installed encoders and graphics drivers." if system else "")
     notes = f"""Koma {version} · {channel} · {revision}
 
 Windows x64, build 19041 or newer. Requires .NET Framework 4.8, Microsoft
@@ -103,6 +109,7 @@ New installations check daily, download verified updates and install on
 safe exit. Release candidates follow Preview. Change this in Settings.
 The portable ZIP runs without installation. The tools folder contains\nFFmpeg and FFprobe for local export. See the notices and
 BUILD-INFO.json inside the package for runtime details.
+{codecs}
 
 Installer size {setup.stat().st_size} bytes. Portable size {portable.stat().st_size} bytes.
 Update public XML SHA-256 {pin}.

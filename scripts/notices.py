@@ -60,17 +60,20 @@ def cargo(*args):
     )
 
 
-def tree(edges):
-    lines = cargo("tree", "--prefix", "none", "--target", TARGET, "-e", edges)
+def tree(edges, flags):
+    lines = cargo("tree", "--prefix", "none", "--target", TARGET, "-e", edges, *flags)
     return set(re.findall(r"^([\w-]+) v(\S+)", lines, re.MULTILINE))
 
 
-def rust_inputs():
+def rust_inputs(system=False):
     # Metadata alone can also resolve inactive optional crates (e.g. Skia).
-    all_crates = tree("normal,build")
-    runtime = tree("normal,no-proc-macro")
+    flags = ["--no-default-features", "--features", "windows-system-codecs"] if system else []
+    all_crates = tree("normal,build", flags)
+    if system and any(name == "symphonia-codec-aac" for name, _ in all_crates):
+        raise ValueError("Bundled AAC is forbidden in the Windows system profile")
+    runtime = tree("normal,no-proc-macro", flags)
     metadata = json.loads(cargo("metadata", "--format-version", "1",
-                                "--filter-platform", TARGET))
+                                "--filter-platform", TARGET, *flags))
     root = metadata["resolve"]["root"]
     direct = next(n["dependencies"] for n in metadata["resolve"]["nodes"] if n["id"] == root)
     lock = tomllib.loads((ROOT / "Cargo.lock").read_text("utf-8"))
@@ -108,7 +111,7 @@ def rust_inputs():
         raise ValueError(f"Cargo metadata missing {sorted(all_crates)}")
 
 
-def native_inputs(files, cache, prefix=None):
+def native_inputs(files, cache, prefix=None, system=False):
     codecs = json.loads((ROOT / "scripts/codec-sources.json").read_bytes())
     archives = {}
     for item in files:
@@ -124,10 +127,12 @@ def native_inputs(files, cache, prefix=None):
                 raise ValueError(f"Unexpected digest for {filename}")
         if re.fullmatch("[0-9a-f]{40}", filename):
             version = filename
-            license_name = "LGPL-2.1-or-later"
+            license_name = "GPL-3.0-only" if system else "LGPL-2.1-or-later"
             with tarfile.open(archive, "r:gz") as package:
                 texts = [(name, package.extractfile(f"FFmpeg-{filename}/{name}").read())
                          for name in ("COPYING.LGPLv2.1", "LICENSE.md")]
+                if system:
+                    texts.append(("COPYING.GPLv3", package.extractfile(f"FFmpeg-{filename}/COPYING.GPLv3").read()))
             if any(row["name"].startswith("tools/") for row in dlls):
                 headers, = [v for v in codecs.values() if v["pkgbase"] == "mingw-w64-ffnvcodec-headers"]
                 path = cache / headers["binary_url"].split("/")[-1]
@@ -182,6 +187,8 @@ def native_inputs(files, cache, prefix=None):
 
 
 def collect(out, prefix, pe, cache=None):
+    inventory = json.loads(pe.read_text("utf-8-sig"))
+    system = inventory.get("codec_profile") == "system"
     components = []
     lines = [
         "Koma | Third-party software",
@@ -192,18 +199,20 @@ def collect(out, prefix, pe, cache=None):
         "License reference denotes a publisher's standard text, separate from upstream notices.",
         "Items for review include embedded libraries, attribution, source delivery,",
         "Slint terms, third-party icons, toolchain runtimes and patents.",
-        "Koma uses libraries from FFmpeg under the GNU LGPL. https://ffmpeg.org/",
+        ("Koma contributors modified FFmpeg on 2026-12-28 to add Media Foundation adapters. "
+         "Combined build GPL-3.0-only. "
+         "Original upstream licenses retained. https://ffmpeg.org/" if system else
+         "Koma uses libraries from FFmpeg under the GNU LGPL. https://ffmpeg.org/"),
         "This software is based in part on the work of the Independent JPEG Group.",
         "For source, patches and rebuild instructions see the matching source ZIP.",
         "",
     ]
     folder = out / "licenses"
     folder.mkdir(parents=True, exist_ok=False)
-    inventory = json.loads(pe.read_text("utf-8-sig"))
     files = inventory["files"] + [dict(row, name="tools/" + row["name"])
                                   for row in inventory.get("tools", {}).get("files", [])]
-    native = native_inputs(files, cache or prefix / "packages", prefix)
-    for package in [*rust_inputs(), *native]:
+    native = native_inputs(files, cache or prefix / "packages", prefix, system)
+    for package in [*rust_inputs(system), *native]:
         name, version = package["name"], package["version"]
         license_name = package["license"] or "NOASSERTION"
         component = dict(type="library", name=name, version=version,

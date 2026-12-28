@@ -43,7 +43,7 @@ jobs:
             target/native-source/*.src.tar.zst
             target/native-source/*.src.tar.zst.sig
             target/native-source/llvm-project-*.src.tar.xz
-          key: native-source-v1-${{ hashFiles('scripts/*-sources.json', 'scripts/*-packages.json', 'scripts/controlled_*', 'scripts/corresponding_source.py') }}
+          key: native-source-v1-${{ hashFiles('scripts/*-sources.json', 'scripts/*-packages.json', 'scripts/controlled_*', 'scripts/mf/*', 'scripts/system_codecs.py', 'scripts/corresponding_source.py') }}
       - name: Verify and assemble candidate
         shell: pwsh
         env:
