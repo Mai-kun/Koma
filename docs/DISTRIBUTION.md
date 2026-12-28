@@ -1,14 +1,14 @@
 # Installing Koma for Windows
 
-Use the [official releases](https://github.com/Mai-kun/Koma/releases) for published Previews. Choose the x64 setup for per-user installation. Use the portable archive for no-install operation. Use only a release whose installer has verified provenance. See the [system codec matrix](WINDOWS_CODECS.md) for per-format prerequisites.
+Use the [official releases](https://github.com/Mai-kun/Koma/releases) for Windows releases. Choose the x64 setup for per-user installation. Use the portable archive for no-install operation. Use only a release whose installer has verified provenance. See the [system codec matrix](WINDOWS_CODECS.md) for per-format prerequisites.
 
 Koma uses the Cargo package version, identifier org.koma.Koma and the existing profile directories. The build target remains media-player. User-facing binaries are Koma.exe and koma. Local packages are unsigned and intended only for internal verification. See [Wave 07 results](WAVE-07.md), [licensing](LICENSE_REVIEW.md), [updates](UPDATES.md) and [draft release controls](RELEASING.md).
 
 ## Windows x64
 
-1. Download the [RC2 setup](https://github.com/Mai-kun/Koma/releases/download/v0.1.1-rc.2/Koma-0.1.1-rc.2-windows-x64-setup.exe) from [GitHub Releases](https://github.com/Mai-kun/Koma/releases/tag/v0.1.1-rc.2). See the [verification record](TESTING.md#published-windows-preview). No Authenticode signature is provided. Respect any Windows security restrictions.
+1. Download the x64 setup from [GitHub Releases](https://github.com/Mai-kun/Koma/releases). See the [verification record](TESTING.md#windows-release-gates). No Authenticode signature is provided. Respect any Windows security restrictions.
 2. Select Images, Audio and Video as desired. To choose defaults, use the installer option or press C in Koma, open General (Общие) and click Сделать Koma приложением по умолчанию. Confirm the desired file types in Windows.
-3. Scroll to Обновления Koma in General. Fresh installations use Предварительный (RC) and Автоустановка при выходе. Existing users can select these explicitly, choose notifications only or use manual checks. Leave Koma open for the check and download. Close normally after saving work and finishing exports. Reopen to check the version.
+3. Scroll to Обновления Koma in General. Fresh installations use Автоустановка при выходе. Existing users can keep this setting, choose notifications only or use manual checks. Leave Koma open for the check and download. Close normally after saving work and finishing exports. Reopen to check the version.
 
 Use Windows 10 build 19041 or newer as the intended baseline, with the x64 Visual C++ v14 runtime, .NET Framework 4.8, a compatible OpenGL driver. The minimum OS is a packaging policy, not a tested minimum. Windows system components and redistributables must be supplied by a trusted platform or vendor installation. Do not copy DLLs from another PC.
 
@@ -47,11 +47,11 @@ Once a release has cleared review, obtain the x64 setup from the Mai-kun/Koma re
 
 Select Images, Audio or Video during installation. Choose the option to open Windows Settings, or open Koma Settings with C and use the default application button under General. Select Koma in Windows Default Apps and confirm the extensions. If the deep link opens the list, search for Koma. A portable copy cannot register itself. Use O or drop a local file to open media.
 
-In Settings under General scroll to Updates. On a new installed RC the Preview channel and automatic installation on exit are already selected. For an existing profile choose **Предварительный (RC)** and **Автоустановка при выходе**. Select **Только уведомлять** for notification only or **Вручную** to disable automatic checks. Use the update check button to retry. Save edits and let exports finish before closing. Launch normally after setup completes. Help and license links appear under About. Remove through Windows Installed Apps to retain your profile.
+In Settings under General scroll to Updates. New installations automatically download authenticated updates and install on exit. For an existing profile choose **Автоустановка при выходе** to enable this policy. Select **Только уведомлять** for notification only or **Вручную** to disable automatic checks. Use the update check button to retry. Save edits and let exports finish before closing. Launch normally after setup completes. Help and license links appear under About. Remove through Windows Installed Apps to retain your profile.
 
 ### Before opening a downloaded installer
 
-Only use a cleared release on the official Mai-kun/Koma repository. Check the exact filename and version against the [verified release record](RELEASING.md#installer-provenance). The release team must verify each installer independently. Ordinary recipients do not need a developer tool, login or key. An RC without Authenticode may trigger SmartScreen warnings or be blocked by Smart App Control. Respect the decision and stop if Windows blocks or warns. Never disable protection. No published build has passed this process yet.
+Only use a cleared release on the official Mai-kun/Koma repository. Check the exact filename and version against the [verified release record](RELEASING.md#installer-provenance). The release team must verify each installer independently. Ordinary recipients do not need a developer tool, login or key. An installer without Authenticode may trigger SmartScreen warnings or be blocked by Smart App Control. Respect the decision and stop if Windows blocks or warns. Never disable protection.
 
 ## System codec candidates
 

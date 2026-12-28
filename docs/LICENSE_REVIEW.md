@@ -64,7 +64,7 @@ The Windows graph includes 340 registry archives verified against the lockfile p
 
 ## Windows system configuration
 
-The owner accepted the identified residual patent risk for the free worldwide Windows x64 Previews 0.1.1-rc.1 and 0.1.1-rc.2 using this configuration. No finding of infringement, exemption or worldwide clearance follows from that decision. No applicable restriction can be overridden by this approval. A changed implementation or distribution model needs its own assessment.
+The owner accepted the identified residual patent risk for the free worldwide Windows x64 releases 0.1.1-rc.1, 0.1.1-rc.2 and 0.1.1 using this configuration. No finding of infringement, exemption or worldwide clearance follows from that decision. No applicable restriction can be overridden by this approval. A changed implementation or distribution model needs its own assessment.
 
 Supply the matching corresponding-source archive under equivalent access with every binary. Keep the GPL, notices, SBOM, component texts, modifications, interfaces and build and installation instructions. Retain the package and matching source together for each published version. The protected release workflow binds approval to an exact revision and checksums. The broader development binaries remain excluded.
 

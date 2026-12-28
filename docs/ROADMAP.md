@@ -1,5 +1,9 @@
 # Koma development roadmap
 
+## Public updates
+
+Regular public releases use MAJOR.MINOR.PATCH. PATCH covers fixes and compatible improvements, MINOR covers substantial functional development and MAJOR marks major product or compatibility milestones. Reserve prerelease suffixes for explicitly authorized exceptional tests. Windows 0.1.1 moves both RC clients to the numeric feed while retaining their chosen policy. The controlled system profile and accepted residual distribution risk are unchanged. Existing performance targets and reliability work remain open.
+
 ## Windows Preview qualification
 
 [RC1 and RC2](TESTING.md#published-windows-preview) shipped as Windows x64 prereleases. The installed RC1 client upgraded automatically from the anonymous public feed and retained its user data. Windows Shell opening passed in the guest. Switching an existing user’s default choices remains a Windows consent step. Stable release and Linux desktop qualification remain open.
