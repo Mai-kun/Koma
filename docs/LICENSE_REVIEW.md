@@ -6,7 +6,7 @@
 
 For the matching source kit, see [release controls](RELEASING.md#controlled-native-release). Archive hashes identify original upstream inputs. Supplemental notice digests in scripts/codec-sources.json and scripts/runtime-notices.json identify the packaged texts after line-ending and trailing-whitespace normalization. The original source archives retain their original copies. Keep patent files and embedded runtime notices with the binaries.
 
-**Windows binary distribution is blocked.** The owner selected GPL-3.0-only for Koma-owned code and original assets and confirmed the rights to license them. Third-party components retain their own terms. A project license decision does not authorize publication, establish redistribution rights for all inputs or grant patent clearance.
+**The earlier reference binaries remain internal.** The owner selected GPL-3.0-only for Koma-owned code and original assets and confirmed the rights to license them. Third-party components retain their own terms. A project license decision does not authorize publication, establish redistribution rights for all inputs or grant patent clearance.
 
 ## Source publication
 
@@ -63,6 +63,10 @@ Recheck the inventory when Cargo features, the lock, native archives, icons, too
 The Windows graph includes 340 registry archives verified against the lockfile plus vendored Winit. For FFmpeg, all 223 file payloads including the seven playback DLLs matched the upstream Windows LGPL x64 shared artifact at [autobuild-2026-12-19-13-21](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-12-19-13-21). The upstream archive SHA-256 was 39079964544096420d8584e7fe4e2f793b41b161adf771b3de2b38ae926c18bb. The staged container had different bytes. The build recipe snapshot was 0b392d468c422feddf541738819e53fcc5a857c4. Matching payloads and recording recipes improves provenance. It does not complete the exact corresponding-source set or clear all linked components, applicable codec rights or redistribution territories. Keep binary distribution blocked.
 
 ## Windows system configuration
+
+The owner accepted the identified residual patent risk for the free worldwide Windows x64 Previews 0.1.1-rc.1 and 0.1.1-rc.2 using this configuration. No finding of infringement, exemption or worldwide clearance follows from that decision. No applicable restriction can be overridden by this approval. A changed implementation or distribution model needs its own assessment.
+
+Supply the matching corresponding-source archive under equivalent access with every binary. Keep the GPL, notices, SBOM, component texts, modifications, interfaces and build and installation instructions. Retain the package and matching source together for each published version. The protected release workflow binds approval to an exact revision and checksums. The broader development binaries remain excluded.
 
 Koma contributors modified FFmpeg on 2026-12-28. Koma additions are GPL-3.0-only. Preserve upstream licenses, notices and modification dates. Supply the complete matched source kit with each binary under [GPL sections 5 and 6](https://www.gnu.org/licenses/gpl-3.0.en.html). No Microsoft or GPU driver codecs are copied into the package. The decoder adapters do not request [field-of-use restricted transforms](https://learn.microsoft.com/en-us/windows/win32/medfound/field-of-use-restrictions). The earlier full-feature reference inventory is historical.
 

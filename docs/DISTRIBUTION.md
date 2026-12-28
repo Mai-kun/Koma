@@ -1,4 +1,6 @@
-# Koma internal candidates
+# Installing Koma for Windows
+
+Use the [official releases](https://github.com/Mai-kun/Koma/releases) for published Previews. Choose the x64 setup for per-user installation. Use the portable archive for no-install operation. Use only a release whose installer has verified provenance. See the [system codec matrix](WINDOWS_CODECS.md) for per-format prerequisites.
 
 Koma uses the Cargo package version, identifier org.koma.Koma and the existing profile directories. The build target remains media-player. User-facing binaries are Koma.exe and koma. Local packages are unsigned and intended only for internal verification. See [Wave 07 results](WAVE-07.md), [licensing](LICENSE_REVIEW.md), [updates](UPDATES.md) and [draft release controls](RELEASING.md).
 

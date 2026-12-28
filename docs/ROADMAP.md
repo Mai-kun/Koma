@@ -1,5 +1,11 @@
 # Koma development roadmap
 
+## Windows Preview qualification
+
+The public Windows x64 profile uses installed Media Foundation codecs for AVC, HEVC and AAC. A compatible HEVC component is optional. [Compatibility and limits](WINDOWS_CODECS.md) distinguish this profile from development and Linux. The owner accepted the identified residual distribution risk for this exact Preview configuration. Preserve the [release controls](RELEASING.md) and ship matching source.
+
+The qualification machine passed frame and timestamp comparisons, the Main 10 underlay and snapshot checks, VFR stepping, AAC editing and twelve export pairs. Two HE-AAC samples with unspecified channel configurations were rejected. Keep installer provenance, clean installation, actual Default Apps consent, anonymous signed upgrades and stable acceptance separate. Existing performance targets, device loss, physical timing, long-session and native Linux desktop checks remain open.
+
 ## Wave 06 engineering decision
 
 [Verification and limitations](WAVE-06.md) support platform integration with explicit debt. Release sign-off remains open.
