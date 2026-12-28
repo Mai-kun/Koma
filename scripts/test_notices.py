@@ -27,6 +27,15 @@ class NoticeTests(unittest.TestCase):
                 self.assertRegex(url, r"^https://raw\.githubusercontent\.com/.+/[a-f0-9]{40}/")
                 self.assertTrue(data.decode().strip())
                 seen.add(hashlib.sha256(data).hexdigest())
+        runtime = json.loads((notices.ROOT / "scripts/runtime-notices.json").read_bytes())
+        for _, data in notices.pinned_texts(runtime):
+            self.assertTrue(data.strip())
+            seen.add(hashlib.sha256(data).hexdigest())
+        codecs = json.loads((notices.ROOT / "scripts/codec-sources.json").read_bytes())
+        for row in codecs.values():
+            for _, data in notices.pinned_texts(row.get("upstream_notices", {})):
+                self.assertTrue(data.strip())
+                seen.add(hashlib.sha256(data).hexdigest())
         self.assertEqual(seen, {p.stem for p in notices.NOTICES.glob("*.txt")})
 
     def test_cannot_reuse_texts_for_different_versions_or_commits(self):

@@ -1,0 +1,12 @@
+{
+  "llvm-project-23.1.8.src/LICENSE.TXT": "3340babe8ac7bc6ae294d93aa01c310a250d43d5b760e5c12954882d4e5c83c7",
+  "llvm-project-23.1.8.src/compiler-rt/LICENSE.TXT": "1a8f1058753f1ba890de984e48f0242a3a5c29a6a8f2ed9fd813f36985387e8d",
+  "llvm-project-23.1.8.src/libcxx/LICENSE.TXT": "539dd7aed86e8a4f12cbdd0e6c50c189c7d74847e4fecc64ce2c6ee3a01da38b",
+  "llvm-project-23.1.8.src/libcxxabi/LICENSE.TXT": "e2b35be49f7284a45b7baca8fc7b3ab7440e7902392b2528a457816b5bb2a15c",
+  "llvm-project-23.1.8.src/libunwind/LICENSE.TXT": "b5efebcaca80879234098e52d1725e6d9eb8fb96a19fce625d39184b705f7b6d",
+  "mingw-w64-6bbf64ca2c67b4571e8bd46024f6cdfe2f9c4875/COPYING": "8cf9580e38caf10bef699107591f9790b1642fc999f55d8f6a1602132b48a751",
+  "mingw-w64-6bbf64ca2c67b4571e8bd46024f6cdfe2f9c4875/COPYING.MinGW-w64-runtime/COPYING.MinGW-w64-runtime.txt": "2e652021c589650b8f45e5d6e7ec24adf96f03faf520ec694c44fddebab39630",
+  "mingw-w64-6bbf64ca2c67b4571e8bd46024f6cdfe2f9c4875/COPYING.MinGW-w64/COPYING.MinGW-w64.txt": "f38e6194bd3bfa1b654f118e5acefe0aead437bbe669eee43957ccc65a7127f1",
+  "mingw-w64-6bbf64ca2c67b4571e8bd46024f6cdfe2f9c4875/DISCLAIMER": "7bdc719b1f36d81bb96c5ab959e26b5149c16ef00ede83b93a37d76f5fdfbb18",
+  "mingw-w64-6bbf64ca2c67b4571e8bd46024f6cdfe2f9c4875/DISCLAIMER.PD": "0e6ee66854071c1353d041ae890a640e1f42fae5be2f915aa59bb32b112b5a93"
+}

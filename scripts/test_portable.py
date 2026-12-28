@@ -10,6 +10,22 @@ from runtime_pe import imports
 
 
 class PortableTests(unittest.TestCase):
+    def test_clearance_is_bound_to_protected_release(self):
+        import os
+        from unittest.mock import patch
+        from portable import public_candidate
+        rev = "a" * 40
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(public_candidate(rev, "1.2.3"))
+            os.environ.update(GITHUB_REPOSITORY="Mai-kun/Koma", GITHUB_REF="refs/tags/v1.2.3",
+                              GITHUB_REF_PROTECTED="true", GITHUB_ACTIONS="true",
+                              GITHUB_SHA=rev, KOMA_CLEARED_REVISION=rev)
+            self.assertTrue(public_candidate(rev, "1.2.3"))
+            for key in list(os.environ):
+                with self.subTest(key=key), patch.dict(os.environ, {key: "wrong"}):
+                    with self.assertRaises(ValueError):
+                        public_candidate(rev, "1.2.3")
+
     def test_shell_types(self):
         rows = extensions().decode().splitlines()
         groups = dict(row.split(":")[::-1] for row in rows)

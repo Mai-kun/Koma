@@ -10,15 +10,15 @@ import tempfile
 import tomllib
 import zipfile
 
-from runtime_pe import inventory
+from runtime_pe import combined_inventory, direct
 
 
 ROOT = Path(__file__).resolve().parents[1]
 README = """Koma for Windows x64
-Unsigned internal test candidate. Public distribution is blocked.
+{status}
 
-Extract the entire ZIP into a new trusted folder. Keep all DLLs beside
-Koma.exe. Open Koma.exe and press O to select a file, or drop a local
+Extract the entire ZIP into a new trusted folder. Keep all files in their
+original directories. Open Koma.exe and press O to select a file, or drop a local
 file onto the window. Press C to open Settings. Under General, choose Default Apps and confirm
 the desired file types in Windows. Setup registers selected groups.
 
@@ -27,15 +27,12 @@ install at safe exit. RC builds use Preview. Choose Manual or Notify in
 Settings to opt out. Installation requires the installed version.
 Use disposable copies when testing edits.
 
-Requires a working OpenGL driver, Vulkan loader and Microsoft Visual C++
+Requires a working OpenGL driver{vulkan} and Microsoft Visual C++
 v14 x64 runtime. Preferences and session data use your Windows profile.
 Removing the extracted folder leaves that profile and your media intact.
 
-Video and compressed audio export need separate trusted command-line tools.
-Install FFmpeg and FFprobe together using a trusted distribution that
-adds them to PATH, then restart Koma. Alternatively use KOMA_TOOLS_DIR
-with an absolute path. Keep extra files outside the installation folder.
-Playback uses the included DLLs. No external tools are downloaded automatically.
+{export}
+Playback uses the DLLs beside Koma.exe. No external tools are downloaded automatically.
 
 Use the separate Koma setup executable for per-user installation and
 updates. Windows requires your consent to change default applications.
@@ -44,6 +41,14 @@ Keep personal files outside the installation directory.
 Koma-owned code and original assets are licensed under GPL-3.0-only.
 See LICENSE.txt and THIRD-PARTY-NOTICES.txt. No warranty is provided.
 """
+
+BUNDLED = """Video and compressed audio export use FFmpeg and FFprobe in tools/.
+Keep their private DLLs in tools/ and separate from the playback DLLs."""
+EXTERNAL = """Video and compressed audio export need separate trusted command-line tools.
+Install FFmpeg and FFprobe together using a trusted distribution that
+adds them to PATH, then restart Koma. Alternatively use KOMA_TOOLS_DIR
+with an absolute path. Keep extra files outside the installation folder."""
+CLI = {"ffmpeg.exe", "ffprobe.exe"}
 
 
 def digest(data):
@@ -61,28 +66,68 @@ def extensions():
     return ("\n".join(sorted(values)) + "\n").encode()
 
 
+def images(pe, exe, prefix):
+    """Keep the CLI and playback DLLs in independent loader directories."""
+    files = {}
+    names = set()
+    prefix = prefix.resolve()
+    for folder, items in (("", pe["files"]), ("tools/", pe.get("tools", {}).get("files", []))):
+        for item in items:
+            name, source = item["name"], item["source"]
+            if source is None and not folder and name == exe.name:
+                target, path = "Koma.exe", exe
+            else:
+                directory = "tools/bin/" if folder else "ffmpeg/bin/"
+                if folder and name in CLI:
+                    allowed = {directory + name}
+                elif (re.fullmatch(r"[a-z0-9_-][a-z0-9_+.-]{0,100}\.dll", name, re.I | re.ASCII)
+                      and not re.match(r"(con|prn|aux|nul|com[0-9]|lpt[0-9])\.", name, re.I)):
+                    allowed = {directory + name, "ucrt64/bin/" + name}
+                else:
+                    raise ValueError(f"Invalid runtime name: {name}")
+                if source not in allowed:
+                    raise ValueError(f"Invalid source for {folder}{name}")
+                target, path = folder + name, direct(prefix / source)
+            if target.lower() in names:
+                raise ValueError(f"Duplicate runtime path: {target}")
+            names.add(target.lower())
+            data = path.read_bytes()
+            if digest(data) != item["sha256"]:
+                raise ValueError(f"Runtime changed since audit: {target}")
+            files[target] = data
+    if "Koma.exe" not in files or ("tools" in pe and any("tools/" + name not in files for name in CLI)):
+        raise ValueError("Missing audited executable")
+    return files
+
+
+def public_candidate(revision, version):
+    if not os.getenv("KOMA_CLEARED_REVISION"):
+        return False
+    expected = dict(GITHUB_REPOSITORY="Mai-kun/Koma", GITHUB_REF="refs/tags/v" + version,
+                    GITHUB_REF_PROTECTED="true", GITHUB_ACTIONS="true", GITHUB_SHA=revision,
+                    KOMA_CLEARED_REVISION=revision)
+    if any(os.getenv(key) != value for key, value in expected.items()):
+        raise ValueError("Public distribution clearance is not for this protected build")
+    return True
+
+
 def runtime(args):
-    pe = inventory(args.exe, args.prefix, args.cache)
+    pe = combined_inventory(args.exe, args.prefix, args.cache)
     if pe != json.loads(args.pe.read_bytes()):
         raise ValueError("PE inventory changed since audit")
-    files = {}
-    for item in pe["files"]:
-        dll = item["source"]
-        name = item["name"] if dll else "Koma.exe"
-        data = (args.prefix / dll if dll else args.exe).read_bytes()
-        if digest(data) != item["sha256"]:
-            raise ValueError(f"Runtime changed since audit: {name}")
-        files[name] = data
+    files = images(pe, args.exe, args.prefix)
+    native = {(name, digest(data)) for name, data in files.items() if name != "Koma.exe"}
 
     for name in ("THIRD-PARTY-NOTICES.txt", "sbom.json"):
         files[name] = (args.notices / name).read_bytes()
     components = json.loads(files["sbom.json"])["components"]
     hashes = {(c["name"], h["content"]) for c in components
               for h in c.get("hashes", []) if h["alg"] == "SHA-256"}
-    if any((f["name"], f["sha256"]) not in hashes for f in pe["files"] if f["source"]):
-        raise ValueError("SBOM does not cover the staged DLLs")
-    references = set(re.findall(r" -> licenses/([0-9a-f]{64})\.txt$",
-                                files["THIRD-PARTY-NOTICES.txt"].decode(), re.M))
+    notices = files["THIRD-PARTY-NOTICES.txt"].decode()
+    declared = {line.partition(" ")[0] for line in notices.splitlines()}
+    if native - hashes or any(name not in declared for name, _ in native):
+        raise ValueError("Missing runtime binary in SBOM or notices")
+    references = set(re.findall(r" -> licenses/([0-9a-f]{64})\.txt$", notices, re.M))
     if not references:
         raise ValueError("Missing license references")
     for key in references:
@@ -94,15 +139,21 @@ def runtime(args):
 
     package = tomllib.loads((ROOT / "Cargo.toml").read_text("utf8"))["package"]
     key = (ROOT / "packaging/windows/update-public.xml").read_bytes()
-    if args.trust_sha256 != digest(key) or args.updater.read_bytes().count(key) != 1:
+    updater = args.updater.read_bytes()
+    if args.trust_sha256 != digest(key) or updater.count(key) != 1:
         raise ValueError("Update helper does not contain the approved trust anchor")
     info = dict(update_public_sha256=digest(key), repository="Mai-kun/Koma", product="Koma", id="org.koma.Koma", version=package["version"],
                 revision=args.revision, target="x86_64-pc-windows-msvc", profile="release",
-                signed=False, public_distribution=False, bundled_cli=False, runtime=pe)
+                signed=False, public_distribution=public_candidate(args.revision, package['version']), bundled_cli="tools" in pe, runtime=pe)
     files["BUILD-INFO.json"] = (json.dumps(info, indent=2, sort_keys=True) + "\n").encode()
     files["LICENSE.txt"] = (ROOT / "LICENSE").read_bytes()
-    files["README.txt"] = README.encode()
-    files["KomaUpdate.exe"] = args.updater.read_bytes()
+    vulkan = any("vulkan-1.dll" in group["prerequisites"] for group in
+                 [pe] + ([pe["tools"]] if "tools" in pe else []))
+    status = ("Unsigned Windows build. Verify the installer attestation before installing."
+              if info["public_distribution"] else "Internal test candidate. Public distribution is blocked.")
+    files["README.txt"] = README.format(status=status, vulkan=", Vulkan loader" if vulkan else "",
+                                        export=BUNDLED if "tools" in pe else EXTERNAL).encode()
+    files["KomaUpdate.exe"] = updater
     files["extensions.txt"] = extensions()
     files["MANIFEST.sha256"] = "".join(
         f"{digest(files[name])}  {name}\n" for name in sorted(files)

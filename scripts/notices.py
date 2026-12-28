@@ -108,7 +108,8 @@ def rust_inputs():
         raise ValueError(f"Cargo metadata missing {sorted(all_crates)}")
 
 
-def native_inputs(files, cache):
+def native_inputs(files, cache, prefix=None):
+    codecs = json.loads((ROOT / "scripts/codec-sources.json").read_bytes())
     archives = {}
     for item in files:
         if item["source"] is not None:
@@ -121,7 +122,29 @@ def native_inputs(files, cache):
         with archive.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != first["archive_sha256"]:
                 raise ValueError(f"Unexpected digest for {filename}")
-        if archive.suffix == ".zip":
+        if re.fullmatch("[0-9a-f]{40}", filename):
+            version = filename
+            license_name = "LGPL-2.1-or-later"
+            with tarfile.open(archive, "r:gz") as package:
+                texts = [(name, package.extractfile(f"FFmpeg-{filename}/{name}").read())
+                         for name in ("COPYING.LGPLv2.1", "LICENSE.md")]
+            if any(row["name"].startswith("tools/") for row in dlls):
+                headers, = [v for v in codecs.values() if v["pkgbase"] == "mingw-w64-ffnvcodec-headers"]
+                path = cache / headers["binary_url"].split("/")[-1]
+                if hashlib.sha256(path.read_bytes()).hexdigest() != headers["binary_sha256"]:
+                    raise ValueError("Unexpected NVENC headers")
+                with tarfile.open(path, "r:zst") as package:
+                    for name in headers["binary_notices"]:
+                        texts.append((name, package.extractfile(name).read()))
+        elif filename.endswith(".src.tar.zst") and filename.startswith("mingw-w64-libplacebo-"):
+            version = filename.removeprefix("mingw-w64-libplacebo-").removesuffix(".src.tar.zst")
+            license_name = "LGPL-2.1-or-later"
+            folder = prefix / "placebo/share/licenses"
+            texts = [(path.relative_to(folder).as_posix(), path.read_bytes())
+                     for path in sorted(folder.rglob("*")) if path.is_file()]
+            if not any(k.startswith("libplacebo/") for k, _ in texts):
+                raise ValueError("Renderer notices missing")
+        elif archive.suffix == ".zip":
             with zipfile.ZipFile(archive) as package:
                 text, = [p for p in package.namelist() if p.endswith("/LICENSE.txt")]
                 texts = [(text.split("/")[-1], package.read(text))]
@@ -143,10 +166,17 @@ def native_inputs(files, cache):
                         # libass package lacks share/licenses. Keep its header notices.
                         header = package.extractfile(entry).read()
                         texts.append((entry.name + " notice", header[:header.index(b"*/") + 2]))
-        product = "ffmpeg" if archive.suffix == ".zip" else first["name"]
+        if filename in codecs:
+            row = codecs[filename]
+            license_name = row["license"]
+            texts.extend(pinned_texts(row.get("upstream_notices", {}), row["source_url"]))
+        if re.fullmatch("[0-9a-f]{40}", filename) or filename.endswith(".src.tar.zst"):
+            texts.extend(pinned_texts(json.loads((ROOT / "scripts/runtime-notices.json").read_bytes()),
+                                      "LLVM-MinGW runtime sources"))
+        product = "ffmpeg" if archive.suffix == ".zip" else first["name"].removeprefix("tools/")
         texts.extend(pinned_texts(SOURCES["native"].get(f"{product}@{version}", {})))
         for dll in dlls:
-            yield dict(name=dll["name"], version=version, role="shipped DLL, package terms",
+            yield dict(name=dll["name"], version=version, role="shipped native image, package terms",
                        license=license_name, source=f"{first['url']} (cache {filename})",
                        digest=dll["sha256"], texts=texts)
 
@@ -154,7 +184,7 @@ def native_inputs(files, cache):
 def collect(out, prefix, pe, cache=None):
     components = []
     lines = [
-        "Koma | Internal candidate only | Public distribution blocked",
+        "Koma | Third-party software",
         "Third-party declarations from Cargo and native packages. Upstream terms retained.",
         "Slint 1.18.1 uses the GPL-3.0-only alternative in this application.",
         "SHA-256 in sbom.json identifies each registry archive or individual DLL.",
@@ -162,13 +192,17 @@ def collect(out, prefix, pe, cache=None):
         "License reference denotes a publisher's standard text, separate from upstream notices.",
         "Items for review include embedded libraries, attribution, source delivery,",
         "Slint terms, third-party icons, toolchain runtimes and patents.",
-        "FFmpeg contributors: https://ffmpeg.org/ | licenses and sources under review.",
+        "Koma uses libraries from FFmpeg under the GNU LGPL. https://ffmpeg.org/",
+        "This software is based in part on the work of the Independent JPEG Group.",
+        "For source, patches and rebuild instructions see the matching source ZIP.",
         "",
     ]
     folder = out / "licenses"
     folder.mkdir(parents=True, exist_ok=False)
     inventory = json.loads(pe.read_text("utf-8-sig"))
-    native = native_inputs(inventory["files"], cache or prefix / "packages")
+    files = inventory["files"] + [dict(row, name="tools/" + row["name"])
+                                  for row in inventory.get("tools", {}).get("files", [])]
+    native = native_inputs(files, cache or prefix / "packages", prefix)
     for package in [*rust_inputs(), *native]:
         name, version = package["name"], package["version"]
         license_name = package["license"] or "NOASSERTION"

@@ -1,4 +1,4 @@
-"""Audit x64 PE imports and check runtime DLLs against offline setup_msvc archives."""
+"""Audit x64 PE imports against pinned offline packages and controlled build records."""
 
 import argparse
 import hashlib
@@ -69,50 +69,115 @@ PREREQUISITES = {
 }
 
 
-def verify_archives(files, cache):
+UCRT = "https://repo.msys2.org/mingw/ucrt64/"
+PLACEBO = "ucrt64/bin/libplacebo-387.dll"
+PLAYBACK = {"avcodec-62.dll", "avformat-62.dll", "avutil-60.dll", "swscale-9.dll",
+            "swresample-6.dll"}
+TOOLS = PLAYBACK | {"avdevice-62.dll", "avfilter-11.dll", "ffmpeg.exe", "ffprobe.exe"}
+BUILT = ({PLACEBO} | {"ffmpeg/bin/" + name for name in PLAYBACK}
+         | {"tools/bin/" + name for name in TOOLS})
+
+
+def pins(name):
+    return json.loads(Path(__file__).with_name(name).read_text("utf8"))
+
+
+def direct(path):
+    # The prefix and any caller-specified cache are resolved once at entry.
+    # Even a redirect *inside* the prefix could substitute playback for CLI DLLs.
+    if path.resolve() != path:
+        raise ValueError(f"Redirected staged path: {path.name}")
+    return path
+
+
+def controlled_build(prefix):
+    marker = direct(prefix / "controlled.json")
+    if not marker.exists():
+        return None
+    from controlled_native import recipe_digest
+
+    record = json.loads(marker.read_bytes())
+    if not isinstance(record, dict) or record.get("recipe_sha256") != recipe_digest():
+        raise ValueError("Controlled native recipe changed")
+    built = record.get("built")
+    if not isinstance(built, dict) or not built.keys() <= BUILT:
+        raise ValueError("Invalid controlled build paths")
+    return built
+
+
+def verify_archives(files, cache, built=None):
     """Verify the staged bytes themselves, including MSYS2 tar hard links."""
-    lock = json.loads(Path(__file__).with_name("msvc-packages.json").read_text("utf8"))
-    pending = {item["source"]: item for item in files if item["source"]}
+    lock = pins("msvc-packages.json")
+    cache = cache.resolve()
+    # A UCRT DLL can belong to both closures. Check both readings of its
+    # bytes against the same archive member, scanning the packages only once.
+    pending = {}
+    for item in files:
+        if item["source"]:
+            pending.setdefault(item["source"], []).append(item)
 
     def check_archive(name, digest):
-        path = cache / name
+        path = direct(cache / name)
         with path.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
                 raise ValueError(f"Bad archive digest for {name}")
         return path
 
-    def attach(key, data, name, digest, url):
-        item = pending.pop(key)
-        if hashlib.sha256(data).hexdigest() != item["sha256"]:
-            raise ValueError(f"Staged file {key} differs from {name}")
-        item.update(archive=name, archive_sha256=digest, url=url)
+    def attach(key, expected, name, digest, url):
+        for item in pending.pop(key):
+            if expected != item["sha256"]:
+                raise ValueError(f"Staged file {key} differs from expected build of {name}")
+            item.update(archive=name, archive_sha256=digest, url=url)
 
-    ff = lock["ffmpeg"]
-    name = ff["url"].rsplit("/", 1)[1]
-    digest = ff["sha256"]
-    if not (cache / name).exists():
-        name, digest = ff["cache_alias"], ff["cache_sha256"]
-    with zipfile.ZipFile(check_archive(name, digest)) as archive:
-        for member in archive.infolist():
-            key = "ffmpeg/" + member.filename.partition("/")[2]
-            if key in pending:
-                attach(key, archive.read(member), name, digest, ff["url"])
-    for name, digest in lock["ucrt64"].items():
-        url = "https://repo.msys2.org/mingw/ucrt64/" + name
+    packages = {UCRT + name: digest for name, digest in lock["ucrt64"].items()}
+    if built is None:
+        ff = lock["ffmpeg"]
+        name = ff["url"].rsplit("/", 1)[1]
+        digest = ff["sha256"]
+        if not (cache / name).exists():
+            name, digest = ff["cache_alias"], ff["cache_sha256"]
+        with zipfile.ZipFile(check_archive(name, digest)) as archive:
+            for member in archive.infolist():
+                key = "ffmpeg/" + member.filename.partition("/")[2]
+                if key in pending:
+                    attach(key, hashlib.sha256(archive.read(member)).hexdigest(), name, digest, ff["url"])
+    else:
+        controlled = pins("controlled-packages.json")
+        packages.update({row["url"]: row["sha256"] for row in controlled.values()
+                         if row["url"].startswith(UCRT)})
+        # Source archives contain no PE bytes. Bind each locally built image to
+        # its own recorded hash and verify the corresponding pinned source.
+        for source, keys in (
+            (controlled["ffmpeg"], (pending.keys() & BUILT) - {PLACEBO}),
+            (pins("placebo-sources.json")["sources"]["libplacebo"], pending.keys() & {PLACEBO}),
+        ):
+            if not keys:
+                continue
+            name = source["url"].rsplit("/", 1)[1]
+            check_archive(name, source["sha256"])
+            for key in keys:
+                attach(key, built.get(key), name, source["sha256"], source["url"])
+
+    for url, digest in packages.items():
+        name = url.rsplit("/", 1)[1]
+        if built is not None and name.startswith("mingw-w64-ucrt-x86_64-libplacebo-"):
+            continue
         with tarfile.open(check_archive(name, digest), "r:zst") as archive:
             for entry in archive:
                 if entry.name in pending and (entry.isfile() or entry.islnk()):
                     with archive.extractfile(entry) as stream:
-                        attach(entry.name, stream.read(), name, digest, url)
+                        attach(entry.name, hashlib.file_digest(stream, "sha256").hexdigest(),
+                               name, digest, url)
     if pending:
         raise ValueError(f"DLLs not in pinned archives: {sorted(pending)}")
 
 
-def inventory(exe: Path, prefix: Path, cache: Path | None = None):
+def _closure(exe, prefix):
     """Resolve only from the two pinned DLL directories. No PATH or CWD fallback."""
     staged = {}
-    for directory in ("ffmpeg/bin", "ucrt64/bin"):
-        for path in (prefix / directory).iterdir():
+    native = "ffmpeg/bin" if exe is not None else "tools/bin"
+    for directory in (native, "ucrt64/bin"):
+        for path in direct(prefix / directory).iterdir():
             name = path.name.lower()
             if not name.endswith(".dll"):
                 continue
@@ -120,15 +185,16 @@ def inventory(exe: Path, prefix: Path, cache: Path | None = None):
                 raise ValueError(f"Ambiguous DLL {name}")
             staged[name] = path
 
-    todo = [exe]
+    todo = [exe] if exe is not None else [prefix / native / "ffprobe.exe",
+                                         prefix / native / "ffmpeg.exe"]
     files = {}
     system = set()
     while todo:
         path = todo.pop()
         if path.name in files:
             continue
-        if path != exe and not path.resolve().is_relative_to(prefix.resolve()):
-            raise ValueError(f"Staged DLL outside prefix: {path.name}")
+        if path != exe:
+            direct(path)
         data = path.read_bytes()
         normal, delay = imports(data)
         files[path.name] = dict(
@@ -143,10 +209,34 @@ def inventory(exe: Path, prefix: Path, cache: Path | None = None):
             else:
                 raise ValueError(f"Unresolved dependency {name} of {path.name}")
 
-    result = list(files.values())
-    verify_archives(result, cache or prefix / "packages")
-    return dict(architecture="x86_64", files=result, system=sorted(system),
+    return dict(architecture="x86_64", files=list(files.values()), system=sorted(system),
                 prerequisites={k: v for k, v in PREREQUISITES.items() if k in system})
+
+
+def inventory(exe: Path, prefix: Path, cache: Path | None = None, *, include_tools=False):
+    prefix = prefix.resolve()
+    built = controlled_build(prefix)
+    result = _closure(exe, prefix)
+    files = result["files"]
+    if built is not None and include_tools:
+        result["tools"] = _closure(None, prefix)
+        files = files + result["tools"]["files"]
+    verify_archives(files, cache or direct(prefix / "packages"), built)
+    return result
+
+
+def tools_inventory(prefix: Path, cache: Path | None = None):
+    prefix = prefix.resolve()
+    built = controlled_build(prefix)
+    if built is None:
+        raise ValueError("CLI tools require a controlled build")
+    result = _closure(None, prefix)
+    verify_archives(result["files"], cache or direct(prefix / "packages"), built)
+    return result
+
+
+def combined_inventory(exe: Path, prefix: Path, cache: Path | None = None):
+    return inventory(exe, prefix, cache, include_tools=True)
 
 
 if __name__ == "__main__":
@@ -156,7 +246,7 @@ if __name__ == "__main__":
     parser.add_argument("--cache", type=Path)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    text = json.dumps(inventory(args.exe, args.prefix, args.cache), indent=2)
+    text = json.dumps(combined_inventory(args.exe, args.prefix, args.cache), indent=2)
     if args.output:
         with args.output.open("x", encoding="utf8", newline="\n") as out:
             print(text, file=out)

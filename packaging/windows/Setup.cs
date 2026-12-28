@@ -78,9 +78,33 @@ static class Setup
             }
             throw new InvalidOperationException(message + "\n" + Redistributable);
         }
-        Require(SystemLibrary("vulkan-1.dll") && SystemLibrary("opengl32.dll"),
-            "Koma needs the Vulkan loader and OpenGL. Install the latest graphics driver from Windows Update " +
+        Require(SystemLibrary("opengl32.dll") && (!NeedsVulkan() || SystemLibrary("vulkan-1.dll")),
+            "A required graphics loader is missing. Install the latest graphics driver from Windows Update " +
             "or your graphics card manufacturer, then run setup again.");
+    }
+
+    // Read the embedded audit before touching a previous installation. Legacy
+    // packages may import Vulkan, even when playback uses only OpenGL.
+    static bool UsesVulkan(Dictionary<string, object> group)
+    {
+        return ((Dictionary<string, object>)group["prerequisites"]).ContainsKey("vulkan-1.dll");
+    }
+
+    static bool NeedsVulkan()
+    {
+        using (var data = Self.GetManifestResourceStream("payload"))
+        using (var zip = new ZipArchive(data, ZipArchiveMode.Read))
+        {
+            var entry = zip.GetEntry("Koma/BUILD-INFO.json");
+            Require(entry != null && entry.Length <= Json.MaxJsonLength, "Invalid build record.");
+            using (var reader = new StreamReader(entry.Open()))
+            {
+                var info = Json.Deserialize<Dictionary<string, object>>(reader.ReadToEnd());
+                var runtime = (Dictionary<string, object>)info["runtime"];
+                return UsesVulkan(runtime) || (runtime.ContainsKey("tools") &&
+                    UsesVulkan((Dictionary<string, object>)runtime["tools"]));
+            }
+        }
     }
 
     static void Plain(string path)
@@ -103,12 +127,17 @@ static class Setup
             return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
     }
 
-    // The portable contract has root files and one directory for licenses.
+    // The only subdirectories are flat license and private CLI directories.
     // No directory entries, alternate streams, relative segments or devices.
     static void Allow(string name)
     {
-        Require(Regex.IsMatch(name, @"\A(?:licenses/[a-f0-9]{64}\.txt|[a-zA-Z0-9_-][a-zA-Z0-9_+.-]{0,100}[a-zA-Z0-9])\z")
-             && !Regex.IsMatch(name, @"\A(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)", RegexOptions.IgnoreCase)
+        const string stem = @"[a-zA-Z0-9_-][a-zA-Z0-9_+.-]{0,100}";
+        Require(Regex.IsMatch(name, @"\A(?:licenses/[a-f0-9]{64}\.txt|" + stem + @"[a-zA-Z0-9]|"
+                + @"tools/(?:ffmpeg\.exe|ffprobe\.exe|" + stem + @"\.[dD][lL][lL]))\z")
+             && !Regex.IsMatch(Path.GetFileName(name), @"\A(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)",
+                               RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)
+             && !name.Equals("licenses", StringComparison.OrdinalIgnoreCase)
+             && !name.Equals("tools", StringComparison.OrdinalIgnoreCase)
              && !name.Equals(Uninstaller, StringComparison.OrdinalIgnoreCase), "Invalid package path.");
     }
 
@@ -119,6 +148,8 @@ static class Setup
         var info = Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(path));
         Require((string)info["id"] == "org.koma.Koma" && (string)info["target"] == "x86_64-pc-windows-msvc",
             "Expected Koma for Windows x64.");
+        Require((info.ContainsKey("bundled_cli") && (bool)info["bundled_cli"]) ==
+                Directory.Exists(Path.Combine(root, "tools")), "Incorrect export tools directory.");
         string version = (string)info["version"];
         SemVer.Compare(version, version);
         return version;
@@ -148,12 +179,9 @@ static class Setup
         }
         foreach (string name in new[] {"BUILD-INFO.json", "extensions.txt", "Koma.exe"})
             Require(expected.ContainsKey(name), "Missing " + name);
-        foreach (string dir in Directory.GetDirectories(root))
-        {
-            Plain(dir);
-            Require(Path.GetFileName(dir) == "licenses" && Directory.GetDirectories(dir).Length == 0
-                    && Directory.GetFiles(dir).Length > 0, "Unexpected folder. " + dir);
-        }
+        if (Directory.Exists(Path.Combine(root, "tools")))
+            Require(expected.ContainsKey("tools/ffmpeg.exe") && expected.ContainsKey("tools/ffprobe.exe"),
+                    "Incomplete bundled export tools.");
         foreach (string path in Paths(root))
         {
             string key = path.Substring(root.Length + 1).Replace('\\', '/');
@@ -169,10 +197,27 @@ static class Setup
     static IEnumerable<string> Paths(string root)
     {
         foreach (var path in Directory.GetFiles(root)) yield return path;
-        var licenses = Path.Combine(root, "licenses");
-        if (!Directory.Exists(licenses)) yield break;
-        Plain(licenses);
-        foreach (var path in Directory.GetFiles(licenses)) yield return path;
+        foreach (string dir in Directory.GetDirectories(root))
+        {
+            Plain(dir);
+            string name = Path.GetFileName(dir);
+            Require((name == "licenses" || name == "tools") && Directory.GetDirectories(dir).Length == 0,
+                    "Unexpected folder. " + dir);
+            var paths = Directory.GetFiles(dir);
+            Require(paths.Length > 0, "Unexpected empty folder. " + dir);
+            foreach (var path in paths) yield return path;
+        }
+    }
+
+    static void RemoveEmptyDirectories(string root)
+    {
+        Plain(root);
+        foreach (var name in new[] {"licenses", "tools"})
+        {
+            string dir = Path.Combine(root, name);
+            if (Directory.Exists(dir)) { Plain(dir); Directory.Delete(dir); }
+        }
+        Directory.Delete(root);
     }
 
     static void Retire(string root)
@@ -186,9 +231,7 @@ static class Setup
             Require(Hash(file.Key) == file.Value, "A file changed during removal.");
             File.Delete(file.Key);
         }
-        string licenses = Path.Combine(root, "licenses");
-        if (Directory.Exists(licenses)) Directory.Delete(licenses);
-        Directory.Delete(root);
+        RemoveEmptyDirectories(root);
     }
 
     static void WriteNew(Stream input, string path, long length, Dictionary<string,string> created)
@@ -226,12 +269,11 @@ static class Setup
                 Plain(stage);
                 foreach (var file in created)
                 {
+                    Plain(stage);
                     Plain(Path.GetDirectoryName(file.Key));
                     if (File.Exists(file.Key) && Hash(file.Key) == file.Value) File.Delete(file.Key);
                 }
-                var licenses = Path.Combine(stage, "licenses");
-                if (Directory.Exists(licenses)) { Plain(licenses); Directory.Delete(licenses); }
-                Directory.Delete(stage);
+                RemoveEmptyDirectories(stage);
             }
             throw;
         }
@@ -241,13 +283,12 @@ static class Setup
     {
         Directory.CreateDirectory(stage);
         Plain(stage);
-        var licenses = Directory.CreateDirectory(Path.Combine(stage, "licenses"));
-        Plain(licenses.FullName);
         long remaining = 1024L * 1024 * 1024;
         using (var data = Self.GetManifestResourceStream("payload"))
         using (var zip = new ZipArchive(data, ZipArchiveMode.Read))
         {
             Require(zip.Entries.Count <= 4096, "Invalid installer entry count.");
+            bool hasTools = zip.GetEntry("Koma/tools/ffmpeg.exe") != null;
             foreach (var entry in zip.Entries)
             {
                 Require(entry.FullName.StartsWith("Koma/", StringComparison.Ordinal) &&
@@ -255,8 +296,12 @@ static class Setup
                 remaining -= entry.Length;
                 string name = entry.FullName.Substring(5);
                 Allow(name);
-                using (var input = entry.Open()) WriteNew(input, Path.Combine(stage, name), entry.Length, created);
-                if (failExtraction) throw new IOException("Simulated extraction failure.");
+                Plain(stage);
+                string path = Path.Combine(stage, name);
+                if (name.Contains("/")) Plain(Directory.CreateDirectory(Path.GetDirectoryName(path)).FullName);
+                using (var input = entry.Open()) WriteNew(input, path, entry.Length, created);
+                if (failExtraction && (!hasTools || name.StartsWith("tools/", StringComparison.Ordinal)))
+                    throw new IOException("Simulated extraction failure.");
             }
         }
         string helper = Path.Combine(stage, Uninstaller);
@@ -275,6 +320,11 @@ static class Setup
     {
         // A mapped executable cannot be opened for writing. Do not stop other processes.
         using (File.Open(Path.Combine(dir, "Koma.exe"), FileMode.Open, FileAccess.ReadWrite, FileShare.None)) {}
+        string tools = Path.Combine(dir, "tools");
+        if (!Directory.Exists(tools)) return;
+        Plain(tools);
+        foreach (string name in new[] {"ffmpeg.exe", "ffprobe.exe"})
+            using (File.Open(Path.Combine(tools, name), FileMode.Open, FileAccess.ReadWrite, FileShare.None)) {}
     }
 
     // A transient sharing violation can leave the validated predecessor stranded

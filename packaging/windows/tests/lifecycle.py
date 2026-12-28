@@ -69,6 +69,16 @@ original = snapshot(app)
 manifest = dict(reversed(line.split('  ',1)) for line in (app/'MANIFEST.sha256').read_text('utf8').splitlines())
 manifest.update({'MANIFEST.sha256':receipt['manifest'], 'Uninstall.exe':receipt['uninstaller'],
                  'licenses':'<directory>', '.koma-install.json':original['.koma-install.json']})
+tools = app / 'tools'
+if info['bundled_cli']:
+    manifest['tools'] = '<directory>'
+    audited = {'tools/' + item['name']: item['sha256'] for item in info['runtime']['tools']['files']}
+    require({'tools/ffmpeg.exe', 'tools/ffprobe.exe'} <= audited.keys()
+            and audited == {k:v for k,v in original.items() if k.startswith('tools/')}
+            and all(k in ('tools/ffmpeg.exe', 'tools/ffprobe.exe') or k.lower().endswith('.dll')
+                    for k in audited), 'Incorrect private CLI inventory')
+else:
+    require('tools' not in info['runtime'] and not tools.exists(), 'Unexpected private tools')
 require(original==manifest and 'Koma.exe' in original, 'Payload integrity failed')
 print(json.dumps(dict(version=info['version'], revision=info['revision'], entries=len(original))), flush=True)
 first = app.stat().st_ino
@@ -96,6 +106,38 @@ for operation, args in [('refuse-upgrade', []), ('refuse-uninstall', ['--uninsta
     run(operation, *args, expected=1)
     require(snapshot(app)==with_extra, 'Unexpected file or installation changed')
 extra.unlink()
+if info['bundled_cli']:
+    extra = tools / 'unrelated.dll'
+    extra.write_bytes(b'preserve me')
+    with_extra = snapshot(app)
+    run('refuse-unowned-tool', '--uninstall', expected=1)
+    require(snapshot(app)==with_extra, 'Unowned tool or installation changed')
+    extra.unlink()
+    nested = tools / 'nested'
+    nested.mkdir()
+    run('refuse-nested-tools', expected=1)
+    nested.rmdir()
+    probe = tools / 'ffprobe.exe'
+    saved = root / 'saved-probe'
+    probe.rename(saved)
+    run('refuse-incomplete-tools', expected=1)
+    probe.write_bytes(b'modified')
+    run('refuse-modified-tool', '--uninstall', expected=1)
+    require(probe.read_bytes()==b'modified', 'Modified tool deleted')
+    saved.replace(probe)
+    # Junction target has the exact audited contents. Reject the reparse
+    # point itself, even when file-by-file hash checks would otherwise pass.
+    moved = root / 'saved-tools'
+    tools.rename(moved)
+    shell = Path(env['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    subprocess.run([shell, '-NoProfile', '-NonInteractive', '-Command',
+                    'New-Item -ItemType Junction -Path $env:JUNCTION -Target $env:DEST | Out-Null'],
+                   env=dict(env, JUNCTION=str(tools), DEST=str(moved)), check=True)
+    require(tools.is_junction(), 'Junction fixture missing')
+    run('refuse-linked-tools', '--uninstall', expected=1)
+    tools.rmdir()
+    moved.rename(tools)
+    require(snapshot(app)==original, 'Refusal changed the private tool directory')
 run('reinstall-before-removal')
 require(snapshot(app)==original==snapshot(backup), 'Reinstallation integrity failed')
 run('uninstall', '--uninstall')
