@@ -69,13 +69,6 @@ static class Setup
         if (simulateMissingRuntime || !SystemLibrary("vcruntime140.dll"))
         {
             const string message = "Install or repair the Microsoft Visual C++ v14 x64 Redistributable, then run setup again.";
-            if (!silent && !sandbox)
-            {
-                if (MessageBox.Show(message + "\n\nOpen the Microsoft download in your browser?\n" + Redistributable,
-                        "Koma Setup", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
-                    Process.Start(new ProcessStartInfo(Redistributable) { UseShellExecute = true });
-                silent = true; // Already displayed the prerequisite error.
-            }
             throw new InvalidOperationException(message + "\n" + Redistributable);
         }
         Require(SystemLibrary("opengl32.dll") && (!NeedsVulkan() || SystemLibrary("vulkan-1.dll")),
@@ -403,19 +396,7 @@ static class Setup
                 }
                 if (restart)
                 {
-                    var launch = new ProcessStartInfo(Path.Combine(target, "Koma.exe")) {
-                        UseShellExecute = false, WorkingDirectory = target
-                    };
-                    if (settings)
-                    {
-                        launch.EnvironmentVariables["KOMA_PANEL"] = "settings";
-                        launch.EnvironmentVariables["KOMA_SETTINGS_PAGE"] = "0";
-                    }
-                    // Exercise the real CreateProcess failure path in a disposable install.
-                    // A regular executable cannot also be a working directory.
-                    if (failLaunch) launch.WorkingDirectory = launch.FileName;
-                    using (var started = Process.Start(launch))
-                        Require(started != null, "Windows could not start Koma.");
+                    Launch(settings);
                 }
             }
             catch
@@ -431,6 +412,35 @@ static class Setup
         }
         finally { if (Directory.Exists(stage)) Retire(stage); }
         // Keep one verified predecessor through restart, until the next upgrade or removal.
+    }
+
+    static void Launch(bool openSettings)
+    {
+        var launch = new ProcessStartInfo(Path.Combine(target, "Koma.exe")) {
+            UseShellExecute = false, WorkingDirectory = target
+        };
+        if (openSettings)
+        {
+            launch.EnvironmentVariables["KOMA_PANEL"] = "settings";
+            launch.EnvironmentVariables["KOMA_SETTINGS_PAGE"] = "0";
+        }
+        // Exercise the real CreateProcess failure path in a disposable install.
+        // A regular executable cannot also be a working directory.
+        if (failLaunch) launch.WorkingDirectory = launch.FileName;
+        using (var started = Process.Start(launch))
+            Require(started != null, "Windows could not start Koma.");
+    }
+
+    // One STA owns the shell COM objects, mutex and rollback stack throughout.
+    static void Execute(bool updating)
+    {
+        bool acquired;
+        using (var gate = new Mutex(true, @"Local\org.koma.Koma.Setup", out acquired))
+        {
+            Require(acquired, "Another Koma installation is in progress.");
+            try { Apply(updating); }
+            finally { gate.ReleaseMutex(); }
+        }
     }
 
     static bool Confirm()
@@ -521,7 +531,7 @@ static class Setup
                 }
             Require(!(fail || failExtraction || failLaunch || testPrerequisites || missingRuntime) || sandbox,
                     "Diagnostics require a test directory.");
-            if (Self.GetManifestResourceNames().Length == 0) remove = true;
+            if (Self.GetManifestResourceInfo("payload") == null) remove = true;
             Require(!remove || !(testPrerequisites || missingRuntime), "Use setup to test prerequisites.");
             if (!remove) CheckPrerequisites(missingRuntime);
             if (testPrerequisites) return 0;
@@ -549,18 +559,20 @@ static class Setup
                 return 0;
             }
             if (!silent && !Confirm()) return 2;
-            bool acquired;
-            using (var gate = new Mutex(true, @"Local\org.koma.Koma.Setup", out acquired))
-            {
-                Require(acquired, "Another Koma installation is in progress.");
-                Apply(helperPid != 0);
-            }
+            Execute(helperPid != 0);
             if (!silent) MessageBox.Show(remove ? "Koma was removed." : "Koma is installed.", "Koma Setup");
             return 0;
         }
         catch (Exception e)
         {
-            if (!silent || (!sandbox && Array.IndexOf(args,"--wait-helper") >= 0)) MessageBox.Show(e.Message, "Koma Setup", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (silent) return 1;
+            if (!sandbox && e.Message.EndsWith(Redistributable, StringComparison.Ordinal))
+            {
+                if (MessageBox.Show(e.Message + "\n\nOpen the Microsoft download in your browser?",
+                        "Koma Setup", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
+                    Process.Start(new ProcessStartInfo(Redistributable) { UseShellExecute = true });
+            }
+            else MessageBox.Show(e.Message, "Koma Setup", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
     }
