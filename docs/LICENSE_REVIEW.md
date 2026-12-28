@@ -1,5 +1,11 @@
 # Distribution licensing review
 
+## Controlled Windows reference
+
+[Codec choices and limits](WINDOWS_CODECS.md) apply to the two new FFmpeg builds. The earlier broad binary distribution is a historical comparison. Review the per-build enabled features, exact native source recipes and runtime inventory. Separate public source availability from permission to redistribute codec implementations. No paid licenses have been purchased.
+
+For the matching source kit, see [release controls](RELEASING.md#controlled-native-release). Archive hashes identify original upstream inputs. Supplemental notice digests in scripts/codec-sources.json and scripts/runtime-notices.json identify the packaged texts after line-ending and trailing-whitespace normalization. The original source archives retain their original copies. Keep patent files and embedded runtime notices with the binaries.
+
 **Windows binary distribution is blocked.** The owner selected GPL-3.0-only for Koma-owned code and original assets and confirmed the rights to license them. Third-party components retain their own terms. A project license decision does not authorize publication, establish redistribution rights for all inputs or grant patent clearance.
 
 ## Source publication

@@ -87,6 +87,25 @@ RUST_LOG=info ./target/release/media-player photo.jpg
 
 ---
 
+## Controlled Windows x64 release inputs
+
+Use a fresh short prefix without spaces, Windows x64 Python 3.14 or 3.15, Git for Windows (Bash), PowerShell 7.4+, VS 2022 C++ tools and LLVM 18 builtin headers. See scripts/ci_windows.ps1 for the hashed header archive. Run the orchestrator directly. It admits the local compilation and import-library stages individually through BuildMgr.
+
+```powershell
+./scripts/build_controlled.ps1 -Prefix target/controlled/prefix -ClangHeaders $llvm18Include
+. ./scripts/enter_msvc.ps1 target/controlled/prefix
+$env:KOMA_HOME = "$PWD/target/isolated-candidate-home"
+$mgr = "$env:LOCALAPPDATA/BuildMgr/buildmgr.exe"
+cargo fmt --all -- --check
+& $mgr run --agent codex cargo check --locked --all-targets
+& $mgr run --agent codex cargo test --locked
+& $mgr run --agent codex cargo clippy --locked --all-targets -- -D warnings
+. ./scripts/release_paths.ps1
+& $mgr run --agent codex cargo build --locked --release
+```
+
+[Packaging and source delivery](docs/DISTRIBUTION.md) use this same prefix. Build scripts pin LLVM-MinGW to produce x64 UCRT shared libraries with C interfaces and use MSVC lib.exe for import libraries. The application target remains x86_64-pc-windows-msvc. Use the architecture above for candidate builds. The following Windows sections document earlier development alternatives.
+
 ## Windows x64, MSVC и динамические библиотеки
 
 Для проверки Windows x64 используйте Rust x86_64-pc-windows-msvc, Visual Studio 2022 Build Tools (C++ x64, Windows SDK), Python 3.14+ с поддержкой zstd и встроенные заголовки Clang 18. Нужен каталог lib/clang/18/include, содержащий stddef.h. На этой машине заголовки уже были в WSL. На другой машине можно использовать соответствующий каталог LLVM 18 для Windows. Файлы остаются в локальном префиксе проекта. Не смешивайте библиотеки x64, ARM64 и MinGW .a в одной сборке MSVC.

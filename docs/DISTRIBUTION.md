@@ -4,7 +4,7 @@ Koma uses the Cargo package version, identifier org.koma.Koma and the existing p
 
 ## Windows x64
 
-Use Windows 10 build 19041 or newer as the intended baseline, with the x64 Visual C++ v14 runtime, .NET Framework 4.8, a compatible graphics driver including the Vulkan loader and working OpenGL. The minimum OS is a packaging policy, not a tested minimum. Windows system components and redistributables must be supplied by a trusted platform or vendor installation. Do not copy DLLs from another PC.
+Use Windows 10 build 19041 or newer as the intended baseline, with the x64 Visual C++ v14 runtime, .NET Framework 4.8, a compatible OpenGL driver. The minimum OS is a packaging policy, not a tested minimum. Windows system components and redistributables must be supplied by a trusted platform or vendor installation. Do not copy DLLs from another PC.
 
 - For an installed profile, run setup as the user, with all Koma windows closed. It targets LocalAppData/Programs/Koma and creates a Start Menu shortcut. Desktop and file type groups are selectable. Setup can launch Koma Settings to choose an update policy. For fresh profiles setup enables automatic checks, downloads and installation on normal exit. Existing preferences take precedence.
 - For portable use, extract the complete ZIP into a new trusted local directory. Run Koma.exe. It has no installation registration. Portable refers to installation only. Both variants use the same [profile](CONFIGURATION.md). Keep personal files outside the installation.
@@ -12,17 +12,19 @@ Use Windows 10 build 19041 or newer as the intended baseline, with the x64 Visua
 - Remove via Installed Apps or Uninstall.exe. Setup verifies ownership before removing package files and matching shell entries. Modified installations may require restoring original files first. The profile and media remain. A small temporary removal executable may remain outside the installation after self-removal.
 - Use Settings for update checks. Installation requires the installed variant. With no trusted release channel the check fails closed. Keep using the current working package. Never bypass Windows reputation controls.
 
-The portable ZIP contains the MSVC Rust executable, the private playback DLL closure, the update helper, extension list, notices, license inventory, CycloneDX SBOM, build record and manifest. There is no bundled export CLI. Playback does not need external commands. For video export or compressed audio export, supply a compatible trusted FFmpeg installation separately. The [export guide](VIDEO_EXPORT.md) describes discovery and restrictions.
+The portable ZIP contains the MSVC Rust executable, the private playback DLL closure, the update helper, extension list, notices, license inventory, CycloneDX SBOM, build record and manifest. The controlled full-feature reference bundles FFmpeg and FFprobe under tools/ with their own DLLs. Legacy development packages may lack tools. Check bundled_cli in BUILD-INFO.json. The new OpenGL renderer requires no Vulkan loader. Legacy builds can still require it. See [distribution choices](WINDOWS_CODECS.md). The [export guide](VIDEO_EXPORT.md) describes discovery and restrictions.
 
 ## Rebuild and verify
 
 Use the staged MSVC prefix and the exact locked release from [BUILDING.md](../BUILDING.md). Use a clean production checkout, retain the build log and hash of the release executable and run in PowerShell 7 from the repository root. The orchestrator calls BuildMgr for each local compiler and packaging stage. Do not nest it. A fresh output is required.
 
 ```powershell
-. ./scripts/enter_msvc.ps1 target/wave011
+. ./scripts/enter_msvc.ps1 target/controlled/prefix
 $env:KOMA_HOME = "$PWD/target/isolated-candidate-home"
 $revision = git rev-parse HEAD
-./scripts/candidate.ps1 -Revision $revision -Prefix target/wave011 -Out target/candidate
+./scripts/candidate.ps1 -Revision $revision -Prefix target/controlled/prefix -Out target/candidate
+$mgr = "$env:LOCALAPPDATA/BuildMgr/buildmgr.exe"
+& $mgr run --agent codex python -B scripts/corresponding_source.py target/candidate/koma-source.zip target/controlled/prefix target/candidate/pe.json --commit $revision
 ```
 
 The PE audit resolves direct and delay imports, checks x64 and compares DLLs with hashed source archives. Verify the matched modules of a live process too. The builder checks file hashes and license references and rereads the ZIP. Setup embeds this same archive and a separate removal executable. Inspect BUILD-INFO.json and MANIFEST.sha256 after extraction. Revision metadata is only reliable when the build came from this checkout. The workflow does not attest a reused developer binary.
