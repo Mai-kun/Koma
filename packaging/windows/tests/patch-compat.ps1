@@ -1,5 +1,5 @@
-# Windows PowerShell 5.1. Exercise the binary shipped in the 0.1.1 portable ZIP.
-# Supply -Candidate for the production-signed 0.1.2 directory. Never run setup.
+# Windows PowerShell 5.1. Exercise the binary shipped in the 0.1.2 portable ZIP.
+# Supply -Candidate for the production-signed 0.1.3 directory. Never run setup.
 param(
     [Parameter(Mandatory)][string]$Portable,
     [string]$Candidate
@@ -8,12 +8,12 @@ $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSEdition -ne 'Desktop') { throw 'Use Windows PowerShell (powershell.exe).' }
 Add-Type -AssemblyName System.IO.Compression
 
-# These identities are from the approved release at 501068c2f04374d55e321a91ea4b38a003dd8aaa.
+# These identities are from the approved release at 3498e4a01d73fae6e19813bd2b3b13c3dd5f0cfd.
 $archive = [IO.File]::OpenRead((Resolve-Path -LiteralPath $Portable).Path)
 try {
     if ((Get-FileHash -InputStream $archive -Algorithm SHA256).Hash -ne
-        '753a03d9dc97568de20a1e918cf2dc0f97184ee9af779366047088a0fb228590') {
-        throw 'Expected the original Koma 0.1.1 Windows x64 portable ZIP.'
+        '9e65b685b681e6062b0588c12f43ef9dbade8a63c01d95317436edf4b6fc98f1') {
+        throw 'Expected the original Koma 0.1.2 Windows x64 portable ZIP.'
     }
     $archive.Position = 0
     $zip = [IO.Compression.ZipArchive]::new($archive)
@@ -27,11 +27,11 @@ try {
 $stream = [IO.MemoryStream]::new($bytes)
 try { $digest = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
 finally { $stream.Dispose() }
-if ($digest -ne '6c42918abe669398bc1d3c727b3b30929264dbbd6e1900db8cf55ddbc6e0da8f') {
-    throw 'Wrong 0.1.1 helper digest.'
+if ($digest -ne '3f1dd4f1f04fe59a522ab70a26adc132b419380f9be8a8f3365d725b2d858f0a') {
+    throw 'Wrong 0.1.2 helper digest.'
 }
 $helper = [Reflection.Assembly]::Load($bytes)
-"Pinned 0.1.1 helper $digest"
+"Pinned 0.1.2 helper $digest"
 $select = $helper.GetType('GitHub').GetMethod('Select')
 
 function Test-KomaSelection($current, $versions, $expected) {
@@ -53,14 +53,14 @@ function Test-KomaSelection($current, $versions, $expected) {
     "PASS offline selection $current stable [$versions] -> '$actual'"
 }
 
-Test-KomaSelection '0.1.1' @('0.1.1', '0.1.1-rc.2') $null
-Test-KomaSelection '0.1.1' @('0.1.3-rc.1', '0.1.1', '0.1.2') '0.1.2'
-Test-KomaSelection '0.1.2' @('0.1.1') $null
-Test-KomaSelection '0.1.2' @('0.1.2') $null
-Test-KomaSelection '0.1.2' @('0.1.3', '0.1.2') '0.1.3'
+Test-KomaSelection '0.1.2' @('0.1.2', '0.1.1-rc.2') $null
+Test-KomaSelection '0.1.2' @('0.1.4-rc.1', '0.1.2', '0.1.3') '0.1.3'
+Test-KomaSelection '0.1.3' @('0.1.2') $null
+Test-KomaSelection '0.1.3' @('0.1.3') $null
+Test-KomaSelection '0.1.3' @('0.1.4', '0.1.3') '0.1.4'
 
 if (!$Candidate) {
-    'Selection only. Signed 0.1.2 verification not requested.'
+    'Selection only. Signed 0.1.3 verification not requested.'
     return
 }
 $root = (Resolve-Path -LiteralPath $Candidate).Path
@@ -68,12 +68,12 @@ $manifest = [IO.File]::ReadAllBytes("$root\update-manifest.json")
 $signature = [IO.File]::ReadAllBytes("$root\update-manifest.sig")
 $trust = $helper.GetType('Trust')
 $verify = $trust.GetMethod('VerifyManifest')
-$params = @($manifest, $signature, '0.1.1', 'stable', '0.1.2', $null)
+$params = @($manifest, $signature, '0.1.2', 'stable', '0.1.3', $null)
 $size = $verify.Invoke($null, $params)
-$file = [IO.File]::OpenRead("$root\Koma-0.1.2-windows-x64-setup.exe")
+$file = [IO.File]::OpenRead("$root\Koma-0.1.3-windows-x64-setup.exe")
 try { $trust.GetMethod('VerifyFile').Invoke($null, @($file, $size, $params[5])) }
 finally { $file.Dispose() }
-"PASS 0.1.1 verified signed 0.1.2 stable manifest and x64 installer $size bytes $($params[5])"
+"PASS 0.1.2 verified signed 0.1.3 stable manifest and x64 installer $size bytes $($params[5])"
 
 # Alter only the in-memory signature. Require rejection by the shipped verifier.
 $signature[0] = $signature[0] -bxor 1
@@ -82,5 +82,5 @@ try {
     throw 'Accepted modified signature.'
 } catch {
     if ($_.Exception.GetBaseException().Message -cne 'Invalid update signature.') { throw }
-    'PASS 0.1.1 rejected modified signature'
+    'PASS 0.1.2 rejected modified signature'
 }

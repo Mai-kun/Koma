@@ -154,3 +154,9 @@ Installed Windows defaults are applied only after a successful absent-document r
 ## Windows codec boundary
 
 The [system profile](WINDOWS_CODECS.md) adds three synchronous AVCodec wrappers to the pinned Windows FFmpeg build. Existing packet filters handle AVC and HEVC configuration. Codec-specific input and output types live under scripts/mf. Transform lifetime is tied to the decoder context. The video inspector reports the actual CPU transfer path. Seek serials, frame retention, audio master clock, subtitle rendering and worker cancellation stay with Koma. Offline CLI filters consume timestamped decoder output without playback scheduling.
+
+## Desktop launch and layout
+
+The Windows 0.1.2 executable requested the console subsystem. A detached launch allocated a console before the first window. Release builds now request IMAGE_SUBSYSTEM_WINDOWS_GUI at link time. Debug builds retain their terminal. Use redirected handles for tracing or automated diagnostics. There is no default log file. Noninteractive CLI tools use paths::background_command with CREATE_NO_WINDOW on Windows. The caller retains pipe, cancellation and reaping responsibilities. Keep visible Shell actions and Windows consent interactive.
+
+Slint lays out the current page on the existing window. Settings snapshots the decoder when opened. Device enumeration remains specific to music. No new frame loop or probing runs on the empty screen. Winit supplies monitor DPI. Design.scale changes selected logical dimensions before glyph rasterization. Never use it to scale the GL framebuffer, pointer coordinates, media transforms, subtitles, snapshots or glass rectangles.
