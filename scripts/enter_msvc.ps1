@@ -5,7 +5,7 @@ $root = (Resolve-Path -LiteralPath $Prefix -ErrorAction Stop).Path
 foreach ($file in @(
     'libclang.dll', 'clang-headers/stddef.h',
     'ffmpeg/include/libavcodec/avcodec.h', 'ffmpeg/lib/avcodec.lib',
-    'ffmpeg/bin/avfilter-11.dll', 'ffmpeg/bin/avdevice-62.dll', 'ucrt64/bin/zlib1.dll',
+    'ucrt64/bin/zlib1.dll',
     'ffmpeg/bin/avcodec-62.dll', 'ffmpeg/bin/avformat-62.dll',
     'ffmpeg/bin/avutil-60.dll', 'ffmpeg/bin/swresample-6.dll', 'ffmpeg/bin/swscale-9.dll',
     'ucrt64/include/libplacebo/config.h', 'ucrt64/include/ass/ass.h',

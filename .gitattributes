@@ -1,1 +1,4 @@
 packaging/linux/* text eol=lf
+scripts/controlled_ffmpeg.sh text eol=lf
+scripts/controlled_placebo.py text eol=lf
+scripts/placebo-sources.json text eol=lf

@@ -1,0 +1,85 @@
+{
+  "make": {
+    "url": "https://repo.msys2.org/msys/x86_64/make-4.4.1-3-x86_64.pkg.tar.zst",
+    "sha256": "af0bdba17f06fe037f0194069adaa31a8fe45f1a11381501896aea1fae37bd5d",
+    "signer": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
+  },
+  "pkgconf": {
+    "url": "https://repo.msys2.org/msys/x86_64/pkgconf-3.0.9-1-x86_64.pkg.tar.zst",
+    "sha256": "4a19d76ae6104ca0ec3876036dab2986caf516eb8fb9261e46cbee9f08934f01",
+    "signer": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
+  },
+  "nasm": {
+    "url": "https://repo.msys2.org/msys/x86_64/nasm-3.02-1-x86_64.pkg.tar.zst",
+    "sha256": "1ab3d9d7f86f57a66cc506799648527b9215c3eb1b7bd404d886d59b503a05b7",
+    "signer": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
+  },
+  "dav1d": {
+    "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-dav1d-1.5.5-1-any.pkg.tar.zst",
+    "sha256": "9c52b6d0beb6f1b82107be11d7f98be5b8132b00c787949eba59d5cddc415b84",
+    "signer": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
+  },
+  "openh264": {
+    "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-openh264-2.7.0-1-any.pkg.tar.zst",
+    "sha256": "e73f2c6dc5afdb69d98da8ca89d494f606e5f5b01768071132dab8f02950cfae",
+    "signer": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
+  },
+  "kvazaar": {
+    "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-kvazaar-2.3.2-1-any.pkg.tar.zst",
+    "sha256": "1f42ae66c7dd730a7ce8b93bd2fce4896e7b7bd46bb0d2b318c6dd55d5ae12ec",
+    "signer": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
+  },
+  "libvpx": {
+    "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libvpx-1.17.0-1-any.pkg.tar.zst",
+    "sha256": "8ff6919dbb88ea26ce28d22fd81d6f0d6e200cf56a4dd81ffc2d33124fe98024",
+    "signer": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
+  },
+  "aom": {
+    "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-aom-3.15.3-1-any.pkg.tar.zst",
+    "sha256": "0fcdc93058a9b937e4f4faa0d6b03aa901c2ef568f5bb68ed88bd9c05a7a33f7",
+    "signer": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
+  },
+  "opus": {
+    "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-opus-1.6.1-2-any.pkg.tar.zst",
+    "sha256": "bb114bcf26225f50f874497ebfd6b8224fff2a20bda3f8ee45cd07ce5f02657b",
+    "signer": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
+  },
+  "lame": {
+    "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-lame-4.1-1-any.pkg.tar.zst",
+    "sha256": "62680c16fdcc8f1498551c9fca8996852de020af3e6294ee291781214a9520c0",
+    "signer": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
+  },
+  "libvorbis": {
+    "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libvorbis-1.3.7-3-any.pkg.tar.zst",
+    "sha256": "d013d2c7489b175299f9ea8bd9b70cf456337943b0f13e6eb470beb6c3fc251f",
+    "signer": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
+  },
+  "libogg": {
+    "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libogg-1.3.6-1-any.pkg.tar.zst",
+    "sha256": "110a34239e8f122da15e041b2601e2f3c6d4c909d738bdf978700601e0f64449",
+    "signer": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
+  },
+  "ffnvcodec-headers": {
+    "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-ffnvcodec-headers-13.0.19.0-1-any.pkg.tar.zst",
+    "sha256": "e0bc995b1be487c6288b4d780d3c7e5325d476c8a6c4932ee0210f9177c3f493",
+    "signer": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
+  },
+  "crypto%2B%2B": {
+    "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-crypto%2B%2B-8.9.0-2-any.pkg.tar.zst",
+    "sha256": "34a524d2956926791a88f8fed87a0513dd2097c06325a111b241e9dc6da28193",
+    "signer": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
+  },
+  "mpg123": {
+    "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-mpg123-1.34.1-1-any.pkg.tar.zst",
+    "sha256": "1525d88d026995ca728e402e44077ed44617cc67d3234f56e81993ccd0401571",
+    "signer": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
+  },
+  "llvm": {
+    "url": "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-x86_64.zip",
+    "sha256": "3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797"
+  },
+  "ffmpeg": {
+    "url": "https://codeload.github.com/FFmpeg/FFmpeg/tar.gz/fc652537fd46691a7f29c9dcd2de4aaca45cec6f",
+    "sha256": "b16bb2c2a0affb8d50051d928d151b2879312e13a81f8fa3943b48fffdfcc56c"
+  }
+}

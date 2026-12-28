@@ -46,22 +46,27 @@ def package(cache, url, sha256, cache_alias=None, cache_sha256=None):
     return path
 
 
-def stage(prefix, cache, headers):
+def stage_clang(prefix, cache, headers):
     if not all((headers / h).is_file() for h in ("stddef.h", "stdarg.h", "stdbool.h")):
         raise ValueError(f"Expected Clang 18 builtin include directory at {headers}")
     if prefix.resolve().is_relative_to(headers.resolve()):
         raise ValueError("Choose a prefix outside the Clang include directory")
+    lock = json.loads(Path(__file__).with_name("msvc-packages.json").read_text("utf8"))
+    with zipfile.ZipFile(package(cache, **lock["libclang"])) as archive:
+        store(prefix, "libclang.dll", archive.read("libclang-18.1.1.data/platlib/clang/native/libclang.dll"))
+    for header in headers.rglob("*"):
+        if header.is_file():
+            store(prefix, Path("clang-headers") / header.relative_to(headers), header.read_bytes())
+
+
+def stage(prefix, cache, headers):
     lock = json.loads(Path(__file__).with_name("msvc-packages.json").read_text("utf-8"))
     with zipfile.ZipFile(package(cache, **lock["ffmpeg"])) as archive:
         for item in archive.infolist():
             path = item.filename.partition("/")[2]
             if not item.is_dir() and path.startswith(("bin/", "lib/", "include/")):
                 store(prefix, "ffmpeg/" + path, archive.read(item))
-    with zipfile.ZipFile(package(cache, **lock["libclang"])) as archive:
-        store(prefix, "libclang.dll", archive.read("libclang-18.1.1.data/platlib/clang/native/libclang.dll"))
-    for header in headers.rglob("*"):
-        if header.is_file():
-            store(prefix, Path("clang-headers") / header.relative_to(headers), header.read_bytes())
+    stage_clang(prefix, cache, headers)
     for name, digest in lock["ucrt64"].items():
         package_file = package(cache, "https://repo.msys2.org/mingw/ucrt64/" + name, digest)
         with tarfile.open(package_file, "r:zst") as archive:
