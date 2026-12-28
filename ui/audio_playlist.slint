@@ -15,6 +15,7 @@
 // position, как у EqualizerPanel) — здесь только прозрачная подложка
 // фона (инвариант №1: кадр рисуется до UI).
 
+import { Design } from "controls.slint";
 import { GlassRect } from "image_tools.slint";
 
 // Строка панели: путь (клик → воспроизведение), имя файла, теги
@@ -109,8 +110,8 @@ export component AudioPlaylistPanel inherits Rectangle {
             header-title := Text {
                 horizontal-stretch: 1;
                 text: "Треки (\{root.items.length})";
-                font-size: 13px;
-                font-weight: 700;
+                font-size: 15px;
+                font-weight: 600;
                 color: #e8e8f0;
                 vertical-alignment: center;
                 overflow: elide;
@@ -130,7 +131,7 @@ export component AudioPlaylistPanel inherits Rectangle {
                 }
                 seg-names-text := Text {
                     text: "Названия";
-                    font-size: 11px;
+                    font-size: 12px;
                     color: root.view-mode == 0 ? #ffffff : #c0c6d8;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -151,7 +152,7 @@ export component AudioPlaylistPanel inherits Rectangle {
                 }
                 seg-covers-text := Text {
                     text: "Обложки";
-                    font-size: 11px;
+                    font-size: 12px;
                     color: root.view-mode == 1 ? #ffffff : #c0c6d8;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -235,9 +236,9 @@ export component AudioPlaylistPanel inherits Rectangle {
                         Text {
                             width: 24px;
                             text: "\{idx + 1}";
-                            font-size: 11px;
+                            font-size: 12px;
                             font-weight: idx == root.current-index ? 700 : 500;
-                            color: idx == root.current-index ? #a8c4ff : #6d7488;
+                            color: idx == root.current-index ? #a8c4ff : Design.muted;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
@@ -245,7 +246,7 @@ export component AudioPlaylistPanel inherits Rectangle {
                         Text {
                             horizontal-stretch: 1;
                             text: it.title != "" ? it.title : it.name;
-                            font-size: 12px;
+                            font-size: 14px;
                             font-weight: idx == root.current-index ? 600 : 500;
                             color: idx == root.current-index ? #f3f5fa : #d8d8e4;
                             vertical-alignment: center;
@@ -254,8 +255,8 @@ export component AudioPlaylistPanel inherits Rectangle {
 
                         Text {
                             text: it.duration;
-                            font-size: 11px;
-                            color: idx == root.current-index ? #a8c4ff : #8a92a8;
+                            font-size: 12px;
+                            color: idx == root.current-index ? #a8c4ff : Design.muted;
                             vertical-alignment: center;
                         }
                     }
@@ -288,7 +289,7 @@ export component AudioPlaylistPanel inherits Rectangle {
                                 width: 16px;
                                 height: 16px;
                                 source: @image-url("icons/music.svg");
-                                colorize: #8a92a8;
+                                colorize: Design.muted;
                             }
                         }
 
@@ -299,7 +300,7 @@ export component AudioPlaylistPanel inherits Rectangle {
 
                             Text {
                                 text: it.title != "" ? it.title : it.name;
-                                font-size: 12px;
+                                font-size: 14px;
                                 font-weight: idx == root.current-index ? 600 : 500;
                                 color: idx == root.current-index ? #f3f5fa : #d8d8e4;
                                 overflow: elide;
@@ -307,16 +308,16 @@ export component AudioPlaylistPanel inherits Rectangle {
 
                             Text {
                                 text: it.artist != "" ? it.artist : it.name;
-                                font-size: 10px;
-                                color: #8a92a8;
+                                font-size: 12px;
+                                color: Design.muted;
                                 overflow: elide;
                             }
                         }
 
                         Text {
                             text: it.duration;
-                            font-size: 11px;
-                            color: idx == root.current-index ? #a8c4ff : #8a92a8;
+                            font-size: 12px;
+                            color: idx == root.current-index ? #a8c4ff : Design.muted;
                             vertical-alignment: center;
                         }
                     }
@@ -328,8 +329,9 @@ export component AudioPlaylistPanel inherits Rectangle {
         if root.items.length == 0: Text {
             height: 60px;
             text: "В папке нет других аудиофайлов";
-            font-size: 12px;
-            color: #8a92a8;
+            wrap: word-wrap;
+            font-size: 14px;
+            color: Design.muted;
             horizontal-alignment: center;
             vertical-alignment: center;
         }

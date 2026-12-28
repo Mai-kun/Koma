@@ -32,6 +32,7 @@ export component ActionButton inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> danger: false;
     in property <bool> active: false;
+    in property <bool> navigation: false;
     in property <bool> primary: false;
     callback clicked();
 
@@ -49,11 +50,12 @@ export component ActionButton inherits Rectangle {
     background: !root.enabled ? #1b202e
         : root.primary ? (hit.pressed ? #7398dc : hit.has-hover ? #a4c3ff : Design.blue)
         : root.danger && hit.has-hover ? (hit.pressed ? #45202e : #532938)
+        : root.navigation && !root.active && !hit.has-hover && !hit.pressed ? transparent
         : hit.pressed ? #323f58 : root.active ? #25395c
         : hit.has-hover ? #2b3348 : Design.surface;
     border-width: nav.has-focus ? 2px : 1px;
     border-color: nav.has-focus ? Design.focus : !root.enabled ? #303748
-        : root.primary ? transparent : root.danger && hit.has-hover ? #ee8491
+        : root.navigation || root.primary ? transparent : root.danger && hit.has-hover ? #ee8491
         : root.active ? Design.blue : hit.has-hover ? #657ca8 : Design.line;
 
     accessible-role: button;
@@ -78,8 +80,9 @@ export component ActionButton inherits Rectangle {
     Rectangle {
         width: min(root.leading + caption.preferred-width, max(0px, root.width - 2 * Design.gap));
         height: root.height;
-        x: (root.width - self.width) / 2;
+        x: root.navigation ? 1.5 * Design.gap : (root.width - self.width) / 2;
         if root.show-icon: Image {
+            x: 0px;
             source: root.icon;
             width: min(parent.width, root.glyph);
             height: self.width;
@@ -96,7 +99,7 @@ export component ActionButton inherits Rectangle {
             color: root.ink;
             font-size: Design.body;
             font-weight: root.primary || root.active ? 600 : 400;
-            horizontal-alignment: center;
+            horizontal-alignment: root.navigation ? left : center;
             vertical-alignment: center;
             overflow: elide;
         }

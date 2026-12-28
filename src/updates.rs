@@ -181,8 +181,6 @@ pub fn install(ui: &MainWindow, profile: Rc<Profile>) -> Updates {
     };
     let weak = ui.as_weak();
     let opt = ui.global::<Options>();
-    opt.set_windows(true);
-    opt.set_current_version(VERSION.into());
     schedule(ui, &timer, &profile, false);
     let profile2 = profile.clone();
     opt.on_update_action(move |action: SharedString, value| {
@@ -221,8 +219,12 @@ pub fn install(ui: &MainWindow, profile: Rc<Profile>) -> Updates {
             }
             return;
         }
-        if op == "defaults" || op == "notes" {
-            let link = if op == "defaults" {
+        if matches!(op, "defaults" | "notes" | "repo" | "releases") {
+            let link = if op == "repo" {
+                "https://github.com/Mai-kun/Koma".to_owned()
+            } else if op == "releases" {
+                "https://github.com/Mai-kun/Koma/releases".to_owned()
+            } else if op == "defaults" {
                 "ms-settings:defaultapps?registeredAppUser=org.koma.Koma".to_owned()
             } else {
                 format!(

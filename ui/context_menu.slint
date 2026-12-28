@@ -1,10 +1,11 @@
+import { Design } from "controls.slint";
 import { Shortcuts } from "shortcuts.slint";
 
 // Контекстное меню по правой кнопке мыши (изображения и аудио):
 // компактное тёмное меню у курсора (с коррекцией, чтобы не вылезало за край
 // окна). Пункты вызывают те же коллбэки, что тулбар и горячие клавиши.
 //
-// Тонировка - плотная rgba(14, 16, 23, 0.94) с рамкой: читаемость поверх
+// Непрозрачный фон с рамкой для читаемости поверх
 // любого кадра. Клик мимо / Esc (в main.slint) закрывают меню.
 
 // Строка меню: подпись + хоткей (тот же стиль, что поповеры тулбара).
@@ -14,7 +15,10 @@ component CtxItem inherits Rectangle {
     in property <bool> active: false;
     callback clicked();
 
-    height: 28px;
+    height: 32px;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
     border-radius: 6px;
     background: root.active ? #7aa2ff2e : item-ta.has-hover ? #ffffff1c : transparent;
     border-width: root.active ? 1px : 0px;
@@ -30,16 +34,16 @@ component CtxItem inherits Rectangle {
         spacing: 8px;
         Text {
             text: root.label;
-            font-size: 12px;
-            color: #f3f5fa;
+            font-size: 14px;
+            color: Design.text;
             vertical-alignment: center;
             horizontal-stretch: 1;
             overflow: elide;
         }
         if root.hint != "": Text {
             text: root.hint;
-            font-size: 10px;
-            color: #8a92a8;
+            font-size: 12px;
+            color: Design.muted;
             vertical-alignment: center;
         }
     }
@@ -142,7 +146,7 @@ export component ContextMenu inherits Rectangle {
         }
     }
 
-    property <length> menu-w: Math.min(248px, root.width - 16px);
+    property <length> menu-w: Math.min(296px, root.width - 16px);
     property <length> menu-h: Math.min(root.height - 16px, menu-col.preferred-height);
 
     menu := Rectangle {
@@ -151,7 +155,7 @@ export component ContextMenu inherits Rectangle {
         width: root.menu-w;
         height: root.menu-h;
         border-radius: 10px;
-        background: #0e1017f0;
+        background: Design.panel;
         border-width: 1px;
         border-color: #ffffff29;
 

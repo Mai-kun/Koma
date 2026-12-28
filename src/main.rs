@@ -1379,12 +1379,23 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
 
     prof::mark("ui: begin Slint window");
     let ui = MainWindow::new()?;
+    ui.on_media_basename(|title| {
+        std::path::Path::new(title.as_str())
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .into()
+    });
+    ui.global::<Options>().set_windows(cfg!(windows));
+    ui.global::<Options>()
+        .set_current_version(env!("CARGO_PKG_VERSION").into());
     log_vm_rss("пустое окно");
     prof::mark("ui: окно Slint создано");
     if defer_device {
         early_video.replace(open_video());
     }
 
+    ui.global::<Design>().set_zoom_index(prefs.ui_scale.into());
     ui.set_frameless(prefs.frameless);
     ui.set_overlay_hud(prefs.overlay);
     let profile = profile::Profile::new(&ui, prefs, prefs_file);
@@ -6184,11 +6195,20 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let player = Rc::clone(&player);
         let poll = Rc::clone(&start_audio_poll);
         let profile = profile.clone();
+        let renderer = renderer.clone();
         ui.on_settings_toggle(move || {
             let Some(ui) = weak.upgrade() else { return };
             if !ui.get_settings_open() {
                 profile.project(&ui);
                 refresh_settings_panel(&ui, &video_prefs.borrow());
+                let decoder = player.borrow().video_session().map(|session| {
+                    inspector::decoder_status(
+                        &session.info,
+                        session.hw_flag.load(std::sync::atomic::Ordering::Relaxed),
+                        renderer.borrow().video_pass().shown_pix_fmt().is_some(),
+                    )
+                });
+                ui.set_decoder_summary(decoder.unwrap_or_default().into());
                 if !ui.get_has_video() {
                     let p = profile.read();
                     ui.set_shader_count(p.shaders.len() as i32);
@@ -7099,6 +7119,11 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         options.on_preference(move |id, value| {
             let Some(ui) = weak.upgrade() else { return };
             match id.as_str() {
+                "ui-scale" => {
+                    let scale = value.clamp(0, 3);
+                    profile.change(|p| p.ui_scale = scale as u8);
+                    ui.global::<Design>().set_zoom_index(scale);
+                }
                 "filmstrip" => ui.invoke_filmstrip_toggle(),
                 "background" => {
                     let color = profile.read().bg_color.clone();
@@ -7510,7 +7535,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 if let Ok(page) = std::env::var("KOMA_SETTINGS_PAGE")
                     && let Ok(i) = page.parse::<i32>()
                 {
-                    ui.global::<Options>().set_page(i.clamp(0, 3));
+                    ui.global::<Options>().set_page(i.clamp(0, 8));
                 }
                 ui.invoke_settings_toggle();
                 tracing::info!(target: "app", "KOMA_PANEL=settings: панель открыта на старте");

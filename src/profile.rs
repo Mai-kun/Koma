@@ -72,6 +72,8 @@ impl Profile {
                 format!("{} мин. назад", elapsed / 60).into()
             });
         }
+        ui.global::<super::Design>()
+            .set_zoom_index(p.ui_scale.into());
         options.set_remember_window(p.remember_window);
         options.set_history(p.history);
         options.set_resume(p.history && p.resume);

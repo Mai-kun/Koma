@@ -1,6 +1,6 @@
 # Koma configuration
 
-Open Settings with **C** by default or use the context menu. General covers the window, image viewing and history. Audio includes named EQ presets and, during music playback, device selection. Video includes rendering choices and current-file track controls. Keys edits local shortcuts. Changes take effect as shown below. Koma schedules a save after 750 ms without another change. Save requests an earlier write. Closing Settings leaves changes in effect.
+Open Settings with **C** by default or use the context menu. General covers startup and Windows Default Apps. Appearance controls interface scale and the window frame. Images controls background, filmstrip and slideshow. History manages recents and resume. Updates shows policy and progress. About links to the project and license notices. Audio includes named EQ presets and, during music playback, device selection. Video includes rendering choices and current-file track controls. Keys edits local shortcuts. Changes take effect as shown below. Koma schedules a save after 750 ms without another change. Save requests an earlier write. Closing Settings leaves changes in effect.
 
 ## Files and recovery
 
@@ -30,7 +30,8 @@ The final column names test modules or scripts that cover the setting or its und
 | Stable key | Type and default | Valid values and application boundary | Coverage |
 | --- | --- | --- | --- |
 | `version` | integer 1 | Schema rules above | storage |
-| `overlay` | bool true | All modes, overlay title bar or fixed header | UI check |
+| `overlay` | bool true | Frameless outside fullscreen only, overlay titlebar or fixed header | UI check |
+| `ui_scale` | integer 0 | Indices 0–3 select 100%, 110%, 125% or 150% on top of monitor scaling for Settings and the empty state. Applies immediately. Media, subtitles and editing coordinates stay unchanged | scale_defaults_and_roundtrips_without_resetting_update_policy |
 | `frameless` | bool false | All modes, request borderless window through Winit. Window manager can override | UI check |
 | `remember_window` | bool true | All modes, capture on accepted close, restore on next launch. Disabling clears geometry | window_state, check_preferences.py |
 | `history` | bool false | Admit successful opens from all modes. Disabling in Settings clears the list and disables resume | history, check_preferences.py |
@@ -82,7 +83,7 @@ All rows below live in `state.json` and use the same schema and migration rules.
 | `window.width`, `window.height` | unsigned 32-bit integers, 0 | Logical pixels, zero skips size restore. Scale and constrain to available monitor, aiming for at least 360 × 280 when space permits | window_state, check_preferences.py |
 | `window.position` | pair of signed 32-bit integers or null, null | Physical outer origin. Discard disconnected monitor positions. The compositor controls Wayland placement | window_state |
 | `window.maximized` | bool false | Request maximization separately. Fullscreen always starts off | UI check |
-| `recent` | list `[]` | Up to 24 distinct entries, newest first. Remove or clear on General. No startup existence scan | history |
+| `recent` | list `[]` | Up to 24 distinct entries, newest first. Remove or clear on History. No startup existence scan | history |
 | `recent[].path` | string, empty discarded | Absolute local path, same syntax limits as resource paths. Opening goes through normal file and unsaved-edit checks | history, check_preferences.py |
 | `recent[].source` | file version or null, null | `len` in bytes, `modified` as SystemTime, `identity` as two unsigned 64-bit platform identifiers. No eligible stamp means no resume | history, check_preferences.py |
 | `recent[].duration_us` | unsigned 64-bit integer 0 | Exact media duration in microseconds, at least 10 seconds to resume | history |

@@ -73,6 +73,18 @@ fn hw_status(hw_flag: bool) -> String {
     }
 }
 
+pub(crate) fn decoder_status(v: &media::video_dec::VideoInfo, hw: bool, shown: bool) -> String {
+    if !shown {
+        "ожидание кадра".to_owned()
+    } else if v.system_decoder {
+        "Windows Media Foundation (кадры в ОЗУ)".to_owned()
+    } else if !hw && v.hw_requested {
+        "Software (переход с HW)".to_owned()
+    } else {
+        hw_status(hw)
+    }
+}
+
 /// Соотношение сторон: «16:9» при «красивых» числах (НОД, знаменатель ≤ 20),
 /// иначе десятичное «1.74:1».
 fn aspect_ratio_str(w: u32, h: u32) -> String {
@@ -316,15 +328,7 @@ fn build_info_rows(
                     shown_pix_fmt.as_deref().unwrap_or("ожидание кадра"),
                 ));
                 if let Some(hw) = video_hw {
-                    let status = if shown_pix_fmt.is_none() {
-                        "ожидание кадра".to_owned()
-                    } else if v.system_decoder {
-                        "Windows Media Foundation (кадры в ОЗУ)".to_owned()
-                    } else if !hw && v.hw_requested {
-                        "Software (переход с HW)".to_owned()
-                    } else {
-                        hw_status(hw)
-                    };
+                    let status = decoder_status(&v, hw, shown_pix_fmt.is_some());
                     rows.push(info_row("Декодирование", status));
                 }
                 rows.push(info_header("Цвет потока"));

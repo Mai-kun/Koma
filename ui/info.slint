@@ -2,10 +2,11 @@
 //
 // Единая карточка для изображений, аудио и видео: строки «подпись -
 // значение» приходят из Rust (ModelRc<InfoRow>), секции выделяются заголов-
-// ками. Тот же дизайн, что у настроек: занавес на весь экран + почти
-// непрозрачная карточка rgba(18, 20, 28, 0.96), прокручиваемое содержимое,
+// ками. Тот же дизайн, что у настроек: занавес на весь экран + непрозрачная
+// карточка, прокручиваемое содержимое,
 // кнопка «Копировать характеристики» (текст в буфер обмена).
 
+import { Design } from "controls.slint";
 import { ScrollView } from "std-widgets.slint";
 
 // Одна строка панели: либо заголовок секции (header: true), либо пара
@@ -18,9 +19,10 @@ export struct InfoRow {
 
 // Заголовок секции.
 component SectionTitle inherits Text {
-    color: #7aa2ff;
-    font-size: 12px;
-    font-weight: 700;
+    color: Design.accent;
+    font-size: 16px;
+    font-weight: 600;
+    wrap: word-wrap;
 }
 
 // Строка характеристик: подпись слева, значение справа (переносится).
@@ -30,19 +32,22 @@ component InfoLine inherits HorizontalLayout {
     spacing: 12px;
 
     Text {
-        min-width: 150px;
+        min-width: 0px;
+        max-width: 172px;
+        horizontal-stretch: 2;
         text: root.label;
-        font-size: 12px;
-        color: #9a9aa8;
+        font-size: 14px;
+        color: Design.muted;
         vertical-alignment: center;
         horizontal-alignment: left;
         wrap: word-wrap;
     }
     Text {
-        horizontal-stretch: 1;
+        min-width: 0px;
+        horizontal-stretch: 3;
         text: root.value;
-        font-size: 12px;
-        color: #e8e8f0;
+        font-size: 14px;
+        color: Design.text;
         vertical-alignment: center;
         horizontal-alignment: left;
         wrap: word-wrap;
@@ -53,7 +58,11 @@ component InfoLine inherits HorizontalLayout {
 component InfoAction inherits Rectangle {
     in property <string> label;
     callback clicked();
-    height: 32px;
+    height: 36px;
+    min-width: 0px;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
     horizontal-stretch: 1;
     border-radius: 7px;
     background: action-ta.has-hover ? #2a2a42 : #1e1e2c;
@@ -66,8 +75,8 @@ component InfoAction inherits Rectangle {
     }
     Text {
         text: root.label;
-        font-size: 12px;
-        color: #e8e8f0;
+        font-size: 14px;
+        color: Design.text;
         horizontal-alignment: center;
         vertical-alignment: center;
         overflow: elide;
@@ -104,38 +113,38 @@ export component InfoPanel inherits Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2 + (root.open ? 0px : 10px);
         animate y { duration: 150ms; easing: ease-out; }
-        width: min(560px, parent.width - 48px);
-        height: min(640px, parent.height - 48px);
+        width: min(660px, parent.width - (root.width < 540px ? 16px : 48px));
+        height: min(720px, parent.height - (root.height < 500px ? 16px : 48px));
         border-radius: 14px;
-        // rgba(18, 20, 28, 0.96): медиа под карточкой не просвечивает.
-        background: #12141cf5;
+        background: Design.panel;
         border-width: 1px;
-        border-color: #2f364a;
+        border-color: Design.line;
 
         // Поглощает клики внутри панели.
         TouchArea {}
 
         VerticalLayout {
-            padding: 18px;
-            padding-left: 22px;
-            padding-right: 22px;
+            padding: card.width < 460px || card.height < 360px ? 12px : 22px;
             spacing: 10px;
 
-            // Шапка: заголовок + кнопка × (28x28) с фоном при наведении.
+            // Шапка: заголовок + кнопка × с фоном при наведении.
             HorizontalLayout {
                 spacing: 8px;
                 Text {
                     text: root.title;
                     overflow: elide;
-                    font-size: 16px;
-                    font-weight: 700;
-                    color: #e8e8f0;
+                    font-size: card.width < 400px ? 17px : 20px;
+                    font-weight: 600;
+                    color: Design.text;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
                 }
                 Rectangle {
-                    width: 28px;
-                    height: 28px;
+                    width: 32px;
+                    height: 32px;
+                    accessible-role: button;
+                    accessible-label: "Закрыть характеристики";
+                    accessible-action-default => { root.close(); }
                     border-radius: 7px;
                     background: close-ta.has-hover ? #e055554d : #ffffff12;
                     border-width: 1px;
@@ -158,9 +167,13 @@ export component InfoPanel inherits Rectangle {
             // Характеристики: прокручиваемый список строк.
             ScrollView {
                 vertical-stretch: 1;
+                horizontal-scrollbar-policy: always-off;
+                content-width: self.visible-width;
+                content-height: details.preferred-height;
 
-                VerticalLayout {
-                    spacing: 6px;
+                details := VerticalLayout {
+                    spacing: 10px;
+                    padding-right: 16px;
 
                     for row in root.rows: VerticalLayout {
                         // Строки прижимаются к верху: остаток высоты уходит
@@ -192,7 +205,7 @@ export component InfoPanel inherits Rectangle {
                     clicked => root.open-map();
                 }
                 InfoAction {
-                    label: card.width < 400px ? "Копировать GPS" : "Копировать координаты";
+                    label: card.width < 460px ? "Копировать GPS" : "Копировать координаты";
                     clicked => root.copy-coords();
                 }
             }
@@ -203,7 +216,7 @@ export component InfoPanel inherits Rectangle {
                     clicked => root.show-in-folder();
                 }
                 InfoAction {
-                    label: card.width < 460px ? "Копировать" : "Копировать характеристики";
+                    label: card.width < 540px ? "Копировать" : "Копировать характеристики";
                     clicked => root.copy-requested();
                 }
             }

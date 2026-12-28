@@ -134,3 +134,13 @@ Interactive setup uses .NET Framework 4.8 WPF. Only the trusted embedded resourc
 Run installation and shell operations on a dedicated STA. Keep the mutex, COM calls and rollback on that worker. The UI displays measured extraction bytes as a percentage of archive content. Use indeterminate progress for checks and other phases. Cancellation must win an atomic decision before swap, predecessor retirement, recovery or removal. Never interrupt cleanup. Silent operation must skip the presentation and keep the helper contract. See [installer verification](TESTING.md#installer-presentation).
 
 Before publication capture the actual compiled fresh setup in light and dark themes, English and Russian, advanced options, extraction, completion, upgrade, reinstall, uninstall, conflict and prerequisite error. Capture keyboard focus and 96, 120, 144 and 192 DPI output. Distinguish rasterization tests from moving between physical monitors. Require independent visual review of spacing, contrast, truncation, action sizing, branding and control states. Correct defects and repeat affected captures. Use disposable profiles and omit private locations.
+
+## Desktop surfaces
+
+Use the shared Design roles in ui/controls.slint. At 100%, Settings uses 24px page titles, 17px section headings, 15px labels and values and 14px supporting copy. Windows selects installed Segoe UI. Keep the platform default elsewhere. Favor 8px spacing units, 40px controls, 24px content margins and a solid ink surface over moving media. Use blue for selection, a mint keyboard outline and pink for destructive actions. Keep technical overlays compact.
+
+On wide and tall windows the nine categories share a 224px navigation rail. Below 780 × 540 logical pixels of panel space at normal UI scale, use the same page model in a selector. Below 490px of row space, stack labels over editors. Keep the close button and save/reset actions outside the scrolling page. Always test long Cyrillic labels at the largest text setting.
+
+Center an icon and label as one unit. Anchor the SVG to the start of its reserved slot and center both elements vertically, even at fractional DPI. Preserve accessible names, keyboard activation, disabled states and visible focus.
+
+Use native chrome by default. Frameless mode owns one Koma titlebar outside fullscreen. Pinning it reserves a 36px header in the HUD. Overlay mode reveals it at the top edge. Keep the native title limited to the media basename, edit indicator and Koma.

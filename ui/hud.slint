@@ -95,10 +95,16 @@ export component Hud inherits Rectangle {
     background: transparent;
 
     in property <bool> actions-enabled;
-    if !root.has-media: Rectangle {
+    in property <bool> show-paste-hint;
+    callback empty-key(KeyEvent) -> EventResult;
+    if !root.has-media: FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        enabled: root.actions-enabled;
+        key-pressed(e) => { return root.empty-key(e); }
         width: 100%;
         height: 100%;
-        background: #11141d;
+        Rectangle { background: #11141d; }
 
         VerticalLayout {
             alignment: center;
@@ -170,7 +176,7 @@ export component Hud inherits Rectangle {
 
             if root.height >= 380px * Design.scale: Text {
                 text: Shortcuts.tip("Открыть", "open-file") + "   ·   "
-                    + Shortcuts.tip("Вставить", "paste-file") + "   ·   "
+                    + (root.show-paste-hint ? Shortcuts.tip("Вставить", "paste-file") + "   ·   " : "")
                     + Shortcuts.tip("Настройки", "settings-toggle");
                 font-size: Design.note;
                 color: Design.muted;

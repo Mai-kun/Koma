@@ -1,3 +1,4 @@
+import { Design, ActionButton } from "controls.slint";
 // Temporary panel state stays here. Rust owns and validates durable choices.
 import { Shortcuts } from "shortcuts.slint";
 import { ComboBox, CheckBox, ScrollView, LineEdit } from "std-widgets.slint";
@@ -36,104 +37,86 @@ export global Options {
 }
 
 component Note inherits Text {
-    color: #a7aec4;
-    font-size: 12px;
+    color: Design.muted;
+    font-size: Design.note;
     wrap: word-wrap;
-}
-
-// Заголовок раздела.
-component SectionTitle inherits Text {
-    color: #7aa2ff;
-    font-size: 12px;
-    font-weight: 700;
-}
-
-// Кнопка-строка (Загрузить…/Сбросить/Убрать).
-component ActionButton inherits Rectangle {
-    in property <string> label;
-    in property <string> description: root.label;
-    in property <bool> enabled: true;
-    in property <bool> danger: false;
-    in property <bool> active: false;
-    horizontal-stretch: 1;
     min-width: 0px;
-    callback clicked();
-
-    height: 28px;
-    border-radius: 6px;
-    background: !root.enabled ? #1a1a26
-        : root.active ? #263c66 : ta.has-hover ? #2a2a42 : #1e1e2c;
-    accessible-role: button;
-    accessible-label: root.description;
-    accessible-enabled: root.enabled;
-    accessible-action-default => { if root.enabled { root.clicked(); } }
-    border-width: nav.has-focus ? 2px : 1px;
-    border-color: !root.enabled ? #2f364a
-        : nav.has-focus ? #c1d9ff : root.active ? #6d9cff
-        : ta.has-hover && root.danger ? #e05555 : #2f364a;
-
-    nav := FocusScope {
-        enabled: root.enabled && !Shortcuts.recording;
-        key-pressed(ev) => {
-            if ev.text == Key.Return || ev.text == " " {
-                if !ev.repeat { root.clicked(); }
-                return accept;
-            }
-            return reject;
-        }
-    }
-
-    ta := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? pointer : default;
-        clicked => root.clicked();
-    }
-    Text {
-        text: root.label;
-        font-size: 11px;
-        color: root.enabled ? #e8e8f0 : #6a6a78;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        overflow: elide;
-    }
 }
 
-component Row inherits HorizontalLayout {
-    in property <string> label;
-    spacing: 12px;
+component SectionTitle inherits Text {
+    color: Design.accent;
+    font-size: Design.section;
+    font-weight: 600;
+    wrap: word-wrap;
+    min-width: 0px;
+    height: self.preferred-height + Design.gap;
+    vertical-alignment: bottom;
+}
 
-    Text {
-        horizontal-stretch: 1;
+// The same editor moves under its label instead of duplicating bindings.
+component Row inherits Rectangle {
+    in property <string> label;
+    property <bool> stacked: self.width < 490px * Design.scale;
+    property <length> editor-width: self.stacked ? self.width : self.width * 0.53;
+    min-width: 0px;
+    height: root.stacked ? caption.preferred-height + Design.gap + Design.control
+        : max(caption.preferred-height, Design.control);
+
+    caption := Text {
+        x: 0;
+        y: root.stacked ? 0px : (parent.height - self.height) / 2;
+        width: root.stacked ? parent.width : parent.width - root.editor-width - 2 * Design.gap;
+        height: self.preferred-height;
         text: root.label;
-        font-size: 12px;
-        color: #c8c8d4;
-        vertical-alignment: center;
-        horizontal-alignment: left;
+        font-size: Design.body;
+        color: Design.text;
         wrap: word-wrap;
-        overflow: elide;
     }
     Rectangle {
-        min-width: 154px; max-width: 280px; horizontal-stretch: 2;
+        x: parent.width - self.width;
+        y: root.stacked ? parent.height - self.height : (parent.height - self.height) / 2;
+        width: root.editor-width;
+        height: Design.control;
+        @children
+    }
+}
+
+component Page inherits ScrollView {
+    min-width: 0px;
+    min-height: 0px;
+    vertical-stretch: 1;
+    horizontal-scrollbar-policy: always-off;
+    content-width: self.visible-width;
+    content-height: body.preferred-height;
+    body := VerticalLayout {
+        alignment: start;
+        spacing: 14px * Design.scale;
+        padding-right: 16px;
+        padding-bottom: 16px;
         @children
     }
 }
 
 component DelayControl inherits HorizontalLayout {
+    in property <string> channel;
     in property <int> value;
     in property <string> display: (root.value > 0 ? "+" : "") + root.value;
     callback commit(string);
     spacing: 4px;
-    height: 28px;
+    height: Design.control;
     changed display => { entry.text = root.display; }
     ActionButton {
         label: "−50";
-        width: 40px;
+        width: min(52px * Design.scale, root.width * 0.22);
+        description: "Уменьшить задержку " + root.channel + " на 50 мс";
         clicked => { root.commit("" + (root.value - 50)); }
     }
     entry := LineEdit {
         text: root.display;
-        min-width: 72px;
+        min-width: 0px;
+        height: Design.control;
         horizontal-stretch: 1;
+        accessible-label: "Задержка " + root.channel + " в миллисекундах";
         accepted => {
             root.commit(self.text);
             self.text = root.display;
@@ -141,12 +124,15 @@ component DelayControl inherits HorizontalLayout {
     }
     ActionButton {
         label: "+50";
-        width: 40px;
+        width: min(52px * Design.scale, root.width * 0.22);
+        description: "Увеличить задержку " + root.channel + " на 50 мс";
         clicked => { root.commit("" + (root.value + 50)); }
     }
     ActionButton {
-        label: "Сброс";
-        width: 52px;
+        icon: @image-url("icons/reset.svg");
+        show-icon: true;
+        description: "Сбросить задержку";
+        width: Design.control;
         clicked => { root.commit("0"); entry.text = root.display; }
     }
 }
@@ -154,7 +140,10 @@ component DelayControl inherits HorizontalLayout {
 export component SettingsOverlay inherits Rectangle {
     in property <bool> open: false;
     property <bool> confirming: false;
-    changed open => { root.confirming = false; }
+    changed open => {
+        root.confirming = false;
+        if root.open { panel.focus(); }
+    }
     in property <bool> video;
     in property <bool> music;
     in property <[string]> output-devices;
@@ -169,7 +158,7 @@ export component SettingsOverlay inherits Rectangle {
     animate opacity { duration: 150ms; easing: ease-out; }
 
     // Затемнённая полупрозрачная подложка-занавес на весь экран.
-    background: #c0000000;
+    background: #000a;
 
     // Состояние панелей (Rust).
     in property <[string]> audio-tracks: [];
@@ -203,15 +192,30 @@ export component SettingsOverlay inherits Rectangle {
     callback hud-mode-changed(bool);
     callback close();
 
-    // Клик по занавесу закрывает панель (Esc обрабатывается в main.slint).
-    TouchArea {
-        clicked => { root.close(); }
+    in property <string> decoder-summary;
+    property <[string]> titles: ["Общие", "Оформление", "Изображения", "Аудио", "Видео",
+        "Клавиши", "История", "Обновления", "О программе"];
+    property <[image]> glyphs: [
+        @image-url("icons/settings.svg"), @image-url("icons/palette.svg"),
+        @image-url("icons/picture.svg"), @image-url("icons/music.svg"),
+        @image-url("icons/filmstrip.svg"), @image-url("icons/keyboard.svg"),
+        @image-url("icons/history.svg"), @image-url("icons/download.svg"),
+        @image-url("icons/info.svg")];
+    property <bool> wide: panel.width >= 780px * Design.scale && panel.height >= 540px * Design.scale;
+    property <length> margin: panel.width < 530px * Design.scale ? 12px : 24px * Design.scale;
+    property <length> rail: root.wide ? 224px * Design.scale : 0px;
+
+    function select-page(i: int) {
+        if Shortcuts.recording { Shortcuts.capture("", false, false, false); }
+        root.confirming = false;
+        Options.page = i;
     }
 
-    // Карточка: адаптивные размеры - при любом размере окна ничего не
-    // вылезает за границы.
-    FocusScope {
+    TouchArea { clicked => { root.close(); } }
+    panel := FocusScope {
         enabled: root.open;
+        focus-on-tab-navigation: false;
+        focus-on-click: false;
         key-pressed(ev) => {
             if ev.text == Key.Escape {
                 if Shortcuts.recording { Shortcuts.capture("", false, false, false); }
@@ -219,492 +223,590 @@ export component SettingsOverlay inherits Rectangle {
                 else { root.close(); }
                 return accept;
             }
-            return reject;
+            if ev.text == Key.Tab || ev.text == Key.Backtab { return reject; }
+            if Shortcuts.resolve(ev.text, ev.modifiers.control || ev.modifiers.meta,
+                ev.modifiers.shift, ev.modifiers.alt, ev.repeat, 0) == "settings-toggle" {
+                root.close();
+            }
+            return accept;
         }
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2 + (root.open ? 0px : 10px);
-        animate y { duration: 150ms; easing: ease-out; }
-        width: min(580px, parent.width - 20px);
-        height: min(660px, parent.height - 20px);
+        width: min(940px * Design.scale, parent.width - (parent.width < 620px ? 0px : 40px));
+        height: min(680px * Design.scale, parent.height - (parent.height < 550px ? 0px : 40px));
+        x: round((parent.width - self.width) / 2px) * 1px;
+        y: round((parent.height - self.height) / 2px) * 1px;
+
         Rectangle {
             border-radius: 14px;
-            background: #12141cf5;
+            background: Design.panel;
             border-width: 1px;
-            border-color: #2f364a;
+            border-color: Design.line;
             TouchArea {}
         }
-
-        VerticalLayout {
-            padding: 18px;
-            padding-left: root.width < 500px ? 10px : 22px;
-            padding-right: root.width < 500px ? 10px : 22px;
-            spacing: 10px;
-
-            // Шапка: заголовок + аккуратная кнопка × (28x28) с фоном при
-            // наведении.
-            HorizontalLayout {
-                spacing: 8px;
-                Text {
-                    text: "Настройки";
-                    font-size: 16px;
-                    font-weight: 700;
-                    color: #e8e8f0;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                }
-                ActionButton {
-                    width: 28px;
-                    label: "×";
-                    description: "Закрыть настройки";
-                    danger: true;
-                    clicked => { root.close(); }
-                }
-            }
-
-            HorizontalLayout {
-                spacing: 4px;
-                for title[i] in ["Общие", "Аудио", "Видео", "Клавиши"]: ActionButton {
-                    label: title;
-                    active: Options.page == i;
-                    clicked => {
-                        if Shortcuts.recording { Shortcuts.capture("", false, false, false); }
-                        root.confirming = false;
-                        Options.page = i;
-                    }
-                }
-            }
-
-            if root.open && Options.page == 0: ScrollView {
-                vertical-stretch: 1;
-                content-height: general-layout.preferred-height;
-                general-layout := VerticalLayout {
-                    alignment: start;
-                    spacing: 8px;
-                    padding-right: 14px;
-                    padding-bottom: 18px;
-                    SectionTitle { text: "Окно"; }
-                    Row {
-                        label: "Рамка окна:";
-                        ComboBox {
-                            width: 100%;
-                            model: ["Обычная", "Без рамки"];
-                            current-index: root.frameless ? 1 : 0;
-                            selected(value) => {
-                                root.frameless-changed(self.current-index == 1);
-                            }
-                        }
-                    }
-                    Row {
-                        label: "Заголовок:";
-                        ComboBox {
-                            width: 100%;
-                            model: ["Поверх кадра", "Закреплён"];
-                            current-index: root.overlay-hud ? 0 : 1;
-                            selected(value) => {
-                                root.hud-mode-changed(self.current-index == 0);
-                            }
-                        }
-                    }
-
-                    CheckBox {
-                        text: "Запоминать размер окна";
-                        checked <=> Options.remember-window;
-                        toggled => { Options.preference("remember-window", self.checked ? 1 : 0); }
-                    }
-                    SectionTitle { text: "Изображения"; }
-                    Row {
-                        label: "Фон";
-                        ComboBox {
-                            width: 100%;
-                            model: ["Размытие", "Тёмный", "Шахматный", "Свой цвет"];
-                            current-index: Options.background;
-                            selected(value) => { Options.preference("background", self.current-index); }
-                        }
-                    }
-                    Row {
-                        label: "Слайд-шоу";
-                        ComboBox {
-                            width: 100%;
-                            model: ["2 с", "3 с", "5 с", "10 с"];
-                            current-index: Options.slideshow;
-                            selected(value) => { Options.preference("slideshow", self.current-index); }
-                        }
-                    }
-                    CheckBox {
-                        text: "Показывать ленту миниатюр";
-                        checked <=> Options.filmstrip;
-                        toggled => { Options.preference("filmstrip", self.checked ? 1 : 0); }
-                    }
-                    SectionTitle { text: "История на этом устройстве"; }
-                    CheckBox {
-                        text: "Запоминать недавние файлы";
-                        checked <=> Options.history;
-                        toggled => { Options.preference("history", self.checked ? 1 : 0); }
-                    }
-                    CheckBox {
-                        text: "Продолжать с места остановки";
-                        enabled: Options.history;
-                        checked <=> Options.resume;
-                        toggled => { Options.preference("resume", self.checked ? 1 : 0); }
-                    }
-                    if Options.history && Options.recents.length == 0: Note { text: "Недавних файлов пока нет."; }
-                    if Options.history && Options.recents.length > 0: VerticalLayout {
-                        spacing: 6px;
-                        recent-file := ComboBox {
-                            model: Options.recents;
-                            min-width: 0px;
-                            current-index: 0;
-                        }
-                        HorizontalLayout {
-                            spacing: 6px;
-                            ActionButton { label: "Открыть"; clicked => { Options.recent(recent-file.current-index, 0); } }
-                            ActionButton { label: "Убрать"; clicked => { Options.recent(recent-file.current-index, 1); } }
-                            ActionButton { label: "Очистить всё"; danger: true; clicked => { Options.recent(0, 2); } }
-                        }
-                    }
-                    if Options.windows: VerticalLayout {
-                        spacing: 8px;
-                        SectionTitle { text: "Приложения по умолчанию"; }
-                        ActionButton {
-                            label: "Сделать Koma приложением по умолчанию";
-                            clicked => { Options.update-action("defaults", 0); }
-                        }
-                        Note { text: "Выберите форматы и подтвердите выбор в параметрах Windows."; }
-
-                        SectionTitle { text: "Обновления Koma · " + Options.current-version; }
-                        Note { text: Options.last-check == "" ? "Обновления ещё не проверялись." : "Последняя проверка · " + Options.last-check; }
-                        Row {
-                            label: "Обновлять";
-                            ComboBox {
-                                width: 100%;
-                                enabled: !Options.update-busy;
-                                model: ["Вручную", "Только уведомлять", "Скачивать и спрашивать", "Автоустановка при выходе"];
-                                current-index: Options.update-policy;
-                                selected(value) => { Options.update-action("policy", self.current-index); }
-                            }
-                        }
-                        if Options.update-policy == 3: Note {
-                            text: "Koma скачает и проверит обновление, затем установит его при обычном выходе.";
-                        }
-                        if Options.update-policy != 0: Row {
-                            label: "Проверять";
-                            ComboBox {
-                                width: 100%;
-                                enabled: !Options.update-busy;
-                                model: ["Раз в день", "Раз в неделю"];
-                                current-index: Options.update-interval;
-                                selected(value) => { Options.update-action("interval", self.current-index); }
-                            }
-                        }
-                        if Options.update-status != "": Note { text: Options.update-status; }
-                        HorizontalLayout {
-                            spacing: 6px;
-                            ActionButton {
-                                label: Options.update-busy ? "Отменить" : "Проверить обновления";
-                                clicked => { Options.update-action(Options.update-busy ? "cancel" : "check", 0); }
-                            }
-                            if Options.update-available: ActionButton {
-                                label: "Что нового";
-                                clicked => { Options.update-action("notes", 0); }
-                            }
-                        }
-                        if Options.update-available && !Options.update-busy: ActionButton {
-                            label: !Options.update-ready ? "Скачать обновление"
-                                : Options.update-approved ? "Отменить установку при выходе" : "Установить при выходе";
-                            active: true;
-                            clicked => { Options.update-action(Options.update-ready ? "install" : "download", 0); }
-                        }
-                        SectionTitle { text: "О программе Koma · " + Options.current-version; }
-                        Note { text: "Лицензия Koma — GPL-3.0-only. Сторонние компоненты имеют собственные лицензии."; }
-                        HorizontalLayout {
-                            spacing: 6px;
-                            ActionButton {
-                                label: "Справка";
-                                clicked => { Options.update-action("help", 0); }
-                            }
-                            ActionButton {
-                                label: "Лицензии";
-                                description: "Лицензии сторонних компонентов";
-                                clicked => { Options.update-action("notices", 0); }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if root.open && Options.page == 1: ScrollView {
-                vertical-stretch: 1;
-                VerticalLayout {
-                    alignment: start;
-                    spacing: 10px;
-                    padding-right: 10px;
-                    if root.music: SectionTitle { text: "Вывод звука"; }
-                    if root.music: Row {
-                        label: "Устройство";
-                        ComboBox {
-                            width: 100%;
-                            model: root.output-devices;
-                            current-index: root.output-index;
-                            selected(value) => { root.output-selected(self.current-index); }
-                        }
-                    }
-                    if root.music: Row {
-                        label: "Сейчас";
-                        Text { text: root.output-name; color: #d7d9de; overflow: elide; }
-                    }
-                    if !root.music: Note { text: "Откройте аудиофайл для выбора устройства вывода."; }
-                    SectionTitle { text: "Воспроизведение"; }
-                    Note { text: Options.audio-summary; }
-                    SectionTitle { text: "Мои пресеты эквалайзера"; }
-                    Note { text: "Настройте полосы и предусиление в эквалайзере. Для замены пресета сохраните его под тем же именем."; }
-                    HorizontalLayout {
-                        spacing: 6px;
-                        preset-name := LineEdit {
-                            min-width: 0px;
-                            horizontal-stretch: 1;
-                            placeholder-text: "Название пресета";
-                        }
-                        ActionButton {
-                            width: 110px;
-                            label: "Сохранить EQ";
-                            enabled: preset-name.text != "";
-                            clicked => { Options.preset(preset-name.text, 1); }
-                        }
-                    }
-                    if Options.presets.length == 0: Note { text: "Нет сохранённых пресетов."; }
-                    for preset-name-row in Options.presets: HorizontalLayout {
-                        spacing: 6px;
-                        Text {
-                            text: preset-name-row;
-                            color: #e8e8f0;
-                            font-size: 12px;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                            overflow: elide;
-                        }
-                        ActionButton { width: 84px; label: "Применить"; clicked => { Options.preset(preset-name-row, 0); } }
-                        ActionButton { width: 66px; label: "Удалить"; danger: true; clicked => { Options.preset(preset-name-row, 2); } }
-                    }
-                }
-            }
-
-            if root.open && Options.page == 2: ScrollView {
-                vertical-stretch: 1;
-                VerticalLayout {
-                    alignment: start;
-                    spacing: 10px;
-                    padding-right: 10px;
-                    SectionTitle { text: "Качество картинки (libplacebo)"; }
-                    Row {
-                        label: "Пресет:";
-                        ComboBox {
-                            width: 100%;
-                            model: root.quality-names;
-                            current-index: root.quality-index;
-                            selected(value) => {
-                                root.quality-changed(self.current-index);
-                            }
-                        }
-                    }
-                    Row {
-                        label: "Фильтры:";
-                        HorizontalLayout {
-                            spacing: 8px;
-                            CheckBox {
-                                text: "Debanding";
-                                checked <=> root.deband;
-                                toggled => { root.deband-changed(root.deband); }
-                            }
-                            CheckBox {
-                                text: "Dithering";
-                                checked <=> root.dither;
-                                toggled => { root.dither-changed(root.dither); }
-                            }
-                        }
-                    }
-                    Row {
-                        label: "Декодирование:";
-                        CheckBox {
-                            width: 100%;
-                            text: "Аппаратное";
-                            checked <=> root.hwaccel;
-                            toggled => { root.hwaccel-changed(root.hwaccel); }
-                        }
-                    }
-
-                    Note { text: "Изменение аппаратного декодирования вступит в силу при следующем открытии видео."; }
-                    SectionTitle { text: "Дорожки"; }
-                    Row {
-                        label: "Аудиодорожка:";
-                        ComboBox {
-                            width: 100%;
-                            model: root.audio-tracks;
-                            current-index: root.audio-track-index;
-                            enabled: root.video && root.audio-tracks.length > 2;
-                            selected(value) => {
-                                root.audio-track-changed(self.current-index);
-                            }
-                        }
-                    }
-                    Row {
-                        label: "Субтитры:";
-                        ComboBox {
-                            width: 100%;
-                            model: root.sub-tracks;
-                            current-index: root.sub-track-index;
-                            enabled: root.video && root.sub-tracks.length > 2;
-                            selected(value) => {
-                                root.sub-track-changed(self.current-index);
-                            }
-                        }
-                    }
-                    Row {
-                        label: "Режим субтитров:";
-                        ComboBox {
-                            width: 100%;
-                            model: root.sub-modes;
-                            current-index: root.sub-mode-index;
-                            selected(value) => {
-                                root.sub-mode-changed(self.current-index);
-                            }
-                        }
-                    }
-
-                    if root.video: SectionTitle { text: "Задержка · ±2000 мс · плюс — позже"; }
-                    if root.video: Row {
-                        label: "Звук, мс";
-                        height: 28px;
-                        DelayControl {
-                            width: 100%;
-                            value: root.audio-delay-ms;
-                            commit(v) => { root.delay-changed(true, v); }
-                        }
-                    }
-                    if root.video: Row {
-                        label: "Субтитры, мс";
-                        height: 28px;
-                        DelayControl {
-                            width: 100%;
-                            value: root.subtitle-delay-ms;
-                            commit(v) => { root.delay-changed(false, v); }
-                        }
-                    }
-                    SectionTitle { text: "Шейдеры и цветопередача"; }
-                    Row {
-                        label: "Пользовательские шейдеры (.glsl/.hook):";
-                        HorizontalLayout {
-                            spacing: 8px;
-                            ActionButton {
-                                height: 28px;
-                                horizontal-stretch: 1;
-                                label: "Загрузить…";
-                                clicked => { root.load-shaders(); }
-                            }
-                            ActionButton {
-                                height: 28px;
-                                width: 110px;
-                                enabled: root.shader-count > 0;
-                                danger: true;
-                                label: root.shader-count > 0
-                                    ? "Сбросить (" + root.shader-count + ")"
-                                    : "нет шейдеров";
-                                clicked => { root.clear-shaders(); }
-                            }
-                        }
-                    }
-                    Row {
-                        label: "ICC-профиль монитора:";
-                        HorizontalLayout {
-                            spacing: 8px;
-                            ActionButton {
-                                height: 28px;
-                                horizontal-stretch: 1;
-                                label: root.icc-path == "" ? "Загрузить…" : "Заменить…";
-                                clicked => { root.load-icc(); }
-                            }
-                            ActionButton {
-                                height: 28px;
-                                width: 110px;
-                                enabled: root.icc-path != "";
-                                danger: true;
-                                label: "Убрать";
-                                clicked => { root.remove-icc(); }
-                            }
+        if root.wide: Rectangle {
+            x: 1px; y: 1px;
+            height: parent.height - 2px;
+            width: root.rail;
+            background: #10131d;
+            border-top-left-radius: 14px;
+            border-bottom-left-radius: 14px;
+            Rectangle { x: parent.width - 1px; width: 1px; background: #292f41; }
+            VerticalLayout {
+                alignment: start;
+                spacing: 4px * Design.scale;
+                padding: 14px * Design.scale;
+                HorizontalLayout {
+                    height: 66px * Design.scale;
+                    spacing: Design.gap;
+                    padding-left: Design.gap;
+                    Rectangle {
+                        width: 34px * Design.scale;
+                        Image {
+                            height: self.width;
+                            width: parent.width;
+                            source: @image-url("../packaging/assets/Koma.svg");
+                            accessible-role: none;
                         }
                     }
                     Text {
-                        text: root.icc-path == "" ? "ICC-профиль не выбран" : root.icc-path;
-                        font-size: 10px;
-                        color: root.icc-path == "" ? #6a6a78 : #8a8a98;
-                        overflow: elide;
+                        text: "Настройки";
+                        font-size: 19px * Design.scale;
+                        font-weight: 600;
+                        color: Design.text;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
                     }
+                }
+                for name[i] in root.titles: ActionButton {
+                    label: name;
+                    icon: root.glyphs[i];
+                    show-icon: true;
+                    navigation: true;
+                    height: 44px * Design.scale;
+                    active: i == Options.page;
+                    clicked => { root.select-page(i); }
+                }
+            }
+        }
 
+        VerticalLayout {
+            x: root.rail;
+            width: parent.width - root.rail;
+            padding-left: root.margin;
+            padding-right: root.margin;
+            padding-top: panel.height < 500px ? 8px : 18px * Design.scale;
+            padding-bottom: panel.height < 500px ? 8px : 18px * Design.scale;
+            spacing: panel.height < 500px ? 8px : 16px * Design.scale;
+            HorizontalLayout {
+                spacing: Design.gap;
+                height: Design.control;
+                if root.wide: Text {
+                    text: root.titles[Options.page];
+                    font-size: Design.title;
+                    font-weight: 600;
+                    color: Design.text;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                if !root.wide: ComboBox {
+                    min-width: 0px;
+                    height: Design.control;
+                    accessible-label: "Раздел настроек";
+                    model: root.titles;
+                    current-index: Options.page;
+                    selected(value) => { root.select-page(self.current-index); }
+                }
+                close-button := ActionButton {
+                    icon: @image-url("icons/close.svg");
+                    show-icon: true;
+                    width: Design.control;
+                    description: "Закрыть настройки";
+                    clicked => { root.close(); }
+                }
+            }
+            Rectangle { height: 1px; background: #303649; }
+
+            if root.open && Options.page == 0: Page {
+                SectionTitle { text: "При запуске"; }
+                CheckBox {
+                    text: "Запоминать размер окна";
+                    checked <=> Options.remember-window;
+                    toggled => { Options.preference("remember-window", self.checked ? 1 : 0); }
+                }
+                Note { text: "При следующем запуске Koma восстановит размер окна."; }
+
+                if Options.windows: SectionTitle { text: "Приложения по умолчанию"; }
+                if Options.windows: Note {
+                    text: "Чтобы открывать файлы в Koma двойным щелчком, выберите нужные форматы в параметрах Windows.";
+                }
+                if Options.windows: ActionButton {
+                    label: panel.width - root.rail - 2 * root.margin < 375px * Design.scale ? "Выбрать Koma" : "Сделать Koma приложением по умолчанию";
+                    description: "Сделать Koma приложением по умолчанию";
+                    clicked => { Options.update-action("defaults", 0); }
                 }
             }
 
-            if root.open && Options.page == 3: ScrollView {
-                vertical-stretch: 1;
-                VerticalLayout {
-                    alignment: start;
-                    spacing: 10px;
-                    padding-right: 10px;
-                    SectionTitle { text: "Действие и сочетание клавиш"; }
-                    action-list := ComboBox {
+            if root.open && Options.page == 1: Page {
+                SectionTitle { text: "Интерфейс"; }
+                Row {
+                    label: "Масштаб";
+                    ComboBox {
+                        accessible-label: "Масштаб";
+                        width: 100%; height: 100%;
+                        model: ["100 %", "110 %", "125 %", "150 %"];
+                        current-index: Design.zoom-index;
+                        selected(value) => { Options.preference("ui-scale", self.current-index); }
+                    }
+                }
+                Note { text: "Масштаб сразу меняется в настройках и на начальном экране. Размер изображения и видео остаётся прежним."; }
+
+                SectionTitle { text: "Окно"; }
+                Row {
+                    label: "Рамка окна";
+                    ComboBox {
+                        accessible-label: "Рамка окна";
+                        width: 100%; height: 100%;
+                        model: ["Системная", "Без рамки"];
+                        current-index: root.frameless ? 1 : 0;
+                        selected(value) => { root.frameless-changed(self.current-index == 1); }
+                    }
+                }
+                if root.frameless: Row {
+                    label: "Заголовок Koma";
+                    ComboBox {
+                        accessible-label: "Заголовок Koma";
+                        width: 100%; height: 100%;
+                        model: ["Поверх кадра", "Закреплён"];
+                        current-index: root.overlay-hud ? 0 : 1;
+                        selected(value) => { root.hud-mode-changed(self.current-index == 0); }
+                    }
+                }
+                if root.frameless && root.overlay-hud: Note {
+                    text: "Чтобы показать заголовок во время просмотра, наведите указатель на верхний край окна.";
+                }
+            }
+
+            if root.open && Options.page == 2: Page {
+                SectionTitle { text: "Просмотр"; }
+                Row {
+                    label: "Фон";
+                    ComboBox {
+                        accessible-label: "Фон";
+                        width: 100%; height: 100%;
+                        model: ["Размытие", "Тёмный", "Шахматный", "Свой цвет"];
+                        current-index: Options.background;
+                        selected(value) => { Options.preference("background", self.current-index); }
+                    }
+                }
+                if Options.background == 3: Note {
+                    text: "Выберите цвет фона на панели инструментов открытого изображения.";
+                }
+                CheckBox {
+                    text: "Лента миниатюр";
+                    checked <=> Options.filmstrip;
+                    toggled => { Options.preference("filmstrip", self.checked ? 1 : 0); }
+                }
+
+                SectionTitle { text: "Слайд-шоу"; }
+                Row {
+                    label: "Смена кадров";
+                    ComboBox {
+                        accessible-label: "Смена кадров";
+                        width: 100%; height: 100%;
+                        model: ["2 с", "3 с", "5 с", "10 с"];
+                        current-index: Options.slideshow;
+                        selected(value) => { Options.preference("slideshow", self.current-index); }
+                    }
+                }
+                Note { text: "Новый интервал действует и в запущенном слайд-шоу."; }
+            }
+
+            if root.open && Options.page == 3: Page {
+                SectionTitle { text: "Воспроизведение"; }
+                Note { text: Options.audio-summary; }
+                if root.music: Row {
+                    label: "Устройство вывода";
+                    ComboBox {
+                        width: 100%; height: 100%;
+                        accessible-label: "Устройство вывода";
+                        model: root.output-devices;
+                        current-index: root.output-index;
+                        selected(value) => { root.output-selected(self.current-index); }
+                    }
+                }
+                if root.music: Note { text: "Сейчас играет через " + root.output-name; }
+                if !root.music: Note { text: "Откройте аудиофайл, чтобы выбрать устройство вывода."; }
+
+                SectionTitle { text: "Пресеты эквалайзера"; }
+                Note { text: "Настройте звук в эквалайзере и сохраните его под новым именем. Чтобы обновить пресет, укажите прежнее имя."; }
+                HorizontalLayout {
+                    spacing: Design.gap;
+                    preset-name := LineEdit {
                         min-width: 0px;
-                        model: Options.actions;
-                        current-index: 0;
+                        horizontal-stretch: 1;
+                        height: Design.control;
+                        placeholder-text: "Название пресета";
+                        accessible-label: "Название пресета";
+                    }
+                    ActionButton {
+                        horizontal-stretch: 0;
+                        label: "Сохранить";
+                        description: "Сохранить пресет эквалайзера";
+                        enabled: preset-name.text != "";
+                        clicked => { Options.preset(preset-name.text, 1); }
+                    }
+                }
+                if Options.presets.length == 0: Note { text: "Сохранённых пресетов пока нет."; }
+                for preset in Options.presets: Row {
+                    label: preset;
+                    HorizontalLayout {
+                        spacing: Design.gap;
+                        ActionButton {
+                            label: "Применить";
+                            description: "Применить пресет " + preset;
+                            clicked => { Options.preset(preset, 0); }
+                        }
+                        ActionButton {
+                            label: "Удалить";
+                            description: "Удалить пресет " + preset;
+                            danger: true;
+                            clicked => { Options.preset(preset, 2); }
+                        }
+                    }
+                }
+            }
+
+            if root.open && Options.page == 4: Page {
+                SectionTitle { text: "Изображение"; }
+                Row {
+                    label: "Качество";
+                    ComboBox {
+                        width: 100%; height: 100%;
+                        accessible-label: "Качество изображения";
+                        model: root.quality-names;
+                        current-index: root.quality-index;
+                        selected(value) => { root.quality-changed(self.current-index); }
+                    }
+                }
+                Row {
+                    label: "Сглаживание градиентов";
+                    CheckBox {
+                        x: 0px;
+                        text: "Дебандинг";
+                        checked <=> root.deband;
+                        toggled => { root.deband-changed(root.deband); }
+                    }
+                }
+                Row {
+                    label: "Смешение оттенков";
+                    CheckBox {
+                        x: 0px;
+                        text: "Дизеринг";
+                        checked <=> root.dither;
+                        toggled => { root.dither-changed(root.dither); }
+                    }
+                }
+                Row {
+                    label: "Декодирование";
+                    CheckBox {
+                        x: 0px;
+                        text: "Аппаратное";
+                        checked <=> root.hwaccel;
+                        toggled => { root.hwaccel-changed(root.hwaccel); }
+                    }
+                }
+                Note { text: "Аппаратное декодирование зависит от формата и устройства. Изменение вступит в силу при следующем открытии видео."; }
+                if root.video && root.decoder-summary != "": Note { text: "Декодер при открытии настроек · " + root.decoder-summary; }
+
+                SectionTitle { text: "Дорожки и субтитры"; }
+                Row {
+                    label: "Режим субтитров";
+                    ComboBox {
+                        width: 100%; height: 100%;
+                        accessible-label: "Режим субтитров";
+                        model: root.sub-modes;
+                        current-index: root.sub-mode-index;
+                        selected(value) => { root.sub-mode-changed(self.current-index); }
+                    }
+                }
+                if !root.video: Note { text: "Откройте видео, чтобы выбрать дорожки и настроить синхронизацию."; }
+                if root.video: Row {
+                    label: "Аудиодорожка";
+                    ComboBox {
+                        width: 100%; height: 100%;
+                        accessible-label: "Аудиодорожка";
+                        model: root.audio-tracks;
+                        current-index: root.audio-track-index;
+                        enabled: root.audio-tracks.length > 2;
+                        selected(value) => { root.audio-track-changed(self.current-index); }
+                    }
+                }
+                if root.video: Row {
+                    label: "Субтитры";
+                    ComboBox {
+                        width: 100%; height: 100%;
+                        accessible-label: "Дорожка субтитров";
+                        model: root.sub-tracks;
+                        current-index: root.sub-track-index;
+                        enabled: root.sub-tracks.length > 2;
+                        selected(value) => { root.sub-track-changed(self.current-index); }
+                    }
+                }
+                if root.video: SectionTitle { text: "Синхронизация"; }
+                if root.video: Note { text: "От −2000 до +2000 мс. Положительное значение задерживает звук или субтитры."; }
+                if root.video: Row {
+                    label: "Звук, мс";
+                    DelayControl {
+                        width: 100%;
+                        channel: "звука";
+                        value: root.audio-delay-ms;
+                        commit(v) => { root.delay-changed(true, v); }
+                    }
+                }
+                if root.video: Row {
+                    label: "Субтитры, мс";
+                    DelayControl {
+                        width: 100%;
+                        channel: "субтитров";
+                        value: root.subtitle-delay-ms;
+                        commit(v) => { root.delay-changed(false, v); }
+                    }
+                }
+
+                SectionTitle { text: "Шейдеры и цвет"; }
+                Row {
+                    label: "Шейдеры (.glsl, .hook)";
+                    HorizontalLayout {
+                        spacing: Design.gap;
+                        ActionButton {
+                            label: "Добавить…";
+                            description: "Загрузить шейдеры";
+                            clicked => { root.load-shaders(); }
+                        }
+                        ActionButton {
+                            label: root.shader-count > 0 ? "Убрать (" + root.shader-count + ")" : "Убрать";
+                            description: "Убрать все шейдеры";
+                            enabled: root.shader-count > 0;
+                            danger: true;
+                            clicked => { root.clear-shaders(); }
+                        }
+                    }
+                }
+                Row {
+                    label: "ICC-профиль монитора";
+                    HorizontalLayout {
+                        spacing: Design.gap;
+                        ActionButton {
+                            label: root.icc-path == "" ? "Выбрать…" : "Заменить…";
+                            description: "Выбрать ICC-профиль монитора";
+                            clicked => { root.load-icc(); }
+                        }
+                        ActionButton {
+                            label: "Убрать";
+                            description: "Убрать ICC-профиль";
+                            enabled: root.icc-path != "";
+                            danger: true;
+                            clicked => { root.remove-icc(); }
+                        }
+                    }
+                }
+                Note { text: root.icc-path == "" ? "ICC-профиль не выбран" : root.icc-path; }
+            }
+
+            if root.open && Options.page == 5: Page {
+                SectionTitle { text: "Действие и сочетание клавиш"; }
+                action-list := ComboBox {
+                    min-width: 0px;
+                    height: Design.control;
+                    accessible-label: "Выберите действие";
+                    model: Options.actions;
+                    current-index: 0;
+                    enabled: !Shortcuts.recording;
+                }
+                Note {
+                    text: Shortcuts.recording ? "Ожидается сочетание для действия «" + action-list.current-value + "»."
+                        : "Выберите действие и нажмите «Назначить». Прочерк означает, что сочетание не задано.";
+                }
+                ActionButton {
+                    active: true;
+                    label: Shortcuts.recording ? "Отмена" : "Назначить";
+                    clicked => {
+                        if Shortcuts.recording { Shortcuts.capture("", false, false, false); }
+                        else { Options.shortcut(action-list.current-index, 0); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Design.gap;
+                    ActionButton {
+                        label: "Убрать";
+                        description: "Убрать сочетание для выбранного действия";
                         enabled: !Shortcuts.recording;
+                        clicked => { Options.shortcut(action-list.current-index, 1); }
+                    }
+                    ActionButton {
+                        label: "Вернуть";
+                        description: "Вернуть исходное сочетание для выбранного действия";
+                        enabled: !Shortcuts.recording;
+                        clicked => { Options.shortcut(action-list.current-index, 2); }
+                    }
+                }
+                SectionTitle { text: "Все действия"; }
+                Note { text: "Сброс заменит ваши сочетания стандартными. Остальные настройки сохранятся."; }
+                ActionButton {
+                    label: "Сбросить сочетания";
+                    enabled: !Shortcuts.recording;
+                    danger: true;
+                    clicked => { Options.shortcut(0, 3); }
+                }
+            }
+
+            if root.open && Options.page == 6: Page {
+                SectionTitle { text: "На этом устройстве"; }
+                CheckBox {
+                    text: "Помнить файлы";
+                    checked <=> Options.history;
+                    toggled => { Options.preference("history", self.checked ? 1 : 0); }
+                }
+                Note { text: "Koma хранит пути к 24 последним файлам. Отключение истории очищает список и позиции воспроизведения."; }
+                CheckBox {
+                    text: "Помнить позицию";
+                    enabled: Options.history;
+                    checked <=> Options.resume;
+                    toggled => { Options.preference("resume", self.checked ? 1 : 0); }
+                }
+                Note { text: "При повторном открытии Koma продолжит воспроизведение с места остановки. Отключение удалит сохранённые позиции."; }
+                if Options.history: SectionTitle { text: "Недавние файлы"; }
+                if Options.history && Options.recents.length == 0: Note { text: "Список пока пуст."; }
+                if Options.history && Options.recents.length > 0: VerticalLayout {
+                    spacing: Design.gap;
+                    recent-file := ComboBox {
+                        accessible-label: "Недавний файл";
+                        model: Options.recents;
+                        min-width: 0px;
+                        height: Design.control;
+                        current-index: 0;
                     }
                     HorizontalLayout {
-                        spacing: 6px;
-                        ActionButton {
-                            active: true;
-                            label: Shortcuts.recording ? "Отмена" : "Назначить";
-                            clicked => {
-                                if Shortcuts.recording { Shortcuts.capture("", false, false, false); }
-                                else { Options.shortcut(action-list.current-index, 0); }
-                            }
-                        }
-                        ActionButton { label: "Убрать"; enabled: !Shortcuts.recording; clicked => { Options.shortcut(action-list.current-index, 1); } }
-                        ActionButton { label: "Вернуть"; enabled: !Shortcuts.recording; clicked => { Options.shortcut(action-list.current-index, 2); } }
+                        spacing: Design.gap;
+                        ActionButton { label: "Открыть"; clicked => { Options.recent(recent-file.current-index, 0); } }
+                        ActionButton { label: "Убрать"; description: "Убрать из истории"; clicked => { Options.recent(recent-file.current-index, 1); } }
                     }
-                    Note { text: "Выберите действие и нажмите «Назначить», затем введите сочетание клавиш. Esc отменяет ввод. Прочерк означает, что сочетание не назначено."; }
+                    ActionButton { label: "Очистить историю"; danger: true; clicked => { Options.recent(0, 2); } }
+                    Note { text: "Очистка истории не удаляет файлы с диска."; }
+                }
+            }
+
+            if root.open && Options.page == 7: Page {
+                SectionTitle { text: "Koma " + Options.current-version; }
+                if !Options.windows: Note { text: "Обновляйте Koma тем же способом, которым установили приложение."; }
+                if Options.windows: VerticalLayout {
+                    spacing: 1.5 * Design.gap;
+                    Note { text: Options.last-check == "" ? "Обновления ещё не проверялись." : "Последняя проверка · " + Options.last-check; }
+                    if Options.update-status != "": Note { text: Options.update-status; color: Design.accent; }
                     ActionButton {
-                        label: "Вернуть стандартные сочетания";
-                        enabled: !Shortcuts.recording;
-                        clicked => { Options.shortcut(0, 3); }
+                        label: Options.update-busy ? "Отменить" : "Проверить обновления";
+                        active: !Options.update-available;
+                        clicked => { Options.update-action(Options.update-busy ? "cancel" : "check", 0); }
                     }
+                    if Options.update-available: ActionButton {
+                        label: "Что нового";
+                        clicked => { Options.update-action("notes", 0); }
+                    }
+                    if Options.update-available && !Options.update-busy: ActionButton {
+                        label: !Options.update-ready ? "Скачать обновление"
+                            : Options.update-approved ? "Отложить установку" : "Установить при выходе";
+                        active: true;
+                        clicked => { Options.update-action(Options.update-ready ? "install" : "download", 0); }
+                    }
+                    SectionTitle { text: "Режим обновления"; }
+                    ComboBox {
+                        min-width: 0px;
+                        height: Design.control;
+                        accessible-label: "Режим обновления";
+                        enabled: !Options.update-busy;
+                        model: ["Вручную", "Только уведомления", "Скачивать и спрашивать", "Установка при выходе"];
+                        current-index: Options.update-policy;
+                        selected(value) => { Options.update-action("policy", self.current-index); }
+                    }
+                    Note {
+                        text: Options.update-policy == 0 ? "Koma проверяет обновления только по вашему запросу."
+                            : Options.update-policy == 1 ? "Koma сообщит о новой версии. Загрузку запускаете вы."
+                            : Options.update-policy == 2 ? "Koma скачает обновление и дождётся вашего разрешения на установку."
+                            : "Koma скачает и проверит обновление, затем установит его при обычном выходе.";
+                    }
+                    if Options.update-policy != 0: Row {
+                        label: "Проверять";
+                        ComboBox {
+                            accessible-label: "Проверять";
+                            width: 100%; height: 100%;
+                            enabled: !Options.update-busy;
+                            model: ["Раз в день", "Раз в неделю"];
+                            current-index: Options.update-interval;
+                            selected(value) => { Options.update-action("interval", self.current-index); }
+                        }
+                    }
+                }
+            }
+
+            if root.open && Options.page == 8: Page {
+                HorizontalLayout {
+                    spacing: 2 * Design.gap;
+                    height: 64px * Design.scale;
+                    Image {
+                        source: @image-url("../packaging/assets/Koma.svg");
+                        width: parent.height;
+                        height: parent.height;
+                        accessible-role: none;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 4px;
+                        Text { text: "Koma"; font-size: Design.title; font-weight: 600; color: Design.text; }
+                        Note { text: "Версия " + Options.current-version; }
+                    }
+                }
+                Note { text: "Просмотр и редактирование изображений, музыки и видео."; }
+                if Options.windows: HorizontalLayout {
+                    spacing: Design.gap;
+                    ActionButton { label: "GitHub"; description: "Репозиторий Koma на GitHub"; clicked => { Options.update-action("repo", 0); } }
+                    ActionButton { label: "Выпуски"; description: "Выпуски Koma на GitHub"; clicked => { Options.update-action("releases", 0); } }
+                }
+                if !Options.windows: Note { text: "github.com/Mai-kun/Koma"; }
+                SectionTitle { text: "Лицензии"; }
+                Note { text: "Код Koma распространяется по лицензии GPL-3.0-only. Для сторонних компонентов действуют собственные лицензии."; }
+                if Options.windows: HorizontalLayout {
+                    spacing: Design.gap;
+                    ActionButton { label: "Справка"; clicked => { Options.update-action("help", 0); } }
+                    ActionButton { label: "Лицензии"; description: "Лицензии сторонних компонентов"; clicked => { Options.update-action("notices", 0); } }
                 }
             }
 
             if Options.notice != "": Note {
                 text: Options.notice;
-                color: #e1cc91;
-                max-height: 48px;
+                color: #ffda92;
+                max-height: min(64px * Design.scale, panel.height * 0.18);
                 overflow: elide;
             }
-            if !root.confirming: HorizontalLayout {
-                spacing: 8px;
+            Rectangle { height: 1px; background: #303649; }
+            HorizontalLayout {
+                height: Design.control;
+                spacing: Design.gap;
                 ActionButton {
-                    danger: true;
-                    label: "Сбросить всё…";
+                    danger: !root.confirming;
+                    label: root.confirming ? "Отмена" : "Сбросить…";
+                    description: root.confirming ? self.label : "Сбросить все настройки";
                     enabled: !Shortcuts.recording;
-                    clicked => { root.confirming = true; }
+                    clicked => { root.confirming = !root.confirming; }
                 }
+                if panel.width >= 520px * Design.scale: Rectangle { horizontal-stretch: 10; }
                 ActionButton {
-                    active: true;
-                    label: "Сохранить настройки";
+                    label: root.confirming ? "Сбросить всё" : "Сохранить";
+                    primary: !root.confirming;
+                    danger: root.confirming;
                     enabled: !Shortcuts.recording;
-                    clicked => { Options.save(); }
-                }
-            }
-            if root.confirming: HorizontalLayout {
-                spacing: 8px;
-                ActionButton { label: "Отмена"; clicked => { root.confirming = false; } }
-                ActionButton {
-                    danger: true;
-                    label: "Да, сбросить всё";
-                    clicked => { root.confirming = false; Options.reset(); }
+                    clicked => {
+                        if root.confirming { root.confirming = false; Options.reset(); }
+                        else { Options.save(); }
+                    }
                 }
             }
         }

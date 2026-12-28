@@ -23,6 +23,7 @@ pub struct Preferences {
     pub update_preview: bool,
     pub update_weekly: bool,
     pub last_update: u64,
+    pub ui_scale: u8,
     pub overlay: bool,
     pub frameless: bool,
     pub remember_window: bool,
@@ -62,6 +63,7 @@ impl Default for Preferences {
             update_preview: false,
             update_weekly: false,
             last_update: 0,
+            ui_scale: 0,
             overlay: true,
             frameless: false,
             remember_window: true,
@@ -149,6 +151,7 @@ impl Preferences {
     pub fn validate(&mut self) {
         let defaults = Self::default();
         for (index, max, fallback) in [
+            (&mut self.ui_scale, 3, defaults.ui_scale),
             (&mut self.update_policy, 3, 0),
             (&mut self.quality, 2, defaults.quality),
             (&mut self.sub_mode, 3, defaults.sub_mode),
@@ -215,6 +218,23 @@ fn existing_profiles_never_opt_into_installation() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scale_defaults_and_roundtrips_without_resetting_update_policy() {
+        for extra in ["", ",\"ui_scale\":99", ",\"ui_scale\":0"] {
+            let input = format!("{{\"version\":1,\"update_policy\":1{extra}}}");
+            let mut p: super::Preferences = serde_json::from_str(&input).unwrap();
+            p.validate();
+            assert_eq!(p.ui_scale, 0);
+            for index in 0..=3 {
+                p.ui_scale = index;
+                let mut saved: super::Preferences =
+                    serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+                saved.validate();
+                assert_eq!((saved.ui_scale, saved.update_policy), (index, 1));
+            }
+        }
+    }
+
     use super::*;
 
     #[test]

@@ -22,6 +22,8 @@ import { ListView } from "std-widgets.slint";
 import { Hud } from "hud.slint";
 import { SettingsOverlay, Options } from "settings.slint";
 export { Options }
+import { Design } from "controls.slint";
+export { Design }
 import { InfoPanel, InfoRow } from "info.slint";
 import { ImageToolbar, CropOverlay, ResizePanel, SavePanel, OverwritePanel, RenamePanel, BatchPanel, GlassRect } from "image_tools.slint";
 import { AudioToolbar, SpeedPopover, EqualizerPanel, SpectrumVisualizer, WaveformView, AudioEditPanel, AudioExportModal, AudioTagEditorModal, WaveformPoint, VolumePopover } from "audio_tools.slint";
@@ -70,9 +72,11 @@ component PickerFormatRow inherits Rectangle {
 
 export component MainWindow inherits Window {
     background: transparent;
-    title: root.edited ? "* Koma" : "Koma";
+    pure callback media-basename(string) -> string;
+    title: (root.edited ? "* " : "") + (root.file-title == "" ? "Koma"
+        : root.media-basename(root.file-title) + " — Koma");
     default-font-family: Options.windows ? "Segoe UI" : "";
-    default-font-size: 15px;
+    default-font-size: root.settings-open ? Design.body : 15px;
     icon: @image-url("../packaging/assets/Koma.svg");
     callback transport-command();
     callback transport-refresh(bool);
@@ -148,6 +152,7 @@ export component MainWindow inherits Window {
     in property <bool> audio-has-cover: false;
     in-out property <bool> audio-cover-zoomed: false;
     property <length> audio-base-cover-size: Math.clamp(Math.min(root.width * 0.36, root.height * 0.38), 180px, 380px);
+    in property <string> decoder-summary;
     in property <string> diag-tooltip: "";
     in property <string> audio-track-title: "";
     in property <string> audio-artist: "";
@@ -975,6 +980,8 @@ export component MainWindow inherits Window {
         padding-top: root.custom-chrome && !root.overlay-hud ? 36px : 0px;
         hud := Hud {
             actions-enabled: !root.transport-blocked;
+            show-paste-hint: !Options.windows;
+            empty-key(e) => { return app-keys.dispatch(e); }
             vertical-stretch: 1;
             has-image: root.is-image;
             has-audio: root.is-audio;
@@ -1097,6 +1104,7 @@ export component MainWindow inherits Window {
     // Панель настроек (оверлей поверх всего).
     SettingsOverlay {
         open: root.settings-open;
+        decoder-summary: root.decoder-summary;
         video: root.has-video;
         music: root.is-audio;
         output-devices: root.output-devices;
@@ -2310,7 +2318,8 @@ export component MainWindow inherits Window {
             if self.recording { self.focus(); }
             else if Shortcuts.recording { Shortcuts.capture("", false, false, false); }
         }
-        key-pressed(e) => {
+        key-pressed(e) => { return self.dispatch(e); }
+        public function dispatch(e: KeyEvent) -> EventResult {
             // Slint sends separate presses for the modifiers of a chord.
             if e.text == Key.Shift || e.text == Key.ShiftR || e.text == Key.Control
                 || e.text == Key.ControlR || e.text == Key.Alt || e.text == Key.AltGr
@@ -2408,7 +2417,7 @@ export component MainWindow inherits Window {
             }
             let action = Shortcuts.resolve(e.text, e.modifiers.control || e.modifiers.meta,
                 e.modifiers.shift, e.modifiers.alt, e.repeat, root.media-mode);
-            if root.settings-open && (e.text == Key.Tab || e.text == Key.Backtab) {
+            if (root.settings-open || !root.has-media) && (e.text == Key.Tab || e.text == Key.Backtab) {
                 return reject;
             }
             if root.settings-open || root.info-open {
