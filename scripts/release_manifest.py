@@ -104,7 +104,10 @@ def prepare(candidate, out, revision, channel, tag, *, require_public=False):
 
 Koma is an actively developed 0.x application. Performance and long-session
 reliability qualification remain open. Regular updates use numeric versions.
-Existing Preview clients receive numeric releases with their chosen update policy.
+The new installer follows your Windows theme and supports English and Russian.
+Choose media types on one screen. Review the installation folder under
+Advanced settings. Windows confirms your default apps after installation.
+Existing installations receive the update according to their saved policy.
 
 Windows x64, build 19041 or newer. Requires .NET Framework 4.8, Microsoft
 VC++ v14 x64 runtime and OpenGL drivers. The per-user setup
