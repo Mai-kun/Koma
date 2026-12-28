@@ -104,9 +104,13 @@ def prepare(candidate, out, revision, channel, tag, *, require_public=False):
 
 Koma is an actively developed 0.x application. Performance and long-session
 reliability qualification remain open. Regular updates use numeric versions.
-The new installer follows your Windows theme and supports English and Russian.
-Choose media types on one screen. Review the installation folder under
-Advanced settings. Windows confirms your default apps after installation.
+Koma opens without a terminal window and uses one titlebar. The redesigned
+start screen pairs Open File and Settings with aligned icons. Press C to open
+Settings. Explore nine categories, use the compact selector in small windows
+and choose 100% to 150% in Appearance for Settings and the start screen.
+Media zoom stays unchanged. The inspector, playlist and context menu have
+clearer text. The application interface is in Russian. Setup supports English
+and Russian.
 Existing installations receive the update according to their saved policy.
 
 Windows x64, build 19041 or newer. Requires .NET Framework 4.8, Microsoft
