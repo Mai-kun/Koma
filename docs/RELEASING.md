@@ -12,9 +12,18 @@ Use [BUILDING.md](../BUILDING.md) and [DISTRIBUTION.md](DISTRIBUTION.md). Only t
 
 Run scripts/release_manifest.py with the candidate directory, a fresh output directory, full revision, channel and matching tag argument. This is a packaging step subject to local admission. It creates versioned copies of setup, portable ZIP, corresponding-source ZIP, notices, notes, checksums and update-manifest.json. The script does not sign. Verify the installer payload independently against the portable manifest. A correct digest alone cannot authorize an installation.
 
+## Before creating a protected tag
+
+1. Commit the complete production tree including the Cargo version and lockfile. Record the full commit SHA. Check that the checkout and index are clean and that the version, release and tag are unused.
+2. Verify that exact commit with the Windows system codec profile. Finish formatting, locked check, tests, strict Clippy, release build, Python and updater tests, package and corresponding-source assembly, installer and relevant media regressions. Review the dependency scope and approval for distribution.
+3. Push the reviewed commit to protected dev. Complete the read-only rehearsal below and check the run's head SHA, verification and assembly results. Record its URL and the local results. Pending, skipped, failed or cancelled required checks block tagging. Attestation and draft jobs are intentionally skipped in a rehearsal.
+4. Recheck the local commit, remote dev, verified SHA and Cargo version immediately before tagging. If the commit changed, repeat verification for the new commit. Confirm tag protection and both environment policies. Create the tag directly at the verified SHA and push only that new tag. Confirm its live target and protections before dispatching the tag build.
+
+If a protected tag already exists, stop and inspect the release and artifact history. Never reuse a published version. Correcting even an unpublished tag requires separate owner authorization for the exact old and new SHAs. The one-time v0.1.1 exception grants no future permission.
+
 ## Read-only rehearsal
 
-On protected public dev, dispatch release.yml with the matching channel and authorize_draft disabled. It checks the public pin, builds both profiles, tests, constructs both packages, collects the corresponding-source ZIP and verifies six release checksums locally on the runner. It cannot upload release artifacts, sign, attest or publish. Only hash-verified upstream source archives may enter the input cache. Inspect actual job and skipped-step status, including candidate assembly. Never infer a successful tag workflow from this rehearsal.
+On protected public dev, dispatch release.yml with the matching channel and authorize_draft disabled. It checks the public pin, builds the Windows system profile, tests, constructs both packages, collects the corresponding-source ZIP and verifies six release checksums locally on the runner. It cannot upload release artifacts, sign, attest or publish. Only hash-verified upstream source archives may enter the input cache. Inspect actual job and skipped-step status, including candidate assembly. Never infer a successful tag workflow from this rehearsal.
 
 ## Manual GitHub workflow
 
