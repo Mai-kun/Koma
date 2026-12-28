@@ -239,6 +239,15 @@ fn windows_resources() -> Result<()> {
     let source = out.join("Koma.rc");
     let resource = out.join("Koma.res");
     let version = env!("CARGO_PKG_VERSION");
+    let codecs = if env::var_os("CARGO_FEATURE_WINDOWS_SYSTEM_CODECS").is_some() {
+        anyhow::ensure!(
+            env::var_os("CARGO_FEATURE_SOFTWARE_AAC").is_none(),
+            "Use --no-default-features with windows-system-codecs"
+        );
+        "Koma-MF-v1"
+    } else {
+        "Koma-development"
+    };
     let numbers = format!(
         "{},{},{},0",
         env!("CARGO_PKG_VERSION_MAJOR"),
@@ -259,6 +268,7 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
+      VALUE "KomaCodecs", "{codecs}\0"
       VALUE "FileDescription", "Koma\0"
       VALUE "FileVersion", "{version}\0"
       VALUE "InternalName", "org.koma.Koma\0"

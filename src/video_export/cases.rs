@@ -30,7 +30,7 @@ fn staged_advanced_cases() -> Result<()> {
         eprintln!("{encoder:?} {container:?} {:?}", start.elapsed());
     }
     let h264 = Encoding {
-        encoder: Encoder::OpenH264,
+        encoder: Encoder::Avc,
         kbps: 2400,
         quality: None,
         preset: 1,

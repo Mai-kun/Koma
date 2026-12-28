@@ -1,9 +1,29 @@
-//! Worker-only lookup. A configured directory is authoritative, even on failure.
+//! Worker-only lookup. Public Windows releases use only the packaged pair.
 use std::io;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn locate(pair: bool) -> io::Result<PathBuf> {
     let owned = std::env::current_exe()?.with_file_name("tools");
+    if cfg!(all(
+        windows,
+        feature = "windows-system-codecs",
+        not(debug_assertions)
+    )) {
+        let expected = owned
+            .parent()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .canonicalize()?
+            .join("tools");
+        if owned.canonicalize().ok().as_ref() != Some(&expected) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Восстановите папку tools из установщика Koma",
+            ));
+        }
+        return find(vec![owned], &std::env::current_dir()?.canonicalize()?, true).map_err(|_| {
+            io::Error::new(io::ErrorKind::NotFound, "Переустановите Koma для экспорта")
+        });
+    }
     let explicit = std::env::var_os("KOMA_TOOLS_DIR").map(PathBuf::from);
     let path = std::env::var_os("PATH").unwrap_or_default();
     let dirs = match explicit {

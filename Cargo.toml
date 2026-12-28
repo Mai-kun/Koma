@@ -4,6 +4,11 @@ version = "0.1.1-rc.1"
 edition = "2024"
 license = "GPL-3.0-only"
 
+[features]
+default = ["software-aac"]
+software-aac = ["symphonia/aac"]
+windows-system-codecs = []
+
 [dependencies]
 anyhow = "1.0.104"
 cpal = "0.18.2"
@@ -34,7 +39,7 @@ zune-image = { version = "0.5.0", default-features = false, features = [
     "bmp", "hdr", "farbfeld", "jpeg", "png", "ppm", "qoi", "webp", "jpeg-xl",
     "simd", "threads",
 ] }
-symphonia = { version = "0.6.1", features = ["flac", "mp3", "ogg", "vorbis", "wav", "aac", "alac", "isomp4"] }
+symphonia = { version = "0.6.1", features = ["flac", "mp3", "ogg", "vorbis", "wav", "alac", "isomp4"] }
 thiserror = "2.0.21"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

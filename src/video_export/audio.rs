@@ -1,6 +1,7 @@
 //! Advanced export uses a single explicitly mapped audio track. The live
 //! playback mixer, EQ, device and delay have no role in this timeline.
 use super::{Audio, Container, Control, Request, Sub, Tools, probe};
+use crate::audio::export::{AAC_ENCODER, check_aac};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::process::Command;
@@ -106,7 +107,12 @@ pub(super) fn configure(
     let codec = if req.container == Container::Webm {
         "libopus"
     } else {
-        "aac"
+        check_aac(
+            48_000,
+            audio["channels"].as_u64().unwrap_or_default(),
+            req.audio_kbps,
+        )?;
+        AAC_ENCODER
     };
     let flags = &audio["disposition"];
     let disposition = match (flags["default"] == 1, flags["forced"] == 1) {
@@ -203,7 +209,7 @@ mod tests {
         req.audio = Audio::Embedded(7);
         let mapped = args(&req, &source).unwrap();
         assert_eq!(&mapped[..4], ["-map", "0:3", "-map", "0:7"]);
-        for value in ["aac", "128k", "language=fra", "forced"] {
+        for value in [AAC_ENCODER, "128k", "language=fra", "forced"] {
             assert!(mapped.iter().any(|arg| arg == value));
         }
         req.container = Container::Webm;

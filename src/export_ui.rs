@@ -109,15 +109,18 @@ impl Draft {
                 .iter()
                 .filter_map(|&(format, e)| (format == c).then_some(e))
                 .collect();
-            p.set_encoders(model(
-                self.encoders
-                    .iter()
-                    .map(|e| format!("{} · {}", e.codec().to_uppercase(), e.name())),
-            ));
+            p.set_encoders(model(self.encoders.iter().map(|e| {
+                let mode = match e.name() {
+                    "hevc_mf" => " · GPU",
+                    "h264_mf" => " · CPU",
+                    _ => "",
+                };
+                format!("{} · {}{mode}", e.codec().to_uppercase(), e.name())
+            })));
             p.set_encoder(0);
         }
         let profile = self.encoders.get(p.get_encoder() as usize);
-        let tunable = profile.is_some_and(|e| *e != Encoder::OpenH264);
+        let tunable = profile.is_some_and(|e| !e.bitrate_only());
         p.set_has_quality(tunable);
         p.set_has_preset(tunable);
         p.set_external_audio(p.get_audio() as usize == self.audio.len() + 1);
@@ -273,7 +276,10 @@ impl Draft {
         if advanced {
             ensure!(
                 v.bit_depth <= 8
-                    && matches!(v.pix_fmt.as_str(), "yuv420p" | "yuv444p")
+                    && (matches!(v.pix_fmt.as_str(), "yuv420p" | "yuv444p")
+                        || (cfg!(all(windows, feature = "windows-system-codecs"))
+                            && v.pix_fmt == "nv12"
+                            && matches!(v.vcodec.as_str(), "h264" | "hevc")))
                     && !matches!(v.transfer.as_str(), "arib-std-b67" | "smpte2084"),
                 "Для этого источника доступно только копирование. Перекодирование требует SDR YUV 8 бит."
             );

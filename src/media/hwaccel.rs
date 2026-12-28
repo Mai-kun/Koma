@@ -331,18 +331,67 @@ fn try_hardware<T: Send + 'static, L: Send + 'static>(
     }
 }
 
+/// Installed Media Foundation transforms return CPU frames. They never use
+/// FFmpeg's D3D11VA device or its transfer pool, even with HW enabled.
+pub(super) fn system_decoder(id: av::AVCodecID) -> Option<&'static str> {
+    if !cfg!(all(windows, feature = "windows-system-codecs")) {
+        return None;
+    }
+    match id {
+        av::AVCodecID::AV_CODEC_ID_H264 => Some("h264_koma"),
+        av::AVCodecID::AV_CODEC_ID_HEVC => Some("hevc_koma"),
+        av::AVCodecID::AV_CODEC_ID_AAC => Some("aac_koma"),
+        _ => None,
+    }
+}
+
+pub(super) fn decoder_error(id: av::AVCodecID, code: c_int, operation: &str) -> AvError {
+    let hint = match system_decoder(id) {
+        Some("h264_koma") => {
+            "H.264 требует 8 бит и профиль Baseline, Main или High. Hi10P не поддерживается."
+        }
+        Some("hevc_koma") => {
+            "HEVC требует Main или Main 10. Проверьте наличие HEVC Video Extensions в Windows."
+        }
+        Some("aac_koma") => "Проверьте профиль и число каналов AAC. Попробуйте AAC-LC стерео.",
+        _ => return AvError::new(code, operation),
+    };
+    let reason = match code {
+        av::AVERROR_DECODER_NOT_FOUND => "Нет совместимого декодера",
+        av::AVERROR_PATCHWELCOME => "Неподдерживаемый профиль",
+        av::AVERROR_INVALIDDATA => "Некорректные данные потока",
+        _ => "Ошибка системного декодера",
+    };
+    AvError {
+        code,
+        message: format!(
+            "{reason} Windows Media Foundation. {hint} Для Windows N проверьте Media Feature Pack. ({operation})"
+        ),
+    }
+}
+
 /// Флаг показывает, настроено ли устройство. Фактический формат
 /// определяется позже, при получении кадра.
 pub fn open_decoder(
     params: &mut ffi::AvCodecParams,
+    time_base: av::AVRational,
     quit: &AtomicBool,
 ) -> Result<(ffi::AvCodecCtx, bool), AvError> {
+    // SAFETY: params owns these codec parameters for the entire call.
+    if system_decoder(unsafe { (*params.as_mut_ptr()).codec_id }).is_some() {
+        let ctx = ffi::AvCodecCtx::open_decoder_par(params.as_mut_ptr(), time_base, None)?;
+        return Ok((ctx, false));
+    }
     // SAFETY: deep-copy a valid owned parameter set before starting the
     // worker. The original remains exclusive to the demux/SW path.
     let mut owned = unsafe { ffi::AvCodecParams::copy_from_stream(params.as_mut_ptr()) }?;
     let start = Instant::now();
     let result = try_hardware(&DEVICE_OPEN, quit, DEVICE_BUDGET, move |keep| {
-        ffi::AvCodecCtx::open_decoder_par(owned.as_mut_ptr(), Some(&|ctx| attach(ctx, keep)))
+        ffi::AvCodecCtx::open_decoder_par(
+            owned.as_mut_ptr(),
+            time_base,
+            Some(&|ctx| attach(ctx, keep)),
+        )
     });
     if quit.load(Ordering::Acquire) {
         return Err(AvError::new(-1, "video open cancelled"));
@@ -357,7 +406,7 @@ pub fn open_decoder(
                 elapsed_ms = start.elapsed().as_millis() as u64,
                 "hwaccel: открытие hw-декодера не удалось, откат на программный"
             );
-            let ctx = ffi::AvCodecCtx::open_decoder_par(params.as_mut_ptr(), None)?;
+            let ctx = ffi::AvCodecCtx::open_decoder_par(params.as_mut_ptr(), time_base, None)?;
             Ok((ctx, false))
         }
     }
@@ -608,6 +657,37 @@ impl HwFramePool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codec_policy_is_scoped_to_the_public_windows_runtime() {
+        use av::AVCodecID::*;
+        assert_eq!(system_decoder(AV_CODEC_ID_FLAC), None);
+        assert_eq!(system_decoder(AV_CODEC_ID_AV1), None);
+        assert_eq!(system_decoder(AV_CODEC_ID_VP9), None);
+        let public = cfg!(all(windows, feature = "windows-system-codecs"));
+        for (id, name, hint) in [
+            (AV_CODEC_ID_H264, "h264_koma", "Hi10P"),
+            (AV_CODEC_ID_HEVC, "hevc_koma", "HEVC Video Extensions"),
+            (AV_CODEC_ID_AAC, "aac_koma", "AAC-LC"),
+        ] {
+            assert_eq!(system_decoder(id), public.then_some(name));
+            let err = decoder_error(id, av::AVERROR_DECODER_NOT_FOUND, "open");
+            if public {
+                assert!(err.message.contains(hint));
+                assert!(err.message.contains("Media Feature Pack"));
+                crate::media::ffmpeg_lazy::FfmpegRuntime::get().unwrap();
+                // SAFETY: FFmpeg decoder descriptors and names are static.
+                let decoder = unsafe { av::avcodec_find_decoder(id) };
+                assert!(!decoder.is_null());
+                assert_eq!(
+                    unsafe { std::ffi::CStr::from_ptr((*decoder).name) }.to_bytes(),
+                    name.as_bytes()
+                );
+            } else {
+                assert_eq!(err.message, "open");
+            }
+        }
+    }
 
     #[test]
     fn late_device_is_owned_until_return_and_switches_skip_busy_driver() {

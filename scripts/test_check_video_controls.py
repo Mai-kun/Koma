@@ -42,3 +42,12 @@ class VideoControlsTest(unittest.TestCase):
     def test_reject_fallback(self):
         with self.assertRaisesRegex(RuntimeError, "d3d11va"):
             verify("\n".join(self.trace), self.pts, True)
+
+    def test_require_system_backend_and_nv12(self):
+        self.trace[0] = 'backend="media-foundation" output_format=nv12'
+        result = verify("\n".join(self.trace), self.pts, False, system=True)
+        self.assertEqual(result["backend"], "media-foundation")
+        for fallback in ('backend="d3d11va" output_format=nv12',
+                         'backend="media-foundation" output_format=yuv420p'):
+            with self.subTest(fallback=fallback), self.assertRaisesRegex(RuntimeError, "media-foundation"):
+                verify("\n".join(self.trace + [fallback]), self.pts, False, system=True)

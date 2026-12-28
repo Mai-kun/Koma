@@ -98,6 +98,7 @@ pub mod ffi {
 
     use super::{AVERROR_EOF, AvError};
     use crate::media::ffmpeg_lazy::AVERROR_EAGAIN;
+    use crate::media::hwaccel;
     use ffmpeg_sys_next as av;
 
     pub struct IoInterrupt {
@@ -251,8 +252,8 @@ pub mod ffi {
         /// Создать и открыть декодер по параметрам потока.
         pub fn open_decoder(stream: *mut av::AVStream) -> Result<Self, AvError> {
             // SAFETY: `stream` — валидный AVStream открытого контекста.
-            let codecpar = unsafe { (*stream).codecpar };
-            Self::open_decoder_par(codecpar, None)
+            let (codecpar, time_base) = unsafe { ((*stream).codecpar, (*stream).time_base) };
+            Self::open_decoder_par(codecpar, time_base, None)
         }
 
         /// Создать и открыть декодер по копии `AVCodecParameters`.
@@ -261,10 +262,26 @@ pub mod ffi {
         /// `avcodec_open2`: ставит `get_format`-коллбэк и `hw_device_ctx`.
         pub fn open_decoder_par(
             codecpar: *const av::AVCodecParameters,
+            time_base: av::AVRational,
             hw_setup: Option<&dyn Fn(*mut av::AVCodecContext) -> bool>,
         ) -> Result<Self, AvError> {
             let codec_id = unsafe { (*codecpar).codec_id };
             let codec = unsafe { av::avcodec_find_decoder(codec_id) };
+            if let Some(expected) = hwaccel::system_decoder(codec_id) {
+                // SAFETY: avcodec_find_decoder returns a static descriptor or null.
+                let name = unsafe { codec.as_ref() }.map(|codec| codec.name);
+                if !name.is_some_and(|p| {
+                    !p.is_null()
+                        && unsafe { std::ffi::CStr::from_ptr(p) }.to_bytes() == expected.as_bytes()
+                }) {
+                    return Err(AvError::new(
+                        -1,
+                        &format!(
+                            "В библиотеке FFmpeg нет нужного декодера {expected}. Переустановите Koma."
+                        ),
+                    ));
+                }
+            }
             if codec.is_null() {
                 return Err(AvError::new(-1, "декодер не найден (avcodec_find_decoder)"));
             }
@@ -281,8 +298,11 @@ pub mod ffi {
                 if code < 0 {
                     return Err(AvError::new(code, "avcodec_parameters_to_context"));
                 }
-                // Автоматическое число потоков декодирования (0 = auto).
-                unsafe { (*ptr).thread_count = 0 };
+                // Decoder initialization and bitstream filters need the packet time base.
+                unsafe {
+                    (*ptr).pkt_timebase = time_base;
+                    (*ptr).thread_count = 0;
+                }
                 // Аппаратное ускорение: get_format + hw_device_ctx (до open2).
                 if let Some(setup) = hw_setup
                     && !setup(ptr)
@@ -292,10 +312,15 @@ pub mod ffi {
                 // SAFETY: контекст настроен, декодер валиден.
                 let code = unsafe { av::avcodec_open2(ptr, codec, core::ptr::null_mut()) };
                 if code < 0 {
-                    return Err(AvError::new(code, "avcodec_open2"));
+                    return Err(hwaccel::decoder_error(codec_id, code, "avcodec_open2"));
                 }
             }
             Ok(ctx)
+        }
+
+        pub fn decoder_error(&self, code: c_int, operation: &str) -> AvError {
+            // SAFETY: self owns the initialized decoder.
+            hwaccel::decoder_error(unsafe { (*self.ptr).codec_id }, code, operation)
         }
 
         pub fn as_mut_ptr(&mut self) -> *mut av::AVCodecContext {
@@ -428,6 +453,9 @@ pub mod ffi {
     /// interleaved stereo f32 на целевой частоте (даунмикс + ресемплинг).
     pub struct Swr {
         ptr: *mut av::SwrContext,
+        input_layout: av::AVChannelLayout,
+        input_format: av::AVSampleFormat,
+        input_rate: c_int,
     }
 
     unsafe impl Send for Swr {}
@@ -435,7 +463,7 @@ pub mod ffi {
     impl Swr {
         /// Стерео f32 на `out_rate` из конфигурации декодера.
         pub fn to_stereo_f32(
-            in_layout: *const av::AVChannelLayout,
+            in_layout: &av::AVChannelLayout,
             in_fmt: av::AVSampleFormat,
             in_rate: c_int,
             out_rate: c_int,
@@ -467,7 +495,38 @@ pub mod ffi {
                 unsafe { av::swr_free(&mut ptr) };
                 return Err(AvError::new(code, "swr_init"));
             }
-            Ok(Self { ptr })
+            let mut swr = Self {
+                ptr,
+                // SAFETY: zero initializes an empty destination for layout_copy.
+                input_layout: unsafe { core::mem::zeroed() },
+                input_format: in_fmt,
+                input_rate: in_rate,
+            };
+            // SAFETY: retain a deep copy. The decoder may replace its layout
+            // after negotiating the first frame or a mid-stream change.
+            let code = unsafe { av::av_channel_layout_copy(&mut swr.input_layout, in_layout) };
+            if code < 0 {
+                return Err(AvError::new(code, "av_channel_layout_copy"));
+            }
+            Ok(swr)
+        }
+
+        /// swr_convert trusts the configured plane count and element width.
+        /// Always check the actual frame before handing off extended_data.
+        pub fn validate_input(&self, frame: &av::AVFrame) -> Result<(), AvError> {
+            if frame.format != self.input_format as c_int
+                || frame.sample_rate != self.input_rate
+                || frame.ch_layout.nb_channels != self.input_layout.nb_channels
+                // SAFETY: both layouts belong to live FFmpeg objects.
+                || unsafe { av::av_channel_layout_compare(&frame.ch_layout, &self.input_layout) } != 0
+                || frame.extended_data.is_null()
+            {
+                return Err(AvError::new(
+                    -1,
+                    "изменился формат PCM или расположение каналов",
+                ));
+            }
+            Ok(())
         }
 
         pub fn as_mut_ptr(&mut self) -> *mut av::SwrContext {
@@ -478,7 +537,10 @@ pub mod ffi {
     impl Drop for Swr {
         fn drop(&mut self) {
             // SAFETY: единственный владелец.
-            unsafe { av::swr_free(&mut self.ptr) };
+            unsafe {
+                av::swr_free(&mut self.ptr);
+                av::av_channel_layout_uninit(&mut self.input_layout);
+            }
         }
     }
 
@@ -553,6 +615,40 @@ pub mod ffi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swr_rejects_changed_pcm_before_reading_planes() {
+        use ffmpeg_sys_next as av;
+        FfmpegRuntime::get().unwrap();
+        let mut frame = ffi::AvFrame::new();
+        // SAFETY: fresh exclusively owned frame. No conversion or read from
+        // its planes takes place. The frame releases both native layouts.
+        let f = unsafe { &mut *frame.as_mut_ptr() };
+        let packed = av::AVSampleFormat::AV_SAMPLE_FMT_FLT;
+        f.format = packed as i32;
+        f.sample_rate = 48_000;
+        unsafe { av::av_channel_layout_default(&mut f.ch_layout, 2) };
+        let swr = ffi::Swr::to_stereo_f32(&f.ch_layout, packed, f.sample_rate, 48_000).unwrap();
+        assert!(swr.validate_input(f).is_ok());
+        f.format = av::AVSampleFormat::AV_SAMPLE_FMT_FLTP as i32;
+        assert!(swr.validate_input(f).is_err());
+        f.format = packed as i32;
+        f.sample_rate = 44_100;
+        assert!(swr.validate_input(f).is_err());
+        f.sample_rate = 48_000;
+        // Same channel count, different speaker mask (side left/right).
+        unsafe {
+            av::av_channel_layout_uninit(&mut f.ch_layout);
+            assert_eq!(av::av_channel_layout_from_mask(&mut f.ch_layout, 0x600), 0);
+        }
+        assert_eq!(f.ch_layout.nb_channels, 2);
+        assert!(swr.validate_input(f).is_err());
+        unsafe {
+            av::av_channel_layout_uninit(&mut f.ch_layout);
+            av::av_channel_layout_default(&mut f.ch_layout, 1);
+        }
+        assert!(swr.validate_input(f).is_err());
+    }
 
     /// Изображение и symphonia-аудио НЕ инициализируют FFmpeg (инвариант №2):
     /// до первого `FfmpegRuntime::get()` статическая ячейка пуста.

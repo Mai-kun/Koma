@@ -5870,6 +5870,12 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 ui.set_audio_export_selected_format(idx as i32);
                 use audio::export::AudioExportFormat::{Aac, Mp3, Ogg};
                 ui.set_audio_export_lossy(matches!(fmt, Mp3 | Aac | Ogg));
+                if audio::export::SYSTEM_AAC
+                    && matches!(fmt, Aac)
+                    && ui.get_audio_export_selected_bitrate() > 2
+                {
+                    ui.set_audio_export_selected_bitrate(2); // 192 kbps works for both mono and stereo.
+                }
                 let cur_path = PathBuf::from(ui.get_audio_export_path().as_str());
                 let new_path = cur_path.with_extension(fmt.extension());
                 ui.set_audio_export_path(new_path.to_string_lossy().to_string().into());

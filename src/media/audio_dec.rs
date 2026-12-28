@@ -870,7 +870,6 @@ pub struct FfmpegAudioDecoder {
     start_ts: i64,
     seek_target: Option<i64>,
     skip_frames: usize,
-    sample_fmt: av::AVSampleFormat,
     codec: super::ffmpeg_lazy::ffi::AvCodecCtx,
     swr: super::ffmpeg_lazy::ffi::Swr,
     pkt: super::ffmpeg_lazy::ffi::AvPacket,
@@ -897,15 +896,13 @@ impl FfmpegAudioDecoder {
         let fmt = super::ffmpeg_lazy::ffi::AvFormat::open(path)?;
         let stream_index = fmt.best_stream(av::AVMediaType::AVMEDIA_TYPE_AUDIO)?;
         let stream = unsafe { fmt.stream(stream_index) };
-        let mut codec = super::ffmpeg_lazy::ffi::AvCodecCtx::open_decoder(stream)?;
+        let codec = super::ffmpeg_lazy::ffi::AvCodecCtx::open_decoder(stream)?;
 
         let (time_base, codecpar_duration) = unsafe {
             let tb = (*stream).time_base;
             let dur = (*stream).duration;
             (tb, dur)
         };
-        // SAFETY: exclusive decoder ownership, before sending the first packet.
-        unsafe { (*codec.as_mut_ptr()).pkt_timebase = time_base };
         // SAFETY: stream is owned by fmt.
         let start_ts = match unsafe { (*stream).start_time } {
             super::ffmpeg_lazy::AV_NOPTS_VALUE => 0,
@@ -1028,7 +1025,6 @@ impl FfmpegAudioDecoder {
             start_ts,
             seek_target: None,
             skip_frames: 0,
-            sample_fmt,
             codec,
             swr,
             pkt: super::ffmpeg_lazy::ffi::AvPacket::new(),
@@ -1053,14 +1049,7 @@ impl FfmpegAudioDecoder {
         if n <= 0 {
             return Ok(());
         }
-        // swr_convert trusts the input plane count and element width configured
-        // at open. Never pass a different layout of sample storage to it.
-        if frame.format != self.sample_fmt as i32
-            || frame.ch_layout.nb_channels != i32::from(self.channels)
-            || frame.sample_rate != self.sample_rate as i32
-        {
-            return Err(AudioError::Ffmpeg("изменился формат PCM".into()));
-        }
+        self.swr.validate_input(frame)?;
         let pts = if frame.best_effort_timestamp != super::ffmpeg_lazy::AV_NOPTS_VALUE {
             frame.best_effort_timestamp
         } else {
@@ -1121,24 +1110,50 @@ impl FfmpegAudioDecoder {
     }
 }
 
-impl AudioDecoder for FfmpegAudioDecoder {
-    fn sample_rate(&self) -> u32 {
-        self.sample_rate
+// Offline editing must retain mono and multichannel samples before any
+// playback downmix. Reuse the same input, skip sample and drain logic.
+#[cfg(all(windows, feature = "windows-system-codecs"))]
+pub(crate) struct AacSource(FfmpegAudioDecoder);
+
+#[cfg(all(windows, feature = "windows-system-codecs"))]
+impl AacSource {
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
+        let decoder = FfmpegAudioDecoder::open(path, 48_000)?;
+        // Symphonia selected the first audio track, while libavformat uses
+        // best_stream. Reject ambiguous selections instead of editing another track.
+        let streams = (0..decoder.fmt.nb_streams())
+            .filter(|&i| {
+                // SAFETY: index bounded by this live AVFormatContext.
+                unsafe {
+                    (*(*decoder.fmt.stream(i)).codecpar).codec_type
+                        == av::AVMediaType::AVMEDIA_TYPE_AUDIO
+                }
+            })
+            .count();
+        anyhow::ensure!(
+            streams == 1
+                && decoder.info.codec == "aac"
+                && (1..=6).contains(&decoder.channels)
+                && (8_000..=48_000).contains(&decoder.sample_rate),
+            "Для редактирования нужна одна поддерживаемая дорожка AAC"
+        );
+        Ok(Self(decoder))
     }
 
-    fn channels(&self) -> u16 {
-        self.channels
+    pub fn format(&self) -> (u32, u16) {
+        (self.0.sample_rate, self.0.channels)
     }
 
-    fn duration_us(&self) -> Option<u64> {
-        self.duration_us
+    pub fn read(&mut self, pcm: &mut Vec<f32>) -> Result<bool, AudioError> {
+        Ok(self.0.decode_pcm::<true>(pcm)? == DecodeStatus::Progress)
     }
+}
 
-    fn track_info(&self) -> TrackInfo {
-        self.info.clone()
-    }
-
-    fn decode_next_packet(&mut self, out_pcm: &mut Vec<f32>) -> Result<DecodeStatus, AudioError> {
+impl FfmpegAudioDecoder {
+    fn decode_pcm<const SOURCE_LAYOUT: bool>(
+        &mut self,
+        out_pcm: &mut Vec<f32>,
+    ) -> Result<DecodeStatus, AudioError> {
         out_pcm.clear();
         for _ in 0..DECODE_BUDGET {
             match super::ffmpeg_lazy::ffi::receive_frame(
@@ -1146,6 +1161,24 @@ impl AudioDecoder for FfmpegAudioDecoder {
                 self.frame.as_mut_ptr(),
             ) {
                 super::ffmpeg_lazy::ffi::Receive::Frame => {
+                    if SOURCE_LAYOUT {
+                        // SAFETY: receive_frame returned a live ref-counted AVFrame.
+                        let f = unsafe { &*self.frame.as_ptr() };
+                        self.swr.validate_input(f)?;
+                        let data = f.data[0].cast::<f32>();
+                        if f.format != av::AVSampleFormat::AV_SAMPLE_FMT_FLT as i32
+                            || !(1..=8192).contains(&f.nb_samples)
+                            || f.linesize[0] < f.nb_samples * i32::from(self.channels) * 4
+                            || data.is_null()
+                            || !data.is_aligned()
+                        {
+                            return Err(AudioError::Ffmpeg("Неверный буфер AAC".into()));
+                        }
+                        let n = f.nb_samples as usize * usize::from(self.channels);
+                        // SAFETY: packed floats in the checked first plane, copied before reuse.
+                        out_pcm.extend_from_slice(unsafe { std::slice::from_raw_parts(data, n) });
+                        return Ok(DecodeStatus::Progress);
+                    }
                     self.convert_frame(out_pcm)?;
                     if !out_pcm.is_empty() {
                         return Ok(DecodeStatus::Progress);
@@ -1163,11 +1196,10 @@ impl AudioDecoder for FfmpegAudioDecoder {
                             av::avcodec_send_packet(self.codec.as_mut_ptr(), core::ptr::null())
                         };
                         if code < 0 && code != super::ffmpeg_lazy::AVERROR_EOF {
-                            return Err(super::ffmpeg_lazy::AvError::new(
-                                code,
-                                "avcodec_send_packet(flush)",
-                            )
-                            .into());
+                            return Err(self
+                                .codec
+                                .decoder_error(code, "avcodec_send_packet(flush)")
+                                .into());
                         }
                         continue;
                     }
@@ -1196,12 +1228,13 @@ impl AudioDecoder for FfmpegAudioDecoder {
                     if code < 0 {
                         // receive_frame already requested input. A second EAGAIN
                         // here violates the codec contract and loses this packet.
-                        return Err(
-                            super::ffmpeg_lazy::AvError::new(code, "avcodec_send_packet").into(),
-                        );
+                        return Err(self.codec.decoder_error(code, "avcodec_send_packet").into());
                     }
                 }
                 super::ffmpeg_lazy::ffi::Receive::Eof => {
+                    if SOURCE_LAYOUT {
+                        return Ok(DecodeStatus::Eof);
+                    }
                     // Drain swr only after all delayed codec frames have passed through it.
                     // Вытолкнуть остаток ресемплера swr (внутренняя задержка).
                     self.scratch.clear();
@@ -1224,13 +1257,36 @@ impl AudioDecoder for FfmpegAudioDecoder {
                     return Ok(DecodeStatus::Eof);
                 }
                 super::ffmpeg_lazy::ffi::Receive::Err(code) => {
-                    return Err(
-                        super::ffmpeg_lazy::AvError::new(code, "avcodec_receive_frame").into(),
-                    );
+                    return Err(self
+                        .codec
+                        .decoder_error(code, "avcodec_receive_frame")
+                        .into());
                 }
             }
         }
         Ok(DecodeStatus::Progress)
+    }
+}
+
+impl AudioDecoder for FfmpegAudioDecoder {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    fn duration_us(&self) -> Option<u64> {
+        self.duration_us
+    }
+
+    fn track_info(&self) -> TrackInfo {
+        self.info.clone()
+    }
+
+    fn decode_next_packet(&mut self, out_pcm: &mut Vec<f32>) -> Result<DecodeStatus, AudioError> {
+        self.decode_pcm::<false>(out_pcm)
     }
 
     fn seek(&mut self, pos_us: u64) -> Result<(), AudioError> {
@@ -1497,8 +1553,14 @@ mod tests {
                 continue;
             }
             checked += 1;
-            let mut dec =
-                SymphoniaDecoder::open(&path, 48_000).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+            #[cfg(all(windows, feature = "windows-system-codecs"))]
+            if matches!(ext.as_str(), "m4a" | "aac") {
+                assert!(matches!(
+                    SymphoniaDecoder::open(&path, 48_000),
+                    Err(AudioError::UnsupportedFormat(_))
+                ));
+            }
+            let mut dec = open_decoder(&path, 48_000).unwrap_or_else(|e| panic!("{path:?}: {e}"));
             let dur = dec.duration_us();
 
             let mut pcm = Vec::new();

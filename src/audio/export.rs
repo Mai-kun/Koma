@@ -17,6 +17,27 @@ use crate::audio::dsp::{DspProcessor, DspSharedParams};
 use crate::audio::edit::{AudioEditState, apply_edits_to_pcm};
 use crate::files::{FileVersion, StagedFile};
 
+pub(crate) const SYSTEM_AAC: bool = cfg!(all(windows, feature = "windows-system-codecs"));
+pub(crate) const AAC_ENCODER: &str = if SYSTEM_AAC { "aac_mf" } else { "aac" };
+
+/// The MF wrapper picks a *nearby* media type if the requested bitrate is
+/// unsupported. Stereo 64k can even switch to HE-AAC and shift the timeline.
+pub(crate) fn check_aac(rate: u32, channels: u64, kbps: u32) -> anyhow::Result<()> {
+    if SYSTEM_AAC {
+        anyhow::ensure!(
+            matches!(rate, 44_100 | 48_000) && matches!(channels, 1 | 2),
+            "AAC Windows требует моно или стерео 44,1 или 48 кГц. Выберите WAV или FLAC."
+        );
+        anyhow::ensure!(
+            matches!(kbps, 96 | 128 | 160 | 192)
+                || (channels == 1 && kbps == 64)
+                || (channels == 2 && matches!(kbps, 256 | 320)),
+            "Для AAC Windows выберите 96, 128, 160 или 192 кбит/с. Для моно также доступно 64, для стерео — 256 или 320."
+        );
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WavBitDepth {
     Pcm16,
@@ -53,6 +74,7 @@ impl AudioExportFormat {
             Self::Wav32Float => "WAV 32-бит Float",
             Self::Flac => "FLAC (Lossless)",
             Self::Mp3 => "MP3",
+            Self::Aac if SYSTEM_AAC => "M4A (AAC Windows, моно до 192 кбит/с)",
             Self::Aac => "M4A (AAC)",
             Self::Ogg => "OGG (Vorbis / Opus)",
         }
@@ -126,7 +148,7 @@ fn compressed_formats(
     for (format, encoder, muxer) in [
         (AudioExportFormat::Flac, "flac", "flac"),
         (AudioExportFormat::Mp3, "libmp3lame", "mp3"),
-        (AudioExportFormat::Aac, "aac", "ipod"),
+        (AudioExportFormat::Aac, AAC_ENCODER, "ipod"),
         (
             AudioExportFormat::Ogg,
             if has_encoder("libopus") {
@@ -162,7 +184,22 @@ pub fn get_available_export_formats() -> Vec<AudioExportFormat> {
         AudioExportFormat::Wav24,
         AudioExportFormat::Wav32Float,
     ];
-    match crate::export_tools::locate(false).and_then(|dir| cli_formats(&dir)) {
+    // The Windows system profile also decodes a trial with the verified
+    // sibling ffprobe, so require a pair before starting either executable.
+    match crate::export_tools::locate(SYSTEM_AAC).and_then(|dir| {
+        let mut available = cli_formats(&dir)?;
+        if SYSTEM_AAC
+            && available
+                .iter()
+                .any(|(format, _, _)| *format == AudioExportFormat::Aac)
+            && let Err(err) =
+                crate::video_export::Tools::from_dir(&dir).trial_aac(&Default::default())
+        {
+            tracing::warn!(%err, "Проверка AAC Windows не пройдена");
+            available.retain(|(format, _, _)| *format != AudioExportFormat::Aac);
+        }
+        Ok(available)
+    }) {
         Ok(available) => formats.extend(available.into_iter().map(|(format, _, _)| format)),
         Err(err) => tracing::warn!(%err, "ffmpeg CLI unavailable for compressed export"),
     }
@@ -294,7 +331,56 @@ pub fn selection_gain(
     ))
 }
 
-/// Декодирование фрагмента аудиофайла в память (стерео interleaved PCM)
+const MAX_SAMPLES: u64 = 64 * 1024 * 1024;
+
+#[cfg(all(windows, feature = "windows-system-codecs"))]
+fn decode_aac_slice(
+    path: &Path,
+    start: f64,
+    end: f64,
+    cancel: &AtomicBool,
+    progress: impl Fn(f32),
+) -> anyhow::Result<(Vec<f32>, u32, u16)> {
+    let mut source = crate::media::audio_dec::AacSource::open(path)?;
+    let (rate, channels) = source.format();
+    // The edit/export WAV bridge carries no multichannel speaker mask.
+    anyhow::ensure!(
+        channels <= 2,
+        "Для монтажа AAC требуется моно или стерео. Многоканальные записи доступны для прослушивания."
+    );
+    let mut skip = (start * f64::from(rate)).round() as u64;
+    let count = ((end * f64::from(rate)).round() as u64).saturating_sub(skip);
+    anyhow::ensure!(count > 0, "Пустое выделение");
+    anyhow::ensure!(
+        count <= MAX_SAMPLES / u64::from(channels),
+        "Слишком длинное выделение (лимит PCM 256 МиБ)"
+    );
+    // Decode the prefix sequentially to preserve AAC overlap, priming and
+    // sample-accurate trim. Only the selected region accumulates in memory.
+    let channels_per_frame = usize::from(channels);
+    let limit = count as usize * channels_per_frame;
+    let mut pcm = Vec::new();
+    let mut packet = Vec::new();
+    while pcm.len() < limit {
+        anyhow::ensure!(
+            !cancel.load(Ordering::Relaxed),
+            "экспорт отменён пользователем"
+        );
+        if !source.read(&mut packet)? {
+            break;
+        }
+        let drop_frames = skip.min((packet.len() / channels_per_frame) as u64);
+        skip -= drop_frames;
+        let next = &packet[drop_frames as usize * channels_per_frame..];
+        if !next.is_empty() {
+            pcm.extend_from_slice(&next[..next.len().min(limit - pcm.len())]);
+            progress((pcm.len() as f32 / limit as f32).min(0.95) * 0.7);
+        }
+    }
+    Ok((pcm, rate, channels))
+}
+
+/// Декодирование фрагмента аудиофайла в память (interleaved PCM)
 /// с применением Trim [start..end].
 pub fn decode_audio_slice(
     source_path: &Path,
@@ -325,12 +411,25 @@ pub fn decode_audio_slice(
     }
 
     let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
-    let mut reader = symphonia::default::get_probe().probe(
+    let reader = symphonia::default::get_probe().probe(
         &hint,
         mss,
         FormatOptions::default(),
         MetadataOptions::default(),
-    )?;
+    );
+    // Symphonia's ADTS reader is part of the disabled software AAC crate.
+    // AacSource checks the actual codec before accepting this fallback.
+    #[cfg(all(windows, feature = "windows-system-codecs"))]
+    if matches!(&reader, Err(symphonia::core::errors::Error::Unsupported(_))) {
+        return decode_aac_slice(
+            source_path,
+            trim_start_sec,
+            trim_end_sec,
+            cancel_flag,
+            on_progress,
+        );
+    }
+    let mut reader = reader?;
 
     let track = reader
         .tracks()
@@ -344,6 +443,18 @@ pub fn decode_audio_slice(
         Some(CodecParameters::Audio(p)) => p,
         _ => return Err(anyhow::anyhow!("не аудиодорожка")),
     };
+
+    #[cfg(all(windows, feature = "windows-system-codecs"))]
+    if codec_params.codec == symphonia::core::codecs::audio::well_known::CODEC_ID_AAC {
+        drop(reader);
+        return decode_aac_slice(
+            source_path,
+            trim_start_sec,
+            trim_end_sec,
+            cancel_flag,
+            on_progress,
+        );
+    }
 
     let sample_rate = codec_params.sample_rate.unwrap_or(0);
     let channels = codec_params
@@ -382,9 +493,8 @@ pub fn decode_audio_slice(
 
     anyhow::ensure!(end_frame > start_frame, "Пустое выделение");
     // Reserve room for the decoded selection, optional DSP and the encoder.
-    let max_samples = 64 * 1024 * 1024;
     anyhow::ensure!(
-        (end_frame - start_frame) <= max_samples / u64::from(channels),
+        (end_frame - start_frame) <= MAX_SAMPLES / u64::from(channels),
         "Слишком длинное выделение (лимит PCM 256 МиБ)"
     );
     let mut current_frame = 0u64;
@@ -500,6 +610,9 @@ where
                 }
 
                 // 2. Применение неразрушающих правок (Fade In/Out, Gain)
+                if options.format == AudioExportFormat::Aac {
+                    check_aac(sample_rate, u64::from(channels), options.bitrate_kbps)?;
+                }
                 apply_edits_to_pcm(&mut pcm, sample_rate, channels, &options.edit);
 
                 // 3. Опционально применение EQ и скорости
@@ -529,7 +642,7 @@ where
 
                 // 4. Запись в целевой формат
                 anyhow::ensure!(!pcm.is_empty(), "нет аудиоданных");
-                let mut stage = StagedFile::write(&target_path, |file, _| {
+                let mut stage = StagedFile::write(&target_path, |file, stage_path| {
                     match options.format {
                         AudioExportFormat::Wav16
                         | AudioExportFormat::Wav24
@@ -551,7 +664,7 @@ where
                         | AudioExportFormat::Mp3
                         | AudioExportFormat::Aac
                         | AudioExportFormat::Ogg => {
-                            let dir = crate::export_tools::locate(false)?;
+                            let dir = crate::export_tools::locate(SYSTEM_AAC)?;
                             let (_, encoder, muxer) = cli_formats(&dir)?
                                 .into_iter()
                                 .find(|(format, _, _)| *format == options.format)
@@ -617,6 +730,14 @@ where
                                     "ffmpeg завершился с кодом {:?}",
                                     status.code()
                                 ));
+                            }
+                            if SYSTEM_AAC && options.format == AudioExportFormat::Aac {
+                                crate::video_export::Tools::from_dir(&dir).verify_aac(
+                                    stage_path,
+                                    sample_rate,
+                                    channels,
+                                    &Default::default(),
+                                )?;
                             }
                         }
                     }
@@ -704,7 +825,7 @@ mod tests {
             let target = dir.join(format!("экспорт-{format:?}.{}", format.extension()));
             export_fixture(&source, &target, format, false, false).unwrap();
             assert!(
-                ffmpeg(&crate::export_tools::locate(false).unwrap())
+                ffmpeg(&crate::export_tools::locate(SYSTEM_AAC).unwrap())
                     .args(["-v", "error", "-xerror", "-i"])
                     .arg(&target)
                     .args(["-map", "0:a:0", "-f", "null", "-"])
@@ -718,6 +839,22 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(all(windows, feature = "windows-system-codecs"))]
+    fn mf_requires_lc_rates_and_ignores_builtin_aac() {
+        assert!(compressed_formats(" A....D aac", " E ipod", "Output: fd").is_empty());
+        assert_eq!(
+            compressed_formats(" A....D aac_mf", " E ipod", "Output: fd"),
+            [(AudioExportFormat::Aac, "aac_mf", "ipod")]
+        );
+        assert!(check_aac(48_000, 2, 64).is_err());
+        assert!(check_aac(48_000, 1, 256).is_err());
+        assert!(check_aac(44_100, 1, 192).is_ok());
+        assert!(check_aac(48_000, 2, 320).is_ok());
+        assert!(check_aac(32_000, 2, 128).is_err());
+        assert!(check_aac(48_000, 6, 128).is_err());
     }
 
     #[test]

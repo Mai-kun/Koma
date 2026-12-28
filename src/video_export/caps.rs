@@ -84,7 +84,15 @@ impl Caps {
             "Нужны мультиплексоры FFmpeg null и MP4, MKV или WebM"
         );
         let filters = names(&list("-filters")?, "");
-        let encoders = names(&list("-encoders")?, "");
+        let mut encoders = names(&list("-encoders")?, "");
+        if crate::audio::export::SYSTEM_AAC
+            && encoders.contains(crate::audio::export::AAC_ENCODER)
+            && let Err(err) = tools.trial_aac(ctl)
+        {
+            ctl.check()?;
+            tracing::warn!(target:"export", %err, "Проверка AAC Windows не пройдена");
+            encoders.remove(crate::audio::export::AAC_ENCODER);
+        }
         let formats = names(&list("-pix_fmts")?, "IO");
         let bsfs = list("-bsfs")?;
         // No Annex B or ADTS inputs in Quick. Record automatic framing
@@ -173,7 +181,7 @@ impl Caps {
             encoder(if req.container == Container::Webm {
                 "libopus"
             } else {
-                "aac"
+                crate::audio::export::AAC_ENCODER
             })?;
         }
         if !matches!(req.sub, Sub::None) {
@@ -188,6 +196,77 @@ impl Caps {
                 })?;
             }
         }
+        Ok(())
+    }
+}
+
+impl Tools {
+    pub(crate) fn trial_aac(&self, ctl: &Control) -> Result<()> {
+        let mut cmd = self.ffmpeg();
+        cmd.args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=r=48000:d=0.125",
+            "-ac",
+            "2",
+            "-c:a",
+            crate::audio::export::AAC_ENCODER,
+            "-b:a",
+            "128k",
+            "-f",
+            "ipod",
+        ]);
+        StagedFile::write(&std::env::temp_dir().join("koma-trial"), |file, path| {
+            process::encode(&mut cmd, file, ctl, Duration::from_secs(10))?;
+            self.verify_aac(path, 48_000, 2, ctl)
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn verify_aac(
+        &self,
+        path: &std::path::Path,
+        rate: u32,
+        channels: u16,
+        ctl: &Control,
+    ) -> Result<()> {
+        let mut probe = self.ffprobe();
+        probe
+            .args([
+                "-protocol_whitelist",
+                "file",
+                "-format_whitelist",
+                "mov",
+                "-select_streams",
+                "a:0",
+                "-read_intervals",
+                "%+#8",
+                "-count_frames",
+                "-show_entries",
+                "stream=codec_name,profile,sample_rate,channels,nb_read_frames",
+                "-of",
+                "json",
+                "-i",
+            ])
+            .arg(path);
+        let info = process::capture(&mut probe, ctl, 4096, Duration::from_secs(10))?;
+        let data: serde_json::Value = serde_json::from_slice(&info)?;
+        let audio = &data["streams"][0];
+        ensure!(
+            audio["codec_name"] == "aac"
+                && audio["profile"] == "LC"
+                && audio["sample_rate"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    == Some(rate)
+                && audio["channels"] == channels
+                && audio["nb_read_frames"]
+                    .as_str()
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .is_some_and(|n| n > 0),
+            "Не удалось декодировать файл AAC-LC"
+        );
         Ok(())
     }
 }
@@ -221,7 +300,7 @@ fn trial(tools: &Tools, container: Container, encoder: Encoder, ctl: &Control) -
             video["codec_name"] == encoder.codec()
                 && video["width"] == 320
                 && video["height"] == 192
-                && video["pix_fmt"] == "yuv420p"
+                && super::color::yuv420(video)
                 && video["color_space"] == "bt709"
                 && video["color_transfer"] == "bt709"
                 && video["color_primaries"] == "bt709"
@@ -232,6 +311,31 @@ fn trial(tools: &Tools, container: Container, encoder: Encoder, ctl: &Control) -
                     .is_some_and(|s| s.split(',').any(|name| name == container.muxer())),
             "Параметры пробного файла отличаются от ожидаемых"
         );
+        if cfg!(all(windows, feature = "windows-system-codecs")) {
+            // Metadata alone can survive a broken encode or a missing transform.
+            let mut probe = tools.ffprobe();
+            probe
+                .args([
+                    "-protocol_whitelist",
+                    "file",
+                    "-format_whitelist",
+                    probe::FORMATS,
+                    "-select_streams",
+                    "v:0",
+                    "-count_frames",
+                    "-show_entries",
+                    "stream=nb_read_frames",
+                    "-of",
+                    "csv=p=0",
+                    "-i",
+                ])
+                .arg(path);
+            let frames = process::capture(&mut probe, ctl, 1024, Duration::from_secs(30))?;
+            ensure!(
+                frames.trim_ascii() == b"3",
+                "Не удалось декодировать три пробных кадра"
+            );
+        }
         Ok(())
     })?;
     Ok(())
@@ -256,7 +360,7 @@ mod tests {
     fn detect_staged_encoders() -> Result<()> {
         let caps = Caps::discover(&Control::default())?;
         eprintln!("Verified pairs: {:?}", caps.verified);
-        assert!(caps.verified.contains(&(Container::Mp4, Encoder::OpenH264)));
+        assert!(caps.verified.contains(&(Container::Mp4, Encoder::Avc)));
         assert!(caps.verified.contains(&(Container::Webm, Encoder::Vp9)));
         Ok(())
     }

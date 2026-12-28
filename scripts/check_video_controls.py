@@ -23,8 +23,10 @@ def draws(text):
     return generations
 
 
-def verify(text, pts, hardware):
+def verify(text, pts, hardware, system=False):
     expected = ("d3d11va", "nv12") if hardware else ("software", "yuv420p")
+    if system:
+        expected = ("media-foundation", "nv12")
     if set(re.findall(r'backend="([^"]+)".*?output_format=(\w+)', text)) != {expected}:
         raise RuntimeError(f"Expected {expected} throughout playback")
     if " ERROR " in text or "hw open timeout" in text:
@@ -89,7 +91,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("log", type=Path)
-    parser.add_argument("--hardware", action="store_true")
+    backend = parser.add_mutually_exclusive_group()
+    backend.add_argument("--hardware", action="store_true", help="require D3D11VA transfer")
+    backend.add_argument("--system", action="store_true", help="require Media Foundation NV12")
     parser.add_argument("--exe", type=Path, default=Path("target/release/media-player.exe"))
     args = parser.parse_args()
     oracle = json.loads((args.directory / "oracle.json").read_text(encoding="utf-8"))
@@ -98,7 +102,7 @@ def main():
     env = {k: v for k, v in os.environ.items() if not k.startswith("KOMA_")}
     env.update(KOMA_WIN="800x600", KOMA_NO_CLIPBOARD="1", NO_COLOR="1",
                RUST_LOG="info,video=debug,koma_frame=trace")
-    if not args.hardware:
+    if not (args.hardware or args.system):
         env["KOMA_DECODER_SW"] = "1"
     desktop = Desktop()
     with tempfile.TemporaryDirectory(prefix="koma-test-") as home, args.log.open("xb") as output:
@@ -112,7 +116,8 @@ def main():
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
-    print(json.dumps(verify(args.log.read_text(encoding="utf-8"), oracle["pts_us"], args.hardware)))
+    print(json.dumps(verify(args.log.read_text(encoding="utf-8"), oracle["pts_us"],
+                            args.hardware, args.system)))
 
 
 if __name__ == "__main__":

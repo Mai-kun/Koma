@@ -3,10 +3,12 @@ use super::Container;
 use anyhow::{Result, ensure};
 use std::process::Command;
 
+const SYSTEM_CODECS: bool = cfg!(all(windows, feature = "windows-system-codecs"));
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Encoder {
-    OpenH264,
-    Kvazaar,
+    Avc,
+    Hevc,
     Vp9,
     Av1,
     NvH264,
@@ -15,8 +17,8 @@ pub enum Encoder {
 
 impl Encoder {
     pub const ALL: [Self; 6] = [
-        Self::OpenH264,
-        Self::Kvazaar,
+        Self::Avc,
+        Self::Hevc,
         Self::Vp9,
         Self::Av1,
         Self::NvH264,
@@ -25,8 +27,10 @@ impl Encoder {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::OpenH264 => "libopenh264",
-            Self::Kvazaar => "libkvazaar",
+            Self::Avc if SYSTEM_CODECS => "h264_mf",
+            Self::Hevc if SYSTEM_CODECS => "hevc_mf",
+            Self::Avc => "libopenh264",
+            Self::Hevc => "libkvazaar",
             Self::Vp9 => "libvpx-vp9",
             Self::Av1 => "libaom-av1",
             Self::NvH264 => "h264_nvenc",
@@ -34,10 +38,18 @@ impl Encoder {
         }
     }
 
+    pub fn bitrate_only(self) -> bool {
+        self == Self::Avc || (SYSTEM_CODECS && self == Self::Hevc)
+    }
+
+    fn media_foundation(self) -> bool {
+        SYSTEM_CODECS && matches!(self, Self::Avc | Self::Hevc)
+    }
+
     pub fn codec(self) -> &'static str {
         match self {
-            Self::OpenH264 | Self::NvH264 => "h264",
-            Self::Kvazaar | Self::NvHevc => "hevc",
+            Self::Avc | Self::NvH264 => "h264",
+            Self::Hevc | Self::NvHevc => "hevc",
             Self::Vp9 => "vp9",
             Self::Av1 => "av1",
         }
@@ -81,10 +93,11 @@ impl Encoding {
             );
         }
         ensure!(self.preset <= 2, "Неизвестный режим кодирования");
-        if self.encoder == Encoder::OpenH264 {
+        if self.encoder.bitrate_only() {
             ensure!(
                 self.quality.is_none() && self.preset == 1,
-                "Для OpenH264 доступен только целевой битрейт"
+                "Для {} доступен только целевой битрейт",
+                self.encoder.name()
             );
         }
         if let Some(q) = self.quality {
@@ -111,11 +124,25 @@ impl Encoding {
             "-threads:v",
             "2",
             "-pix_fmt",
-            "yuv420p",
+            if self.encoder.media_foundation() {
+                "nv12"
+            } else {
+                "yuv420p"
+            },
         ]);
         let preset = usize::from(self.preset);
         match self.encoder {
-            Encoder::OpenH264 => {
+            Encoder::Avc | Encoder::Hevc if SYSTEM_CODECS => {
+                // Request the tested H.264 software or HEVC hardware transform.
+                // Never retry with another implementation or a forced frame rate.
+                let hardware = if self.encoder == Encoder::Hevc {
+                    "1"
+                } else {
+                    "0"
+                };
+                cmd.args(["-hw_encoding", hardware, "-bf:v", "0"]);
+            }
+            Encoder::Avc => {
                 // Preserving every picture takes precedence over hitting a
                 // strict bitrate. The requested bitrate is a soft target.
                 cmd.args([
@@ -127,7 +154,7 @@ impl Encoding {
                     "bitrate",
                 ]);
             }
-            Encoder::Kvazaar => {
+            Encoder::Hevc => {
                 let speed = ["ultrafast", "fast", "medium"][preset];
                 let mut params = format!("preset={speed},threads=2,owf=1");
                 if let Some(q) = self.quality {
@@ -204,7 +231,7 @@ mod tests {
 
     #[test]
     fn reject_invalid_container_dimensions_and_controls() {
-        let mut enc = profile(Encoder::OpenH264);
+        let mut enc = profile(Encoder::Avc);
         assert!(enc.validate(Container::Webm, (320, 192)).is_err());
         assert!(enc.validate(Container::Mp4, (319, 192)).is_err());
         enc.quality = Some(21);
@@ -224,10 +251,36 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(windows, feature = "windows-system-codecs"))]
+    fn mf_requires_explicit_mode_and_bitrate_only() {
+        for (encoder, name, hardware) in [
+            (Encoder::Avc, "h264_mf", "0"),
+            (Encoder::Hevc, "hevc_mf", "1"),
+        ] {
+            let mut enc = profile(encoder);
+            let cmd = args(enc);
+            for pair in [
+                ["-c:v", name],
+                ["-pix_fmt", "nv12"],
+                ["-hw_encoding", hardware],
+                ["-bf:v", "0"],
+            ] {
+                assert!(cmd.windows(2).any(|s| s == pair));
+            }
+            enc.quality = Some(21);
+            assert!(enc.validate(Container::Mkv, (320, 192)).is_err());
+            enc.quality = None;
+            enc.preset = 2;
+            assert!(enc.validate(Container::Mp4, (320, 192)).is_err());
+        }
+    }
+
+    #[test]
     fn quality_modes_replace_bitrate() {
         for (encoder, option) in [
+            #[cfg(not(all(windows, feature = "windows-system-codecs")))]
             (
-                Encoder::Kvazaar,
+                Encoder::Hevc,
                 ["-kvazaar-params", "preset=fast,threads=2,owf=1,qp=21"],
             ),
             (Encoder::Av1, ["-crf", "21"]),

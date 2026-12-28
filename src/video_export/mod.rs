@@ -172,10 +172,13 @@ fn command(path: &Path) -> Command {
 impl Tools {
     fn locate() -> Result<Self> {
         let dir = crate::export_tools::locate(true)?;
-        Ok(Self {
-            ffmpeg: crate::export_tools::binary(&dir, "ffmpeg"),
-            ffprobe: crate::export_tools::binary(&dir, "ffprobe"),
-        })
+        Ok(Self::from_dir(&dir))
+    }
+    pub(crate) fn from_dir(dir: &Path) -> Self {
+        Self {
+            ffmpeg: crate::export_tools::binary(dir, "ffmpeg"),
+            ffprobe: crate::export_tools::binary(dir, "ffprobe"),
+        }
     }
     fn ffmpeg(&self) -> Command {
         let mut cmd = command(&self.ffmpeg);
@@ -232,6 +235,12 @@ fn verify_output(
                     && sound["sample_rate"] == "48000",
                 "Ошибка формата звука"
             );
+            if crate::audio::export::SYSTEM_AAC && req.container != Container::Webm {
+                ensure!(
+                    sound["profile"] == "LC",
+                    "Кодировщик Windows не сохранил профиль AAC-LC"
+                );
+            }
         }
         if soft {
             let codec = match req.container {

@@ -73,17 +73,27 @@ const AUDIO_PKT_QUEUE: usize = 256;
 // Reserve another second for interleaving and decoder reorder. Opus can
 // change packet duration midstream, down to 2.5 ms. Never trust reported
 // frame sizes to allocate an unbounded channel.
-fn audio_packet_capacity(codec: av::AVCodecID, rate: i32, samples: i32) -> usize {
+fn audio_packet_capacity(
+    codec: av::AVCodecID,
+    rate: i32,
+    samples: i32,
+    system_video: bool,
+) -> usize {
+    // At 24 fps a synchronous system transform may buffer over 30 inputs
+    // before yielding a picture. A paused audio consumer cannot help demux
+    // reach that picture. Budget two extra seconds only for this backend.
+    let seconds = if system_video { 5usize } else { 3 };
+    let max_packets = seconds * 400; // Opus minimum packet is 2.5 ms
     if codec == av::AVCodecID::AV_CODEC_ID_OPUS {
-        return 1200;
+        return max_packets;
     }
     if rate <= 0 || samples <= 0 {
         return AUDIO_PKT_QUEUE;
     }
     (rate as usize)
-        .saturating_mul(3)
+        .saturating_mul(seconds)
         .div_ceil(samples as usize)
-        .clamp(AUDIO_PKT_QUEUE, 1200)
+        .clamp(AUDIO_PKT_QUEUE, max_packets)
 }
 
 /// Ёмкость очереди субтитровых событий (переполнение = дроп событий).
@@ -210,6 +220,8 @@ pub struct VideoInfo {
     /// Настроено ли устройство при открытии. Фактический режим после
     /// получения кадра — [`VideoSession::hw_flag`].
     pub hw_active: bool,
+    /// Validated Media Foundation decoder with CPU output, no D3D11VA transfer.
+    pub system_decoder: bool,
     /// Имя контейнера (AVInputFormat.name, «mov,mp4,m4a,…»).
     pub container: String,
     /// Имя видеокодека (avcodec_get_name).
@@ -461,6 +473,7 @@ impl ChannelAudioDecoder {
         if n <= 0 {
             return Ok(());
         }
+        self.swr.validate_input(frame)?;
         if let Some(target) = self.align_at.take() {
             let pts = if frame.best_effort_timestamp != AV_NOPTS_VALUE {
                 frame.best_effort_timestamp
@@ -642,9 +655,10 @@ impl AudioDecoder for ChannelAudioDecoder {
                     if code == AVERROR_EAGAIN {
                         self.pending = Some(message);
                     } else if code < 0 && code != AVERROR_EOF {
-                        return Err(
-                            ffmpeg_lazy::AvError::new(code, "audio avcodec_send_packet").into()
-                        );
+                        return Err(self
+                            .codec
+                            .decoder_error(code, "audio avcodec_send_packet")
+                            .into());
                     } else if packet.is_null() {
                         self.src_eof = true;
                     }
@@ -661,9 +675,10 @@ impl AudioDecoder for ChannelAudioDecoder {
                     return Ok(DecodeStatus::Eof);
                 }
                 ffi::Receive::Err(code) => {
-                    return Err(
-                        ffmpeg_lazy::AvError::new(code, "audio avcodec_receive_frame").into(),
-                    );
+                    return Err(self
+                        .codec
+                        .decoder_error(code, "audio avcodec_receive_frame")
+                        .into());
                 }
             }
         }
@@ -1108,6 +1123,19 @@ fn video_thread(
     base_us: i64,
     #[cfg(test)] inject_device_loss_at_us: Option<u64>,
 ) {
+    // SAFETY: this worker owns the live decoder. System transform failures
+    // are fatal until a flush, unlike recoverable FFmpeg packet errors.
+    let codec_id = unsafe { (*codec.as_ptr()).codec_id };
+    let system_decoder = hwaccel::system_decoder(codec_id).is_some();
+    let failed_transform = |generation, code, operation: &str| {
+        if system_decoder && serial.load(Ordering::Acquire) == generation {
+            let err = hwaccel::decoder_error(codec_id, code, operation);
+            fail_session(&quit, &error_tx, err.to_string());
+            true
+        } else {
+            false
+        }
+    };
     let mut frame = ffi::AvFrame::new();
     let mut pool = hwaccel::HwFramePool::new();
     let mut my_serial = 0;
@@ -1178,10 +1206,8 @@ fn video_thread(
             await_keyframe = replay.is_empty();
             skipped_pkts = 0;
             // SAFETY: codec_params — валидная копия параметров потока.
-            match ffi::AvCodecCtx::open_decoder_par(codec_params.as_mut_ptr(), None) {
-                Ok(mut new_codec) => {
-                    // SAFETY: эксклюзивный доступ; pkt_timebase в units потока.
-                    unsafe { (*new_codec.as_mut_ptr()).pkt_timebase = time_base };
+            match ffi::AvCodecCtx::open_decoder_par(codec_params.as_mut_ptr(), time_base, None) {
+                Ok(new_codec) => {
                     codec = new_codec;
                     tracing::info!(target: "video", reason = $reason, "hwaccel: откат на программный декодер");
                 }
@@ -1311,7 +1337,7 @@ fn video_thread(
                                 let output = unsafe { &*vf.frame.as_ptr() };
                                 tracing::info!(
                                     target: "video",
-                                    backend = if transferred { hwaccel::backend_name() } else { "software" },
+                                    backend = if transferred { hwaccel::backend_name() } else if system_decoder { "media-foundation" } else { "software" },
                                     input_format,
                                     output_format = %pix_fmt_name(output.format),
                                     side_data = output.nb_side_data,
@@ -1349,6 +1375,9 @@ fn video_thread(
                     }
                     ffi::Receive::NeedInput | ffi::Receive::Eof => break,
                     ffi::Receive::Err(code) => {
+                        if failed_transform(my_serial, code, "avcodec_receive_frame") {
+                            return;
+                        }
                         decode_errors += 1;
                         gen_errors += 1;
                         tracing::warn!(target: "video", code, "ffmpeg: видеокадр пропущен (receive_frame)");
@@ -1440,6 +1469,9 @@ fn video_thread(
                         unsafe { av::avcodec_send_packet(codec.as_mut_ptr(), owned.as_mut_ptr()) };
                 }
                 if code < 0 && code != AVERROR_EAGAIN {
+                    if failed_transform(my_serial, code, "avcodec_send_packet") {
+                        return;
+                    }
                     decode_errors += 1;
                     gen_errors += 1;
                     tracing::warn!(target: "video", code, "ffmpeg: видеопакет пропущен (send_packet)");
@@ -1489,6 +1521,9 @@ fn video_thread(
                     let code =
                         unsafe { av::avcodec_send_packet(codec.as_mut_ptr(), core::ptr::null()) };
                     if code < 0 && code != AVERROR_EOF {
+                        if failed_transform(my_serial, code, "avcodec_send_packet(flush)") {
+                            return;
+                        }
                         tracing::warn!(target: "video", code, "ffmpeg: сброс видеодекодера (EOF)");
                     }
                     drain_frames!(break);
@@ -1689,10 +1724,18 @@ fn demux_thread(
         let mut video_params =
             unsafe { ffi::AvCodecParams::copy_from_stream((*video_stream).codecpar) }
                 .map_err(|e| e.to_string())?;
-        let (mut video_codec, hw_active) = if opts.hwaccel {
+        // SAFETY: video_params is the owned copy taken above.
+        let system_decoder =
+            hwaccel::system_decoder(unsafe { (*video_params.as_mut_ptr()).codec_id }).is_some();
+        let (video_codec, hw_active) = if system_decoder {
+            crate::prof::mark_once("video: system codec open started");
+            let codec = ffi::AvCodecCtx::open_decoder(video_stream).map_err(|e| e.to_string())?;
+            crate::prof::mark_once("video: system codec open complete");
+            (codec, false)
+        } else if opts.hwaccel {
             crate::prof::mark_once("video: device open started");
-            let result =
-                hwaccel::open_decoder(&mut video_params, &quit).map_err(|e| e.to_string())?;
+            let result = hwaccel::open_decoder(&mut video_params, time_base, &quit)
+                .map_err(|e| e.to_string())?;
             crate::prof::mark_once("video: device open or software fallback complete");
             result
         } else {
@@ -1701,9 +1744,6 @@ fn demux_thread(
             crate::prof::mark_once("video: software codec open complete");
             (codec, false)
         };
-        // PTS кадров считаем в time_base потока (pkt_timebase).
-        // SAFETY: эксклюзивный доступ к контексту.
-        unsafe { (*video_codec.as_mut_ptr()).pkt_timebase = time_base };
 
         // Декодер субтитров выбранный текстовой дорожки (PGS/DVB — битмапные,
         // libass их не отображает — пропускаем).
@@ -1724,9 +1764,7 @@ fn demux_thread(
                 // SAFETY: индекс валиден.
                 let stream = unsafe { fmt.stream(i) };
                 let tb = unsafe { (*stream).time_base };
-                let mut codec = ffi::AvCodecCtx::open_decoder(stream).map_err(|e| e.to_string())?;
-                // SAFETY: эксклюзивный доступ к контексту.
-                unsafe { (*codec.as_mut_ptr()).pkt_timebase = tb };
+                let codec = ffi::AvCodecCtx::open_decoder(stream).map_err(|e| e.to_string())?;
                 Ok((codec, tb))
             })
             .transpose()?;
@@ -1735,29 +1773,30 @@ fn demux_thread(
         let capacity = audio_index.map_or(1, |ai| {
             // SAFETY: ai is the validated audio stream of this open input.
             let par = unsafe { &*(*fmt.stream(ai)).codecpar };
-            audio_packet_capacity(par.codec_id, par.sample_rate, par.frame_size)
+            audio_packet_capacity(
+                par.codec_id,
+                par.sample_rate,
+                par.frame_size,
+                system_decoder,
+            )
         });
         let (audio_pkt_tx, audio_pkt_rx) = bounded(capacity);
         let audio: Option<AudioStreamInit> = match audio_index {
             Some(ai) => Some({
                 // SAFETY: индекс валиден.
-                let (codec, sample_rate, channels, sample_fmt, layout) = unsafe {
-                    let stream = fmt.stream(ai);
-                    let mut codec =
-                        ffi::AvCodecCtx::open_decoder(stream).map_err(|e| e.to_string())?;
-                    (*codec.as_mut_ptr()).pkt_timebase = (*stream).time_base;
-                    let c = &*codec.as_ptr();
-                    (
-                        codec,
-                        c.sample_rate,
-                        c.ch_layout.nb_channels,
-                        c.sample_fmt,
-                        &c.ch_layout as *const av::AVChannelLayout,
-                    )
-                };
-                let swr =
-                    ffi::Swr::to_stereo_f32(layout, sample_fmt, sample_rate, output_rate as i32)
-                        .map_err(|e| e.to_string())?;
+                let codec = ffi::AvCodecCtx::open_decoder(unsafe { fmt.stream(ai) })
+                    .map_err(|e| e.to_string())?;
+                // SAFETY: use the opened decoder's output format, not the demuxer's guess.
+                let c = unsafe { &*codec.as_ptr() };
+                let sample_rate = c.sample_rate;
+                let channels = c.ch_layout.nb_channels;
+                let swr = ffi::Swr::to_stereo_f32(
+                    &c.ch_layout,
+                    c.sample_fmt,
+                    sample_rate,
+                    output_rate as i32,
+                )
+                .map_err(|e| e.to_string())?;
                 // Имя кодека и теги дорожки (панель «ⓘ»).
                 // SAFETY: валидные контекст и метаданные потока.
                 let (codec_name, tags) = unsafe {
@@ -1888,6 +1927,7 @@ fn demux_thread(
                 0.0
             },
             hw_active,
+            system_decoder,
             container: container_name(&fmt),
             vcodec: {
                 // SAFETY: валидный контекст декодера.
@@ -3094,17 +3134,28 @@ mod tests {
     #[test]
     fn paused_preroll_fits_short_packets_and_bounds_untrusted_metadata() {
         use av::AVCodecID::{AV_CODEC_ID_AAC, AV_CODEC_ID_OPUS};
-        let opus = audio_packet_capacity(AV_CODEC_ID_OPUS, 48000, 960);
+        let opus = audio_packet_capacity(AV_CODEC_ID_OPUS, 48000, 960, false);
         assert!(opus * 2500 > 2_000_000);
+        assert_eq!(opus, 1200);
+        let system = audio_packet_capacity(AV_CODEC_ID_OPUS, 48000, 960, true);
+        assert_eq!(system, 2000);
+        assert!(system * 2500 >= 2_000_000 + 32 * 1_000_000 / 24);
         assert_eq!(
-            audio_packet_capacity(AV_CODEC_ID_AAC, 48000, 1024),
+            audio_packet_capacity(AV_CODEC_ID_AAC, i32::MAX, 1, true),
+            system
+        );
+        assert_eq!(
+            audio_packet_capacity(AV_CODEC_ID_AAC, 48000, 1024, false),
             AUDIO_PKT_QUEUE
         );
         assert_eq!(
-            audio_packet_capacity(AV_CODEC_ID_AAC, 0, 0),
+            audio_packet_capacity(AV_CODEC_ID_AAC, 0, 0, false),
             AUDIO_PKT_QUEUE
         );
-        assert_eq!(audio_packet_capacity(AV_CODEC_ID_AAC, i32::MAX, 1), 1200);
+        assert_eq!(
+            audio_packet_capacity(AV_CODEC_ID_AAC, i32::MAX, 1, false),
+            1200
+        );
     }
 
     #[test]
@@ -3159,10 +3210,9 @@ mod tests {
         let mut params =
             unsafe { ffi::AvCodecParams::copy_from_stream((*stream).codecpar) }.unwrap();
         // Rawvideo has no device configuration. Open must fall back to SW.
-        let (mut decoder, configured) =
-            hwaccel::open_decoder(&mut params, &AtomicBool::new(false)).unwrap();
+        let (decoder, configured) =
+            hwaccel::open_decoder(&mut params, tb, &AtomicBool::new(false)).unwrap();
         assert!(!configured);
-        unsafe { (*decoder.as_mut_ptr()).pkt_timebase = tb };
         let (packets, input) = bounded(13);
         for i in 0..12 {
             let mut pkt = ffi::AvPacket::new();
@@ -3377,7 +3427,8 @@ mod tests {
     }
 
     /// scripts/color_fixture.py: ровно 48 кадров с известными тегами.
-    /// Без KOMA_DECODER_SW требуем успешный перенос каждого кадра.
+    /// В обычной сборке без KOMA_DECODER_SW требуется перенос каждого
+    /// кадра. Системный декодер Windows возвращает P010 в памяти CPU.
     #[test]
     #[ignore = "KOMA_REPRO_FILE from scripts/color_fixture.py; KOMA_DECODER_SW=1 or real hardware"]
     fn koma_main10_session() {
@@ -3397,7 +3448,11 @@ mod tests {
         assert_eq!(session.info.chroma, "left");
         assert_eq!(session.info.bit_depth, 10);
         assert!(session.info.file_bytes.is_some_and(|size| size > 0));
-        let expected = if hwaccel {
+        let system = hwaccel::system_decoder(av::AVCodecID::AV_CODEC_ID_HEVC).is_some();
+        let transferred = hwaccel && !system;
+        assert_eq!(session.info.system_decoder, system);
+        assert_eq!(session.info.hw_active, transferred);
+        let expected = if transferred || system {
             av::AVPixelFormat::AV_PIX_FMT_P010LE
         } else {
             av::AVPixelFormat::AV_PIX_FMT_YUV420P10LE
@@ -3412,10 +3467,10 @@ mod tests {
         {
             assert_eq!(
                 frame.pool_slot.is_some(),
-                hwaccel,
+                transferred,
                 "transfer on frame {count}"
             );
-            assert_eq!(session.hw_flag.load(Ordering::Relaxed), hwaccel);
+            assert_eq!(session.hw_flag.load(Ordering::Relaxed), transferred);
             assert!(last_pts.is_none_or(|pts| frame.pts_us > pts));
             last_pts = Some(frame.pts_us);
             // SAFETY: frame удерживает декодированный кадр и его плоскости.
@@ -3431,7 +3486,7 @@ mod tests {
             );
             assert_eq!(f.chroma_location, av::AVChromaLocation::AVCHROMA_LOC_LEFT);
             if let Some(first) = &snapshot {
-                if hwaccel {
+                if transferred || system {
                     // SAFETY: удерживаем ссылку на первый кадр после возврата слота.
                     assert_ne!(unsafe { (*first.as_ptr()).data[0] }, f.data[0]);
                 }
@@ -3443,7 +3498,9 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 48);
-        eprintln!("frames={count} hw={hwaccel} format={expected:?} BT.709 limited sRGB left");
+        eprintln!(
+            "frames={count} hw={transferred} format={expected:?} BT.709 limited sRGB left system={system}"
+        );
     }
 
     /// Минимальный тест декодера: открыть hw (или sw) декодер, подать все
@@ -3472,9 +3529,8 @@ mod tests {
             // SAFETY: параметры валидного потока.
             let mut params = unsafe { ffi::AvCodecParams::copy_from_stream((*stream).codecpar) }
                 .expect("params");
-            hwaccel::open_decoder(&mut params, &AtomicBool::new(false)).expect("hw decoder")
+            hwaccel::open_decoder(&mut params, tb, &AtomicBool::new(false)).expect("hw decoder")
         };
-        unsafe { (*codec.as_mut_ptr()).pkt_timebase = tb };
         let mut frame = ffi::AvFrame::new();
         let mut pkt = ffi::AvPacket::new();
         let mut frames = 0_u64;

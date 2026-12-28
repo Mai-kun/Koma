@@ -26,6 +26,15 @@ struct Sdr {
     transfer: &'static str,
 }
 
+// FFprobe can expose the system decoder's semi-planar output instead
+// of the bitstream parser's planar spelling. Both are 8-bit 4:2:0.
+pub(super) fn yuv420(video: &Value) -> bool {
+    video["pix_fmt"] == "yuv420p"
+        || (cfg!(all(windows, feature = "windows-system-codecs"))
+            && video["pix_fmt"] == "nv12"
+            && matches!(video["codec_name"].as_str(), Some("h264" | "hevc")))
+}
+
 fn policy(video: &Value) -> Result<Sdr> {
     let transfer = match video["color_transfer"].as_str() {
         Some("smpte2084" | "arib-std-b67") => bail!("Для PQ и HLG доступно только копирование"),
@@ -42,7 +51,7 @@ fn policy(video: &Value) -> Result<Sdr> {
         "Перекодирование поддерживает только основные цвета BT.709"
     );
     ensure!(
-        matches!(video["pix_fmt"].as_str(), Some("yuv420p" | "yuv444p"))
+        (yuv420(video) || video["pix_fmt"] == "yuv444p")
             && matches!(video["color_range"].as_str(), None | Some("unknown" | "tv")),
         "Нужно 8-битное видео YUV 4:2:0 или 4:4:4 с ограниченным диапазоном"
     );
@@ -118,8 +127,11 @@ pub(super) fn configure(
 pub(super) fn verify(video: &Value, output: &Value) -> Result<()> {
     let sdr = policy(video)?;
     check_side_data(output)?;
+    ensure!(
+        yuv420(output),
+        "Кодировщик не сохранил формат 8-битного YUV 4:2:0"
+    );
     for (field, expected) in [
-        ("pix_fmt", "yuv420p"),
         ("color_range", "tv"),
         ("color_space", sdr.matrix),
         ("color_transfer", sdr.transfer),
@@ -204,5 +216,19 @@ mod tests {
             missing.as_object_mut().unwrap().remove(field);
             assert!(verify(&src, &missing).is_err());
         }
+    }
+
+    #[test]
+    fn nv12_is_only_a_system_decoder_layout() {
+        let mut v = serde_json::json!({"pix_fmt":"nv12", "codec_name":"hevc"});
+        assert_eq!(
+            yuv420(&v),
+            cfg!(all(windows, feature = "windows-system-codecs"))
+        );
+        v["codec_name"] = "vp9".into();
+        assert!(!yuv420(&v));
+        v["codec_name"] = "hevc".into();
+        v["pix_fmt"] = "p010le".into();
+        assert!(!yuv420(&v));
     }
 }

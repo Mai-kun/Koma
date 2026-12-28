@@ -243,6 +243,27 @@ fn compute_peaks_from_samples(
     envelope.finish()
 }
 
+#[cfg(all(windows, feature = "windows-system-codecs"))]
+fn aac_peaks(
+    path: &Path,
+    num_bins: usize,
+    current: &impl Fn() -> bool,
+) -> anyhow::Result<Vec<WaveformPoint>> {
+    let mut source = crate::media::audio_dec::AacSource::open(path)?;
+    let channels = usize::from(source.format().1);
+    let mut envelope = Envelope::new(num_bins);
+    let mut pcm = Vec::new();
+    loop {
+        anyhow::ensure!(current(), "cancelled");
+        if !source.read(&mut pcm)? {
+            break;
+        }
+        envelope.extend(&pcm, channels);
+    }
+    anyhow::ensure!(envelope.frames > 0, "empty audio stream");
+    Ok(envelope.finish())
+}
+
 fn compute_waveform_peaks(
     path: &Path,
     num_bins: usize,
@@ -255,12 +276,17 @@ fn compute_waveform_peaks(
     }
 
     let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
-    let mut reader = symphonia::default::get_probe().probe(
+    let reader = symphonia::default::get_probe().probe(
         &hint,
         mss,
         FormatOptions::default(),
         MetadataOptions::default(),
-    )?;
+    );
+    #[cfg(all(windows, feature = "windows-system-codecs"))]
+    if matches!(&reader, Err(symphonia::core::errors::Error::Unsupported(_))) {
+        return aac_peaks(path, num_bins, current);
+    }
+    let mut reader = reader?;
 
     let track = reader
         .tracks()
@@ -274,6 +300,12 @@ fn compute_waveform_peaks(
         Some(CodecParameters::Audio(p)) => p,
         _ => return Err(anyhow::anyhow!("не аудиодорожка")),
     };
+
+    #[cfg(all(windows, feature = "windows-system-codecs"))]
+    if codec_params.codec == symphonia::core::codecs::audio::well_known::CODEC_ID_AAC {
+        drop(reader);
+        return aac_peaks(path, num_bins, current);
+    }
 
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())?;
@@ -306,6 +338,27 @@ fn compute_waveform_peaks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(windows, feature = "windows-system-codecs"))]
+    #[test]
+    #[ignore = "KOMA_TEST_AUDIO_DIR from wave03_fixtures.py"]
+    fn system_aac_editor_and_waveform() {
+        use crate::audio::export::decode_audio_slice;
+        use std::sync::atomic::AtomicBool;
+
+        let file = PathBuf::from(std::env::var_os("KOMA_TEST_AUDIO_DIR").unwrap()).join("03.m4a");
+        let peaks = waveform(&file, 16, || true).unwrap();
+        assert!(peaks[0].max < 0.15 && peaks[2].max > 0.3);
+        let slice = |start, end, cancel| {
+            decode_audio_slice(&file, start, end, &AtomicBool::new(cancel), |_| {})
+        };
+        let (pcm, rate, channels) = slice(0., 0.2, false).unwrap();
+        assert_eq!((rate, channels, pcm.len()), (48000, 2, 19200));
+        let (trim, _, _) = slice(0.1, 0.2, false).unwrap();
+        assert_eq!(trim, pcm[9600..]);
+        assert!(slice(0., 0.1, true).is_err());
+        assert!(slice(0., 1000., false).is_err());
+    }
 
     #[test]
     fn test_peaks_from_silence() {

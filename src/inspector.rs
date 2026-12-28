@@ -318,6 +318,8 @@ fn build_info_rows(
                 if let Some(hw) = video_hw {
                     let status = if shown_pix_fmt.is_none() {
                         "ожидание кадра".to_owned()
+                    } else if v.system_decoder {
+                        "Windows Media Foundation (кадры в ОЗУ)".to_owned()
                     } else if !hw && v.hw_requested {
                         "Software (переход с HW)".to_owned()
                     } else {
