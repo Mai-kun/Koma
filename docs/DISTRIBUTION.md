@@ -6,6 +6,10 @@ Koma uses the Cargo package version, identifier org.koma.Koma and the existing p
 
 ## Windows x64
 
+1. Download the [RC2 setup](https://github.com/Mai-kun/Koma/releases/download/v0.1.1-rc.2/Koma-0.1.1-rc.2-windows-x64-setup.exe) from [GitHub Releases](https://github.com/Mai-kun/Koma/releases/tag/v0.1.1-rc.2). See the [verification record](TESTING.md#published-windows-preview). No Authenticode signature is provided. Respect any Windows security restrictions.
+2. Select Images, Audio and Video as desired. To choose defaults, use the installer option or press C in Koma, open General (Общие) and click Сделать Koma приложением по умолчанию. Confirm the desired file types in Windows.
+3. Scroll to Обновления Koma in General. Fresh installations use Предварительный (RC) and Автоустановка при выходе. Existing users can select these explicitly, choose notifications only or use manual checks. Leave Koma open for the check and download. Close normally after saving work and finishing exports. Reopen to check the version.
+
 Use Windows 10 build 19041 or newer as the intended baseline, with the x64 Visual C++ v14 runtime, .NET Framework 4.8, a compatible OpenGL driver. The minimum OS is a packaging policy, not a tested minimum. Windows system components and redistributables must be supplied by a trusted platform or vendor installation. Do not copy DLLs from another PC.
 
 - For an installed profile, run setup as the user, with all Koma windows closed. It targets LocalAppData/Programs/Koma and creates a Start Menu shortcut. Desktop and file type groups are selectable. Setup can launch Koma Settings to choose an update policy. For fresh profiles setup enables automatic checks, downloads and installation on normal exit. Existing preferences take precedence.

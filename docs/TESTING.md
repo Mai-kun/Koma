@@ -299,3 +299,14 @@ Test installer provenance with the [independent verifier](RELEASING.md#installer
 ## Windows codec qualification
 
 Run the system and reference builds in separate prefixes. Use `python -B scripts/check_system_video.py REF_TOOLS SYSTEM_TOOLS SHORT_FIXTURE ...` for timestamped synthetic AVC and HEVC fixtures. Compare every frame hash, dimensions, time base and stream tags. Check a long raw Annex B input separately by counting frames through EOF. Run scripts/check_video_controls.py with --system for the actual Media Foundation NV12 path. Run the existing media checks and the system_aac_editor_and_waveform ignored test on isolated audio fixtures. Keep separate results for reference D3D11VA and system CPU transfer. Inspect both codec registries in the extracted ZIP and repeat media tests in a clean Windows guest.
+
+## Published Windows Preview
+
+Both protected Windows x64 tag builds passed the system-profile gates including 422 default Rust tests, 55 Python regressions and package assembly. The release manager verified GitHub Artifact Attestations on the hosted setup, draft and anonymous download against the approved workflow, tag, digest and full commit. Both release manifests carry production RSA signatures. Each release includes its own corresponding source, checksums and notices.
+
+| Release | Commit | Setup SHA-256 |
+|---|---|---|
+| [RC1](https://github.com/Mai-kun/Koma/releases/tag/v0.1.1-rc.1) · [run](https://github.com/Mai-kun/Koma/actions/runs/52319272322) | a1016f694846400627e9eadf49ca08ca52636449 | 8ab4aeb2915299d2e8cd43a4e0046f65d819327cf65113c898591972921a55e5 |
+| [RC2](https://github.com/Mai-kun/Koma/releases/tag/v0.1.1-rc.2) · [run](https://github.com/Mai-kun/Koma/actions/runs/52329419483) | f8e7712a8c9eb25783acbae304b060d32f903dd5 | 582e4e6199c764e5f3cda4de5ea3a681b1a2e7c399de501c8af957cdb0b6405d |
+
+A fresh online Windows Sandbox used the Microsoft VC++ x64 prerequisite and downloaded RC1 directly from GitHub with no account, developer credentials or signing key. Windows showed an unknown-publisher warning. The installed client retained the defaults on a synthetic profile. On its first due check after RC2 publication, it fetched the exact attested installer and upgraded after a normal close. The next launch retained the volume, shortcut, EQ preset, five history entries, input hashes and associations. Windows Shell Open invoked installed Koma for PNG, FLAC and MP4 before and after the upgrade. Uninstall preserved the profile. This covers one Windows environment. Other default applications were not overwritten, and the test did not simulate user consent. The Windows Sandbox installation lacked HEVC in the separate offline qualification. See [codec limits](WINDOWS_CODECS.md).

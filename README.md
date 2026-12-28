@@ -1,5 +1,9 @@
 # Koma
 
+[Download Windows x64 Preview 0.1.1-rc.2](https://github.com/Mai-kun/Koma/releases/download/v0.1.1-rc.2/Koma-0.1.1-rc.2-windows-x64-setup.exe) · [Release notes, checksums and source](https://github.com/Mai-kun/Koma/releases/tag/v0.1.1-rc.2) · [Installation and system requirements](docs/DISTRIBUTION.md)
+
+The installer has verified GitHub build provenance. Windows may warn or block installation because this Preview has no Authenticode signature. Respect Windows security policy. A fresh installed profile follows Preview and installs authenticated updates on normal exit.
+
 [Wave 06](docs/WAVE-06.md) records Windows performance, export and reliability checks. Complex SDR grades can still be slow. Controlled performance and native Linux release checks remain open.
 
 Koma is a Rust desktop media player with a Slint interface. It displays images, plays audio and video, and includes image adjustments, audio tools, subtitles, PNG video snapshots and video trimming and conversion. The executable is named `media-player`.

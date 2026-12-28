@@ -1,6 +1,6 @@
 # Windows updates
 
-A first release needs a downloadable installer, working authenticated updates and Windows Default Apps integration. The owner approved Mai-kun/Koma as the sole public source and release repository, conditional on clearance. The repository is public. An empty public feed cannot establish an installed upgrade. Every packaged helper must include the approved production public verifier. Missing trust fails before network access. Changing the repository requires changing both the verifier and the release process and shipping a newly trusted client. Never ship a shared token.
+A first release needs a downloadable installer, working authenticated updates and Windows Default Apps integration. The owner approved Mai-kun/Koma as the sole public source and release repository, conditional on clearance. The repository is public. The [published RC1 to RC2 upgrade](TESTING.md#published-windows-preview) passed on an independent Sandbox client. Every packaged helper must include the approved production public verifier. Missing trust fails before network access. Changing the repository requires changing both the verifier and the release process and shipping a newly trusted client. Never ship a shared token.
 
 ## Controls and shutdown
 

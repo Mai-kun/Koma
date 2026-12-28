@@ -2,6 +2,8 @@
 
 ## Windows Preview qualification
 
+[RC1 and RC2](TESTING.md#published-windows-preview) shipped as Windows x64 prereleases. The installed RC1 client upgraded automatically from the anonymous public feed and retained its user data. Windows Shell opening passed in the guest. Switching an existing user’s default choices remains a Windows consent step. Stable release and Linux desktop qualification remain open.
+
 The public Windows x64 profile uses installed Media Foundation codecs for AVC, HEVC and AAC. A compatible HEVC component is optional. [Compatibility and limits](WINDOWS_CODECS.md) distinguish this profile from development and Linux. The owner accepted the identified residual distribution risk for this exact Preview configuration. Preserve the [release controls](RELEASING.md) and ship matching source.
 
 The qualification machine passed frame and timestamp comparisons, the Main 10 underlay and snapshot checks, VFR stepping, AAC editing and twelve export pairs. Two HE-AAC samples with unspecified channel configurations were rejected. Keep installer provenance, clean installation, actual Default Apps consent, anonymous signed upgrades and stable acceptance separate. Existing performance targets, device loss, physical timing, long-session and native Linux desktop checks remain open.
