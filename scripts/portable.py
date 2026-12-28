@@ -23,8 +23,8 @@ file onto the window. Press C to open Settings. Under General, choose Default Ap
 the desired file types in Windows. Setup registers selected groups.
 
 New installed profiles check GitHub daily, download verified updates and
-install at safe exit. RC builds use Preview. Choose Manual or Notify in
-Settings to opt out. Installation requires the installed version.
+install on safe exit. Choose manual checks or notifications only in Settings
+to opt out of automatic downloads. Portable copies require manual updates.
 Use disposable copies when testing edits.
 
 Requires a working OpenGL driver{vulkan} and Microsoft Visual C++

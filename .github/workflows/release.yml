@@ -4,7 +4,9 @@ on:
     inputs:
       channel:
         type: choice
+        description: Numeric releases use stable. Preview requires separate authorization.
         options: [stable, preview]
+        default: stable
         required: true
       authorize_draft:
         description: Authorize a draft after owner licensing and artifact review

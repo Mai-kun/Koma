@@ -67,6 +67,8 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(len((self.root / "valid/SHA256SUMS.txt").read_bytes().splitlines()), 6)
         self.assertEqual(manifest["sha256"], sha256(self.setup))
         self.assertEqual(manifest["channel"], self.channel)
+        self.assertEqual(manifest["version"], self.version)
+        self.assertEqual(manifest["installer"], f"Koma-{self.version}-windows-x64-setup.exe")
         notes = (self.root / "valid/NOTES.md").read_text("utf8")
         for expected in [sha256(self.setup), "Mai-kun/Koma/.github/workflows/release.yml",
                          "refs/tags/v" + self.version, self.rev, "Smart App Control"]:

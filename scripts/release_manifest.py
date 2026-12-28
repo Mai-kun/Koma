@@ -102,11 +102,15 @@ def prepare(candidate, out, revision, channel, tag, *, require_public=False):
               "depend on installed encoders and graphics drivers." if system else "")
     notes = f"""Koma {version} · {channel} · {revision}
 
+Koma is an actively developed 0.x application. Performance and long-session
+reliability qualification remain open. Regular updates use numeric versions.
+Existing Preview clients receive numeric releases with their chosen update policy.
+
 Windows x64, build 19041 or newer. Requires .NET Framework 4.8, Microsoft
 VC++ v14 x64 runtime and OpenGL drivers. The per-user setup
 supports upgrades. Windows requires consent for final default selection.
 New installations check daily, download verified updates and install on
-safe exit. Release candidates follow Preview. Change this in Settings.
+safe exit. Choose manual checks or notifications only in Settings to opt out.
 The portable ZIP runs without installation. The tools folder contains\nFFmpeg and FFprobe for local export. See the notices and
 BUILD-INFO.json inside the package for runtime details.
 {codecs}
