@@ -77,9 +77,13 @@ if ((Get-Content -Raw -LiteralPath "$Out/pe.json" | ConvertFrom-Json).codec_prof
         Set-Content -LiteralPath "$Out/codec-audit.json" -Encoding utf8NoBOM
     if ($LASTEXITCODE -ne 0) { throw 'Codec registry verification failed' }
 }
+$wpf = Join-Path (Split-Path $csc) 'WPF'
 $setup = $compiler + @('/target:winexe','/r:System.Drawing.dll','/r:System.IO.Compression.dll',
-    '/r:Microsoft.CSharp.dll','packaging/windows/Setup.cs','packaging/windows/Shell.cs')
-Invoke-KomaBuild $csc ($setup + "/out:$Out/Uninstall.exe")
+    '/r:Microsoft.CSharp.dll','/codepage:65001','/r:System.Xaml.dll',"/r:$wpf/WindowsBase.dll",
+    "/r:$wpf/PresentationCore.dll","/r:$wpf/PresentationFramework.dll",'/win32manifest:packaging/windows/Setup.manifest',
+    '/resource:packaging/windows/SetupStyles.xaml,styles','packaging/windows/Setup.cs','packaging/windows/Shell.cs',
+    'packaging/windows/SetupWindow.cs','packaging/windows/SetupText.cs')
+Invoke-KomaBuild $csc ($setup + @('/define:UNINSTALLER',"/out:$Out/Uninstall.exe"))
 Invoke-KomaBuild $csc ($setup + @("/resource:$Out/Koma-windows-x64-portable-$short.zip,payload",
     "/resource:$Out/Uninstall.exe,uninstaller","/out:$Out/Koma-windows-x64-setup-$short.exe"))
 Get-FileHash -LiteralPath "$Out/Koma-windows-x64-setup-$short.exe","$Out/Koma-windows-x64-portable-$short.zip"

@@ -3,7 +3,6 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Drawing;
 using System.IO;
 using System.IO.Compression;
 using System.Reflection;
@@ -12,18 +11,64 @@ using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
-using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Koma Setup")]
 [assembly: AssemblyProduct("Koma")]
-static class Setup
+static partial class Setup
 {
     const string Manifest = "MANIFEST.sha256", Marker = ".koma-install.json", Uninstaller = "Uninstall.exe";
     static readonly Assembly Self = Assembly.GetExecutingAssembly();
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
     static string parent, target, previous;
-    static bool settings, silent, sandbox, remove, restart, fail, failExtraction, failLaunch, desktop, images, audio, video, defaults;
+    static bool silent, sandbox, remove, restart, fail, failExtraction, failLaunch, desktop, images, audio, video;
+
+    // A single worker owns an operation. The UI can request cancellation until
+    // the first irreversible change. Cleanup and rollback are never cancellable.
+    sealed class Operation
+    {
+        int state; // 0 preparing, 1 cancelled, 2 committing
+        public Receipt Expected;
+        public Action<string, int> Progress = delegate {};
+        public bool Cancel() { return Interlocked.CompareExchange(ref state, 1, 0) == 0; }
+        public bool Cancellable { get { return Volatile.Read(ref state) == 0; } }
+        public void Check()
+        {
+            if (Volatile.Read(ref state) == 1) throw new OperationCanceledException();
+        }
+        public void Commit()
+        {
+            Interlocked.CompareExchange(ref state, 2, 0);
+            Check();
+        }
+        public void Phase(string key) { Progress(key, -1); }
+        long bytes, total;
+        int last = -1;
+        public void Measure(ZipArchive zip)
+        {
+            foreach (var e in zip.Entries)
+            {
+                Require(e.Length >= 0 && e.Length <= 1024L * 1024 * 1024 - total, "Invalid installer entry.");
+                total += e.Length;
+            }
+            Require(total > 0, "Empty package.");
+        }
+        public void Added(int count)
+        {
+            bytes += count;
+            int value = (int)(100 * bytes / total);
+            if (value != last) Progress("Extracting", last = value);
+        }
+    }
+
+    sealed class SetupFailure : Exception
+    {
+        public readonly string Key;
+        public SetupFailure(string key, Exception cause = null) : base(key, cause) { Key = key; }
+    }
+
+    static Operation work = new Operation();
+    static string Version { get { return Self.GetCustomAttribute<AssemblyInformationalVersionAttribute>().InformationalVersion; } }
 
     public sealed class Receipt
     {
@@ -57,23 +102,18 @@ static class Setup
 
     static void CheckPrerequisites(bool simulateMissingRuntime)
     {
+        work.Phase("Checking");
         int build;
         var installed = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
                                           "CurrentBuildNumber", null) as string;
-        Require(Environment.Is64BitOperatingSystem && Int32.TryParse(installed, out build) && build >= 19041,
-            "Koma needs Windows 10 x64 build 19041 or newer. Check Windows Update.");
+        if (!Environment.Is64BitOperatingSystem || !Int32.TryParse(installed, out build) || build < 19041)
+            throw new SetupFailure("MissingWindows");
         object release = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full",
                                            "Release", null);
-        Require(release is int && (int)release >= 528040,
-            "Install or repair Microsoft .NET Framework 4.8 or newer via Windows Update, then run setup again.");
-        if (simulateMissingRuntime || !SystemLibrary("vcruntime140.dll"))
-        {
-            const string message = "Install or repair the Microsoft Visual C++ v14 x64 Redistributable, then run setup again.";
-            throw new InvalidOperationException(message + "\n" + Redistributable);
-        }
-        Require(SystemLibrary("opengl32.dll") && (!NeedsVulkan() || SystemLibrary("vulkan-1.dll")),
-            "A required graphics loader is missing. Install the latest graphics driver from Windows Update " +
-            "or your graphics card manufacturer, then run setup again.");
+        if (!(release is int) || (int)release < 528040) throw new SetupFailure("MissingNet");
+        if (simulateMissingRuntime || !SystemLibrary("vcruntime140.dll")) throw new SetupFailure("MissingVC");
+        if (!SystemLibrary("opengl32.dll") || (NeedsVulkan() && !SystemLibrary("vulkan-1.dll")))
+            throw new SetupFailure("MissingGraphics");
     }
 
     // Read the embedded audit before touching a previous installation. Legacy
@@ -227,7 +267,7 @@ static class Setup
         RemoveEmptyDirectories(root);
     }
 
-    static void WriteNew(Stream input, string path, long length, Dictionary<string,string> created)
+    static void WriteNew(Stream input, string path, long length, Dictionary<string,string> created, bool measure = false)
     {
         var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         try
@@ -238,9 +278,11 @@ static class Setup
                 int n;
                 while ((n = input.Read(buffer, 0, buffer.Length)) != 0)
                 {
+                    work.Check();
                     length -= n;
                     Require(length >= 0, "Oversized installer entry.");
                     output.Write(buffer, 0, n);
+                    if (measure) work.Added(n);
                 }
                 Require(length == 0, "Truncated installer entry.");
             }
@@ -281,6 +323,7 @@ static class Setup
         using (var zip = new ZipArchive(data, ZipArchiveMode.Read))
         {
             Require(zip.Entries.Count <= 4096, "Invalid installer entry count.");
+            work.Measure(zip);
             bool hasTools = zip.GetEntry("Koma/tools/ffmpeg.exe") != null;
             foreach (var entry in zip.Entries)
             {
@@ -292,11 +335,12 @@ static class Setup
                 Plain(stage);
                 string path = Path.Combine(stage, name);
                 if (name.Contains("/")) Plain(Directory.CreateDirectory(Path.GetDirectoryName(path)).FullName);
-                using (var input = entry.Open()) WriteNew(input, path, entry.Length, created);
+                using (var input = entry.Open()) WriteNew(input, path, entry.Length, created, true);
                 if (failExtraction && (!hasTools || name.StartsWith("tools/", StringComparison.Ordinal)))
                     throw new IOException("Simulated extraction failure.");
             }
         }
+        work.Phase("Verifying");
         string helper = Path.Combine(stage, Uninstaller);
         using (var data = Self.GetManifestResourceStream("uninstaller")) WriteNew(data, helper, data.Length, created);
         var receipt = new Receipt {
@@ -306,10 +350,18 @@ static class Setup
         };
         using (var data = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(Json.Serialize(receipt))))
             WriteNew(data, Path.Combine(stage, Marker), data.Length, created);
+        Require(receipt.version == Version, "Incorrect payload version.");
         return Verify(stage);
     }
 
     static void Closed(string dir)
+    {
+        try { CheckClosed(dir); }
+        catch (IOException e) { throw new SetupFailure("Running", e); }
+        catch (UnauthorizedAccessException e) { throw new SetupFailure("Running", e); }
+    }
+
+    static void CheckClosed(string dir)
     {
         // A mapped executable cannot be opened for writing. Do not stop other processes.
         using (File.Open(Path.Combine(dir, "Koma.exe"), FileMode.Open, FileAccess.ReadWrite, FileShare.None)) {}
@@ -343,21 +395,39 @@ static class Setup
 
     static void Apply(bool updating)
     {
+        work.Check();
+        work.Phase("Verifying");
         CheckParent();
         Directory.CreateDirectory(parent);
-        // An interrupted swap may have moved the previous install out of the way.
-        if (Directory.Exists(previous))
-        {
-            Verify(previous);
-            Closed(previous);
-            if (!Directory.Exists(target)) RestorePredecessor(false);
-        }
         Receipt old = Directory.Exists(target) ? Verify(target) : null;
+        Receipt backup = Directory.Exists(previous) ? Verify(previous) : null;
+        if (!silent)
+        {
+            var actual = old ?? backup;
+            var expected = work.Expected;
+            if (actual == null ? expected != null : expected == null || actual.version != expected.version ||
+                actual.manifest != expected.manifest || actual.uninstaller != expected.uninstaller)
+                throw new SetupFailure("Changed");
+        }
+        // An interrupted swap may have moved the previous install out of the way.
+        if (backup != null)
+        {
+            Closed(previous);
+            if (old == null)
+            {
+                work.Commit();
+                work.Phase("Recovering");
+                try { RestorePredecessor(false); old = Verify(target); }
+                catch (Exception e) { throw new SetupFailure("RecoveryFailed", e); }
+            }
+        }
         Require(!updating || old != null, "Installation was removed. Run setup manually.");
         if (old != null) Closed(target);
         if (remove)
         {
             Require(old != null, "Koma is not installed.");
+            work.Commit();
+            work.Phase("Removing");
             if (!sandbox) Shell.Remove(target);
             if (Directory.Exists(previous)) Retire(previous);
             Retire(target);
@@ -371,13 +441,16 @@ static class Setup
             video |= old.video;
         }
         string stage = Path.Combine(parent, "Koma-stage-" + Guid.NewGuid().ToString("N"));
+        work.Check();
         var next = Extract(stage);
         try
         {
+            work.Commit();
+            work.Phase("Installing");
             if (old != null)
             {
                 int order = SemVer.Compare(next.version, old.version);
-                Require(order >= 0, "Cannot downgrade Koma.");
+                if (order < 0) throw new SetupFailure("Downgrade");
                 Require(!updating || order > 0, "This version is already installed.");
                 if (Directory.Exists(previous)) Retire(previous);
                 Closed(target);
@@ -392,21 +465,26 @@ static class Setup
                 if (fail) throw new IOException("Simulated interrupted installation.");
                 if (!sandbox)
                 {
-                    Shell.Install(target, next.version, desktop, images, audio, video, defaults, old != null, undo);
+                    work.Phase("Registering");
+                    try { Shell.Install(target, next.version, desktop, images, audio, video, old != null, undo); }
+                    catch (IOException e) { throw new SetupFailure("Conflict", e); }
                 }
-                if (restart)
-                {
-                    Launch(settings);
-                }
+                work.Phase("Finalizing");
+                if (restart) Launch(false);
             }
             catch
             {
-                try { Shell.Rollback(undo); }
-                finally
+                work.Phase("Recovering");
+                try
                 {
-                    if (published) Directory.Move(target, stage);
-                    if (old != null) RestorePredecessor(fail);
+                    try { Shell.Rollback(undo); }
+                    finally
+                    {
+                        if (published) Directory.Move(target, stage);
+                        if (old != null) RestorePredecessor(fail);
+                    }
                 }
+                catch (Exception e) { throw new SetupFailure("RecoveryFailed", e); }
                 throw;
             }
         }
@@ -437,65 +515,9 @@ static class Setup
         bool acquired;
         using (var gate = new Mutex(true, @"Local\org.koma.Koma.Setup", out acquired))
         {
-            Require(acquired, "Another Koma installation is in progress.");
+            if (!acquired) throw new SetupFailure("Busy");
             try { Apply(updating); }
             finally { gate.ReleaseMutex(); }
-        }
-    }
-
-    static bool Confirm()
-    {
-        bool upgrade = Directory.Exists(target) || Directory.Exists(previous);
-        string verb = remove ? "Uninstall" : upgrade ? "Upgrade" : "Install";
-        using (var form = new Form {
-            Text = "Koma Setup", Icon = Icon.ExtractAssociatedIcon(Self.Location),
-            StartPosition = FormStartPosition.CenterScreen, FormBorderStyle = FormBorderStyle.FixedDialog,
-            MinimizeBox = false, MaximizeBox = false, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink
-        })
-        {
-            var page = new FlowLayoutPanel { AutoSize = true, Padding = new Padding(18),
-                FlowDirection = FlowDirection.TopDown, WrapContents = false };
-            form.Controls.Add(page);
-            page.Controls.Add(new Label { AutoSize = true, Font = new Font("Segoe UI", 16),
-                Text = verb + " Koma for this account" });
-            page.Controls.Add(new Label { Text = target, AutoSize = true, UseMnemonic = false });
-            page.Controls.Add(new Label { AutoSize = true, Text = remove
-                ? "Your media, history and preferences will be preserved."
-                : "Close all Koma windows first. Your preferences will be preserved." });
-            string[] labels = { "Create a desktop shortcut", "Images", "Audio", "Video",
-                "Open Windows Settings to confirm default apps", "Launch Koma after setup", "Open Koma settings to review automatic updates" };
-            var choices = new CheckBox[labels.Length];
-            if (!remove && !sandbox)
-                for (int i = 0; i < labels.Length; ++i)
-                {
-                    if (i == 1) page.Controls.Add(new Label { AutoSize = true, Text = upgrade
-                        ? "Add to Open With and Default Apps. Existing registrations stay enabled."
-                        : "Register Koma for Open With and Default Apps" });
-                    if (i == 6) page.Controls.Add(new Label { AutoSize = true,
-                        Text = "New profiles download verified updates automatically and install on safe exit.\n" +
-                               "Existing update preferences stay unchanged." });
-                    choices[i] = new CheckBox { AutoSize = true, Text = labels[i], Checked = !upgrade && i >= 1 && i <= 3 };
-                    page.Controls.Add(choices[i]);
-                }
-            var buttons = new FlowLayoutPanel { AutoSize = true };
-            var accept = new Button { AutoSize = true, Text = verb, DialogResult = DialogResult.OK };
-            var cancel = new Button { AutoSize = true, Text = "Cancel", DialogResult = DialogResult.Cancel };
-            buttons.Controls.Add(accept);
-            buttons.Controls.Add(cancel);
-            form.CancelButton = cancel;
-            page.Controls.Add(buttons);
-            if (form.ShowDialog() != DialogResult.OK) return false;
-            if (!remove && !sandbox)
-            {
-                desktop = choices[0].Checked;
-                images = choices[1].Checked;
-                audio = choices[2].Checked;
-                video = choices[3].Checked;
-                defaults = choices[4].Checked;
-                settings = choices[6].Checked;
-                restart = choices[5].Checked || settings;
-            }
-            return true;
         }
     }
 
@@ -531,9 +553,14 @@ static class Setup
                 }
             Require(!(fail || failExtraction || failLaunch || testPrerequisites || missingRuntime) || sandbox,
                     "Diagnostics require a test directory.");
-            if (Self.GetManifestResourceInfo("payload") == null) remove = true;
+#if UNINSTALLER
+            remove = true;
+#else
+            Require(Self.GetManifestResourceInfo("payload") != null && Self.GetManifestResourceInfo("uninstaller") != null,
+                    "Missing installer resources.");
+#endif
             Require(!remove || !(testPrerequisites || missingRuntime), "Use setup to test prerequisites.");
-            if (!remove) CheckPrerequisites(missingRuntime);
+            if (!remove && (silent || testPrerequisites)) CheckPrerequisites(missingRuntime);
             if (testPrerequisites) return 0;
             target = Path.Combine(parent, "Koma");
             previous = Path.Combine(parent, "Koma.previous");
@@ -546,7 +573,6 @@ static class Setup
                 }
                 catch (ArgumentException) {} // Already exited.
             }
-            Application.EnableVisualStyles();
             // A running image cannot delete itself. Relaunch the small helper from a
             // unique temporary file, outside the installation, before touching it.
             if (remove && String.Equals(Self.Location, Path.Combine(target, Uninstaller), StringComparison.OrdinalIgnoreCase))
@@ -558,21 +584,13 @@ static class Setup
                 Process.Start(new ProcessStartInfo(helper, options) { WorkingDirectory = Path.GetTempPath(), UseShellExecute = false });
                 return 0;
             }
-            if (!silent && !Confirm()) return 2;
+            if (!silent) return new SetupWindow().Run(missingRuntime, helperPid != 0);
             Execute(helperPid != 0);
-            if (!silent) MessageBox.Show(remove ? "Koma was removed." : "Koma is installed.", "Koma Setup");
             return 0;
         }
         catch (Exception e)
         {
-            if (silent) return 1;
-            if (!sandbox && e.Message.EndsWith(Redistributable, StringComparison.Ordinal))
-            {
-                if (MessageBox.Show(e.Message + "\n\nOpen the Microsoft download in your browser?",
-                        "Koma Setup", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
-                    Process.Start(new ProcessStartInfo(Redistributable) { UseShellExecute = true });
-            }
-            else MessageBox.Show(e.Message, "Koma Setup", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (!silent) SetupWindow.Report(e);
             return 1;
         }
     }

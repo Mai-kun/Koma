@@ -201,7 +201,7 @@ internal static class Shell
     }
 
     internal static void Install(string dir, string version, bool desktop, bool images,
-        bool audio, bool video, bool defaults, bool upgrade, Stack<Action> undo)
+        bool audio, bool video, bool upgrade, Stack<Action> undo)
     {
         // Check for conflicting shortcuts before making any shell changes.
         Shortcut(Environment.SpecialFolder.Programs, dir, false, upgrade);
@@ -210,18 +210,16 @@ internal static class Shell
         Shortcut(Environment.SpecialFolder.Programs, dir, false, upgrade, undo);
         if (desktop) Shortcut(Environment.SpecialFolder.DesktopDirectory, dir, false, upgrade, undo);
         SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero);
-        if (defaults)
+    }
+
+    internal static void OpenDefaults(bool registered)
+    {
+        if (registered)
         {
-            try { Process.Start(images || audio || video ? "ms-settings:defaultapps?registeredAppUser=" + Id : "ms-settings:defaultapps"); }
-            catch (System.ComponentModel.Win32Exception)
-            {
-                try { Process.Start("ms-settings:defaultapps"); }
-                catch (System.ComponentModel.Win32Exception)
-                {
-                    System.Windows.Forms.MessageBox.Show("Choose Koma in Windows Settings under Apps, Default apps.");
-                }
-            }
+            try { Process.Start("ms-settings:defaultapps?registeredAppUser=" + Id); return; }
+            catch (System.ComponentModel.Win32Exception) {}
         }
+        Process.Start("ms-settings:defaultapps");
     }
 
     internal static void Remove(string dir)
