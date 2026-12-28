@@ -3,6 +3,10 @@
 
 component WindowButton inherits Rectangle {
     in property <string> label;
+    in property <string> description;
+    accessible-role: button;
+    accessible-label: root.description;
+    accessible-action-default => { root.clicked(); }
     in property <color> hover-color: #ffffff14;
     callback clicked();
 
@@ -47,12 +51,12 @@ export component TitleBar inherits Rectangle {
     TouchArea {
         property <bool> dragging: false;
         pointer-event(ev) => {
-            if ev.kind == PointerEventKind.up {
+            if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
                 self.dragging = false;
             }
         }
         moved => {
-            if !self.dragging {
+            if self.pressed && !self.dragging {
                 self.dragging = true;
                 root.start-drag();
             }
@@ -74,10 +78,11 @@ export component TitleBar inherits Rectangle {
             horizontal-stretch: 1;
         }
 
-        WindowButton { label: "_"; clicked => root.minimize-requested(); }
-        WindowButton { label: "□"; clicked => root.maximize-requested(); }
+        WindowButton { label: "−"; description: "Свернуть"; clicked => root.minimize-requested(); }
+        WindowButton { label: "□"; description: "Развернуть или восстановить"; clicked => root.maximize-requested(); }
         WindowButton {
             label: "×";
+            description: "Закрыть";
             hover-color: #e0555555;
             clicked => root.close-requested();
         }

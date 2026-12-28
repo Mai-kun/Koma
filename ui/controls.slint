@@ -1,0 +1,110 @@
+// Dimensions are logical pixels. Slint applies monitor scaling when rasterizing.
+import { Shortcuts } from "shortcuts.slint";
+
+export global Design {
+    in property <int> zoom-index;
+    out property <float> scale: self.zoom-index == 3 ? 1.5
+        : self.zoom-index == 2 ? 1.25 : self.zoom-index == 1 ? 1.1 : 1;
+    out property <length> body: 15px * self.scale;
+    out property <length> note: 14px * self.scale;
+    out property <length> section: 17px * self.scale;
+    out property <length> title: 24px * self.scale;
+    out property <length> control: 40px * self.scale;
+    out property <length> radius: 8px * self.scale;
+    out property <length> gap: 8px * self.scale;
+    out property <length> icon: 20px * self.scale;
+
+    out property <color> text: #f2f5ff;
+    out property <color> muted: #b4bfd6;
+    out property <color> accent: #9dbfff;
+    out property <color> panel: #141722;
+    out property <color> surface: #202636;
+    out property <color> line: #39445b;
+    out property <color> focus: #8bf3de;
+    out property <color> blue: #8ab1ff;
+}
+
+export component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <string> description: root.label;
+    in property <image> icon;
+    in property <bool> show-icon: false;
+    in property <bool> enabled: true;
+    in property <bool> danger: false;
+    in property <bool> active: false;
+    in property <bool> primary: false;
+    callback clicked();
+
+    property <length> glyph: root.show-icon ? Design.icon : 0px;
+    property <length> leading: root.glyph + (root.show-icon && root.label != "" ? Design.gap : 0px);
+    property <color> ink: !root.enabled ? #939db3 : root.primary ? #10192b
+        : root.danger ? #ffb6bc : root.active ? Design.accent : Design.text;
+
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    min-width: 0px;
+    preferred-width: caption.preferred-width + root.leading + 3 * Design.gap;
+    preferred-height: Design.control;
+    border-radius: Design.radius;
+    background: !root.enabled ? #1b202e
+        : root.primary ? (hit.pressed ? #7398dc : hit.has-hover ? #a4c3ff : Design.blue)
+        : root.danger && hit.has-hover ? (hit.pressed ? #45202e : #532938)
+        : hit.pressed ? #323f58 : root.active ? #25395c
+        : hit.has-hover ? #2b3348 : Design.surface;
+    border-width: nav.has-focus ? 2px : 1px;
+    border-color: nav.has-focus ? Design.focus : !root.enabled ? #303748
+        : root.primary ? transparent : root.danger && hit.has-hover ? #ee8491
+        : root.active ? Design.blue : hit.has-hover ? #657ca8 : Design.line;
+
+    accessible-role: button;
+    accessible-label: root.description;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    forward-focus: nav;
+
+    nav := FocusScope {
+        enabled: root.enabled && !Shortcuts.recording;
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == " " {
+                if !ev.repeat { root.clicked(); }
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    // Center one content group. Both elements center on the same axis,
+    // so the icon never inherits top alignment from a horizontal layout.
+    Rectangle {
+        width: min(root.leading + caption.preferred-width, max(0px, root.width - 2 * Design.gap));
+        height: root.height;
+        x: (root.width - self.width) / 2;
+        if root.show-icon: Image {
+            source: root.icon;
+            width: min(parent.width, root.glyph);
+            height: self.width;
+            y: (parent.height - self.height) / 2;
+            image-fit: contain;
+            colorize: root.ink;
+            accessible-role: none;
+        }
+        caption := Text {
+            x: root.leading;
+            width: max(0px, parent.width - root.leading);
+            height: parent.height;
+            text: root.label;
+            color: root.ink;
+            font-size: Design.body;
+            font-weight: root.primary || root.active ? 600 : 400;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}

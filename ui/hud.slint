@@ -1,3 +1,4 @@
+import { Design, ActionButton } from "controls.slint";
 import { Shortcuts } from "shortcuts.slint";
 
 // HUD: оверлей поверх кадра libplacebo. При пустом состоянии - заглушка
@@ -93,99 +94,86 @@ export component Hud inherits Rectangle {
     // HUD: прозрачный контейнер элементов управления поверх рендера libplacebo.
     background: transparent;
 
+    in property <bool> actions-enabled;
     if !root.has-media: Rectangle {
         width: 100%;
         height: 100%;
-        background: #14161f;
+        background: #11141d;
 
         VerticalLayout {
             alignment: center;
-            spacing: 14px;
-            padding: root.width < 350px ? 12px : 24px;
+            spacing: root.height < 320px * Design.scale ? Design.gap : 2 * Design.gap;
+            padding-left: 12px;
+            padding-right: 12px;
 
-            Text {
-                text: "Koma";
-                font-size: 26px;
-                font-weight: 700;
-                color: #e8e8f0;
-                horizontal-alignment: center;
+            if root.height >= 170px * Design.scale: HorizontalLayout {
+                alignment: center;
+                spacing: 12px * Design.scale;
+                height: root.height < 320px * Design.scale ? 40px * Design.scale : 60px * Design.scale;
+                Image {
+                    source: @image-url("../packaging/assets/Koma.svg");
+                    width: parent.height;
+                    height: parent.height;
+                    accessible-role: none;
+                }
+                Text {
+                    text: "Koma";
+                    font-size: root.height < 320px * Design.scale ? Design.title : 34px * Design.scale;
+                    font-weight: 600;
+                    color: Design.text;
+                    vertical-alignment: center;
+                }
             }
 
-            Text {
-                text: "Перетащите в окно изображение, аудио или видео";
-                font-size: 14px;
-                color: #9a9aa8;
+            if root.height >= 270px * Design.scale: Text {
+                text: "Перетащите сюда изображение, аудио или видео";
+                font-size: Design.body;
+                color: Design.muted;
                 horizontal-alignment: center;
                 wrap: word-wrap;
             }
 
-            // Кнопка ровно по центру: без HorizontalLayout fixed-ширина
-            // элемента раскладывается в ячейке layout'а не по центру.
-            HorizontalLayout {
-                alignment: center;
+            actions := Rectangle {
+                property <bool> stacked: root.width < 380px * Design.scale;
+                property <length> gap: 12px * Design.scale;
+                property <length> item-width: min(172px * Design.scale, self.width);
+                property <length> item-height: Design.control + 4px * Design.scale;
+                height: self.stacked ? 2 * self.item-height + self.gap : self.item-height;
 
-                Rectangle {
-                    accessible-role: button;
-                    accessible-label: Shortcuts.tip("Открыть файл", "open-file");
-                    accessible-action-default => { root.open-requested(); }
-                    width: root.width < 350px ? 120px : 150px;
-                    height: 38px;
-                    border-radius: 7px;
-                    background: open-ta.has-hover ? #2a2a42 : #1a1a26;
-                    border-width: 1px;
-                    border-color: open-ta.has-hover ? #7aa2ff : #3a3a50;
-
-                    open-ta := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => root.open-requested();
-                    }
-                    Text {
-                        text: "Открыть файл";
-                        font-size: 14px;
-                        color: #e8e8f0;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
+                open := ActionButton {
+                    enabled: root.actions-enabled;
+                    x: actions.stacked ? (parent.width - self.width) / 2
+                        : (parent.width - actions.gap) / 2 - self.width;
+                    y: 0;
+                    width: actions.item-width;
+                    height: actions.item-height;
+                    label: "Открыть файл";
+                    description: Shortcuts.tip(self.label, "open-file");
+                    icon: @image-url("icons/folder.svg");
+                    show-icon: self.width >= 154px * Design.scale;
+                    primary: true;
+                    clicked => { root.open-requested(); }
                 }
-                Rectangle { width: 10px; }
-                Rectangle {
-                    accessible-role: button;
-                    accessible-label: Shortcuts.tip("Настройки", "settings-toggle");
-                    accessible-action-default => { root.settings-requested(); }
-                    width: root.width < 350px ? 100px : 130px;
-                    height: 38px;
-                    border-radius: 7px;
-                    background: settings-ta.has-hover ? #2a2a42 : #1a1a26;
-                    border-width: 1px;
-                    border-color: settings-ta.has-hover ? #7aa2ff : #3a3a50;
-                    HorizontalLayout {
-                        alignment: center;
-                        spacing: 7px;
-                        if root.width >= 350px: Image {
-                            source: @image-url("icons/settings.svg");
-                            width: 18px;
-                            height: 18px;
-                            colorize: #d7d9de;
-                        }
-                        Text {
-                            text: "Настройки";
-                            color: #e8e8f0;
-                            font-size: 14px;
-                            vertical-alignment: center;
-                        }
-                    }
-                    settings-ta := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => root.settings-requested();
-                    }
+                ActionButton {
+                    enabled: root.actions-enabled;
+                    x: actions.stacked ? open.x : open.x + open.width + actions.gap;
+                    y: actions.stacked ? open.height + actions.gap : 0;
+                    width: actions.item-width;
+                    height: actions.item-height;
+                    label: "Настройки";
+                    description: Shortcuts.tip(self.label, "settings-toggle");
+                    icon: @image-url("icons/settings.svg");
+                    show-icon: open.show-icon;
+                    clicked => { root.settings-requested(); }
                 }
             }
 
-            Text {
-                text: Shortcuts.tip("Открыть", "open-file") + " · " + Shortcuts.tip("Вставить из буфера", "paste-file")
-                    + " · " + Shortcuts.tip("Настройки", "settings-toggle");
-                font-size: 12px;
-                color: #aaaec2;
+            if root.height >= 380px * Design.scale: Text {
+                text: Shortcuts.tip("Открыть", "open-file") + "   ·   "
+                    + Shortcuts.tip("Вставить", "paste-file") + "   ·   "
+                    + Shortcuts.tip("Настройки", "settings-toggle");
+                font-size: Design.note;
+                color: Design.muted;
                 horizontal-alignment: center;
                 wrap: word-wrap;
             }

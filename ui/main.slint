@@ -4,7 +4,7 @@
 // очищает backbuffer прозрачным до RenderingState::BeforeRendering, где
 // libplacebo рисует кадр (или непрозрачный фон пустого состояния).
 //
-// TitleBar живёт в двух режимах:
+// Только без системной рамки и вне полноэкранного режима:
 // - `overlay`: полупрозрачная шапка поверх контента (absolute, поверх кадра),
 //   скрывается вместе с HUD при загрузке изображения; показывается при
 //   наведении курсора на верхнюю кромку окна (без таймеров - по has-hover).
@@ -70,7 +70,9 @@ component PickerFormatRow inherits Rectangle {
 
 export component MainWindow inherits Window {
     background: transparent;
-    title: "Koma";
+    title: root.edited ? "* Koma" : "Koma";
+    default-font-family: Options.windows ? "Segoe UI" : "";
+    default-font-size: 15px;
     icon: @image-url("../packaging/assets/Koma.svg");
     callback transport-command();
     callback transport-refresh(bool);
@@ -672,7 +674,10 @@ export component MainWindow inherits Window {
     // загруженного изображения - после наведения на верхнюю кромку, до клика
     // по изображению (защёлка: без неё панель мигает при уходе с полоски).
     property <bool> titlebar-latched: false;
-    property <bool> titlebar-visible: !root.overlay-hud || !root.has-media || root.titlebar-latched;
+    property <bool> custom-chrome: root.frameless && !root.fullscreen;
+    property <bool> titlebar-visible: root.custom-chrome
+        && (!root.overlay-hud || !root.has-media || root.titlebar-latched);
+    changed custom-chrome => { root.titlebar-latched = false; }
 
     in-out property <float> last-mouse-x: 0.0;
     in-out property <float> last-mouse-y: 0.0;
@@ -967,8 +972,9 @@ export component MainWindow inherits Window {
     // Контент: в overlay-режиме занимает всё окно (шапка поверх кадра),
     // в fixed - оставляет место под закреплённую панель.
     VerticalLayout {
-        padding-top: root.overlay-hud ? 0 : 36px;
+        padding-top: root.custom-chrome && !root.overlay-hud ? 36px : 0px;
         hud := Hud {
+            actions-enabled: !root.transport-blocked;
             vertical-stretch: 1;
             has-image: root.is-image;
             has-audio: root.is-audio;
@@ -1064,7 +1070,7 @@ export component MainWindow inherits Window {
         y: 0;
         width: 100%;
         height: 6px;
-        enabled: root.overlay-hud && root.has-media;
+        enabled: root.custom-chrome && root.overlay-hud && root.has-media && !root.settings-open;
         changed has-hover => {
             if self.has-hover {
                 root.titlebar-latched = true;
