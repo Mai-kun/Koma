@@ -62,6 +62,12 @@ internal static class UpdateTests
         Check(GitHub.Select(pair, "preview", first) == second, "upgrade from RC1 to RC2");
         Check(GitHub.Select(pair, "stable", first) == null, "stable ignores RC2");
         Check(GitHub.Select(pair, "preview", second) == null, "RC2 is current");
+        string numeric = "[" + Release("0.1.1") + "," + Release(second, true) + "]";
+        foreach (var installed in new[] { first, second })
+            foreach (var channel in new[] { "stable", "preview" })
+                Check(GitHub.Select(numeric, channel, installed) == "0.1.1", "numeric upgrade from " + installed);
+        Check(GitHub.Select(numeric, "stable", "0.1.1") == null, "never reinstall or downgrade");
+        Check(GitHub.Select("[" + Release("0.1.2") + "]", "stable", "0.1.1") == "0.1.2", "next patch");
         Check(GitHub.ReleasePage(1).AbsoluteUri ==
               "https://api.github.com/repos/Mai-kun/Koma/releases?per_page=100&page=1",
               "public anonymous release endpoint");
