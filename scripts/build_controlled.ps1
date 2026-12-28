@@ -3,6 +3,7 @@
 param(
     [Parameter(Mandatory)][string]$Prefix,
     [string]$ClangHeaders,
+    [ValidateSet('development','system')][string]$ProfileName = 'development',
     [switch]$ImportsOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -29,12 +30,12 @@ if (!$ImportsOnly) {
     if (!$ClangHeaders -or $Prefix -match '\s') {throw 'Specify LLVM 18 headers and a prefix without spaces for GNU make'}
     $python = python -c "import sys;print(sys.executable)"
     $bash = Join-Path $env:ProgramFiles 'Git/bin/bash.exe'
-    & $python -B scripts/controlled_native.py $Prefix --clang-headers $ClangHeaders
+    & $python -B scripts/controlled_native.py $Prefix --clang-headers $ClangHeaders --profile $ProfileName
     foreach ($mode in 'playback','tools') {
-        Invoke-NativeStage $bash @('--noprofile','--norc','scripts/controlled_ffmpeg.sh',$Prefix.Replace('\','/'),$mode)
+        Invoke-NativeStage $bash @('--noprofile','--norc','scripts/controlled_ffmpeg.sh',$Prefix.Replace('\','/'),$mode,$ProfileName)
     }
     Invoke-NativeStage $python @('-B','scripts/controlled_placebo.py',$Prefix)
-    & $python -B scripts/controlled_native.py $Prefix --finish
+    & $python -B scripts/controlled_native.py $Prefix --finish --profile $ProfileName
 }
 foreach ($name in 'placebo','ass','avcodec','avformat','avutil','swresample','swscale') {
     $subdir = if ($name -in 'placebo','ass') {'ucrt64'} else {'ffmpeg'}

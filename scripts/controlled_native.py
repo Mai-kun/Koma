@@ -19,10 +19,12 @@ def checksum(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def stage(prefix):
+def stage(prefix, profile="development"):
     cache = prefix / "packages"
     cache.mkdir(parents=True, exist_ok=True)
-    inputs = {k: package(cache, row["url"], row["sha256"]) for k, row in LOCK.items()}
+    excluded = {"openh264", "kvazaar"} if profile == "system" else set()
+    inputs = {k: package(cache, row["url"], row["sha256"])
+              for k, row in LOCK.items() if k not in excluded}
     with zipfile.ZipFile(inputs.pop("llvm")) as archive:
         for i in archive.infolist():
             if not i.is_dir():
@@ -32,6 +34,9 @@ def stage(prefix):
         raise ValueError("Use a fresh source directory")
     with tarfile.open(inputs.pop("ffmpeg"), "r:gz") as archive:
         archive.extractall(source, filter="data")
+    if profile == "system":
+        import system_codecs
+        system_codecs.install(next(source.glob("FFmpeg-*")))
     ucrt = json.loads((ROOT / "msvc-packages.json").read_text())["ucrt64"]
     for filename, digest in ucrt.items():
         inputs[filename] = package(cache, "https://repo.msys2.org/mingw/ucrt64/" + filename, digest)
@@ -55,22 +60,26 @@ def stage(prefix):
     print("Staged verified native build inputs")
 
 
-def recipe_digest():
+def recipe_digest(profile="development"):
     digest = hashlib.sha256()
     for name in ("controlled_native.py", "controlled_ffmpeg.sh", "controlled_placebo.py",
                  "controlled-packages.json", "placebo-sources.json", "msvc-packages.json",
                  "setup_msvc.py", "build_controlled.ps1"):
         digest.update(name.encode() + b"\0")
         digest.update((ROOT / name).read_bytes().replace(b"\r\n", b"\n"))
+    if profile == "system":
+        for path in [ROOT / "system_codecs.py", *sorted((ROOT / "mf").glob("koma_*"))]:
+            digest.update(path.name.encode() + b"\0" + path.read_bytes().replace(b"\r\n", b"\n"))
     return digest.hexdigest()
 
 
-def features(build, mode):
+def features(build, mode, profile="development"):
     result = set()
     for name in ("config.h", "config_components.h"):
         text = (build / name).read_text(encoding="utf-8")
         result.update(re.findall(r"^#define CONFIG_(\w+) 1$", text, re.M))
-    if '#define FFMPEG_LICENSE "LGPL version 2.1 or later"' not in (build / "config.h").read_text():
+    license_id = "GPL version 3 or later" if profile == "system" else "LGPL version 2.1 or later"
+    if f'#define FFMPEG_LICENSE "{license_id}"' not in (build / "config.h").read_text():
         raise ValueError("Unexpected FFmpeg license")
     need = {"SHARED", "LIBDAV1D_DECODER", "H264_DECODER", "HEVC_DECODER", "AAC_DECODER",
             "SUBRIP_DECODER", "MOVTEXT_DECODER", "ZLIB", "SWSCALE", "SWRESAMPLE"}
@@ -91,21 +100,40 @@ def features(build, mode):
                      "MATROSKA_MUXER", "WEBM_MUXER"})
     else:
         raise ValueError("Invalid FFmpeg profile")
+    if profile == "system":
+        need.update({"MEDIAFOUNDATION", "GPL", "VERSION3", "H264_MP4TOANNEXB_BSF",
+                     "HEVC_MP4TOANNEXB_BSF"})
+        banned.remove("GPL")
+        for codec in ("H264", "HEVC", "AAC"):
+            need.add(codec + "_KOMA_DECODER")
+            if mode == "tools":
+                need.add(codec + "_MF_ENCODER")
+        excluded = {"LIBOPENH264", "LIBKVAZAAR", "LIBOPENH264_ENCODER", "LIBKVAZAAR_ENCODER",
+                    "AAC_ENCODER", "AAC_DECODER", "AAC_LATM_DECODER", "AAC_FIXED_DECODER",
+                    "H264_DECODER", "HEVC_DECODER"}
+        for codec in ("H264", "HEVC"):
+            excluded.update({codec + "_D3D11VA_HWACCEL", codec + "_D3D11VA2_HWACCEL"})
+        need -= excluded
+        banned.update(excluded)
+        for key in result:
+            if key.endswith("_DECODER") and any(k in key for k in ("H264", "HEVC", "AAC")):
+                if key not in {"H264_KOMA_DECODER", "HEVC_KOMA_DECODER", "AAC_KOMA_DECODER"}:
+                    banned.add(key)
     if need - result or banned & result:
         raise ValueError(f"{mode}: missing {sorted(need-result)}, unexpected {sorted(banned & result)}")
     return sorted(result)
 
 
-def finish(prefix):
+def finish(prefix, profile="development"):
     import shutil
     from setup_msvc import definition, write_definitions
-    receipt = {"recipe_sha256": recipe_digest(), "built": {}, "profiles": {}}
+    receipt = {"codec_profile": profile, "recipe_sha256": recipe_digest(profile), "built": {}, "profiles": {}}
     for mode, directory in (("playback", "ffmpeg"), ("tools", "tools")):
         build = prefix / ("build-" + mode)
         installed = build / "stage/koma" / mode
         receipt["profiles"][mode] = {
             "compiler": re.search(r'^#define CC_IDENT "([^"]+)"', (build / "config.h").read_text(), re.M)[1],
-            "enabled": features(build, mode),
+            "enabled": features(build, mode, profile),
             "configure": (build / "configure.args").read_text().splitlines(),
         }
         for item in (installed / "bin").iterdir():
@@ -136,13 +164,14 @@ def finish(prefix):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prefix", type=Path)
+    parser.add_argument("--profile", choices=["system", "development"], default="development")
     parser.add_argument("--finish", action="store_true")
     parser.add_argument("--clang-headers", type=Path)
     args = parser.parse_args()
     if args.finish:
-        finish(args.prefix.resolve())
+        finish(args.prefix.resolve(), args.profile)
     else:
-        stage(args.prefix.resolve())
+        stage(args.prefix.resolve(), args.profile)
         if args.clang_headers:
             from setup_msvc import stage_clang
             stage_clang(args.prefix, args.prefix / "packages", args.clang_headers)
