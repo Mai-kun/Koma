@@ -131,15 +131,16 @@ impl Updates {
         if let Some(job) = s.job.take() {
             let _ = job.join();
         }
-        if ok && s.approve && !s.ticket.is_empty() {
-            if let Err(error) = helper("install", profile).and_then(|mut cmd| {
-                cmd.arg(&s.version)
-                    .args(&s.ticket)
-                    .arg(std::process::id().to_string())
-                    .spawn()
-            }) {
-                tracing::warn!(%error, "update helper launch failed");
-            }
+        if !ok || !s.approve || s.ticket.is_empty() {
+            return;
+        }
+        if let Err(error) = helper("install", profile).and_then(|mut cmd| {
+            cmd.arg(&s.version)
+                .args(&s.ticket)
+                .arg(std::process::id().to_string())
+                .spawn()
+        }) {
+            tracing::warn!(%error, "update helper launch failed");
         }
     }
 }
