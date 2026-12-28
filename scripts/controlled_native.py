@@ -78,6 +78,7 @@ def features(build, mode):
         need.update({codec + "_D3D11VA_HWACCEL", codec + "_D3D11VA2_HWACCEL"})
     banned = {"NONFREE", "NETWORK", "GPL", "AUTODETECT", "STATIC"}
     if mode == "playback":
+        need.add("YUV4MPEGPIPE_DEMUXER")
         banned.update({"AVDEVICE", "AVFILTER", "FFMPEG", "FFPROBE"})
         banned.update(k for k in result if k.endswith(("_ENCODER", "_MUXER")))
     elif mode == "tools":

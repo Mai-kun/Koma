@@ -13,7 +13,7 @@ cd "$prefix/build-$mode"
 case "$mode" in
     playback)
         options=(--disable-programs --disable-avfilter --disable-avdevice
-            --enable-protocol=file)
+            --enable-protocol=file --enable-demuxer=yuv4mpegpipe)
         ;;
     tools)
         options=(--disable-ffplay --enable-ffmpeg --enable-ffprobe --enable-indev=lavfi

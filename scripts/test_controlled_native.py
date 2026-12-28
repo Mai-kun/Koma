@@ -13,7 +13,7 @@ class NativeTests(unittest.TestCase):
         self.root = Path(work.name)
         (self.root / "config.h").write_text('#define FFMPEG_LICENSE "LGPL version 2.1 or later"\n')
         self.base = set("SHARED LIBDAV1D_DECODER H264_DECODER HEVC_DECODER AAC_DECODER "
-                        "SUBRIP_DECODER MOVTEXT_DECODER ZLIB SWSCALE SWRESAMPLE".split())
+                        "SUBRIP_DECODER MOVTEXT_DECODER YUV4MPEGPIPE_DEMUXER ZLIB SWSCALE SWRESAMPLE".split())
         for codec in ("H264", "HEVC", "AV1", "VP9"):
             for api in ("D3D11VA", "D3D11VA2"):
                 self.base.add(f"{codec}_{api}_HWACCEL")
@@ -25,6 +25,8 @@ class NativeTests(unittest.TestCase):
 
     def test_require_d3d11va_and_cli(self):
         self.assertEqual(self.read(self.base), self.base)
+        with self.assertRaisesRegex(ValueError, "YUV4MPEGPIPE"):
+            self.read(self.base - {"YUV4MPEGPIPE_DEMUXER"})
         with self.assertRaisesRegex(ValueError, "HEVC_D3D11VA2"):
             self.read(self.base - {"HEVC_D3D11VA2_HWACCEL"})
         with self.assertRaisesRegex(ValueError, "FFPROBE"):
