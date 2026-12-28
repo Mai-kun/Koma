@@ -1,6 +1,6 @@
 # Windows updates
 
-A first release needs a downloadable installer, working authenticated updates and Windows Default Apps integration. The owner approved Mai-kun/Koma as the sole public source and release repository, conditional on clearance. Its private feed cannot currently serve anonymous clients. Every packaged helper must include the approved production public verifier. Missing trust fails before network access. Changing the repository requires changing both the verifier and the release process and shipping a newly trusted client. Never ship a shared token.
+A first release needs a downloadable installer, working authenticated updates and Windows Default Apps integration. The owner approved Mai-kun/Koma as the sole public source and release repository, conditional on clearance. The repository is public. An empty public feed cannot establish an installed upgrade. Every packaged helper must include the approved production public verifier. Missing trust fails before network access. Changing the repository requires changing both the verifier and the release process and shipping a newly trusted client. Never ship a shared token.
 
 ## Controls and shutdown
 
@@ -19,3 +19,5 @@ Verify a detached RSA PKCS#1 v1.5 SHA-256 signature over the exact UTF-8 bytes b
 Use setup for replacement and recovery. Setup validates the previous receipt and exact file set, stages beside the installed folder and retains one verified predecessor. It attempts rollback on publication and registration failures. If interrupted between moves, rerun setup to restore the predecessor and continue. Move unrelated files outside the installation first. It cannot guarantee power-loss durability, successful launch after installation, rollback after an application crash or complete recovery from broken permissions. Authenticate a fresh installer independently if recovery is needed. See [release controls](RELEASING.md) for key handling and verification limits.
 
 The first installer must pass the independent [GitHub Artifact Attestation check](RELEASING.md#installer-provenance). The update helper continues to require RSA-signed manifests for every subsequent update, including the first Preview upgrade. Neither mechanism supplies an Authenticode publisher identity.
+
+A new installed release candidate defaults to Preview, automatic checks and downloads, and installation on safe exit. Confirm or change that policy under Settings. Existing profiles keep their choice. An update carries the bundled tools with its installed version and never installs a Windows codec extension. Validate media and association preservation on a separate client using the real anonymous feed, signed manifest and two different published versions.

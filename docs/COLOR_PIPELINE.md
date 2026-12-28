@@ -68,3 +68,7 @@ Advanced accepts limited-range 8-bit YUV 4:2:0 with left chroma or YUV 4:4:4, BT
 After geometry, active adjustments use encoded source-transfer RGB. The order follows `ColorAdjustment::transform_rgb` with exposure, contrast, brightness, saturation, shadows, highlights, temperature, tint, gamma, sepia and output-relative vignette. Independent channel operations use `lutrgb`. Cross-channel or spatial effects use a combined `geq` expression with a final clamp. Active sharpening blocks export. No display ICC, user hooks, tone mapping or UI layers are applied. The final conversion produces limited-range left-sited 8-bit YUV 4:2:0. Optional subtitle burn follows grading. Frame properties and encoder options carry the chosen tags, checked again after muxing.
 
 Test the formulas on matching opaque RGB inputs before encoding with a two-code per-channel tolerance. Check decoded lossy output independently. Chroma resampling, display transfer, scaling and compression can all change pixels. A playback screenshot cannot establish export parity.
+
+## Windows system transfer
+
+The system adapters expose NV12 for 8-bit 4:2:0 and P010 for HEVC Main 10. Copy the visible aperture using coded stride and plane offsets. Preserve the six-bit P010 shift and the original source color description. Validate decoded planes independently with scripts/check_system_video.py, then check the application underlay and F12 capture. A PQ signal routed to SDR does not establish HDR presentation.

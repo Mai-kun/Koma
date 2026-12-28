@@ -150,3 +150,7 @@ Seek generations cover packets, frames, embedded subtitle events and EOF. Demux 
 src/transport.rs maps bounded external intents to existing Slint commands after checking the active media generation and modal state. Windows uses a window-associated SMTC session. Linux sends snapshots to a D-Bus worker. Image-only operation needs neither session. Local playback state remains authoritative. See [update ownership](UPDATES.md) for the separate worker and shutdown contract.
 
 Installed Windows defaults are applied only after a successful absent-document read. A single delayed check hands network work to the packaged helper. No media worker, render callback or audio callback performs update I/O. Replacement requires normal close approval, profile publication and current consent. The helper revalidates the signed ticket and setup requires an intact older installation. See [update ownership](UPDATES.md).
+
+## Windows codec boundary
+
+The [system profile](WINDOWS_CODECS.md) adds three synchronous AVCodec wrappers to the pinned Windows FFmpeg build. Existing packet filters handle AVC and HEVC configuration. Codec-specific input and output types live under scripts/mf. Transform lifetime is tied to the decoder context. The video inspector reports the actual CPU transfer path. Seek serials, frame retention, audio master clock, subtitle rendering and worker cancellation stay with Koma. Offline CLI filters consume timestamped decoder output without playback scheduling.

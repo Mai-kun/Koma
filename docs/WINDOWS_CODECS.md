@@ -1,20 +1,30 @@
-# Windows distribution choices
+# Windows system codec profile
 
-The controlled build is a full-feature internal reference. No commercial codec license was obtained. No part of this document grants rights or selects a paid service.
+Koma has one MSVC application and two build configurations. The Windows distribution uses the system profile for **both** playback and export input. Linux and the development reference keep FFmpeg software decoding and Symphonia AAC. Never substitute a reference DLL or CLI in the candidate.
 
-## Recommended narrower package
+| Operation | Windows system configuration | What the user can expect |
+| --- | --- | --- |
+| Identify streams, seek, remux | Controlled FFmpeg demuxers, parsers, bitstream filters and muxers | Packet copy preserves the existing timestamp and H.264 IDR checks. Probing and output validation may still open a decoder. |
+| AVC | h264_koma, installed synchronous Media Foundation transform, NV12 | Baseline, Main and High 8-bit 4:2:0 subject to Windows limits. No Hi10P. |
+| HEVC | hevc_koma, installed synchronous transform | Main to NV12 and Main 10 to P010. Windows may lack a compatible decoder. Check installed HEVC Video Extensions. Koma does not install or purchase one. |
+| AAC | aac_koma, packed float PCM from a Windows transform | LC core, 1024 samples, up to six channels with known layout. Explicit channel configuration required. SBR depends on the stream and decoder. Single-block ADTS or a container with AudioSpecificConfig. No LATM claim. Music editing requires one mono or stereo track. |
+| Other media | Existing controlled codecs and Rust decoders | AV1, VP9, Opus, Vorbis, FLAC and still images stay on their respective paths. D3D11VA remains available for supported other video codecs. |
+| Re-encode | Same system adapters for input to bundled FFmpeg, existing timestamped filter and muxer pipeline | H.264 MF requests software. HEVC MF requests hardware. Both use NV12 and target bitrate. Availability depends on a successful trial. NVENC remains driver-dependent. Software AV1 and VP9 remain available. AAC MF export requires mono or stereo at 44.1 or 48 kHz and a supported bitrate. |
+| Windows N | [Media Feature Pack](https://support.microsoft.com/en-us/windows/experience/platform-variants/media-feature-pack-for-windows-10-11-n-february-2023) | Missing components can prevent decoding or conversion. Other independent formats can still be opened. |
 
-Keep one MSVC installer and one update channel per release type. Retain the controlled containers, filters, subtitles, AV1, VP9, Opus, Vorbis, FLAC and image pipeline. Use installed Windows transforms for AVC, HEVC and AAC where available. Do not copy Windows codec DLLs. Capability detection should be per stream, lazy, and include an actual transform start. Report the missing codec and affected action. Never claim universal HEVC playback. A user with a missing HEVC extension may have no free HEVC option.
+## Ownership and timing
 
-This configuration requires engineering and qualification. The controlled reference still ships FFmpeg software decoders in *both* profiles and Rust Symphonia AAC. Removing the CLI or changing the selected encoder leaves those implementations present. The FFmpeg revision here has Media Foundation **encoders** in libavcodec/mfenc.c. It provides no equivalent Windows MF decoder adapter for those three codecs. Disabling the decoders alone would break essential playback. The ordinary user should never have to build or configure tools.
+The source additions in scripts/mf implement synchronous libavcodec receive callbacks. The original demuxer supplies the packet time base. FFmpeg converts avcC/hvcC to Annex B. Each decoder holds an MTA usage cookie and a matching Media Foundation startup reference, initialized only on that codec path. It releases transform objects before shutting down the runtime. Transform enumeration requests synchronous codecs without field-of-use unlocks. No DXGI manager, Media Session, remote lookup or new authoritative clock is used.
 
-| Operation | Scope of a narrower build |
-| --- | --- |
-| Demux and probe | Keep stream identification, timestamps, track selection, metadata, parser and packet boundaries. Review actual calls to stream analysis that can instantiate decoders. |
-| Packet copy | Preserve verified H.264 IDR cuts, timestamps, validation and exclusive publication. Copying compressed packets need not reconstruct pixels. Verification or seeking may still decode. |
-| Decode | Pass compressed samples to a Windows decoder, preserve codec initialization data, rescale PTS, handle delayed output and stream changes. Drain at EOF, flush on seek and invalidate obsolete generations. Test NV12, P010, range, mastering metadata, VFR and device fallback in Koma. Remove redundant software implementations from playback, tools and Rust only after parity. |
-| Encode | Verify installed MF encoders or existing supported driver paths independently for each codec, pixel format and quality policy. Do not silently substitute quality settings. A transform may decode without encoding. AV1/VP9 video and Opus/Vorbis/FLAC audio remain alternatives where supported by the selected container. |
-| Transcode | Requires decoding as well as encoding. FFmpeg-based filters still need decoded frames and audio. Without an adapter, an MF encoder alone cannot transcode these inputs. Preserve HDR, sharpening and subtitle restrictions. |
+The transform receives an owned compressed sample. A bounded 64-entry window retains packet properties without payload buffers. Video uses presentation timestamps in 100 ns units to recover exact source ticks through reordering. Audio retains packet order and trim side data. Seek flushes the decoder and pending properties within Koma's existing session and serial invalidation. EOF drains delayed output. The bridge validates the media type, coded plane pitch, aperture and lengths before copying into reference-counted frames. It preserves P010 packing and stream color information. Static HEVC configuration SEI can carry mastering and light metadata. Dynamic HDR metadata and arbitrary midstream changes are outside the verified scope. A permanently blocked driver call still cannot be forcibly retired.
+
+The reported media-foundation backend means system decoding with CPU transfer. It is not evidence of GPU execution. Playback uses the existing libplacebo and CPAL paths. Audio negotiation checks the actual sample layout before resampling. Music waveform and edits read original AAC samples independently of the playback downmix. Export never uses a real-time frame queue.
+
+## Distribution boundary
+
+Neither native registry may include the independent software AVC, HEVC or AAC implementations. The system Cargo graph excludes symphonia-codec-aac. Shared H.264 parsing, SEI, chroma and DSP helpers remain necessary for demuxing, VP8, VC-1 and other formats. The system build omits OpenH264 and Kvazaar, maintains separate playback and CLI DLL directories and uses installed Windows and driver APIs. The release executable selects only its adjacent tools pair. Feature receipts, PE import hashes and isolated registry checks are all required. See [the build instructions](../BUILDING.md) and [release gates](RELEASING.md).
+
+## Earlier feasibility work
 
 ### Observed system path
 

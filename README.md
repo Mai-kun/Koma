@@ -78,3 +78,7 @@ See [distribution](docs/DISTRIBUTION.md) for portable use, per-user setup, Defau
 ## License
 
 Koma-owned code and original artwork are licensed under [GNU GPL version 3 only](LICENSE), without warranty. Third-party components retain their own licenses. See [distribution obligations](docs/LICENSE_REVIEW.md). This license does not grant rights to third-party codecs or media.
+
+## Windows codec requirements
+
+The Windows candidate uses installed codecs for 8-bit H.264, HEVC Main and Main 10, and AAC. HEVC may be unavailable. Windows N may require Media Feature Pack. The installer includes private export tools. See [formats and limitations](docs/WINDOWS_CODECS.md), [Default Apps](docs/DISTRIBUTION.md) and [automatic updates](docs/UPDATES.md). A source build or an internal package is insufficient evidence of a published installer.

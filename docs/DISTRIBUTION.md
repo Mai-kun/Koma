@@ -46,3 +46,7 @@ In Settings under General scroll to Updates. On a new installed RC the Preview c
 ### Before opening a downloaded installer
 
 Only use a cleared release on the official Mai-kun/Koma repository. Check the exact filename and version against the [verified release record](RELEASING.md#installer-provenance). The release team must verify each installer independently. Ordinary recipients do not need a developer tool, login or key. An RC without Authenticode may trigger SmartScreen warnings or be blocked by Smart App Control. Respect the decision and stop if Windows blocks or warns. Never disable protection. No published build has passed this process yet.
+
+## System codec candidates
+
+Require codec_profile system in the runtime section of BUILD-INFO.json. Use the matching bundled tools and their private DLLs. The [Windows codec matrix](WINDOWS_CODECS.md) supersedes reference-build codec lists. Select Images, Audio and Video as desired during installation. In Koma Settings choose Make Koma the default application, then confirm the desired associations in Windows Default Apps. Registration does not guarantee every profile inside a container will play. Uninstall through Installed Apps to remove Koma-owned registrations and retain your profile.
