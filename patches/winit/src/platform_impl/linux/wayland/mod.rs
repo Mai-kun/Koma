@@ -1,3 +1,4 @@
+// Modified by Koma contributors from Winit 0.30.13 to include the Wayland drag-and-drop module.
 //! Winit's Wayland backend.
 
 use std::fmt::Display;

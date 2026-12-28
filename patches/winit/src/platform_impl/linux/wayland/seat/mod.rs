@@ -1,3 +1,4 @@
+// Modified by Koma contributors from Winit 0.30.13 to bind and release per-seat drag-and-drop devices.
 //! Seat handling.
 
 use std::sync::Arc;

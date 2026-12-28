@@ -1,6 +1,6 @@
 # Release controls
 
-The owner approved Mai-kun/Koma as the public repository and Windows preview RC1 and RC2 conditionally. The exposure and redistribution gates remain closed. Never transfer historical cache objects or private build material. Review the separate sanitized history, restore attribution where required and obtain a distinct migration decision. No automatic history replacement. Resolve [licensing](LICENSE_REVIEW.md), corresponding source, installer authenticity, prerequisites and clean-client verification. The local packages carry internal-only labeling. Reassess the exact payload and authorization before any distribution.
+The owner approved Mai-kun/Koma as the public repository and Windows preview RC1 and RC2 conditionally. The owner authorized a one-time migration of dev to sanitized history. It is complete. Never transfer historical cache objects or private build material. Start from a fresh clone and push only explicit reviewed refs. Repository visibility does not clear binary distribution. Resolve [licensing](LICENSE_REVIEW.md), corresponding source, installer authenticity, prerequisites and clean-client verification. The local packages carry internal-only labeling. Reassess the exact payload and authorization before any distribution.
 
 ## Local verification
 

@@ -1,6 +1,10 @@
 # Distribution licensing review
 
-**Public distribution is blocked.** The owner selected GPL-3.0-only for Koma-owned code and original assets and confirmed the rights to license them. Third-party components retain their own terms. A project license decision does not authorize publication, establish redistribution rights for all inputs or grant patent clearance.
+**Windows binary distribution is blocked.** The owner selected GPL-3.0-only for Koma-owned code and original assets and confirmed the rights to license them. Third-party components retain their own terms. A project license decision does not authorize publication, establish redistribution rights for all inputs or grant patent clearance.
+
+## Source publication
+
+Koma-owned source and original artwork use [GPL-3.0-only](../LICENSE). The modified [Winit](../patches/winit/LICENSE) files carry change notices for Wayland and X11 drag and drop. The [historical notices](HISTORICAL_NOTICES.txt) collect the texts from 99 checksum-verified crate archives identified in historical Linux build metadata. This inventory is separate from the Windows installer and does not authorize redistribution of a Windows runtime. Do not publish old build directories or use an old clone to repopulate missing refs.
 
 ## Decisions for the owner
 

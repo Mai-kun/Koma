@@ -1,3 +1,4 @@
+// Modified by Koma contributors from Winit 0.30.13 to parse dropped file URIs individually.
 use std::io;
 use std::os::raw::*;
 use std::path::{Path, PathBuf};

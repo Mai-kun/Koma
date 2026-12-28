@@ -1,3 +1,4 @@
+// Modified by Koma contributors from Winit 0.30.13 to track Wayland drag-and-drop state.
 use std::cell::RefCell;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
