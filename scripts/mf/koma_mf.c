@@ -18,6 +18,7 @@
 #include "koma_mf.h"
 #include "codec_internal.h"
 #include "decode.h"
+#include "libavutil/opt.h"
 
 #define MF_TICKS ((AVRational){1, 10000000})
 
@@ -30,6 +31,8 @@ typedef struct Pending {
 } Pending;
 
 typedef struct KomaMF {
+    const AVClass *class;
+    int nal_length_size;
     CO_MTA_USAGE_COOKIE apartment;
     HMODULE library;
     __typeof__(&MFStartup) startup;
@@ -244,7 +247,7 @@ static int open_decoder(AVCodecContext *avctx, const AVPacket *pkt)
         ret = failure(avctx, "input subtype", hr);
         goto done;
     }
-    ret = video ? ff_koma_video_input(avctx, input) : ff_koma_audio_input(avctx, input, pkt);
+    ret = video ? ff_koma_video_input(avctx, input, &s->nal_length_size) : ff_koma_audio_input(avctx, input, pkt);
     if (ret < 0)
         goto done;
     /* Synchronous system transforms only. No asynchronous callbacks, hardware
@@ -477,6 +480,22 @@ static int receive_frame(AVCodecContext *avctx, AVFrame *frame)
     return ret;
 }
 
+/* FFprobe reads this AVOption to validate length-prefixed copy cuts.
+ * Expose the SPS reader's actual avcC result, never infer from a file tag. */
+static const AVOption h264_options[] = {
+    { "nal_length_size", "NAL length field size", offsetof(KomaMF, nal_length_size),
+      AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 4,
+      AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY | AV_OPT_FLAG_VIDEO_PARAM },
+    { NULL }
+};
+
+static const AVClass h264_class = {
+    .class_name = "h264_koma",
+    .item_name  = av_default_item_name,
+    .option     = h264_options,
+    .version    = LIBAVUTIL_VERSION_INT,
+};
+
 #define KOMA_DECODER(codec, id_, kind, filter)                                        \
 const FFCodec ff_##codec##_koma_decoder = {                                          \
     .p.name          = #codec "_koma",                                                \
@@ -484,6 +503,7 @@ const FFCodec ff_##codec##_koma_decoder = {                                     
     .p.type          = AVMEDIA_TYPE_##kind,                                           \
     .p.id            = AV_CODEC_ID_##id_,                                             \
     .p.wrapper_name  = "koma_mf",                                                     \
+    .p.priv_class    = AV_CODEC_ID_##id_ == AV_CODEC_ID_H264 ? &h264_class : NULL,   \
     .priv_data_size  = sizeof(KomaMF),                                                \
     .p.capabilities  = AV_CODEC_CAP_DELAY | AV_CODEC_CAP_DR1 |                       \
                        (AVMEDIA_TYPE_##kind == AVMEDIA_TYPE_AUDIO                     \

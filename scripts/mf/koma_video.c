@@ -30,7 +30,7 @@ static void apply_vui(AVCodecContext *avctx, const H2645VUI *vui)
 
 /* MF needs the HEVC profile before negotiation. Reuse the same parameter
  * set readers as FFmpeg's parsers for avcC, hvcC and Annex B extradata. */
-static int read_sequence(AVCodecContext *avctx)
+static int read_sequence(AVCodecContext *avctx, int *nal_length_size)
 {
     int nalff = 0, length = 0, ret;
 
@@ -65,6 +65,11 @@ static int read_sequence(AVCodecContext *avctx)
             const SPS *s = ps.sps_list[i];
             if (!s)
                 continue;
+            *nal_length_size = nalff ? length : 0;
+            if (s->bitstream_restriction_flag)
+                avctx->has_b_frames = FFMAX(avctx->has_b_frames, s->num_reorder_frames);
+            else if (s->profile_idc != AV_PROFILE_H264_BASELINE)
+                *nal_length_size = 0; /* reorder status unknown, refuse partial copy */
             avctx->profile = ff_h264_get_profile(s);
             avctx->level = s->level_idc;
             avctx->bits_per_raw_sample = s->bit_depth_luma;
@@ -92,11 +97,15 @@ static int set_pair(IMFMediaType *type, REFGUID key, int high, int low)
     return 0;
 }
 
-int ff_koma_video_input(AVCodecContext *avctx, IMFMediaType *type)
+int ff_koma_video_input(AVCodecContext *avctx, IMFMediaType *type, int *nal_length_size)
 {
-    int profile, ret = read_sequence(avctx);
+    int profile, ret = read_sequence(avctx, nal_length_size);
     if (ret < 0)
         return ret;
+    /* libavformat exports context fields, including when input probing
+     * completes before the transform returns its first decoded frame. */
+    if (avctx->chroma_sample_location == AVCHROMA_LOC_UNSPECIFIED)
+        avctx->chroma_sample_location = AVCHROMA_LOC_LEFT;
     profile = avctx->profile;
     if (avctx->codec_id == AV_CODEC_ID_H264) {
         if (avctx->bits_per_raw_sample > 8 ||

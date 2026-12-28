@@ -10,7 +10,7 @@
 #include <mferror.h>
 #include "avcodec.h"
 
-int ff_koma_video_input(AVCodecContext *avctx, IMFMediaType *type);
+int ff_koma_video_input(AVCodecContext *avctx, IMFMediaType *type, int *nal_length_size);
 int ff_koma_video_output(AVCodecContext *avctx, IMFMediaType *type);
 int ff_koma_video_copy(AVCodecContext *avctx, IMFMediaType *type, IMFSample *sample, AVFrame *frame);
 int ff_koma_audio_input(AVCodecContext *avctx, IMFMediaType *type, const AVPacket *pkt);
