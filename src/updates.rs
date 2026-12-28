@@ -19,10 +19,10 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
-fn helper(op: &str, preview: bool) -> std::io::Result<Command> {
+fn helper(op: &str, profile: &Profile) -> std::io::Result<Command> {
+    let channel = profile.read().update_channel(env!("CARGO_PKG_VERSION_PRE"));
     let mut c = Command::new(std::env::current_exe()?.with_file_name("KomaUpdate.exe"));
-    c.creation_flags(0x08000000)
-        .args([op, VERSION, if preview { "preview" } else { "stable" }]);
+    c.creation_flags(0x08000000).args([op, VERSION, channel]);
     Ok(c)
 }
 fn show_guide(ui: &MainWindow, name: &str) {
@@ -122,7 +122,7 @@ pub struct Updates {
     timer: Rc<slint::Timer>,
 }
 impl Updates {
-    pub fn finish(self, ui: &MainWindow, ok: bool) {
+    pub fn finish(self, profile: &Profile, ok: bool) {
         self.timer.stop();
         let mut s = self.state.borrow_mut();
         if let Some(stop) = s.stop.take() {
@@ -132,15 +132,12 @@ impl Updates {
             let _ = job.join();
         }
         if ok && s.approve && !s.ticket.is_empty() {
-            let opt = ui.global::<Options>();
-            if let Err(error) =
-                helper("install", opt.get_update_channel() == 1).and_then(|mut cmd| {
-                    cmd.arg(&s.version)
-                        .args(&s.ticket)
-                        .arg(std::process::id().to_string())
-                        .spawn()
-                })
-            {
+            if let Err(error) = helper("install", profile).and_then(|mut cmd| {
+                cmd.arg(&s.version)
+                    .args(&s.ticket)
+                    .arg(std::process::id().to_string())
+                    .spawn()
+            }) {
                 tracing::warn!(%error, "update helper launch failed");
             }
         }
@@ -243,14 +240,13 @@ pub fn install(ui: &MainWindow, profile: Rc<Profile>) -> Updates {
             return;
         }
         match op {
-            "policy" | "channel" | "interval" => {
-                profile.change(|p| match op {
-                    "policy" => p.update_policy = value.clamp(0, 3) as u8,
-                    "channel" => {
-                        p.update_preview = value == 1;
-                        p.last_update = 0;
+            "policy" | "interval" => {
+                profile.change(|p| {
+                    if op == "policy" {
+                        p.update_policy = value.clamp(0, 3) as u8;
+                    } else {
+                        p.update_weekly = value == 1;
                     }
-                    _ => p.update_weekly = value == 1,
                 });
                 profile.project(&ui);
                 if op == "policy" {
@@ -259,15 +255,6 @@ pub fn install(ui: &MainWindow, profile: Rc<Profile>) -> Updates {
                     if !s.ticket.is_empty() {
                         o.set_update_status("Установка отложена".into());
                     }
-                }
-                if op == "channel" {
-                    s.approve = false;
-                    o.set_update_approved(false);
-                    s.ticket.clear();
-                    s.version.clear();
-                    o.set_update_ready(false);
-                    o.set_update_available(false);
-                    o.set_update_status("".into());
                 }
                 if s.ticket.is_empty() {
                     schedule(&ui, &timer, &profile, false);
@@ -292,7 +279,7 @@ pub fn install(ui: &MainWindow, profile: Rc<Profile>) -> Updates {
         }
         timer.stop();
         let download = op == "download";
-        let Ok(mut cmd) = helper(op, profile.read().update_preview) else {
+        let Ok(mut cmd) = helper(op, &profile) else {
             return;
         };
         if download {

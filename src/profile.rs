@@ -60,7 +60,6 @@ impl Profile {
         #[cfg(windows)]
         {
             options.set_update_policy(p.update_policy.into());
-            options.set_update_channel(i32::from(p.update_preview));
             options.set_update_interval(i32::from(p.update_weekly));
             options.set_last_check(if p.last_update == 0 {
                 Default::default()

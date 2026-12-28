@@ -7898,7 +7898,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     #[cfg(windows)]
     {
         let saved = profile.finish();
-        updates.finish(&ui, saved && result.is_ok() && accepted_exit.get());
+        updates.finish(&profile, saved && result.is_ok() && accepted_exit.get());
     }
     result?;
     Ok(())

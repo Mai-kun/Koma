@@ -123,6 +123,17 @@ fn valid_resource(path: &Path) -> bool {
 }
 
 impl Preferences {
+    // Keep the old Preview choice in the profile for rollback, but a regular
+    // release must never install a later test build, even after an RC upgrade.
+    #[cfg(any(windows, test))]
+    pub fn update_channel(&self, prerelease: &str) -> &'static str {
+        if self.update_preview && !prerelease.is_empty() {
+            "preview"
+        } else {
+            "stable"
+        }
+    }
+
     pub fn apply_video(&self) {
         use crate::settings::{self, Quality, SubMode};
         let hot = settings::global();
@@ -205,6 +216,27 @@ fn existing_profiles_never_opt_into_installation() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_releases_keep_rc_preferences_but_ignore_preview() {
+        for policy in 0..=3 {
+            let mut prefs: Preferences = serde_json::from_value(serde_json::json!({
+                "version": 1, "update_preview": true, "update_policy": policy,
+                "update_weekly": true, "last_update": 1_798_000_000_u64
+            }))
+            .unwrap();
+            prefs.validate();
+            assert_eq!(prefs.update_channel("rc.2"), "preview");
+            assert_eq!(prefs.update_channel(""), "stable");
+            let saved = serde_json::to_string(&prefs).unwrap();
+            let restored: Preferences = serde_json::from_str(&saved).unwrap();
+            assert!(restored.update_preview && restored.update_weekly);
+            assert_eq!(restored.update_policy, policy);
+            assert_eq!(restored.last_update, 1_798_000_000);
+            assert_eq!(restored.update_channel(""), "stable");
+        }
+        assert_eq!(Preferences::default().update_channel("rc.2"), "stable");
+    }
 
     #[test]
     fn defaults_and_explicit_unassignments_survive_round_trip() {

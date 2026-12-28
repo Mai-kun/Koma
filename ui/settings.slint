@@ -20,7 +20,6 @@ export global Options {
     in property <string> last-check;
     in property <string> update-status;
     in property <int> update-policy;
-    in property <int> update-channel;
     in property <int> update-interval;
     in property <bool> update-busy;
     in property <bool> update-available;
@@ -374,16 +373,6 @@ export component SettingsOverlay inherits Rectangle {
 
                         SectionTitle { text: "Обновления Koma · " + Options.current-version; }
                         Note { text: Options.last-check == "" ? "Обновления ещё не проверялись." : "Последняя проверка · " + Options.last-check; }
-                        Row {
-                            label: "Канал";
-                            ComboBox {
-                                width: 100%;
-                                enabled: !Options.update-busy;
-                                model: ["Стабильный", "Предварительный (RC)"];
-                                current-index: Options.update-channel;
-                                selected(value) => { Options.update-action("channel", self.current-index); }
-                            }
-                        }
                         Row {
                             label: "Обновлять";
                             ComboBox {
