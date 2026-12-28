@@ -8,6 +8,10 @@ Use [BUILDING.md](../BUILDING.md) and [DISTRIBUTION.md](DISTRIBUTION.md). Only t
 
 Run scripts/release_manifest.py with the candidate directory, a fresh output directory, full revision, channel and matching tag argument. This is a packaging step subject to local admission. It creates versioned copies of setup and portable ZIP, notices, notes, checksums and update-manifest.json. The script does not sign. Verify the installer payload independently against the portable manifest. A correct digest alone cannot authorize an installation.
 
+## Private rehearsal
+
+A manual dispatch of release.yml on private dev with authorize_draft disabled runs the real Windows build, tests and packaging using the enrolled public pin. It cannot upload, sign, attest or publish. It creates no tag or versioned draft. The approved preview versions remain reserved until actual public release. The tag workflow rejects any internal-only payload before upload even with a cleared revision. Record the hosted run conclusion and failing step when relevant.
+
 ## Manual GitHub workflow
 
 The verification workflow runs headless checks. The draft workflow is manual, on an existing owner-approved version tag in Mai-kun/Koma. There is no tag creation, automatic publication, private signing key or personal access token in the workflow. Hosted jobs have separate resource controls. Windows uses a pinned Rust version, hashed development archives and a fresh prefix. Ubuntu uses release-specific distribution packages. Record upstream package changes and runner image versions. Pinning inputs does not establish byte-identical rebuilds.

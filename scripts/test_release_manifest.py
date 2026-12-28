@@ -71,6 +71,12 @@ class ManifestTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(failure.encode(), result.stdout)
 
+    def test_internal_payload_cannot_be_promoted(self):
+        self.build(self.key.read_bytes())
+        with self.assertRaisesRegex(ValueError, "Internal package"):
+            prepare(self.root, self.root / "public", self.rev, self.channel,
+                    "v" + self.version, require_public=True)
+
     def test_reject_substitution(self):
         self.build(b"development")
         with self.assertRaisesRegex(ValueError, "Portable"):

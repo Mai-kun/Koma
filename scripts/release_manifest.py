@@ -15,7 +15,7 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def prepare(candidate, out, revision, channel, tag):
+def prepare(candidate, out, revision, channel, tag, *, require_public=False):
     version = tomllib.loads(Path("Cargo.toml").read_text("utf8"))["package"]["version"]
     if not re.fullmatch("[0-9a-f]{40}", revision) or tag != "v" + version:
         raise ValueError("Expected the Cargo version tag and a full Git revision")
@@ -35,6 +35,8 @@ def prepare(candidate, out, revision, channel, tag):
     pin = sha256(public)
     with zipfile.ZipFile(portable) as archive:
         info = json.loads(archive.read("Koma/BUILD-INFO.json"))
+        if require_public and info.get("public_distribution") is not True:
+            raise ValueError("Internal package cannot be uploaded")
         if (archive.testzip() or archive.comment != revision.encode()
                 or info["revision"] != revision or info["version"] != version
                 or info["update_public_sha256"] != pin or info["repository"] != "Mai-kun/Koma"
@@ -87,4 +89,5 @@ if __name__ == "__main__":
     parser.add_argument("revision")
     parser.add_argument("channel", choices=("stable", "preview"))
     parser.add_argument("tag")
+    parser.add_argument("--require-public", action="store_true")
     prepare(**vars(parser.parse_args()))
