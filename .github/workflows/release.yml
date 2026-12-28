@@ -21,9 +21,10 @@ jobs:
     if: >-
       github.repository == 'Mai-kun/Koma' &&
       (startsWith(github.ref, 'refs/tags/v') ||
-       (github.ref == 'refs/heads/dev' && github.event.repository.private && !inputs.authorize_draft))
+       (github.ref == 'refs/heads/dev' && !inputs.authorize_draft &&
+        (github.event.repository.private || github.ref_protected)))
     runs-on: windows-2022
-    timeout-minutes: 120
+    timeout-minutes: 210
     steps:
       - name: Require a protected release tag before requesting write access
         if: inputs.authorize_draft && (!github.ref_protected || github.event.repository.private)
@@ -35,18 +36,28 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.14'
+      # Only verified upstream source inputs. No generated DLLs, packages or credentials.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/native-source/*.src.tar.zst
+            target/native-source/*.src.tar.zst.sig
+            target/native-source/llvm-project-*.src.tar.xz
+          key: native-source-v1-${{ hashFiles('scripts/*-sources.json', 'scripts/*-packages.json', 'scripts/controlled_*', 'scripts/corresponding_source.py') }}
       - name: Verify and assemble candidate
         shell: pwsh
         env:
           KEY_PIN: ${{ vars.KOMA_PUBLIC_SHA256 }}
           PUBLIC_XML: ${{ vars.KOMA_UPDATE_PUBLIC_XML }}
           CHANNEL: ${{ inputs.channel }}
+          KOMA_CLEARED_REVISION: ${{ inputs.authorize_draft && vars.KOMA_CLEARED_REVISION || '' }}
           REQUIRE_PUBLIC: ${{ inputs.authorize_draft }}
+          PRIVATE_REHEARSAL: ${{ github.event.repository.private && github.ref == 'refs/heads/dev' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          if ($env:GITHUB_REF -ceq 'refs/heads/dev') {
-            # No environment approval, write token, upload or tag in a private rehearsal.
+          if ($env:PRIVATE_REHEARSAL -eq 'true') {
+            # Public rehearsals and all tag builds require the repository variables.
             $env:PUBLIC_XML = [IO.File]::ReadAllText("$PWD/packaging/windows/update-public.xml")
             $env:KEY_PIN = 'b080cbbe003ad7d727f38107575a57f94b804f5730ef66a32966b8fec965d02d'
           }
@@ -59,10 +70,14 @@ jobs:
           if ($revision -cne $env:GITHUB_SHA) { throw 'Unexpected revision' }
           . ./scripts/ci_windows.ps1
           ./scripts/candidate.ps1 -Revision $revision -Prefix target/msvc -Out target/candidate -Trust public.xml
+          New-Item target/native-source -ItemType Directory -Force | Out-Null
+          python -B scripts/corresponding_source.py target/candidate/koma-source.zip target/msvc target/candidate/pe.json --notices target/candidate/notices --commit $revision --cache target/native-source
           if ($env:GITHUB_REF -ceq 'refs/heads/dev') {
-            Write-Host "Private build only. No release tag, promotion, upload or attestation."
+            Write-Host "Internal rehearsal only. No release tag, binary upload or attestation."
+            $version = python -B -c "import tomllib;print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])"
+            python -B scripts/release_manifest.py target/candidate target/draft $revision $env:CHANNEL "v$version"
           } else {
-            $policy = if ($env:REQUIRE_PUBLIC -eq 'false') { @() } else { @('--require-public') }
+            $policy = @(if ($env:REQUIRE_PUBLIC -ne 'false') { '--require-public' })
             python -B scripts/release_manifest.py target/candidate target/draft $revision $env:CHANNEL $env:GITHUB_REF_NAME @policy
           }
       # Readers of a public repository can download workflow artifacts too.
@@ -103,13 +118,16 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:GITHUB_REF_NAME -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?\z') { throw 'Unexpected release tag' }
-          $name = "Koma-$($env:GITHUB_REF_NAME.Substring(1))-windows-x64-setup.exe"
+          $stem = "Koma-$($env:GITHUB_REF_NAME.Substring(1))-windows-x64"
           if ((Get-FileHash stage/SHA256SUMS.txt).Hash -ne $env:APPROVED) { throw 'Unapproved checksum list' }
-          $file = Get-Item -LiteralPath "stage/$name"
-          if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Expected regular installer' }
-          $hash = (Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()
-          if (@(Get-Content stage/SHA256SUMS.txt) -cnotcontains "$hash  $name") { throw 'Installer mismatch' }
-          "installer=stage/$name" >> $env:GITHUB_OUTPUT
+          $lines = @(Get-Content stage/SHA256SUMS.txt)
+          foreach ($name in "$stem-setup.exe","$stem-source.zip") {
+            $file = Get-Item -LiteralPath "stage/$name"
+            if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Expected regular file $name" }
+            $hash = (Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()
+            if ($lines -cnotcontains "$hash  $name") { throw "Checksum mismatch for $name" }
+          }
+          "installer=stage/$stem-setup.exe" >> $env:GITHUB_OUTPUT
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ steps.reviewed.outputs.installer }}
@@ -160,7 +178,7 @@ jobs:
               $m.arch -cne 'x64' -or $m.minimumBuild -ne 19041 -or
               "v$($m.version)" -cne $env:GITHUB_REF_NAME -or $m.version -cnotmatch '\A[0-9][A-Za-z0-9.+-]*\z') { throw 'Candidate mismatch' }
           $stem = "Koma-$($m.version)-windows-x64"
-          $names = @("$stem-setup.exe","$stem-portable.zip","THIRD-PARTY-NOTICES.txt","update-manifest.json","NOTES.md")
+          $names = @("$stem-setup.exe","$stem-portable.zip","$stem-source.zip","THIRD-PARTY-NOTICES.txt","update-manifest.json","NOTES.md")
           $expected = $names + 'SHA256SUMS.txt'
           $entries = @(Get-ChildItem -Force)
           if ($entries.Count -ne $expected.Count) { throw 'Unexpected draft contents' }
@@ -181,7 +199,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Installer provenance failed' }
           [IO.File]::WriteAllBytes("$PWD/update-manifest.sig", $sig)
           $hash = (Get-FileHash update-manifest.sig).Hash.ToLowerInvariant()
-          Add-Content SHA256SUMS.txt "$hash  update-manifest.sig" -Encoding utf8NoBOM
+          [IO.File]::AppendAllText("$PWD/SHA256SUMS.txt", "$hash  update-manifest.sig`n", [Text.UTF8Encoding]::new($false))
           $assets = $names + @("update-manifest.sig","SHA256SUMS.txt")
           $flags = @('--draft','--verify-tag','--repo','Mai-kun/Koma','--target',$env:GITHUB_SHA,'--notes-file','NOTES.md','--title',"Koma $($m.version)")
           if ($env:CHANNEL -eq 'preview') { $flags += '--prerelease' }

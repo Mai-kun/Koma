@@ -173,7 +173,7 @@ try {
                 throw 'Candidate key fingerprint mismatch'
             }
             $hashes = @{ $setup=$digest; 'update-manifest.json'=(Get-KomaDigest $manifest); 'NOTES.md'=(Get-KomaDigest $notes) }
-            foreach ($name in "$stem-portable.zip",'THIRD-PARTY-NOTICES.txt') {
+            foreach ($name in "$stem-portable.zip","$stem-source.zip",'THIRD-PARTY-NOTICES.txt') {
                 $hashes[$name] = (Get-FileHash -LiteralPath (Join-Path $Directory $name) -Algorithm SHA256).Hash.ToLowerInvariant()
             }
             Assert-KomaApproval (Read-KomaFile (Join-Path $Directory 'SHA256SUMS.txt') 4096) $ReviewedSha256 $hashes

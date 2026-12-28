@@ -1,4 +1,7 @@
 """Draft identity checks use a tiny synthetic payload. No executable is run."""
+import hashlib
+import tarfile
+from io import BytesIO
 import json
 from pathlib import Path
 import shutil
@@ -31,9 +34,26 @@ class ManifestTests(unittest.TestCase):
             archive.comment = self.rev.encode()
             archive.writestr("Koma/BUILD-INFO.json", json.dumps(dict(
                 revision=self.rev, version=self.version, update_public_sha256=sha256(self.key),
-                repository=repo, target="x86_64-pc-windows-msvc")))
+                repository=repo, runtime={}, target="x86_64-pc-windows-msvc")))
             archive.writestr("Koma/KomaUpdate.exe", key)
             archive.writestr("Koma/" + self.notices.name, self.notices.read_bytes())
+            archive.writestr("Koma/sbom.json", b"{}")
+        tar = BytesIO()
+        with tarfile.open(fileobj=tar, mode="w", pax_headers={"comment": self.rev}) as kit:
+            kit.addfile(tarfile.TarInfo("Koma/README.md"))
+        digest = hashlib.sha256(b"sample").hexdigest()
+        index = dict(revision=self.rev, target="x86_64-pc-windows-msvc",
+                     crates={"test.crate": digest}, native={"archives": {"https://example.invalid/test.tar": digest}})
+        files = {"sources.json": json.dumps(index).encode(),
+                 "rust/test.crate": b"sample", "native/test.tar": b"sample",
+                 "pe.json": b"{}", "notices/sbom.json": b"{}", "Koma.tar": tar.getvalue(),
+                 "notices/" + self.notices.name: self.notices.read_bytes()}
+        with zipfile.ZipFile(self.root / "koma-source.zip", "w") as archive:
+            archive.comment = self.rev.encode()
+            for name, data in files.items():
+                archive.writestr(name, data)
+            archive.writestr("MANIFEST.sha256", "".join(
+                f"{hashlib.sha256(v).hexdigest()}  {k}\n" for k, v in sorted(files.items())))
         self.setup.write_bytes(b"fixture" + self.zip.read_bytes())
 
     def draft(self, name):
@@ -44,6 +64,7 @@ class ManifestTests(unittest.TestCase):
         self.draft("valid")
         manifest = json.loads((self.root / "valid/update-manifest.json").read_bytes())
         self.assertEqual(len(manifest), 9)
+        self.assertEqual(len((self.root / "valid/SHA256SUMS.txt").read_bytes().splitlines()), 6)
         self.assertEqual(manifest["sha256"], sha256(self.setup))
         self.assertEqual(manifest["channel"], self.channel)
         notes = (self.root / "valid/NOTES.md").read_text("utf8")
@@ -70,6 +91,13 @@ class ManifestTests(unittest.TestCase):
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(failure.encode(), result.stdout)
+
+    def test_wrong_source_revision(self):
+        self.build(self.key.read_bytes())
+        with zipfile.ZipFile(self.root / "koma-source.zip", "a") as source:
+            source.comment = b"f" * 40
+        with self.assertRaisesRegex(ValueError, "Mismatched corresponding source"):
+            self.draft("mismatch")
 
     def test_internal_payload_cannot_be_promoted(self):
         self.build(self.key.read_bytes())

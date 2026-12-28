@@ -7,12 +7,48 @@ from pathlib import Path
 import re
 import shutil
 import tomllib
+import tarfile
 import zipfile
 
 
 def sha256(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def check_sources(path, info, portable):
+    with zipfile.ZipFile(path) as source:
+        index = json.loads(source.read("sources.json"))
+        if (source.comment != info["revision"].encode() or index["revision"] != info["revision"]
+                or index["target"] != info["target"] or json.loads(source.read("pe.json")) != info["runtime"]
+                or not source.getinfo("Koma.tar").file_size):
+            raise ValueError("Mismatched corresponding source")
+        for name in ("THIRD-PARTY-NOTICES.txt", "sbom.json"):
+            if source.read("notices/" + name) != portable.read("Koma/" + name):
+                raise ValueError("Mismatched source notices")
+        entries = source.namelist()
+        if len(set(entries)) != len(entries):
+            raise ValueError("Duplicate corresponding source entry")
+        with source.open("Koma.tar") as stream, tarfile.open(fileobj=stream, mode="r|") as tree:
+            if tree.pax_headers.get("comment") != info["revision"]:
+                raise ValueError("Source tar revision mismatch")
+        if not index.get("crates") or not index.get("native", {}).get("archives"):
+            raise ValueError("Missing source inputs")
+        required = {"rust/" + name: digest for name, digest in index["crates"].items()}
+        for url, digest in index["native"]["archives"].items():
+            name = url.rsplit("/", 1)[1]
+            required["native/" + name + (".tar.gz" if re.fullmatch("[0-9a-f]{40}", name) else "")] = digest
+        if not required.keys() <= set(entries):
+            raise ValueError("Missing indexed source archive")
+        expected = []
+        for name in sorted(set(entries) - {"MANIFEST.sha256"}):
+            with source.open(name) as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                if digest != required.get(name, digest):
+                    raise ValueError(f"Incorrect source digest for {name}")
+                expected.append(f"{digest}  {name}\n")
+        if source.read("MANIFEST.sha256") != "".join(expected).encode():
+            raise ValueError("Source manifest mismatch")
 
 
 def prepare(candidate, out, revision, channel, tag, *, require_public=False):
@@ -44,6 +80,9 @@ def prepare(candidate, out, revision, channel, tag, *, require_public=False):
                 or info["target"] != "x86_64-pc-windows-msvc"
                 or archive.read("Koma/" + notices.name) != notices.read_bytes()):
             raise ValueError("Portable metadata or notices do not match")
+        source = out / (stem + "-source.zip")
+        shutil.copyfile(candidate / "koma-source.zip", source)
+        check_sources(source, info, archive)
     if not 256 <= setup.stat().st_size <= 512 * 1024**2:
         raise ValueError("Invalid installer length")
     # Keep exactly the nine fields accepted by Trust.VerifyManifest.
@@ -58,12 +97,11 @@ def prepare(candidate, out, revision, channel, tag, *, require_public=False):
     notes = f"""Koma {version} · {channel} · {revision}
 
 Windows x64, build 19041 or newer. Requires .NET Framework 4.8, Microsoft
-VC++ v14 x64 runtime, Vulkan loader and OpenGL drivers. The per-user setup
+VC++ v14 x64 runtime and OpenGL drivers. The per-user setup
 supports upgrades. Windows requires consent for final default selection.
 New installations check daily, download verified updates and install on
 safe exit. Release candidates follow Preview. Change this in Settings.
-The portable ZIP runs without installation. Video and compressed audio
-export require separately supplied FFmpeg tools. See the notices and
+The portable ZIP runs without installation. The tools folder contains\nFFmpeg and FFprobe for local export. See the notices and
 BUILD-INFO.json inside the package for runtime details.
 
 Installer size {setup.stat().st_size} bytes. Portable size {portable.stat().st_size} bytes.
@@ -74,7 +112,7 @@ Installer SHA-256 {manifest['sha256']}.
 Required GitHub build provenance: Mai-kun/Koma/.github/workflows/release.yml
 at refs/tags/v{version}, commit {revision}. See the first-install guide:
 https://github.com/Mai-kun/Koma/blob/{revision}/docs/RELEASING.md#installer-provenance
-Every update requires an RSA-signed manifest.
+Every update requires an RSA-signed manifest. Source and build instructions\nare in {source.name}.
 """
     (out / "NOTES.md").write_bytes(notes.encode())
     sums = "".join(f"{sha256(p)}  {p.name}\n" for p in sorted(out.iterdir()))
