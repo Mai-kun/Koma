@@ -1,6 +1,8 @@
 # Koma
 
-[Download Windows x64 Preview 0.1.1-rc.2](https://github.com/Mai-kun/Koma/releases/download/v0.1.1-rc.2/Koma-0.1.1-rc.2-windows-x64-setup.exe) · [Release notes, checksums and source](https://github.com/Mai-kun/Koma/releases/tag/v0.1.1-rc.2) · [Installation and system requirements](docs/DISTRIBUTION.md)
+[Download Koma 0.1.1 for Windows x64](https://github.com/Mai-kun/Koma/releases/download/v0.1.1/Koma-0.1.1-windows-x64-setup.exe) · [Release notes, checksums and source](https://github.com/Mai-kun/Koma/releases/tag/v0.1.1) · [Installation and system requirements](docs/DISTRIBUTION.md)
+
+Already running RC1 or RC2? Keep your current installation. With automatic updates enabled, Koma downloads 0.1.1 on its next scheduled check and installs it when you exit normally. You can also check now in [Settings](docs/UPDATES.md).
 
 Koma is under active 0.x development. Regular releases use numeric [Semantic Versioning](docs/RELEASING.md). Fresh installations download authenticated updates and install on normal exit. Existing users keep their chosen policy. Windows may warn or block installation because the installer has no Authenticode signature. Respect Windows security policy.
 

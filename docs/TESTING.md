@@ -300,6 +300,14 @@ Test installer provenance with the [independent verifier](RELEASING.md#installer
 
 Run the system and reference builds in separate prefixes. Use `python -B scripts/check_system_video.py REF_TOOLS SYSTEM_TOOLS SHORT_FIXTURE ...` for timestamped synthetic AVC and HEVC fixtures. Compare every frame hash, dimensions, time base and stream tags. Check a long raw Annex B input separately by counting frames through EOF. Run scripts/check_video_controls.py with --system for the actual Media Foundation NV12 path. Run the existing media checks and the system_aac_editor_and_waveform ignored test on isolated audio fixtures. Keep separate results for reference D3D11VA and system CPU transfer. Inspect both codec registries in the extracted ZIP and repeat media tests in a clean Windows guest.
 
+## Published Windows 0.1.1
+
+The [protected tag build](https://github.com/Mai-kun/Koma/actions/runs/52358263682) used commit `501068c2f04374d55e321a91ea4b38a003dd8aaa` after the [same-commit rehearsal](https://github.com/Mai-kun/Koma/actions/runs/52350496035). The [public installer](https://github.com/Mai-kun/Koma/releases/tag/v0.1.1) has SHA-256 `983e7be0701a4ef18bbfa144125d18cca75fe68ce9cad6b1f4c64ba1b378fa5e`. Independent provenance verification passed before signing the update manifest, at draft and after anonymous download. All eight public assets matched the reviewed inputs including the detached signature and final checksum list.
+
+Both original RC helpers discovered 0.1.1 on the live Preview feed. In a fresh Windows Sandbox, the installed RC2 client downloaded the verified installer automatically and upgraded after a normal close. Restart retained the volume, EQ preset, shortcut, five history entries, source hashes and 41 registered extensions. A fresh installed 0.1.1 profile selected daily automatic checks, download and installation on safe exit. Separate processes retained manual, notification-only and approval preferences.
+
+The guest used the Microsoft VC++ x64 prerequisite and silent installation. The test invoked RC2’s own shell registration routine for all three categories. Windows Shell Open launched PNG, FLAC and MP4 in installed Koma before and after the upgrade. This check covers registration and opening. Windows still requires user consent to replace another default. Uninstall preserved the synthetic preferences, state and media. Interactive setup, changing protected defaults and physical hardware qualification remain separate checks.
+
 ## Published Windows Preview
 
 Both protected Windows x64 tag builds passed the system-profile gates including 422 default Rust tests, 55 Python regressions and package assembly. The release manager verified GitHub Artifact Attestations on the hosted setup, draft and anonymous download against the approved workflow, tag, digest and full commit. Both release manifests carry production RSA signatures. Each release includes its own corresponding source, checksums and notices.
