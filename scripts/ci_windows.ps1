@@ -55,6 +55,14 @@ foreach ($name in 'placebo','ass') {
     & $libExe /nologo /machine:x64 "/def:$prefix\ucrt64\lib\$name.def" "/out:$prefix\ucrt64\lib\$name.lib"
 }
 . ./scripts/enter_msvc.ps1 $prefix
+# Hosted runners expose a second LLVM. Bindgen can append its resource
+# directory after our pinned headers, so include_next reaches a guarded
+# wrapper instead of the MSVC definitions of uint8_t and va_list.
+$vcInclude = (Join-Path $vc.FullName 'include').Replace('\','/')
+foreach ($header in 'stdint.h','stdarg.h') {
+    if (!(Test-Path -LiteralPath "$vcInclude/$header")) { throw "Missing MSVC header $header" }
+}
+$env:BINDGEN_EXTRA_CLANG_ARGS = '-isystem "' + $vcInclude + '" ' + $env:BINDGEN_EXTRA_CLANG_ARGS
 cargo fmt --all -- --check
 cargo check --locked --all-targets
 cargo test --locked
