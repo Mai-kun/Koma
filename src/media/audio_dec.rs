@@ -1281,15 +1281,18 @@ impl FfmpegAudioDecoder {
                             return Err(AudioError::Ffmpeg("Неверный буфер PCM".into()));
                         }
                         out_pcm.resize(samples, 0.0);
-                        let output = [out_pcm.as_mut_ptr().cast::<u8>()];
+                        // Older libswresample takes mutable plane tables. Keep
+                        // those tables local and the decoder's samples read-only.
+                        let mut input = f.data.map(|plane| plane.cast_const());
+                        let mut output = [out_pcm.as_mut_ptr().cast::<u8>()];
                         // SAFETY: checked, live decoder planes. The single packed
                         // float output plane holds all channels of the frame.
                         let converted = unsafe {
                             av::swr_convert(
                                 self.swr.as_mut_ptr(),
-                                output.as_ptr(),
+                                output.as_mut_ptr(),
                                 f.nb_samples,
-                                f.data.as_ptr().cast(),
+                                input.as_mut_ptr(),
                                 f.nb_samples,
                             )
                         };
