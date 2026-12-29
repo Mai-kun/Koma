@@ -61,6 +61,7 @@ pub struct Renderer {
     ctx: Option<context::PlaceboContext>,
     dither: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
     gl: Option<glow::Context>,
+    pub(crate) graphics: Option<(String, String)>,
     first_underlay_logged: bool,
     /// Первый `AfterRendering` обработан (breakdown старта напечатан).
     first_frame_done: bool,
@@ -116,6 +117,7 @@ impl Renderer {
             ctx: None,
             dither: None,
             gl: None,
+            graphics: None,
             first_underlay_logged: false,
             first_frame_done: false,
             first_media_done: false,
@@ -254,6 +256,13 @@ impl Renderer {
         // Лимит текстур контекста — для тайлинга изображений больше текстуры.
         // SAFETY: константный запрос состояния, контекст current.
         let queried = unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) };
+        // SAFETY: query this actual current context once, with no later GL calls from Settings.
+        self.graphics = Some(unsafe {
+            (
+                gl.get_parameter_string(glow::RENDERER),
+                gl.get_parameter_string(glow::VERSION),
+            )
+        });
         let mut max_tex_size = u32::try_from(queried.max(0)).unwrap_or(0);
         // Тестовый оверрайд: KOMA_MAX_TEX=<N> позволяет проверить тайлинг
         // на GPU с большим лимитом (диагностика, на прод не влияет).

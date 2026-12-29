@@ -61,10 +61,14 @@ fn supports_app_page(build: u32, revision: u32) -> bool {
     build >= 22631 || (build == 22621 && revision >= 1555) || (build == 22000 && revision >= 1817)
 }
 
-fn registered_here() -> Option<bool> {
-    let build = value(HKEY_LOCAL_MACHINE, VERSION, w!("CurrentBuildNumber"))?
+pub(crate) fn build_number() -> Option<u32> {
+    value(HKEY_LOCAL_MACHINE, VERSION, w!("CurrentBuildNumber"))?
         .parse()
-        .ok()?;
+        .ok()
+}
+
+fn registered_here() -> Option<bool> {
+    let build = build_number()?;
     let exe = std::env::current_exe().ok()?;
     Some(
         supports_app_page(build, revision())

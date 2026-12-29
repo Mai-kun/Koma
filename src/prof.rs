@@ -28,6 +28,17 @@ pub fn init() {
 }
 
 /// Мс от условного нуля (0 — профайлер не инициализирован).
+// Static phase labels only. No raw tracing messages or arguments.
+pub(crate) fn recent_marks() -> Vec<(u128, &'static str)> {
+    let Ok(marks) = MARKS.lock() else {
+        return Vec::new();
+    };
+    marks[marks.len().saturating_sub(8)..]
+        .iter()
+        .map(|m| (m.elapsed.as_millis(), m.name))
+        .collect()
+}
+
 pub fn elapsed_ms() -> u64 {
     START.get().map_or(0, |s| s.elapsed().as_millis() as u64)
 }

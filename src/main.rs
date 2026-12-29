@@ -31,6 +31,7 @@ mod audio;
 mod batch;
 mod clipboard;
 mod collection;
+mod diagnostics;
 mod dialog;
 mod equalizer;
 mod export_tools;
@@ -1536,6 +1537,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     ));
     let preview = preview::Preview::install(&ui, player.clone(), current_media.clone());
     let audio_info: AudioInfoSlot = Rc::new(RefCell::new(None));
+    diagnostics::install(&ui, renderer.clone(), player.clone(), audio_info.clone());
     // GPS-геометка изображения (кнопки «Открыть на карте» / «Копировать
     // координаты» панели «ⓘ»).
     let gps_slot: Rc<RefCell<Option<media::exif::GpsCoords>>> = Rc::new(RefCell::new(None));

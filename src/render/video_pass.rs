@@ -1474,6 +1474,8 @@ impl VideoPass {
         };
         let backend = if self.last_shown_pts.is_none() {
             "…"
+        } else if src.info.system_decoder {
+            "Media Foundation"
         } else if hardware {
             crate::media::hwaccel::backend_name()
         } else {

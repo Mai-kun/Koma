@@ -2,7 +2,7 @@ import { Design, ActionButton } from "controls.slint";
 import { AssociationManager, AssociationRow } from "associations.slint";
 // Temporary panel state stays here. Rust owns and validates durable choices.
 import { Shortcuts } from "shortcuts.slint";
-import { ComboBox, CheckBox, ScrollView, LineEdit, Slider } from "std-widgets.slint";
+import { ComboBox, CheckBox, ScrollView, LineEdit, Slider, TextEdit } from "std-widgets.slint";
 
 export global Options {
     in-out property <int> page;
@@ -23,6 +23,9 @@ export global Options {
     in property <int> opening-volume;
     in property <bool> windows;
     in property <string> current-version;
+    in property <string> diagnostic-report;
+    in property <bool> diagnostic-busy;
+    callback diagnose();
     in property <string> last-check;
     in property <string> update-status;
     in property <int> update-policy;
@@ -843,6 +846,30 @@ export component SettingsOverlay inherits Rectangle {
                     ActionButton { label: "Выпуски"; description: "Выпуски Koma на GitHub"; clicked => { Options.update-action("releases", 0); } }
                 }
                 if !Options.windows: Note { text: "github.com/Mai-kun/Koma"; }
+                SectionTitle { text: "Диагностика"; }
+                Note { text: "Сведения о системе и текущем медиа без путей и истории. Отчёт остаётся на устройстве."; }
+                ActionButton {
+                    label: Options.diagnostic-busy ? "Подготовка…" : Options.diagnostic-report == "" ? "Сформировать отчёт" : "Обновить отчёт";
+                    enabled: !Options.diagnostic-busy;
+                    clicked => { Options.diagnose(); }
+                }
+                if Options.diagnostic-report != "": VerticalLayout {
+                    spacing: Design.gap;
+                    report := TextEdit {
+                        accessible-label: "Диагностический отчёт";
+                        height: 145px * Design.scale;
+                        min-width: 0px;
+                        font-size: Design.body;
+                        text: Options.diagnostic-report;
+                        read-only: true;
+                        wrap: word-wrap;
+                    }
+                    ActionButton {
+                        label: "Копировать отчёт";
+                        enabled: !Options.diagnostic-busy;
+                        clicked => { report.select-all(); report.copy(); }
+                    }
+                }
                 SectionTitle { text: "Лицензии"; }
                 Note { text: "Код Koma распространяется по лицензии GPL-3.0-only. Для сторонних компонентов действуют собственные лицензии."; }
                 if Options.windows: HorizontalLayout {

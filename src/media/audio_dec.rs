@@ -63,6 +63,7 @@ impl From<SymphError> for AudioError {
 /// рабочем потоке при открытии трека.
 #[derive(Debug, Clone, Default)]
 pub struct TrackInfo {
+    pub backend: &'static str,
     pub source_version: Option<crate::files::FileVersion>,
     /// Человекочитаемое имя кодека («FLAC», «AAC», «PCM S16LE», …).
     pub codec: String,
@@ -580,6 +581,7 @@ impl SymphoniaDecoder {
 
         let info = TrackInfo {
             source_version: None,
+            backend: "Symphonia",
             codec: codec_name(codec_params.codec).to_string(),
             sample_rate,
             channels: codec_params
@@ -1050,6 +1052,7 @@ impl FfmpegAudioDecoder {
         }
         let info = TrackInfo {
             source_version: version.filter(|v| v.verify(path).is_ok()),
+            backend: "FFmpeg",
             codec: codec_name,
             sample_rate: u32::try_from(sample_rate).unwrap_or(target_rate),
             channels: u16::try_from(channels).unwrap_or(2),
