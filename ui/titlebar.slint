@@ -1,8 +1,10 @@
+import { CloseGlyph } from "controls.slint";
 // Титульная панель: заголовок файла, кнопки окна и перетаскивание окна.
 // Прозрачный фон - панель лежит поверх кадра libplacebo.
 
 component WindowButton inherits Rectangle {
     in property <string> label;
+    in property <bool> close-icon;
     in property <string> description;
     accessible-role: button;
     accessible-label: root.description;
@@ -19,7 +21,8 @@ component WindowButton inherits Rectangle {
         mouse-cursor: pointer;
         clicked => root.clicked();
     }
-    Text {
+    if root.close-icon: CloseGlyph { ink: ta.pressed ? #ffffff : #c8c8d4; }
+    if !root.close-icon: Text {
         text: root.label;
         font-size: 14px;
         color: ta.pressed ? #ffffff : #c8c8d4;
@@ -81,7 +84,7 @@ export component TitleBar inherits Rectangle {
         WindowButton { label: "−"; description: "Свернуть"; clicked => root.minimize-requested(); }
         WindowButton { label: "□"; description: "Развернуть или восстановить"; clicked => root.maximize-requested(); }
         WindowButton {
-            label: "×";
+            close-icon: true;
             description: "Закрыть";
             hover-color: #e0555555;
             clicked => root.close-requested();

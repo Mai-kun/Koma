@@ -22,7 +22,7 @@ import { ListView } from "std-widgets.slint";
 import { Hud } from "hud.slint";
 import { SettingsOverlay, Options } from "settings.slint";
 export { Options }
-import { Design } from "controls.slint";
+import { CloseGlyph, Design } from "controls.slint";
 export { Design }
 import { InfoPanel, InfoRow } from "info.slint";
 import { ImageToolbar, CropOverlay, ResizePanel, SavePanel, OverwritePanel, RenamePanel, BatchPanel, GlassRect } from "image_tools.slint";
@@ -2173,7 +2173,7 @@ export component MainWindow inherits Window {
                         width: 32px;
                         border-radius: 6px;
                         background: close-ta.has-hover ? #ffffff22 : transparent;
-                        Text { text: "×"; font-size: 18px; color: #f3f5fa; vertical-alignment: center; horizontal-alignment: center; }
+                        CloseGlyph { ink: #f3f5fa; }
                         close-ta := TouchArea { mouse-cursor: pointer; clicked => { root.chapters-open = false; } }
                     }
                 }

@@ -6,7 +6,7 @@
 // карточка, прокручиваемое содержимое,
 // кнопка «Копировать характеристики» (текст в буфер обмена).
 
-import { Design } from "controls.slint";
+import { CloseGlyph, Design } from "controls.slint";
 import { ScrollView } from "std-widgets.slint";
 
 // Одна строка панели: либо заголовок секции (header: true), либо пара
@@ -154,13 +154,7 @@ export component InfoPanel inherits Rectangle {
                         mouse-cursor: pointer;
                         clicked => { root.close(); }
                     }
-                    Text {
-                        text: "×";
-                        color: #d8d8e4;
-                        font-size: 15px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
+                    CloseGlyph { }
                 }
             }
 

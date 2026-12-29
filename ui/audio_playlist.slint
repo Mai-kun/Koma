@@ -15,7 +15,7 @@
 // position, как у EqualizerPanel) — здесь только прозрачная подложка
 // фона (инвариант №1: кадр рисуется до UI).
 
-import { Design } from "controls.slint";
+import { CloseGlyph, Design } from "controls.slint";
 import { GlassRect } from "image_tools.slint";
 
 // Строка панели: путь (клик → воспроизведение), имя файла, теги
@@ -169,13 +169,7 @@ export component AudioPlaylistPanel inherits Rectangle {
                     mouse-cursor: pointer;
                     clicked => { root.close(); }
                 }
-                Text {
-                    text: "×";
-                    font-size: 15px;
-                    color: #d8d8e4;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
+                CloseGlyph { }
             }
         }
 
@@ -224,7 +218,7 @@ export component AudioPlaylistPanel inherits Rectangle {
                         height: 24px;
                         border-radius: 6px;
                         background: remove-ta.has-hover ? #ffffff22 : transparent;
-                        Text { text: "×"; color: #b6bed0; font-size: 15px; horizontal-alignment: center; vertical-alignment: center; }
+                        CloseGlyph { ink: #b6bed0; }
                         remove-ta := TouchArea { mouse-cursor: pointer; clicked => { root.remove-item(it.path); } }
                     }
                     // ---- Режим «Только названия» (~36 px) ----

@@ -1,3 +1,4 @@
+import { CloseGlyph } from "controls.slint";
 import { Shortcuts } from "shortcuts.slint";
 
 // Стеклянный тулбар управления воспроизведением аудио и панель 10-полосного эквалайзера.
@@ -432,13 +433,7 @@ export component EqualizerPanel inherits Rectangle {
                         mouse-cursor: pointer;
                         clicked => root.close();
                     }
-                    Text {
-                        text: "×";
-                        font-size: 15px;
-                        color: #d8d8e4;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
+                    CloseGlyph { }
                 }
             }
 
@@ -1401,13 +1396,7 @@ export component AudioEditPanel inherits Rectangle {
                         mouse-cursor: pointer;
                         clicked => root.close();
                     }
-                    Text {
-                        text: "×";
-                        font-size: 15px;
-                        color: #d8d8e4;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
+                    CloseGlyph { }
                 }
             }
 
@@ -1722,7 +1711,7 @@ export component AudioExportModal inherits Rectangle {
                     border-radius: 5px;
                     background: cl-ta.has-hover ? #e055554d : transparent;
                     cl-ta := TouchArea { mouse-cursor: pointer; clicked => root.close(); }
-                    Text { text: "×"; font-size: 15px; color: #d8d8e4; horizontal-alignment: center; vertical-alignment: center; }
+                    CloseGlyph { }
                 }
             }
 
@@ -1919,7 +1908,7 @@ export component AudioTagEditorModal inherits Rectangle {
                     border-radius: 5px;
                     background: cl-t-ta.has-hover ? #e055554d : transparent;
                     cl-t-ta := TouchArea { mouse-cursor: pointer; clicked => root.close(); }
-                    Text { text: "×"; font-size: 15px; color: #d8d8e4; horizontal-alignment: center; vertical-alignment: center; }
+                    CloseGlyph { }
                 }
             }
 

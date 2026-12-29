@@ -1,3 +1,4 @@
+import { CloseGlyph } from "controls.slint";
 import { Shortcuts } from "shortcuts.slint";
 
 // Видео-режим: стеклянный тулбар над HUD и панели инструментов — тот же
@@ -810,13 +811,7 @@ export component VideoGeoPopover inherits Rectangle {
                     mouse-cursor: pointer;
                     clicked => root.close();
                 }
-                Text {
-                    text: "×";
-                    font-size: 15px;
-                    color: #d8d8e4;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
+                CloseGlyph { }
             }
         }
 
@@ -1014,13 +1009,7 @@ export component VideoColorPanel inherits Rectangle {
                     mouse-cursor: pointer;
                     clicked => root.close();
                 }
-                Text {
-                    text: "×";
-                    font-size: 15px;
-                    color: #d8d8e4;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
+                CloseGlyph { }
             }
         }
 
