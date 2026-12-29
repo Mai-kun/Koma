@@ -104,13 +104,13 @@ def prepare(candidate, out, revision, channel, tag, *, require_public=False):
 
 Koma is an actively developed 0.x application. Performance and long-session
 reliability qualification remain open. Regular updates use numeric versions.
-Press C for Settings. General now lists individual file types, registration
-and the current Windows default. Apply a selection, then confirm defaults in
-Windows. Audio can start each new song or video at a fixed level. The default
-still remembers the last volume. Larger menus follow the interface scale.
-Koma 0.1.4 adds Update and Restart for future verified updates. The previous
-client still installs this version on safe exit. The app interface is in
-Russian. Setup supports English and Russian.
+Press C for Settings. Select file types by family or extension, then choose
+the default in Windows Settings. New formats are opt-in during upgrades.
+The player adds animated images, additional still and media formats, and
+playback and editing fixes. TIFF, HEIF and AVIF use installed Windows decoders.
+Choose Update and Restart in Koma 0.1.4 after the verified download is ready,
+or close normally for automatic installation under the default policy.
+The app interface is in Russian. Setup supports English and Russian.
 Existing installations receive the update according to their saved policy.
 
 Windows x64, build 19041 or newer. Requires .NET Framework 4.8, Microsoft

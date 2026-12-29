@@ -2706,7 +2706,7 @@ dependencies = [
 
 [[package]]
 name = "media-player"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "bindgen 0.72.1",
