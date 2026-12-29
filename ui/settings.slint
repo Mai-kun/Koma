@@ -351,7 +351,7 @@ export component SettingsOverlay inherits Rectangle {
 
                 if Options.windows: SectionTitle { text: "Приложения по умолчанию"; }
                 if Options.windows: Note {
-                    text: "Чтобы открывать файлы в Koma двойным щелчком, выберите нужные форматы в параметрах Windows.";
+                    text: "Выберите форматы для регистрации Koma. Чтобы открывать файлы двойным щелчком, назначьте Koma приложением по умолчанию в Windows.";
                 }
                 if Options.windows: ActionButton {
                     label: "Форматы файлов";
@@ -362,6 +362,12 @@ export component SettingsOverlay inherits Rectangle {
                         Options.associations-open = true;
                         Options.association-action("open", "");
                     }
+                }
+                if Options.windows: ActionButton {
+                    label: panel.width - root.rail < 450px * Design.scale ? "Параметры Windows" : "Приложения по умолчанию в Windows";
+                    description: "Открыть приложения по умолчанию в параметрах Windows";
+                    enabled: !Options.associations-busy;
+                    clicked => { Options.update-action("defaults", 0); }
                 }
             }
             if root.open && Options.associations-open: AssociationManager {
@@ -853,7 +859,8 @@ export component SettingsOverlay inherits Rectangle {
                     clicked => { Options.associations-open = false; }
                 }
                 ActionButton {
-                    label: panel.width - root.rail < 450px * Design.scale ? "Применить" : "Применить и восстановить";
+                    label: "Применить";
+                    description: "Применить выбор и восстановить регистрацию отмеченных форматов";
                     primary: true;
                     enabled: Options.associations-ready && !Options.associations-busy;
                     clicked => { Options.association-action("apply", ""); }

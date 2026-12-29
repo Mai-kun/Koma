@@ -1208,7 +1208,7 @@ fn video_tick(
 
 #[derive(Clone)]
 enum LeaveImage {
-    Open(PathBuf),
+    Open(PathBuf, router::MediaKind),
     Step(isize),
     Track(isize),
     Thumbnail(PathBuf),
@@ -1518,7 +1518,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
 
     // ---- Скан плейлиста в фоновом потоке ----
     // Сканирование родительской папки (read_dir + классификация каждого
-    // файла, для расширений без соответствия - чтение magic bytes с диска)
+    // файла, распознавание заголовка только у открытого файла)
     // выполняется ПОСЛЕ показа первого кадра: `open_path` лишь ставит задачу
     // в поток, готовый плейлист приходит каналом и применяется в poll-циклах.
     // До его прихода действует предыдущий плейлист (Next/Prev могут на
@@ -2495,7 +2495,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     // Открытие медиафайла: классификация, плейлист, декод/воспроизведение.
     let reload_resources = resources::install(&ui, &profile);
     let music_pending = Rc::new(Cell::new(false));
-    let open_path: Rc<dyn Fn(PathBuf)> = {
+    let open_resolved: router::ResolvedOpen = {
         let pending = music_pending.clone();
         let profile = profile.clone();
         let reload = reload_resources.clone();
@@ -2536,14 +2536,13 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let video_crop_drag = Rc::clone(&video_crop_drag);
         let video_crop_ratio = Rc::clone(&video_crop_ratio);
         let renderer = Rc::clone(&renderer);
-        Rc::new(move |path: PathBuf| {
+        Rc::new(move |path: PathBuf, kind: Option<router::MediaKind>| {
             let Some(ui) = ui.upgrade() else { return };
-            if !can_leave(LeaveImage::Open(path.clone())) {
-                return;
-            }
-            let kind = router::classify(&path);
-            if kind.is_none() {
+            let Some(route) = kind else {
                 ui.set_status_text("Неподдерживаемый тип файла".into());
+                return;
+            };
+            if !can_leave(LeaveImage::Open(path.clone(), route)) {
                 return;
             }
             profile.checkpoint(player.borrow().position_us());
@@ -2849,12 +2848,14 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         })
     };
 
+    let open_path = router::explicit_opener(image_generation.clone(), open_resolved.clone());
+
     // Смена трека плейлиста (Next/Prev/окончание трека). Изображения -
     // через кэш предзагрузки (мгновенно), аудио/видео - штатное открытие.
     let advance_track: Rc<dyn Fn(isize)> = {
         let can_leave = Rc::clone(&can_leave);
         let playlist = Rc::clone(&playlist);
-        let open_path = Rc::clone(&open_path);
+        let open = Rc::clone(&open_resolved);
         let weak = ui.as_weak();
         let open_image = Rc::clone(&open_image);
         Rc::new(move |dir| {
@@ -2878,7 +2879,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     {
                         open_image(file.path)
                     }
-                    _ => open_path(file.path),
+                    _ => open(file.path, Some(file.kind)),
                 }
             }
         })
@@ -3065,7 +3066,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let player = Rc::clone(&player);
         let renderer = Rc::clone(&renderer);
         let ui = ui.as_weak();
-        let open_path = Rc::clone(&open_path);
+        let open = Rc::clone(&open_resolved);
         Rc::new(move || {
             let Some(ui) = ui.upgrade() else { return };
             tracing::debug!(target: "app", items = playlist.borrow().len(), "трек закончился: авто-переключение");
@@ -3082,14 +3083,11 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 }
                 return;
             }
-            let next_target = playlist
-                .borrow_mut()
-                .on_track_ended()
-                .map(|m| m.path.clone());
+            let next_target = playlist.borrow_mut().on_track_ended().cloned();
             match next_target {
-                Some(path) => {
+                Some(file) => {
                     profile.checkpoint(None);
-                    open_path(path);
+                    open(file.path, Some(file.kind));
                 }
                 None if player.borrow().has_video() => {
                     // No next item. Keep the session and its edits, parked at
@@ -3518,7 +3516,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let renderer = Rc::clone(&renderer);
         let editor = Rc::clone(&editor);
         let open_image = Rc::clone(&open_image);
-        let open_path = Rc::clone(&open_path);
+        let open = Rc::clone(&open_resolved);
         let player = Rc::clone(&player);
         let audio_info = Rc::clone(&audio_info);
         let gps_slot = Rc::clone(&gps_slot);
@@ -3695,7 +3693,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                                     // Показать следующее фото (или аудио/видео).
                                     Some(f) => match f.kind {
                                         router::MediaKind::Image => open_image(f.path),
-                                        _ => open_path(f.path),
+                                        _ => open(f.path, Some(f.kind)),
                                     },
                                     None => {
                                         // Файл был последним: пустой экран.
@@ -3884,7 +3882,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             }
         });
         let weak = ui.as_weak();
-        let open = Rc::clone(&open_path);
+        let open = Rc::clone(&open_resolved);
         let nav = Rc::clone(&nav_image);
         let advance = Rc::clone(&advance_track);
         ui.on_unsaved_choice(move |choice| {
@@ -3900,7 +3898,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 2 => {
                     discarding.set(true);
                     match action {
-                        LeaveImage::Open(p) => open(p),
+                        LeaveImage::Open(p, kind) => open(p, Some(kind)),
                         LeaveImage::Step(d) => nav(d),
                         LeaveImage::Track(d) => advance(d),
                         LeaveImage::Thumbnail(p) => {
@@ -4413,8 +4411,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     {
         let advance = Rc::clone(&advance_track);
         let queue = playlist.clone();
-        let open = open_path.clone();
-        let guard = can_leave.clone();
+        let open = open_resolved.clone();
         let weak = ui.as_weak();
         let folder_step = advance_track.clone();
         ui.on_step_folder(move |dir| {
@@ -4429,11 +4426,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 }
                 let index =
                     (queue.position() as isize + dir as isize).rem_euclid(queue.len() as isize);
-                queue.items()[index as usize].path.clone()
+                queue.items()[index as usize].clone()
             };
-            if guard(LeaveImage::Open(target.clone())) {
-                open(target);
-            }
+            open(target.path, Some(target.kind));
         });
         ui.on_next_track(move || advance(1));
         let advance = Rc::clone(&advance_track);
@@ -6669,7 +6664,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         // Клик по строке панели: мгновенный запуск выбранного трека
         // (прыжок курсора плейлиста + открытие через open_path).
         let playlist = Rc::clone(&playlist);
-        let open_path = Rc::clone(&open_path);
+        let open = Rc::clone(&open_resolved);
         let track_metas = Rc::clone(&track_metas);
         let track_meta_in_flight = Rc::clone(&track_meta_in_flight);
         let track_meta_pending = Rc::clone(&track_meta_pending);
@@ -6681,7 +6676,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let Some(ui) = weak.upgrade() else { return };
             let path = PathBuf::from(path.as_str());
             if ui.get_media_mode() != 2
-                || !guard(LeaveImage::Open(path.clone()))
+                || !guard(LeaveImage::Open(path.clone(), router::MediaKind::Audio))
                 || !playlist.borrow_mut().jump_to(&path)
             {
                 return;
@@ -6698,8 +6693,12 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             {
                 start_aux();
             }
-            if router::classify(&path) == Some(router::MediaKind::Audio) {
-                open_path(path);
+            if playlist
+                .borrow()
+                .current()
+                .is_some_and(|m| m.kind == router::MediaKind::Audio)
+            {
+                open(path, Some(router::MediaKind::Audio));
             }
         });
     }
@@ -7355,7 +7354,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             show_image_ui(&path);
             poll();
         } else {
-            open_path(path);
+            open_resolved(path, cli_kind);
         }
     }
 

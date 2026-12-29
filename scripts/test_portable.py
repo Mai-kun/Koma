@@ -28,14 +28,25 @@ class PortableTests(unittest.TestCase):
 
     def test_shell_types(self):
         rows = extensions().decode().splitlines()
+        self.assertEqual(rows, sorted(rows))
         groups = dict(row.split(":")[::-1] for row in rows)
         self.assertEqual(len(groups), len(rows))
-        self.assertEqual(groups["png"], "image")
-        for alias in ("jfif", "jpe"):
-            self.assertEqual(groups[alias], "image")
-        self.assertEqual(groups["mp3"], "audio")
-        self.assertEqual(groups["mp4"], "video")
-        self.assertTrue({"dll", "exe", "url", "lnk", "cmd"}.isdisjoint(groups))
+        for kind, members in (
+            ("image", "png jpg jpeg jfif jpe ff farbfeld jxl"),
+            ("audio", "mp3 aif aiff m4a alac ac3 eac3"),
+            ("video", "mp4 m4v mpg mpeg"),
+        ):
+            for ext in members.split():
+                self.assertEqual(groups[ext], kind)
+        self.assertTrue({"dll", "exe", "url", "lnk", "cmd", "m3u", "m3u8"}.isdisjoint(groups))
+
+    def test_registration_matches_documented_inventory(self):
+        source = Path(__file__).resolve().parents[1] / "docs/FORMATS.md"
+        table = source.read_text("utf8").split("| Extensions |", 1)[1].split("\n\n", 1)[0]
+        documented = [ext for line in table.splitlines()[2:]
+                      for ext in line.split("|")[1].split()]
+        generated = [row.split(":")[1] for row in extensions().decode().splitlines()]
+        self.assertCountEqual(generated, documented)
 
     def test_archive_cannot_overwrite_and_uses_stable_order(self):
         with tempfile.TemporaryDirectory() as temp:

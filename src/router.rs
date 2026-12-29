@@ -1,17 +1,11 @@
-//! Роутер медиа: определение типа файла, смешанный плейлист и навигация.
-//!
-//! По расширению (плюс magic bytes для неизвестных расширений) файл
-//! классифицируется как Image/Audio/Video. При открытии файла автоматически
-//! сканируется родительская директория на все поддерживаемые медиафайлы
-//! (натуральная сортировка) и формируется смешанный плейлист — Next/Prev
-//! переключают между картинками и треками одной папки.
-//!
-//! Изображения и symphonia-аудио не требуют FFmpeg: при переключении между
-//! ними FFmpeg НЕ инициализируется (инвариант AGENT.md №2). Video пока
-//! заглушка до этапа видео.
+//! Media routing, folder discovery and playback order. Only an explicitly
+//! opened file gets a header probe. No route initializes a decoder.
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 /// Тип медиафайла.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +15,8 @@ pub enum MediaKind {
     Video,
 }
 
+// Dialog filters, folder membership and Windows registrations. Keep the
+// literal slice syntax consumed by scripts/portable.py::extensions.
 pub(crate) const IMAGE_EXTS: &[&str] = &[
     "jpg", "jpeg", "jpe", "jfif", "png", "bmp", "webp", "qoi", "ppm", "pgm", "pam", "pfm", "jxl",
     "hdr", "ff", "farbfeld",
@@ -33,6 +29,54 @@ pub(crate) const VIDEO_EXTS: &[&str] = &[
     "mp4", "mkv", "webm", "avi", "mov", "ts", "m2ts", "flv", "wmv", "mpg", "mpeg", "m4v", "ogv",
     "3gp", "vob",
 ];
+pub(crate) const PLAYLIST_EXTS: &[&str] = &["m3u", "m3u8"];
+
+/// One display name per family in the Windows manager. A shared container
+/// name does not imply support for every stream it can hold.
+#[cfg(any(windows, test))]
+pub(crate) fn format_family(ext: &str) -> &'static str {
+    match ext {
+        "jpg" | "jpeg" | "jpe" | "jfif" => "JPEG",
+        "png" => "PNG",
+        "bmp" => "Windows Bitmap",
+        "webp" => "WebP",
+        "qoi" => "Quite OK Image",
+        "ppm" => "Portable Pixmap",
+        "pgm" => "Portable Graymap",
+        "pam" => "Portable Arbitrary Map",
+        "pfm" => "Portable Float Map",
+        "jxl" => "JPEG XL",
+        "hdr" => "Radiance HDR",
+        "ff" | "farbfeld" => "Farbfeld",
+        "flac" => "FLAC",
+        "mp3" => "MPEG Audio Layer III",
+        "mp2" => "MPEG Audio Layer II",
+        "ac3" => "Dolby Digital",
+        "eac3" => "Dolby Digital Plus",
+        "wma" => "Windows Media Audio",
+        "ogg" | "oga" => "Ogg Audio",
+        "opus" => "Ogg Opus",
+        "wav" => "Waveform Audio",
+        "m4a" => "MPEG-4 Audio",
+        "aac" => "AAC · декодер Windows",
+        "aif" | "aiff" => "AIFF",
+        "alac" => "Apple Lossless",
+        "caf" => "Core Audio Format",
+        "mp4" | "m4v" => "MPEG-4 Video",
+        "mkv" => "Matroska",
+        "webm" => "WebM",
+        "avi" => "Audio Video Interleave",
+        "mov" => "QuickTime",
+        "ts" | "m2ts" => "MPEG Transport Stream",
+        "flv" => "Flash Video",
+        "wmv" => "Windows Media Video",
+        "mpg" | "mpeg" => "MPEG Video",
+        "ogv" => "Ogg Video",
+        "3gp" => "3GPP",
+        "vob" => "DVD Video Object",
+        _ => "",
+    }
+}
 
 /// A lossy label must never become the path for a subsequent file action.
 pub fn media_path_text(path: &Path) -> anyhow::Result<&str> {
@@ -40,66 +84,171 @@ pub fn media_path_text(path: &Path) -> anyhow::Result<&str> {
         .ok_or_else(|| anyhow::anyhow!("Путь к файлу содержит недопустимые символы Unicode"))
 }
 
-/// Классификация файла: по расширению, для неизвестных расширений — magic
-/// bytes. `None` — файл не похож ни на один поддерживаемый медиаформат.
-pub fn classify(path: &Path) -> Option<MediaKind> {
-    if let Some(ext) = path
-        .extension()
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+    path.extension()
         .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-    {
-        if IMAGE_EXTS.contains(&ext.as_str()) {
-            return Some(MediaKind::Image);
-        }
-        if AUDIO_EXTS.contains(&ext.as_str()) {
-            return Some(MediaKind::Audio);
-        }
-        if VIDEO_EXTS.contains(&ext.as_str()) {
-            return Some(MediaKind::Video);
-        }
-    }
-    sniff_magic(path)
+        .is_some_and(|ext| extensions.iter().any(|e| ext.eq_ignore_ascii_case(e)))
 }
 
-/// Определение типа по magic bytes (для файлов без известного расширения).
-fn sniff_magic(path: &Path) -> Option<MediaKind> {
+pub(crate) fn is_playlist(path: &Path) -> bool {
+    has_extension(path, PLAYLIST_EXTS)
+}
+
+/// No file access. This is the only classifier used for unselected siblings.
+pub(crate) fn classify_extension(path: &Path) -> Option<MediaKind> {
+    [
+        (MediaKind::Image, IMAGE_EXTS),
+        (MediaKind::Audio, AUDIO_EXTS),
+        (MediaKind::Video, VIDEO_EXTS),
+    ]
+    .into_iter()
+    .find_map(|(kind, extensions)| has_extension(path, extensions).then_some(kind))
+}
+
+/// Probe only a selected regular file, on a worker or before creating the UI.
+/// The real decoder still validates the contents. An explicit local playlist
+/// has its own parser and must never be treated as an audio stream.
+pub fn classify(path: &Path) -> Option<MediaKind> {
+    if is_playlist(path) {
+        return None;
+    }
+    let hint = classify_extension(path);
+    read_header(path, hint).or(hint)
+}
+
+fn read_header(path: &Path, hint: Option<MediaKind>) -> Option<MediaKind> {
     use std::io::Read;
-    let mut magic = [0u8; 16];
-    let read = std::fs::File::open(path)
-        .and_then(|mut f| f.read(&mut magic))
-        .ok()?;
-    let m = &magic[..read];
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(prefix)) = path.components().next()
+        && !matches!(
+            prefix.kind(),
+            std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+        )
+    {
+        return None;
+    }
+    if !path.is_file() {
+        return None;
+    }
+    let mut header = [0; 512];
+    let n = std::fs::File::open(path).ok()?.read(&mut header).ok()?;
+    signature(&header[..n], hint)
+}
 
-    let starts = |prefix: &[u8]| m.starts_with(prefix);
-    // RIFF-контейнеры: подтип по смещению 8.
-    let riff_kind = if starts(b"RIFF") && m.len() >= 12 {
-        match &m[8..12] {
-            b"WAVE" => Some(MediaKind::Audio),
-            b"WEBP" => Some(MediaKind::Image),
-            b"AVI " => Some(MediaKind::Video),
+fn signature(bytes: &[u8], hint: Option<MediaKind>) -> Option<MediaKind> {
+    use MediaKind::*;
+    let starts = |prefix: &[u8]| bytes.starts_with(prefix);
+    if starts(b"RIFF") {
+        return match bytes.get(8..12)? {
+            b"WAVE" => Some(Audio),
+            b"WEBP" => Some(Image),
+            b"AVI " => Some(Video),
             _ => None,
+        };
+    }
+    if starts(b"\x89PNG\r\n\x1a\n")
+        || starts(b"\xff\xd8\xff")
+        || starts(b"GIF87a")
+        || starts(b"GIF89a")
+        || starts(b"BM")
+        || starts(b"qoif")
+        || starts(b"farbfeld")
+        || starts(b"#?RADIANCE")
+        || starts(b"#?RGBE")
+        || starts(b"\xff\x0a")
+        || starts(b"\0\0\0\x0cJXL \r\n\x87\n")
+        || matches!(bytes, [b'P', b'5' | b'6' | b'7' | b'f' | b'F', space, ..] if space.is_ascii_whitespace())
+    {
+        return Some(Image);
+    }
+    if starts(b"fLaC")
+        || starts(b"ID3")
+        || starts(b"caff\0\x01")
+        || (starts(b"FORM") && matches!(bytes.get(8..12), Some(b"AIFF" | b"AIFC")))
+    {
+        return Some(Audio);
+    }
+    if starts(b"OggS\0") {
+        // First packet follows the variable-size segment table. Do not
+        // reinterpret an OGV with a non-video first stream as audio.
+        if let Some(&segments) = bytes.get(26)
+            && let Some(first) = bytes.get(27 + usize::from(segments)..)
+            && first.starts_with(b"\x80theora")
+        {
+            return Some(Video);
         }
-    } else {
-        None
-    };
+        return Some(if hint == Some(Video) { Video } else { Audio });
+    }
+    if bytes.get(4..8) == Some(b"ftyp") {
+        return match bytes.get(8..12)? {
+            b"M4A " | b"M4B " => Some(Audio),
+            // Still-image brands must never enter the video pipeline.
+            b"avif" | b"avis" | b"heic" | b"heix" | b"mif1" | b"msf1" => Some(Image),
+            _ if hint == Some(Audio) => Some(Audio),
+            _ => Some(Video),
+        };
+    }
+    if starts(b"\x1a\x45\xdf\xa3") || starts(b"FLV\x01") || starts(b"\0\0\x01\xba") {
+        return Some(Video);
+    }
+    if hint.is_none() {
+        // Weak sync words are only hints for otherwise unknown files.
+        if matches!(
+            bytes,
+            [0xff, 0xe0..=0xfe, _, _, ..] | [0x0b, 0x77, _, _, ..]
+        ) {
+            return Some(Audio);
+        }
+        for (start, stride) in [(0, 188), (4, 192)] {
+            if (0..3).all(|n| bytes.get(start + n * stride) == Some(&0x47)) {
+                return Some(Video);
+            }
+        }
+    }
+    None
+}
 
-    riff_kind.or_else(|| {
-        if starts(b"fLaC")
-            || starts(b"OggS")
-            || starts(b"ID3")
-            // Синхронизация MPEG-аудио: 0xFF E0/Fx (11 младших бит = 1).
-            || (m.len() >= 2 && m[0] == 0xFF && m[1] & 0xE0 == 0xE0)
-        {
-            Some(MediaKind::Audio)
-        } else if starts(b"\x89PNG") || starts(b"\xFF\xD8\xFF") || starts(b"GIF8") || starts(b"BM")
-        {
-            Some(MediaKind::Image)
-        } else if m.len() >= 8 && &m[4..8] == b"ftyp" {
-            // ISO MP4: без расширения считаем видео (m4a уточняется по нему).
-            Some(MediaKind::Video)
-        } else {
-            None
-        }
+pub(crate) type ResolvedOpen = Rc<dyn Fn(PathBuf, Option<MediaKind>)>;
+
+/// One lazy reader and one pending path. The current media keeps playing
+/// until the UI accepts the resolved request through its normal edit guard.
+pub(crate) fn explicit_opener(
+    generation: Arc<AtomicU64>,
+    open: ResolvedOpen,
+) -> Rc<dyn Fn(PathBuf)> {
+    let serial = std::cell::Cell::new(0_u64);
+    let timer = Rc::new(slint::Timer::default());
+    let (results, ready) = crossbeam_channel::bounded(1);
+    let probe = crate::latest::latest_worker("route-file", move |(id, path): (u64, PathBuf)| {
+        let kind = classify(&path);
+        let _ = results.send((id, path, kind));
+    });
+    Rc::new(move |path| {
+        let id = serial.get().wrapping_add(1);
+        serial.set(id);
+        let generation = generation.clone();
+        let source = generation.load(AtomicOrdering::Acquire);
+        probe((id, path));
+        let ready = ready.clone();
+        let weak = Rc::downgrade(&timer);
+        let open = open.clone();
+        timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(8),
+            move || {
+                while let Ok((result, path, kind)) = ready.try_recv() {
+                    if result == id {
+                        if let Some(timer) = weak.upgrade() {
+                            timer.stop();
+                        }
+                        if source == generation.load(AtomicOrdering::Acquire) {
+                            open(path, kind);
+                        }
+                        break;
+                    }
+                }
+            },
+        );
     })
 }
 
@@ -125,10 +274,15 @@ pub fn scan_playlist(path: &Path) -> Vec<MediaFile> {
         for entry in entries.flatten() {
             // Keep bare file names bare so the original selection still matches.
             let p = parent.join(entry.file_name());
-            if p.to_str().is_none() || !p.is_file() {
-                continue;
-            }
-            if let Some(kind) = classify(&p) {
+            let kind = if p == path {
+                classify(path)
+            } else {
+                classify_extension(&p)
+            };
+            if let Some(kind) = kind
+                && p.to_str().is_some()
+                && p.is_file()
+            {
                 items.push(MediaFile { path: p, kind });
             }
         }
@@ -591,6 +745,41 @@ mod tests {
     }
 
     #[test]
+    fn inventory_has_unique_eligible_extensions_and_named_families() {
+        let mut inventory = std::collections::BTreeSet::new();
+        let mut families = std::collections::BTreeMap::new();
+        for (kind, members) in [
+            (MediaKind::Image, IMAGE_EXTS),
+            (MediaKind::Audio, AUDIO_EXTS),
+            (MediaKind::Video, VIDEO_EXTS),
+        ] {
+            for &ext in members {
+                assert!(inventory.insert(ext), "Duplicate extension {ext}");
+                let path = PathBuf::from(format!("file.{}", ext.to_ascii_uppercase()));
+                assert_eq!(classify_extension(&path), Some(kind));
+                assert!(!is_playlist(&path));
+                let family = format_family(ext);
+                assert!(!family.trim().is_empty(), "Missing name for {ext}");
+                assert_eq!(*families.entry(family).or_insert(kind), kind);
+            }
+        }
+        for (family, members) in [
+            ("JPEG", &["jpg", "jpeg", "jpe", "jfif"][..]),
+            ("Farbfeld", &["ff", "farbfeld"]),
+            ("AIFF", &["aif", "aiff"]),
+            ("MPEG Video", &["mpg", "mpeg"]),
+        ] {
+            for &ext in members {
+                assert!(inventory.contains(ext));
+                assert_eq!(format_family(ext), family);
+            }
+        }
+        assert_ne!(format_family("jxl"), format_family("jpg"));
+        assert_ne!(format_family("mp2"), format_family("mp3"));
+        assert_ne!(format_family("mp4"), format_family("m4a"));
+    }
+
+    #[test]
     fn classify_by_extension() {
         assert_eq!(classify(Path::new("a/b.png")), Some(MediaKind::Image));
         assert_eq!(classify(Path::new("A/B.JPG")), Some(MediaKind::Image));
@@ -608,6 +797,57 @@ mod tests {
         for ext in ["pbm", "tga"] {
             assert!(!IMAGE_EXTS.contains(&ext));
         }
+        for name in ["tracks.m3u", "TRACKS.M3U8"] {
+            let path = Path::new(name);
+            assert!(is_playlist(path));
+            assert_eq!(classify_extension(path), None);
+            assert_eq!(classify(path), None);
+        }
+    }
+
+    #[test]
+    fn signatures_override_wrong_names_but_preserve_ambiguous_containers() {
+        use MediaKind::*;
+        assert_eq!(signature(b"\xff\xd8\xff\xe0", Some(Audio)), Some(Image));
+        assert_eq!(signature(b"farbfeld", Some(Video)), Some(Image));
+        assert_eq!(signature(b"FLV\x01", Some(Image)), Some(Video));
+        assert_eq!(signature(b"FORM....AIFF", Some(Video)), Some(Audio));
+        assert_eq!(signature(b"....ftypM4A ", None), Some(Audio));
+        assert_eq!(signature(b"....ftypisom", Some(Audio)), Some(Audio));
+        assert_eq!(signature(b"....ftypisom", Some(Video)), Some(Video));
+        assert_eq!(signature(b"OggS\0\x02", Some(Video)), Some(Video));
+        let mut ogv = [0; 35];
+        ogv[..4].copy_from_slice(b"OggS");
+        ogv[26] = 1;
+        ogv[27] = 7;
+        ogv[28..].copy_from_slice(b"\x80theora");
+        assert_eq!(signature(&ogv, None), Some(Video));
+        ogv[26] = 255;
+        assert_eq!(signature(&ogv, None), Some(Audio));
+        assert_eq!(signature(b"RIFF", None), None);
+        assert_eq!(signature(b"....ftyp", None), None);
+        assert_eq!(signature(b"\xff\xff\xff\xff", None), None);
+    }
+
+    #[test]
+    fn only_selected_file_gets_a_probe_in_folder_scan() {
+        let dir = std::env::temp_dir().join(format!("koma-routes-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let selected = dir.join("Кадр.mp3");
+        let other = dir.join("music");
+        let playlist = dir.join("tracks.m3u8");
+        std::fs::write(&selected, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&other, b"fLaC").unwrap();
+        std::fs::write(&playlist, b"fLaC").unwrap();
+        assert_eq!(classify(&playlist), None);
+        assert_eq!(classify_extension(&selected), Some(MediaKind::Audio));
+        let items = scan_playlist(&selected);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, MediaKind::Image);
+        let list = Playlist::new_around(&other);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list.current().unwrap().kind, MediaKind::Audio);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
