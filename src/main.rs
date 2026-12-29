@@ -51,6 +51,7 @@ use inspector::{info_rows_to_text, refresh_info_panel};
 mod media;
 mod paths;
 mod player;
+mod playlists;
 mod preferences;
 mod preview;
 mod prof;
@@ -2144,6 +2145,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 return false;
             }
             if busy.get()
+                || ui.global::<SavedLists>().get_busy()
                 || editor.borrow().is_busy()
                 || ui.get_audio_export_exporting()
                 || action.waits_for_batch(ui.get_batch_running())
@@ -2585,6 +2587,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let renderer = Rc::clone(&renderer);
         Rc::new(move |path: PathBuf, kind: Option<router::MediaKind>| {
             let Some(ui) = ui.upgrade() else { return };
+            if router::is_playlist(&path) {
+                playlists::open(&ui, &path);
+                return;
+            }
             let Some(route) = kind else {
                 ui.set_status_text("Неподдерживаемый тип файла".into());
                 return;
@@ -2937,6 +2943,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             }
         })
     };
+    playlists::install(&ui, play_collection.clone());
     let open_files: Rc<dyn Fn(Vec<PathBuf>)> = {
         let open = open_path.clone();
         let play = play_collection.clone();
@@ -7477,6 +7484,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         .map(str::trim)
     {
         match panel {
+            "playlists" => ui
+                .global::<SavedLists>()
+                .invoke_action("open".into(), 0, "".into()),
             "collection" => {
                 let panel = ui.global::<Collection>();
                 panel.set_opened(true);

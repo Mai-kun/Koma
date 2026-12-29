@@ -1,4 +1,4 @@
-//! Two small JSON documents with independent conflict detection. Never lock
+//! Bounded JSON documents with independent conflict detection. Never lock
 //! the replaceable document itself. A stable sibling lock coordinates writers
 //! while FileVersion catches changes since this instance loaded the document.
 
@@ -52,16 +52,19 @@ struct Header {
     version: u32,
 }
 
-fn read<T: DeserializeOwned + Default>(path: &Path) -> Result<(Option<FileVersion>, T)> {
+fn read<T: DeserializeOwned + Default>(
+    path: &Path,
+    limit: usize,
+) -> Result<(Option<FileVersion>, T)> {
     let stamp = match FileVersion::read(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok((None, T::default())),
         result => result?,
     };
     let mut bytes = Vec::new();
     File::open(path)?
-        .take((LIMIT + 1) as u64)
+        .take((limit + 1) as u64)
         .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= LIMIT, "Файл настроек слишком большой");
+    ensure!(bytes.len() <= limit, "Файл настроек слишком большой");
     stamp.verify(path)?;
     // Deserialize the header as a struct to reject duplicate version keys.
     // An array is also a valid struct representation in Serde. Reject it here.
@@ -83,6 +86,7 @@ fn read<T: DeserializeOwned + Default>(path: &Path) -> Result<(Option<FileVersio
 }
 
 pub struct Store<T> {
+    limit: usize,
     path: Option<PathBuf>,
     stamp: Option<FileVersion>,
     last: Option<T>,
@@ -99,9 +103,25 @@ impl<T: Default + Clone + PartialEq + Serialize + DeserializeOwned> Store<T> {
     }
 
     fn open(path: Result<PathBuf>, name: &str) -> (Self, T, Option<String>) {
-        match path.and_then(|path| read::<T>(&path).map(|(stamp, value)| (path, stamp, value))) {
+        Self::open_bounded(path, name, LIMIT)
+    }
+
+    pub(crate) fn playlists() -> (Self, T, Option<String>) {
+        let name = "playlists.json";
+        Self::open_bounded(
+            location(true).map(|p| p.with_file_name(name)),
+            name,
+            2 * 1024 * 1024,
+        )
+    }
+
+    fn open_bounded(path: Result<PathBuf>, name: &str, limit: usize) -> (Self, T, Option<String>) {
+        match path
+            .and_then(|path| read::<T>(&path, limit).map(|(stamp, value)| (path, stamp, value)))
+        {
             Ok((path, stamp, value)) => (
                 Self {
+                    limit,
                     path: Some(path),
                     stamp,
                     last: Some(value.clone()),
@@ -116,6 +136,7 @@ impl<T: Default + Clone + PartialEq + Serialize + DeserializeOwned> Store<T> {
                 );
                 (
                     Self {
+                        limit,
                         path: None,
                         stamp: None,
                         last: None,
@@ -137,7 +158,7 @@ impl<T: Default + Clone + PartialEq + Serialize + DeserializeOwned> Store<T> {
         }
         let parent = path.parent().context("Не найден каталог настроек")?;
         let bytes = serde_json::to_vec_pretty(value)?;
-        ensure!(bytes.len() <= LIMIT, "Превышен размер файла настроек");
+        ensure!(bytes.len() <= self.limit, "Превышен размер файла настроек");
         ensure!(
             serde_json::from_slice::<Header>(&bytes)?.version == 1,
             "Неизвестная версия настроек"

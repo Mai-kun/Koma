@@ -33,6 +33,9 @@ import { AudioToolbar, SpeedPopover, EqualizerPanel, SpectrumVisualizer, Wavefor
 import { VideoToolbar, VideoGeoPopover, VideoColorPanel, VideoCropOverlay } from "video_tools.slint";
 import { Filmstrip, FilmstripItem } from "filmstrip.slint";
 import { AudioPlaylistPanel, TrackRow } from "audio_playlist.slint";
+import { PlaylistPanel, SavedLists } from "playlists.slint";
+export { SavedLists }
+export { PlaylistEntry } from "playlists.slint";
 import { ContextMenu } from "context_menu.slint";
 import { Collection, CollectionPanel } from "collection.slint";
 export { Collection }
@@ -88,6 +91,7 @@ export component MainWindow inherits Window {
     callback transport-refresh(bool);
     out property <bool> transport-blocked: Collection.opened || root.unsaved-open || root.export-modal || root.settings-open
         || root.audio-export-open || root.audio-tags-open || root.audio-edit-open || root.video-crop-open
+        || SavedLists.opened
         || root.batch-open || root.rename-open || root.save-open || root.overwrite-open || root.edit-busy;
     changed playing => { root.transport-refresh(true); }
     changed media-mode => { root.transport-refresh(true); }
@@ -1033,6 +1037,7 @@ export component MainWindow inherits Window {
             set-volume(v) => root.set-volume(v);
             toggle-mute => root.toggle-mute();
             settings-requested => { if !root.transport-blocked { root.settings-toggle(); } }
+            playlists-requested => { SavedLists.action("open", 0, ""); }
             info-requested => { root.info-toggle(); }
         }
     }
@@ -2337,6 +2342,7 @@ export component MainWindow inherits Window {
         collection => { Collection.show(); }
         info => root.info-toggle();
         settings => { root.ctx-open = false; root.settings-toggle(); }
+        playlists => { root.ctx-open = false; SavedLists.action("open", 0, ""); }
     }
 
     // Export is independent of the current playback mode after submission.
@@ -2359,6 +2365,12 @@ export component MainWindow inherits Window {
         x: parent.width - self.width - 12px;
         y: 48px;
     }
+    private property <bool> saved-lists-open: SavedLists.opened;
+    changed saved-lists-open => {
+        if root.saved-lists-open { playlists-panel.focus(); }
+        else { app-keys.focus(); }
+    }
+    playlists-panel := PlaylistPanel { width: 100%; height: 100%; }
     if root.export-modal: VideoExportDialog { width: 100%; height: 100%; }
 
     property <bool> collection-open: Collection.opened;
@@ -2401,6 +2413,11 @@ export component MainWindow inherits Window {
             }
             if root.collection-open {
                 if e.text == Key.Escape { Collection.dismiss(); }
+                if e.text == Key.Tab || e.text == Key.Backtab { return reject; }
+                return accept;
+            }
+            if SavedLists.opened {
+                if e.text == Key.Escape && !SavedLists.busy { SavedLists.opened = false; }
                 if e.text == Key.Tab || e.text == Key.Backtab { return reject; }
                 return accept;
             }

@@ -94,6 +94,7 @@ export component Hud inherits Rectangle {
     callback set-volume(float); // 0..1
     callback toggle-mute();
     callback settings-requested();
+    callback playlists-requested();
     // Панель «Характеристики медиа» (клавиша I дублирует).
     callback info-requested();
 
@@ -177,6 +178,18 @@ export component Hud inherits Rectangle {
                     icon: @image-url("icons/settings.svg");
                     show-icon: open.show-icon;
                     clicked => { root.settings-requested(); }
+                }
+            }
+
+            if root.height >= (actions.stacked ? 365px : 265px) * Design.scale: HorizontalLayout {
+                alignment: center;
+                height: Design.control;
+                ActionButton {
+                    width: actions.item-width;
+                    navigation: true;
+                    label: "Мои плейлисты";
+                    enabled: root.actions-enabled;
+                    clicked => { root.playlists-requested(); }
                 }
             }
 

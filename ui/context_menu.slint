@@ -89,6 +89,7 @@ export component ContextMenu inherits Rectangle {
     callback collection();
     callback info();
     callback settings();
+    callback playlists();
 
     background: transparent;
 
@@ -180,6 +181,7 @@ export component ContextMenu inherits Rectangle {
                 CtxItem { label: "Очередь файлов"; hint: Shortcuts.hint("show-queue"); clicked => { root.close-requested(); root.collection(); } }
                 CtxItem { label: "Характеристики"; hint: Shortcuts.hint("info-toggle"); clicked => { root.info(); root.close-requested(); } }
                 CtxItem { label: "Настройки"; hint: Shortcuts.hint("settings-toggle"); clicked => { root.settings(); root.close-requested(); } }
+                CtxItem { label: "Мои плейлисты"; clicked => { root.playlists(); root.close-requested(); } }
             }
 
             // Меню видео-режима
@@ -214,6 +216,7 @@ export component ContextMenu inherits Rectangle {
                 CtxItem { label: "Очередь файлов"; hint: Shortcuts.hint("show-queue"); clicked => { root.close-requested(); root.collection(); } }
                 CtxItem { label: "Характеристики"; hint: Shortcuts.hint("info-toggle"); clicked => { root.info(); root.close-requested(); } }
                 CtxItem { label: "Настройки"; hint: Shortcuts.hint("settings-toggle"); clicked => { root.settings(); root.close-requested(); } }
+                CtxItem { label: "Мои плейлисты"; clicked => { root.playlists(); root.close-requested(); } }
             }
 
             // Меню режима изображений
@@ -242,6 +245,7 @@ export component ContextMenu inherits Rectangle {
                 CtxItem { label: "Очередь файлов"; hint: Shortcuts.hint("show-queue"); clicked => { root.close-requested(); root.collection(); } }
                 CtxItem { label: "Характеристики"; hint: Shortcuts.hint("info-toggle"); clicked => { root.info(); root.close-requested(); } }
                 CtxItem { label: "Настройки"; hint: Shortcuts.hint("settings-toggle"); clicked => { root.settings(); root.close-requested(); } }
+                CtxItem { label: "Мои плейлисты"; clicked => { root.playlists(); root.close-requested(); } }
             }
             }
         }

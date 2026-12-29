@@ -1,0 +1,306 @@
+import { ActionButton, Design } from "controls.slint";
+import { ComboBox, LineEdit, ListView, ScrollView } from "std-widgets.slint";
+
+export struct PlaylistEntry {
+    key: int,
+    title: string,
+    folder: string,
+}
+
+export global SavedLists {
+    in-out property <bool> opened;
+    in-out property <bool> busy;
+    in-out property <string> status;
+    in-out property <string> form;
+    in-out property <string> preview-name;
+    in-out property <string> filter;
+    in-out property <[string]> names;
+    in-out property <int> current: -1;
+    in-out property <[PlaylistEntry]> entries;
+    callback action(string, int, string);
+}
+
+component Hint inherits Text {
+    font-size: Design.note;
+    color: Design.muted;
+    vertical-alignment: center;
+    min-width: 0px;
+    wrap: word-wrap;
+}
+
+component Row inherits HorizontalLayout {
+    spacing: Design.gap;
+    height: Design.control;
+}
+
+component SmallButton inherits ActionButton {
+    width: Design.control;
+    enabled: !SavedLists.busy;
+}
+
+component Track inherits Rectangle {
+    in property <PlaylistEntry> item;
+    in property <int> index;
+    in property <bool> compact;
+    height: 7 * Design.gap;
+    border-radius: Design.radius;
+    background: Math.mod(root.index, 2) == 0 ? #1a1f2e : transparent;
+
+    HorizontalLayout {
+        spacing: root.compact ? 2px : Design.gap;
+        ActionButton {
+            navigation: true;
+            enabled: !SavedLists.busy;
+            description: "Воспроизвести " + root.item.title + " · " + root.item.folder;
+            clicked => { SavedLists.action("play", root.item.key, ""); }
+            VerticalLayout {
+                spacing: 1px;
+                padding: 4px;
+                Text {
+                    min-width: 0px;
+                    text: root.item.title;
+                    overflow: elide;
+                    color: Design.text;
+                    font-size: Design.body;
+                    vertical-alignment: center;
+                }
+                Text {
+                    min-width: 0px;
+                    text: root.item.folder;
+                    overflow: elide;
+                    color: Design.muted;
+                    font-size: Design.menu-hint;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        if SavedLists.filter == "": SmallButton {
+            description: "Переместить выше";
+            label: "↑";
+            enabled: !SavedLists.busy && root.index > 0;
+            clicked => { SavedLists.action("up", root.item.key, ""); }
+        }
+        if SavedLists.filter == "": SmallButton {
+            description: "Переместить ниже";
+            label: "↓";
+            enabled: !SavedLists.busy && root.index + 1 < SavedLists.entries.length;
+            clicked => { SavedLists.action("down", root.item.key, ""); }
+        }
+        SmallButton {
+            danger: true;
+            description: "Убрать трек из плейлиста";
+            icon: @image-url("icons/close.svg");
+            show-icon: true;
+            clicked => { SavedLists.action("remove", root.item.key, ""); }
+        }
+    }
+}
+
+export component PlaylistPanel inherits Rectangle {
+    forward-focus: panel;
+    visible: SavedLists.opened;
+    background: #070a13a0;
+    private property <bool> compact: panel.width < 490px * Design.scale;
+    private property <bool> has-list: SavedLists.current >= 0;
+    private property <bool> importing: SavedLists.preview-name != "";
+    private property <bool> editing: SavedLists.form != "" || root.importing;
+    private property <bool> usable: root.has-list && !SavedLists.busy && !root.editing;
+
+    function dismiss() {
+        if SavedLists.busy { return; }
+        if root.importing { SavedLists.action("cancel", 0, ""); }
+        else if root.editing { SavedLists.form = ""; SavedLists.status = ""; }
+        else { SavedLists.opened = false; }
+    }
+
+    TouchArea { clicked => { root.dismiss(); } }
+    panel := FocusScope {
+        enabled: SavedLists.opened;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(ev) => {
+            if ev.text == Key.Escape { root.dismiss(); }
+            if ev.text == Key.Tab || ev.text == Key.Backtab { return reject; }
+            return accept;
+        }
+        width: min(760px * Design.scale, parent.width - (parent.width < 620px ? 0px : 40px));
+        height: min(660px * Design.scale, parent.height - (parent.height < 550px ? 0px : 40px));
+        x: round((parent.width - self.width) / 2px) * 1px;
+        y: round((parent.height - self.height) / 2px) * 1px;
+        Rectangle {
+            border-radius: 14px;
+            background: Design.panel;
+            border-width: 1px;
+            border-color: Design.line;
+            TouchArea {}
+        }
+        VerticalLayout {
+            padding: root.compact ? Design.gap : 2 * Design.gap;
+            spacing: Design.gap;
+            Row {
+                Text {
+                    text: "Мои плейлисты";
+                    color: Design.text;
+                    font-weight: 600;
+                    font-size: root.compact ? Design.section : Design.title;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                }
+                SmallButton {
+                    description: "Закрыть";
+                    icon: @image-url("icons/close.svg");
+                    show-icon: true;
+                    clicked => { root.dismiss(); }
+                }
+            }
+            scroll := ScrollView {
+                vertical-stretch: 1;
+                horizontal-scrollbar-policy: always-off;
+                min-height: 0px;
+                min-width: 0px;
+                content-width: self.visible-width;
+                content-height: max(self.visible-height, body.preferred-height);
+                body := VerticalLayout {
+                    padding-right: Design.gap;
+                    spacing: Design.gap;
+                    Row {
+                        selector := ComboBox {
+                            enabled: !SavedLists.busy && !root.editing && root.has-list;
+                            min-width: 0px;
+                            horizontal-stretch: 1;
+                            model: SavedLists.names;
+                            current-index: SavedLists.current;
+                            accessible-label: "Выберите плейлист";
+                            selected(value) => { SavedLists.action("select", self.current-index, ""); }
+                        }
+                        ActionButton {
+                            label: "Создать";
+                            horizontal-stretch: 0;
+                            primary: !root.has-list;
+                            enabled: !SavedLists.busy && !root.editing;
+                            clicked => { SavedLists.form = "new"; SavedLists.status = ""; }
+                        }
+                    }
+                    if root.has-list && !root.editing: Row {
+                        ActionButton {
+                            label: root.compact ? "Имя" : "Переименовать";
+                            enabled: root.usable;
+                            clicked => { SavedLists.form = "rename"; SavedLists.status = ""; }
+                        }
+                        ActionButton {
+                            label: "Удалить";
+                            danger: true;
+                            enabled: root.usable;
+                            clicked => { SavedLists.form = "delete"; SavedLists.status = ""; }
+                        }
+                    }
+                    if SavedLists.form == "delete": VerticalLayout {
+                        spacing: Design.gap;
+                        Hint { text: "Удалить этот плейлист? Сами файлы останутся на диске."; }
+                        Row {
+                            ActionButton { label: "Отмена"; enabled: !SavedLists.busy; clicked => { root.dismiss(); } }
+                            ActionButton {
+                                label: "Удалить";
+                                danger: true;
+                                enabled: !SavedLists.busy;
+                                clicked => { SavedLists.action("delete", 0, ""); }
+                            }
+                        }
+                    }
+                    if root.importing || SavedLists.form == "new" || SavedLists.form == "rename": VerticalLayout {
+                        spacing: Design.gap;
+                        name := LineEdit {
+                            min-width: 0px;
+                            height: Design.control;
+                            text: root.importing ? SavedLists.preview-name
+                                : SavedLists.form == "rename" ? SavedLists.names[SavedLists.current] : "";
+                            placeholder-text: "Название плейлиста";
+                            accessible-label: "Название плейлиста";
+                            enabled: !SavedLists.busy;
+                            init => { self.focus(); }
+                            accepted => { if self.text != "" { save.clicked(); } }
+                        }
+                        Row {
+                            ActionButton { label: "Отмена"; enabled: !SavedLists.busy; clicked => { root.dismiss(); } }
+                            save := ActionButton {
+                                label: "Сохранить";
+                                primary: true;
+                                enabled: !SavedLists.busy && name.text != "";
+                                clicked => { SavedLists.action(root.importing ? "save-import" : SavedLists.form, 0, name.text); }
+                            }
+                        }
+                    }
+                    if !root.editing && root.has-list: Row {
+                        ActionButton {
+                            label: root.compact ? "+ Файлы" : "Добавить файлы";
+                            enabled: root.usable;
+                            clicked => { SavedLists.action("files", 0, ""); }
+                        }
+                        ActionButton {
+                            label: root.compact ? "+ Папка" : "Добавить папку";
+                            enabled: root.usable;
+                            clicked => { SavedLists.action("folder", 0, ""); }
+                        }
+                    }
+                    if !root.editing && root.has-list: Row {
+                        LineEdit {
+                            text <=> SavedLists.filter;
+                            min-width: 0px;
+                            horizontal-stretch: 1;
+                            placeholder-text: root.compact ? "Поиск" : "Поиск по треку или папке";
+                            accessible-label: "Поиск трека";
+                            edited => { SavedLists.action("search", 0, ""); }
+                        }
+                        ActionButton {
+                            primary: true;
+                            horizontal-stretch: 0;
+                            icon: @image-url("icons/play.svg");
+                            show-icon: !root.compact;
+                            label: "Слушать";
+                            description: "Воспроизвести весь плейлист";
+                            enabled: root.usable && SavedLists.entries.length > 0;
+                            clicked => { SavedLists.action("play", 0, ""); }
+                        }
+                    }
+                    if !root.editing && SavedLists.entries.length > 0: ListView {
+                        min-width: 0px;
+                        min-height: 96px * Design.scale;
+                        vertical-stretch: 1;
+                        for item[idx] in SavedLists.entries: Track {
+                            item: item;
+                            index: idx;
+                            compact: root.compact;
+                        }
+                    }
+                    if root.editing || SavedLists.entries.length == 0: Hint {
+                        vertical-stretch: 1;
+                        horizontal-alignment: center;
+                        text: root.editing || SavedLists.busy ? "" : !root.has-list
+                            ? "Создайте плейлист или импортируйте локальный M3U или M3U8 в UTF-8."
+                            : SavedLists.filter == "" ? "Добавьте аудиофайлы в плейлист." : "Треки не найдены.";
+                    }
+                    Hint {
+                        text: SavedLists.busy ? "Подождите…" : SavedLists.status != "" ? SavedLists.status
+                            : SavedLists.filter != "" ? "Показано: \{SavedLists.entries.length}. Очистите поиск, чтобы менять порядок."
+                            : "Только локальные аудиофайлы. Недоступные треки пропускаются.";
+                        color: SavedLists.status == "" ? Design.muted : Design.accent;
+                    }
+                    if !root.editing: Row {
+                        ActionButton {
+                            label: root.compact ? "Импорт" : "Импорт M3U";
+                            enabled: !SavedLists.busy;
+                            clicked => { SavedLists.action("import", 0, ""); }
+                        }
+                        ActionButton {
+                            label: root.compact ? "Экспорт" : "Экспорт M3U";
+                            enabled: root.usable;
+                            clicked => { SavedLists.action("export", 0, ""); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
