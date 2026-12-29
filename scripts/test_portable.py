@@ -31,6 +31,8 @@ class PortableTests(unittest.TestCase):
         groups = dict(row.split(":")[::-1] for row in rows)
         self.assertEqual(len(groups), len(rows))
         self.assertEqual(groups["png"], "image")
+        for alias in ("jfif", "jpe"):
+            self.assertEqual(groups[alias], "image")
         self.assertEqual(groups["mp3"], "audio")
         self.assertEqual(groups["mp4"], "video")
         self.assertTrue({"dll", "exe", "url", "lnk", "cmd"}.isdisjoint(groups))

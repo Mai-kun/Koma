@@ -451,7 +451,7 @@ pub fn decode_image_proxy(path: &Path) -> anyhow::Result<DecodedImage> {
 fn format_name(ext: &str) -> String {
     match ext.to_ascii_lowercase().as_str() {
         "png" => "PNG",
-        "jpg" | "jpeg" => "JPEG",
+        "jpg" | "jpeg" | "jpe" | "jfif" => "JPEG",
         "jxl" => "JPEG XL",
         "webp" => "WebP",
         "bmp" => "BMP",

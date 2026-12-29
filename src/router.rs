@@ -22,11 +22,12 @@ pub enum MediaKind {
 }
 
 pub(crate) const IMAGE_EXTS: &[&str] = &[
-    "jpg", "jpeg", "png", "bmp", "webp", "qoi", "ppm", "pgm", "pam", "pfm", "jxl", "hdr", "ff",
-    "farbfeld",
+    "jpg", "jpeg", "jpe", "jfif", "png", "bmp", "webp", "qoi", "ppm", "pgm", "pam", "pfm", "jxl",
+    "hdr", "ff", "farbfeld",
 ];
 pub(crate) const AUDIO_EXTS: &[&str] = &[
-    "flac", "mp3", "ogg", "oga", "opus", "wav", "m4a", "aac", "aif", "aiff", "alac", "caf",
+    "flac", "mp3", "ogg", "oga", "opus", "wav", "m4a", "aac", "aif", "aiff", "alac", "caf", "ac3",
+    "eac3", "wma", "mp2",
 ];
 pub(crate) const VIDEO_EXTS: &[&str] = &[
     "mp4", "mkv", "webm", "avi", "mov", "ts", "m2ts", "flv", "wmv", "mpg", "mpeg", "m4v", "ogv",
@@ -598,7 +599,7 @@ mod tests {
         assert_eq!(classify(Path::new("x/y.OGG")), Some(MediaKind::Audio));
         assert_eq!(classify(Path::new("x/y.mkv")), Some(MediaKind::Video));
         assert_eq!(classify(Path::new("x/y.txt")), None);
-        for ext in ["jxl", "pfm", "farbfeld"] {
+        for ext in ["jxl", "pfm", "farbfeld", "JPE", "jfif"] {
             assert_eq!(
                 classify(Path::new(&format!("x/y.{ext}"))),
                 Some(MediaKind::Image)

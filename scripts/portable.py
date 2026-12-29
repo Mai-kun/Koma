@@ -60,9 +60,12 @@ def extensions():
     values = set()
     for kind in ("IMAGE", "AUDIO", "VIDEO"):
         block = re.search(rf"const {kind}_EXTS:.*?= &\[(.*?)\];", source, re.S)
-        if not block or not (items := re.findall(r'"([a-z0-9]+)"', block[1])):
+        if not block or not re.fullmatch(r'(?:\s*"[a-z0-9]+"\s*,)+\s*', block[1]):
             raise ValueError(f"Cannot read {kind} extensions")
-        values.update(f"{kind.lower()}:{item}" for item in items)
+        for item in re.findall(r'"([a-z0-9]+)"', block[1]):
+            if any(row.endswith(":" + item) for row in values):
+                raise ValueError(f"Duplicate media extension {item}")
+            values.add(f"{kind.lower()}:{item}")
     return ("\n".join(sorted(values)) + "\n").encode()
 
 
