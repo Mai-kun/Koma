@@ -1212,13 +1212,24 @@ enum LeaveImage {
     Thumbnail(PathBuf),
     Delete,
     Close,
+    #[cfg(windows)]
+    Restart,
 }
 
 impl LeaveImage {
     // Keep the event loop draining progress until the coordinator reports
     // Finished after joining its writers, including on cancellation.
     fn waits_for_batch(&self, running: bool) -> bool {
-        running && matches!(self, Self::Close)
+        running && self.closes()
+    }
+
+    fn closes(&self) -> bool {
+        match self {
+            Self::Close => true,
+            #[cfg(windows)]
+            Self::Restart => true,
+            _ => false,
+        }
     }
 }
 
@@ -2080,7 +2091,11 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             if pending.borrow().is_some() {
                 return false;
             }
-            if matches!(action, LeaveImage::Close) && ui.global::<ExportPanel>().get_busy() {
+            if action.closes() && ui.global::<ExportPanel>().get_busy() {
+                #[cfg(windows)]
+                if matches!(action, LeaveImage::Restart) {
+                    return false;
+                }
                 ui.global::<ExportPanel>().set_close_prompt(true);
                 return false;
             }
@@ -2092,7 +2107,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 ui.set_status_text("Дождитесь завершения операции".into());
                 return false;
             }
-            if matches!(action, LeaveImage::Close) {
+            if action.closes() {
                 ui.set_rename_open(false);
                 ui.set_overwrite_open(false);
             } else if ui.get_rename_open() || ui.get_overwrite_open() || ui.get_save_open() {
@@ -2105,7 +2120,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 return false;
             }
             #[cfg(windows)]
-            accepted_exit.set(matches!(action, LeaveImage::Close));
+            accepted_exit.set(action.closes());
             true
         })
     };
@@ -3884,6 +3899,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         }
                         LeaveImage::Delete => ui.invoke_delete_file(),
                         LeaveImage::Close => ui.invoke_close_requested(),
+                        #[cfg(windows)]
+                        LeaveImage::Restart => ui.global::<Options>().invoke_restart_verified(),
                     }
                     discarding.set(false);
                 }
@@ -7178,7 +7195,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     }
     ui.show()?;
     #[cfg(windows)]
-    let updates = updates::install(&ui, profile.clone());
+    let updates = updates::install(&ui, profile.clone(), can_leave.clone());
     #[cfg(any(windows, target_os = "linux"))]
     transport::install(
         &ui,

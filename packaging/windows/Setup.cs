@@ -470,7 +470,13 @@ static partial class Setup
                     catch (IOException e) { throw new SetupFailure("Conflict", e); }
                 }
                 work.Phase("Finalizing");
-                if (restart) Launch(false);
+                if (restart)
+                {
+                    var installed = Verify(target);
+                    Require(installed.manifest == next.manifest && installed.version == next.version
+                            && installed.uninstaller == next.uninstaller, "Installed identity changed.");
+                    Launch(false);
+                }
             }
             catch
             {
@@ -524,9 +530,9 @@ static partial class Setup
     [STAThread]
     static int Main(string[] args)
     {
+        int pid = 0, helperPid = 0;
         try
         {
-            int pid = 0, helperPid = 0;
             bool testPrerequisites = false, missingRuntime = false;
             silent = Array.IndexOf(args, "--silent") >= 0;
             parent = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs");
@@ -590,7 +596,7 @@ static partial class Setup
         }
         catch (Exception e)
         {
-            if (!silent) SetupWindow.Report(e);
+            if (!silent || (restart && helperPid != 0 && !sandbox)) SetupWindow.Report(e);
             return 1;
         }
     }

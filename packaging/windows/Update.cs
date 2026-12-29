@@ -70,6 +70,7 @@ internal static class Update {
                     if(next!=percent) {percent=next;Console.WriteLine("progress "+next);}
                 });
                 output.Flush(true);
+                Console.WriteLine("verifying");
                 Trust.VerifyFile(output,size,hash);
             }
             File.Move(tmp,Path.Combine(dir,"setup.exe"));
@@ -79,7 +80,31 @@ internal static class Update {
         }
     }
 
+    // Keep the initiating window open if a second instance would block the swap.
+    // Setup checks exclusive file access again after both initiating processes exit.
+    static void CheckInstances(string app, int owner) {
+        string exe=Path.Combine(app,"Koma.exe");
+        var running=Process.GetProcessesByName("Koma");
+        try {
+            foreach(var p in running) {
+                if(p.Id==owner) continue;
+                try {
+                    if(!String.Equals(p.MainModule.FileName,exe,StringComparison.OrdinalIgnoreCase)) continue;
+                } catch(InvalidOperationException) { continue; } // Already exited.
+                catch(System.ComponentModel.Win32Exception) {
+                    if(p.HasExited) continue;
+                    throw new IOException("Could not verify running Koma instances.");
+                }
+                throw new IOException("Close other Koma windows first.");
+            }
+        } finally {
+            foreach(var p in running) p.Dispose();
+        }
+    }
+
     static void Install(string[] args) {
+        int owner;
+        if(args.Length!=8 || !int.TryParse(args[7],out owner) || owner<=0) throw new InvalidDataException();
         version=args[3];
         if(!Regex.IsMatch(args[4],@"\A[a-f0-9]{32}\z")) throw new InvalidDataException();
         string hash;
@@ -88,9 +113,13 @@ internal static class Update {
         CheckDirectory(dir);
         string path=Path.Combine(dir,"setup.exe");
         if ((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0) throw new InvalidDataException();
-        string options="--silent --wait-pid "+int.Parse(args[7]);
+        string options="--silent --wait-pid "+owner;
 #if UPDATE_TEST
-        options+=" --test-root \""+Environment.GetEnvironmentVariable("KOMA_TEST_INSTALL")+"\"";
+        string root=Environment.GetEnvironmentVariable("KOMA_TEST_INSTALL");
+        if(String.IsNullOrEmpty(root) || Path.GetFullPath(root)!=root || !Directory.Exists(root))
+            throw new InvalidDataException("Expected an isolated setup test root.");
+        string app=Path.Combine(root,"Koma");
+        options+=" --test-root \""+root.TrimEnd('\\')+"\"";
 #else
         string app=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","Koma");
         if(!String.Equals(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location),app,StringComparison.OrdinalIgnoreCase)
@@ -98,9 +127,20 @@ internal static class Update {
 #endif
         using(var file = new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read)) {
             Trust.VerifyFile(file,size,hash);
+            if(args[0]=="verify") {
+                CheckInstances(app,owner);
+                Console.WriteLine("verified");
+                return;
+            }
+            if(args[0]=="restart") options+=" --restart";
             // Setup waits until both the application and this in-place helper release their files.
             options+=" --wait-helper "+Process.GetCurrentProcess().Id;
-            Process.Start(new ProcessStartInfo(path,options){UseShellExecute=false,WorkingDirectory=dir});
+            using(var setup=Process.Start(new ProcessStartInfo(path,options){UseShellExecute=false,WorkingDirectory=dir})) {
+                if(setup==null) throw new IOException("Windows could not start Koma Setup.");
+#if UPDATE_TEST
+                Console.WriteLine("setup "+setup.Id);
+#endif
+            }
         }
     }
 
@@ -108,11 +148,14 @@ internal static class Update {
         try {
             if(!Trust.Configured) throw new InvalidOperationException("Update signing identity unavailable.");
             current=args[1];channel=args[2];
-            if(args[0]=="install") Install(args);
-            else Check(args[0]=="download",args.Length>3 ? args[3] : null);
+            switch(args[0]) {
+                case "verify": case "install": case "restart": Install(args); break;
+                case "check": case "download": Check(args[0]=="download",args.Length>3 ? args[3] : null); break;
+                default: throw new InvalidDataException("Unknown update operation.");
+            }
             return 0;
         }catch(Exception e) {
-            if(args.Length>0 && args[0]=="install") {
+            if(args.Length>0 && (args[0]=="install" || args[0]=="restart")) {
 #if !UPDATE_TEST
                 MessageBox.Show(e.Message,"Koma Update",MessageBoxButtons.OK,MessageBoxIcon.Error);
 #endif

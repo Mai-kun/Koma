@@ -1,5 +1,5 @@
 //! Windows-only checks. All network and file verification lives in the signed-metadata helper.
-use super::{MainWindow, Options, profile::Profile};
+use super::{LeaveImage, MainWindow, Options, profile::Profile};
 use slint::{ComponentHandle, SharedString};
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader};
@@ -42,10 +42,15 @@ fn show_guide(ui: &MainWindow, name: &str) {
 
 fn update_error(message: &str) -> &'static str {
     match message {
+        "Close other Koma windows first." | "Could not verify running Koma instances." => {
+            "Закройте остальные окна Koma и повторите попытку."
+        }
+        "Install Koma first." => "Для перезапуска нужна установленная версия Koma.",
         "Repository private or release unavailable." => {
             "Выпуск недоступен на GitHub. Повторите проверку позже."
         }
         "Invalid update signature."
+        | "Incomplete installer."
         | "Installer hash mismatch."
         | "Invalid installer hash or length." => {
             "Подлинность обновления не подтверждена. Установка заблокирована."
@@ -75,8 +80,11 @@ fn run(
     let reader = std::thread::spawn(move || {
         let mut result = String::new();
         for line in BufReader::new(out).lines().map_while(Result::ok) {
-            if let Some(value) = line.strip_prefix("progress ") {
-                let msg = format!("Загрузка {value}%");
+            if line == "verifying" || line.starts_with("progress ") {
+                let msg = match line.strip_prefix("progress ") {
+                    Some(value) => format!("Загрузка {value}%"),
+                    None => "Проверка установщика…".to_owned(),
+                };
                 let _ = ui.upgrade_in_event_loop(move |ui| {
                     ui.global::<Options>().set_update_status(msg.into())
                 });
@@ -114,6 +122,8 @@ struct State {
     version: String,
     ticket: Vec<String>,
     approve: bool,
+    restart: bool,
+    verifying_restart: bool,
     stop: Option<Arc<AtomicBool>>,
     job: Option<std::thread::JoinHandle<()>>,
 }
@@ -131,10 +141,11 @@ impl Updates {
         if let Some(job) = s.job.take() {
             let _ = job.join();
         }
-        if !ok || !s.approve || s.ticket.is_empty() {
+        if !ok || !(s.approve || s.restart) || s.ticket.is_empty() {
             return;
         }
-        if let Err(error) = helper("install", profile).and_then(|mut cmd| {
+        let action = if s.restart { "restart" } else { "install" };
+        if let Err(error) = helper(action, profile).and_then(|mut cmd| {
             cmd.arg(&s.version)
                 .args(&s.ticket)
                 .arg(std::process::id().to_string())
@@ -172,7 +183,11 @@ fn schedule(ui: &MainWindow, timer: &slint::Timer, profile: &Profile, failed: bo
     );
 }
 
-pub fn install(ui: &MainWindow, profile: Rc<Profile>) -> Updates {
+pub fn install(
+    ui: &MainWindow,
+    profile: Rc<Profile>,
+    guard: Rc<dyn Fn(LeaveImage) -> bool>,
+) -> Updates {
     let state = Rc::new(RefCell::new(State::default()));
     let timer = Rc::new(slint::Timer::default());
     let controller = Updates {
@@ -181,6 +196,27 @@ pub fn install(ui: &MainWindow, profile: Rc<Profile>) -> Updates {
     };
     let weak = ui.as_weak();
     let opt = ui.global::<Options>();
+    let closing = state.clone();
+    let close = profile.clone();
+    let window = ui.as_weak();
+    opt.on_restart_verified(move || {
+        let Some(ui) = window.upgrade() else { return };
+        let o = ui.global::<Options>();
+        if !o.get_update_ready() || o.get_update_busy() || closing.borrow().ticket.is_empty() {
+            return;
+        }
+        // Never arm a later, unrelated exit on a veto. Only an explicit
+        // discard retries this same close through the unsaved-changes dialog.
+        if !guard(LeaveImage::Restart) {
+            o.set_update_status(
+                "Завершите операции и повторите перезапуск, когда будете готовы.".into(),
+            );
+            return;
+        }
+        o.set_update_status("Установка и перезапуск…".into());
+        close.capture();
+        closing.borrow_mut().restart = slint::quit_event_loop().is_ok();
+    });
     schedule(ui, &timer, &profile, false);
     let profile2 = profile.clone();
     opt.on_update_action(move |action: SharedString, value| {
@@ -201,6 +237,7 @@ pub fn install(ui: &MainWindow, profile: Rc<Profile>) -> Updates {
         let mut s = state.borrow_mut();
         if op == "reset" {
             timer.stop();
+            s.verifying_restart = false;
             s.approve = false;
             o.set_update_approved(false);
             s.version.clear();
@@ -277,27 +314,42 @@ pub fn install(ui: &MainWindow, profile: Rc<Profile>) -> Updates {
                 );
                 return;
             }
+            "restart" if !s.ticket.is_empty() => {}
             "check" | "download" => {}
             _ => return,
         }
         timer.stop();
         let download = op == "download";
-        let Ok(mut cmd) = helper(op, &profile) else {
+        let restart = op == "restart";
+        let Ok(mut cmd) = helper(if restart { "verify" } else { op }, &profile) else {
+            o.set_update_status("Не удалось запустить проверку.".into());
             return;
         };
-        if download {
+        if download || restart {
             cmd.arg(&s.version);
         }
-        s.approve = false;
-        o.set_update_approved(false);
-        s.ticket.clear();
-        if !download {
-            o.set_update_available(false);
-            s.version.clear();
+        s.verifying_restart = restart;
+        if restart {
+            cmd.args(&s.ticket).arg(std::process::id().to_string());
+        } else {
+            s.approve = false;
+            o.set_update_approved(false);
+            s.ticket.clear();
+            if !download {
+                o.set_update_available(false);
+                s.version.clear();
+            }
+            o.set_update_ready(false);
         }
-        o.set_update_ready(false);
         o.set_update_busy(true);
-        o.set_update_status("Проверка…".into());
+        o.set_update_status(
+            if restart {
+                "Проверка перед безопасным выходом…"
+            } else {
+                "Проверка…"
+            }
+            .into(),
+        );
         let stop = Arc::new(AtomicBool::new(false));
         s.stop = Some(stop.clone());
         let weak = ui.as_weak();
@@ -327,6 +379,28 @@ pub fn install(ui: &MainWindow, profile: Rc<Profile>) -> Updates {
         let mut s = state.borrow_mut();
         s.stop = None;
         let msg = result.as_str();
+        if std::mem::take(&mut s.verifying_restart) {
+            if msg == "verified" {
+                drop(s);
+                o.invoke_restart_verified();
+            } else {
+                let reason = msg.trim_start_matches("error ");
+                if !matches!(
+                    reason,
+                    "Отменено"
+                        | "Close other Koma windows first."
+                        | "Could not verify running Koma instances."
+                ) {
+                    s.ticket.clear();
+                    s.approve = false;
+                    o.set_update_approved(false);
+                    o.set_update_ready(false);
+                    schedule(&ui, &timer, &profile, true);
+                }
+                o.set_update_status(update_error(reason).into());
+            }
+            return;
+        }
         let mut download = false;
         let status = if let Some(v) = msg.strip_prefix("available ") {
             s.version = v.into();

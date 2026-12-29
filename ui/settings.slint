@@ -28,6 +28,7 @@ export global Options {
     in property <bool> update-approved;
     callback update-action(string, int);
     callback update-result(string);
+    callback restart-verified();
     callback shortcut(int, int);
     callback recent(int, int);
     callback preset(string, int);
@@ -702,6 +703,15 @@ export component SettingsOverlay inherits Rectangle {
                     spacing: 1.5 * Design.gap;
                     Note { text: Options.last-check == "" ? "Обновления ещё не проверялись." : "Последняя проверка · " + Options.last-check; }
                     if Options.update-status != "": Note { text: Options.update-status; color: Design.accent; }
+                    if Options.update-ready && !Options.update-busy: VerticalLayout {
+                        spacing: Design.gap;
+                        ActionButton {
+                            label: "Обновить и перезапустить";
+                            primary: true;
+                            clicked => { Options.update-action("restart", 0); }
+                        }
+                        Note { text: "Koma закроется, установит обновление и автоматически откроется снова."; }
+                    }
                     ActionButton {
                         label: Options.update-busy ? "Отменить" : "Проверить обновления";
                         active: !Options.update-available;
