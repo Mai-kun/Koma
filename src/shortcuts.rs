@@ -48,6 +48,7 @@ pub const ACTIONS: &[Action] = &[
         &["F", "F11"],
         false,
     ),
+    action("show-queue", "Очередь файлов", MEDIA, &["Ctrl+L"], false),
     action("prev-folder", "Предыдущий файл", MEDIA, &["PageUp"], true),
     action("next-folder", "Следующий файл", MEDIA, &["PageDown"], true),
     action(

@@ -86,6 +86,7 @@ export component ContextMenu inherits Rectangle {
     callback rename();
     callback show-folder();
     callback delete-file();
+    callback collection();
     callback info();
     callback settings();
 
@@ -176,6 +177,7 @@ export component ContextMenu inherits Rectangle {
                 Rectangle { height: 1px; background: #ffffff24; }
                 CtxItem { label: "Показать в папке"; clicked => { root.show-folder(); root.close-requested(); } }
                 Rectangle { height: 1px; background: #ffffff24; }
+                CtxItem { label: "Очередь файлов"; hint: Shortcuts.hint("show-queue"); clicked => { root.close-requested(); root.collection(); } }
                 CtxItem { label: "Характеристики"; hint: Shortcuts.hint("info-toggle"); clicked => { root.info(); root.close-requested(); } }
                 CtxItem { label: "Настройки"; hint: Shortcuts.hint("settings-toggle"); clicked => { root.settings(); root.close-requested(); } }
             }
@@ -209,6 +211,7 @@ export component ContextMenu inherits Rectangle {
                 Rectangle { height: 1px; background: #ffffff24; }
                 CtxItem { label: "Показать в папке"; clicked => { root.show-folder(); root.close-requested(); } }
                 Rectangle { height: 1px; background: #ffffff24; }
+                CtxItem { label: "Очередь файлов"; hint: Shortcuts.hint("show-queue"); clicked => { root.close-requested(); root.collection(); } }
                 CtxItem { label: "Характеристики"; hint: Shortcuts.hint("info-toggle"); clicked => { root.info(); root.close-requested(); } }
                 CtxItem { label: "Настройки"; hint: Shortcuts.hint("settings-toggle"); clicked => { root.settings(); root.close-requested(); } }
             }
@@ -236,6 +239,7 @@ export component ContextMenu inherits Rectangle {
                 CtxItem { label: "Показать в папке"; clicked => { root.show-folder(); root.close-requested(); } }
                 CtxItem { label: "Удалить в корзину"; hint: Shortcuts.hint("delete-file"); clicked => { root.delete-file(); root.close-requested(); } }
                 Rectangle { height: 1px; background: #ffffff24; }
+                CtxItem { label: "Очередь файлов"; hint: Shortcuts.hint("show-queue"); clicked => { root.close-requested(); root.collection(); } }
                 CtxItem { label: "Характеристики"; hint: Shortcuts.hint("info-toggle"); clicked => { root.info(); root.close-requested(); } }
                 CtxItem { label: "Настройки"; hint: Shortcuts.hint("settings-toggle"); clicked => { root.settings(); root.close-requested(); } }
             }

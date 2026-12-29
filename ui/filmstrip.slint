@@ -25,7 +25,7 @@ export component Filmstrip inherits Rectangle {
     // Курсор над лентой: Rust не скрывает HUD (тулбар с лентой не исчезает
     // из-под пользователя).
     in-out property <bool> strip-hover: strip-ta.has-hover || root.items-hovered > 0;
-    callback item-clicked(string); // путь выбранного файла
+    callback item-clicked(int, string); // путь выбранного файла
 
     background: transparent;
     clip: true;
@@ -81,7 +81,7 @@ export component Filmstrip inherits Rectangle {
 
                 item-ta := TouchArea {
                     mouse-cursor: pointer;
-                    clicked => { root.item-clicked(it.path); }
+                    clicked => { root.item-clicked(idx, it.path); }
                     changed has-hover => {
                         if self.has-hover {
                             root.items-hovered += 1;

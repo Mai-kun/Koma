@@ -30,6 +30,7 @@ mod associations;
 mod audio;
 mod batch;
 mod clipboard;
+mod collection;
 mod dialog;
 mod equalizer;
 mod export_tools;
@@ -89,26 +90,28 @@ type LatePathFnSlot = Rc<RefCell<Option<Rc<dyn Fn(PathBuf)>>>>;
 /// по умолчанию (первый в списке у всех бэкендов - zenity/kdialog/GTK/rfd),
 /// чтобы сразу были видны и видео, и аудио, и картинки. Расширения - те же
 /// константы, что и в `router::classify` (единый источник истины).
-fn pick_file() -> Option<PathBuf> {
+fn pick_files() -> Vec<PathBuf> {
     let all_exts: Vec<&str> = router::VIDEO_EXTS
         .iter()
         .chain(router::AUDIO_EXTS)
         .chain(router::IMAGE_EXTS)
+        .chain(router::PLAYLIST_EXTS)
         .copied()
         .collect();
-    let path = dialog::pick_file(
-        "Открыть медиафайл",
+    let paths = dialog::pick_files(
+        "Открыть медиафайлы",
         &[
             ("Все медиафайлы", all_exts.as_slice()),
             ("Изображения", router::IMAGE_EXTS),
             ("Аудио", router::AUDIO_EXTS),
             ("Видео", router::VIDEO_EXTS),
+            ("Плейлисты", router::PLAYLIST_EXTS),
         ],
     );
-    if path.is_none() {
+    if paths.is_empty() {
         tracing::info!(target: "app", "диалог открытия файла отменён");
     }
-    path
+    paths
 }
 
 fn seek_target_us(seconds: f32, duration_us: u64) -> u64 {
@@ -670,15 +673,13 @@ fn sync_audio_list(
 ) {
     let pl = playlist.borrow();
     let metas = metas.borrow();
-    let cur_path = pl.current().map(|m| m.path.clone());
     let mut rows: Vec<TrackRow> = Vec::new();
     let mut current = 0usize;
-    for m in pl
-        .items()
-        .iter()
-        .filter(|m| m.kind == router::MediaKind::Audio)
-    {
-        if cur_path.as_ref() == Some(&m.path) {
+    for (i, m) in pl.items().iter().enumerate() {
+        if m.kind != router::MediaKind::Audio {
+            continue;
+        }
+        if i == pl.position() {
             current = rows.len();
         }
         let name = m
@@ -701,6 +702,7 @@ fn sync_audio_list(
             None => (slint::Image::default(), false),
         };
         rows.push(TrackRow {
+            queue_index: i as i32,
             path: m.path.display().to_string().into(),
             name: name.into(),
             title: meta.map_or(String::new(), |x| x.title.clone()).into(),
@@ -747,7 +749,12 @@ fn request_track_meta(
     let cur = pl
         .current()
         .filter(|m| m.kind == router::MediaKind::Audio)
-        .and_then(|m| audio.iter().position(|p| *p == &m.path))
+        .map(|_| {
+            pl.items()[..pl.position()]
+                .iter()
+                .filter(|m| m.kind == router::MediaKind::Audio)
+                .count()
+        })
         .unwrap_or(0);
     let mut order: Vec<usize> = Vec::with_capacity(49);
     order.push(cur);
@@ -1215,7 +1222,8 @@ enum LeaveImage {
     Open(PathBuf, router::MediaKind),
     Step(isize),
     Track(isize),
-    Thumbnail(PathBuf),
+    Pick(usize, PathBuf),
+    Queue(Rc<router::Playlist>),
     Delete,
     Close,
     #[cfg(windows)]
@@ -1342,7 +1350,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     // (результат уходит в общий канал, UI заберёт его первым poll-тиком).
     let image_generation = Arc::new(AtomicU64::new(0));
     let (decode_tx, decode_rx) = crossbeam_channel::bounded::<(u64, DecodeResult)>(4);
-    let cli_arg = std::env::args_os().nth(1).map(PathBuf::from);
+    let cli_paths: Vec<_> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let cli_arg = cli_paths.first().cloned();
     if let Some(path) = &cli_arg {
         router::media_path_text(path)?;
     }
@@ -1447,8 +1456,12 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     );
     // Плейлист объявлен до poll-цикла: готовые сканы из фонового потока
     // применяются в poll/audio_poll (см. spawn_playlist_scan).
-    let playlist: Rc<RefCell<router::Playlist>> =
-        Rc::new(RefCell::new(router::Playlist::default()));
+    let initial_queue = if cli_paths.len() > 1 {
+        collection::selection(cli_paths, 0, cli_kind).unwrap_or_default()
+    } else {
+        router::Playlist::default()
+    };
+    let playlist = Rc::new(RefCell::new(initial_queue));
     let nav_profile: Rc<RefCell<Option<NavProfile>>> = Rc::new(RefCell::new(None));
     ui.window().set_rendering_notifier({
         let renderer = Rc::clone(&renderer);
@@ -1541,6 +1554,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     let poll_scan_id = Rc::clone(&playlist_generation);
     let removed_tracks = Rc::new(RefCell::new(HashSet::<PathBuf>::new()));
     let spawn_playlist_scan = {
+        let queue = playlist.clone();
         let removed = Rc::clone(&removed_tracks);
         let tx = playlist_tx.clone();
         let scan = latest::latest_worker("playlist-scan", move |(id, path): (u64, PathBuf)| {
@@ -1551,6 +1565,14 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let generation = Rc::clone(&playlist_generation);
         let pending = Rc::clone(&playlist_pending);
         Rc::new(move |path: PathBuf| {
+            if queue.borrow().curated()
+                && queue
+                    .borrow()
+                    .current()
+                    .is_some_and(|file| file.path == path)
+            {
+                return;
+            }
             removed
                 .borrow_mut()
                 .retain(|p| p.parent() == path.parent() && *p != path);
@@ -1800,6 +1822,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 pl.inherit_playback(&old);
                 drop(old);
                 *poll_playlist.borrow_mut() = pl;
+                ui.global::<Collection>().invoke_project(0, false);
                 if ui.get_batch_open() {
                     ui.invoke_batch_refresh();
                 }
@@ -2475,6 +2498,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let audio_timer = Rc::clone(&audio_timer);
         let video_timer = Rc::clone(&video_timer);
         let spawn_playlist_scan = Rc::clone(&spawn_playlist_scan);
+        let queue = playlist.clone();
+        let thumbs = thumbs.clone();
         let wake_hud = Rc::clone(&wake_hud);
         let current_media = Rc::clone(&current_media);
         let audio_info = Rc::clone(&audio_info);
@@ -2507,6 +2532,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             ui.set_overwrite_open(false);
             *audio_info.borrow_mut() = None;
             spawn_playlist_scan(path.to_path_buf());
+            if queue.borrow().curated() && ui.get_filmstrip_open() {
+                sync_filmstrip(&ui, &queue, &thumbs);
+            }
             wake_hud();
         })
     };
@@ -2561,6 +2589,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 ui.set_status_text("Неподдерживаемый тип файла".into());
                 return;
             };
+            if ui.global::<Collection>().get_opened() {
+                ui.global::<Collection>().invoke_dismiss();
+            }
             if !can_leave(LeaveImage::Open(path.clone(), route)) {
                 return;
             }
@@ -2869,6 +2900,72 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     };
 
     let open_path = router::explicit_opener(image_generation.clone(), open_resolved.clone());
+    // Install a replacement only after edit/export guards accept it. A
+    // cancelled prompt keeps the old list and its exact cursor untouched.
+    let adopt_queue: Rc<dyn Fn(Rc<router::Playlist>)> = {
+        let queue = playlist.clone();
+        let guard = can_leave.clone();
+        let open = open_resolved.clone();
+        let pending = playlist_pending.clone();
+        let generation = playlist_generation.clone();
+        let removed = removed_tracks.clone();
+        Rc::new(move |list| {
+            let Some(file) = list.current().cloned() else {
+                return;
+            };
+            if !guard(LeaveImage::Queue(list.clone())) {
+                return;
+            }
+            let mut list = Rc::unwrap_or_clone(list);
+            list.set_repeat_mode(queue.borrow().repeat_mode());
+            list.set_shuffle(queue.borrow().is_shuffle());
+            generation.set(generation.get().wrapping_add(1));
+            pending.set(false);
+            removed.borrow_mut().clear();
+            *queue.borrow_mut() = list;
+            open(file.path, Some(file.kind));
+        })
+    };
+    let play_collection: collection::Play = {
+        let adopt = adopt_queue.clone();
+        let weak = ui.as_weak();
+        Rc::new(move |paths, start| {
+            if let Some(list) = collection::selection(paths, start, None) {
+                adopt(Rc::new(list));
+            } else if let Some(ui) = weak.upgrade() {
+                ui.set_status_text("Выберите до 20 000 медиафайлов или один плейлист".into());
+            }
+        })
+    };
+    let open_files: Rc<dyn Fn(Vec<PathBuf>)> = {
+        let open = open_path.clone();
+        let play = play_collection.clone();
+        Rc::new(move |mut paths| {
+            if paths.len() > 1 {
+                play(paths, 0);
+            } else if let Some(path) = paths.pop() {
+                open(path);
+            }
+        })
+    };
+    collection::install(&ui, playlist.clone(), playlist_pending.clone(), {
+        let weak = ui.as_weak();
+        let queue = playlist.clone();
+        let thumbs = thumbs.clone();
+        let metas = track_metas.clone();
+        Rc::new(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_filmstrip_open() {
+                sync_filmstrip(&ui, &queue, &thumbs);
+            }
+            if ui.get_audio_list_open() {
+                sync_audio_list(&ui, &queue, &metas);
+            }
+            if ui.get_batch_open() {
+                ui.invoke_batch_refresh();
+            }
+        })
+    });
 
     // Смена трека плейлиста (Next/Prev/окончание трека). Изображения -
     // через кэш предзагрузки (мгновенно), аудио/видео - штатное открытие.
@@ -3080,6 +3177,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
 
     // Окончание трека: авто-переключение с учётом RepeatMode и Shuffle.
     let track_ended: Rc<dyn Fn()> = {
+        let can_leave = can_leave.clone();
         let profile = profile.clone();
         let start_video_timer = Rc::clone(&start_video_timer);
         let playlist = Rc::clone(&playlist);
@@ -3103,7 +3201,13 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 }
                 return;
             }
-            let next_target = playlist.borrow_mut().on_track_ended().cloned();
+            // Keep both cursors on the current track when an operation
+            // prevents opening the next one. Park at zero as at the end of a queue.
+            let next_target = if can_leave(LeaveImage::Track(1)) {
+                playlist.borrow_mut().on_track_ended().cloned()
+            } else {
+                None
+            };
             match next_target {
                 Some(file) => {
                     profile.checkpoint(None);
@@ -3241,6 +3345,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 pl.inherit_playback(&old);
                 drop(old);
                 *playlist.borrow_mut() = pl;
+                ui.global::<Collection>().invoke_project(0, false);
                 if ui.get_batch_open() {
                     ui.invoke_batch_refresh();
                 }
@@ -3839,13 +3944,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     }
 
     {
-        let open_path = Rc::clone(&open_path);
-        ui.on_open_file(move || {
-            if let Some(path) = pick_file() {
-                tracing::info!(target: "app", path = %path.display(), "выбран файл в диалоге");
-                open_path(path);
-            }
-        });
+        let open = open_files.clone();
+        ui.on_open_file(move || open(pick_files()));
     }
     {
         // Ctrl+V: путь/файл из буфера обмена (резерв открытия наравне с
@@ -3922,9 +4022,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         LeaveImage::Open(p, kind) => open(p, Some(kind)),
                         LeaveImage::Step(d) => nav(d),
                         LeaveImage::Track(d) => advance(d),
-                        LeaveImage::Thumbnail(p) => {
-                            ui.invoke_filmstrip_clicked(p.to_string_lossy().as_ref().into())
-                        }
+                        LeaveImage::Pick(i, p) => ui
+                            .global::<Collection>()
+                            .invoke_activate(i as i32, p.to_string_lossy().as_ref().into()),
+                        LeaveImage::Queue(list) => adopt_queue(list),
                         LeaveImage::Delete => ui.invoke_delete_file(),
                         LeaveImage::Close => ui.invoke_close_requested(),
                         #[cfg(windows)]
@@ -4432,7 +4533,6 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     {
         let advance = Rc::clone(&advance_track);
         let queue = playlist.clone();
-        let open = open_resolved.clone();
         let weak = ui.as_weak();
         let folder_step = advance_track.clone();
         ui.on_step_folder(move |dir| {
@@ -4440,16 +4540,19 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 folder_step(dir as isize);
                 return;
             }
-            let target = {
+            let (index, target) = {
                 let queue = queue.borrow();
                 if queue.is_empty() {
                     return;
                 }
                 let index =
                     (queue.position() as isize + dir as isize).rem_euclid(queue.len() as isize);
-                queue.items()[index as usize].clone()
+                (index, queue.items()[index as usize].clone())
             };
-            open(target.path, Some(target.kind));
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<Collection>()
+                    .invoke_activate(index as i32, target.path.to_string_lossy().as_ref().into());
+            }
         });
         ui.on_next_track(move || advance(1));
         let advance = Rc::clone(&advance_track);
@@ -6618,15 +6721,30 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let thumbs = Rc::clone(&thumbs);
         let weak = ui.as_weak();
         let can_leave = Rc::clone(&can_leave);
-        ui.on_filmstrip_clicked(move |path| {
-            if !can_leave(LeaveImage::Thumbnail(PathBuf::from(path.as_str()))) {
+        let open = open_resolved.clone();
+        let pending = playlist_pending.clone();
+        ui.global::<Collection>().on_activate(move |index, path| {
+            let Some(ui) = weak.upgrade() else { return };
+            let index = index as usize;
+            let Some(item) = playlist.borrow().items().get(index).cloned() else {
+                return;
+            };
+            if pending.get() || item.path != Path::new(path.as_str()) {
                 return;
             }
-            let Some(ui) = weak.upgrade() else { return };
-            let path = PathBuf::from(path.as_str());
-            if playlist.borrow_mut().jump_to(&path) {
+            if ui.global::<Collection>().get_opened() {
+                ui.global::<Collection>().invoke_dismiss();
+            }
+            if !can_leave(LeaveImage::Pick(index, item.path.clone()))
+                || !playlist.borrow_mut().jump_index(index)
+            {
+                return;
+            }
+            if item.kind == router::MediaKind::Image && ui.get_media_mode() == 1 {
                 sync_filmstrip(&ui, &playlist, &thumbs);
-                switch_image(path, false);
+                switch_image(item.path, false);
+            } else {
+                open(item.path, Some(item.kind));
             }
         });
     }
@@ -6665,62 +6783,26 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let queue = playlist.clone();
         let metas = track_metas.clone();
         let weak = ui.as_weak();
-        ui.on_audio_list_remove(move |value| {
+        ui.on_audio_list_remove(move |index, value| {
+            let index = index as usize;
             let Some(ui) = weak.upgrade() else { return };
             let path = PathBuf::from(value.as_str());
             let mut list = queue.borrow_mut();
             if ui.get_media_mode() != 2
-                || list.current().is_some_and(|m| m.path == path)
-                || list.index_of(&path).is_none()
+                || list.position() == index
+                || !list
+                    .items()
+                    .get(index)
+                    .is_some_and(|m| m.path == path && m.kind == router::MediaKind::Audio)
             {
                 return;
             }
-            removed_tracks.borrow_mut().insert(path.clone());
-            list.remove(&path);
+            if !list.curated() {
+                removed_tracks.borrow_mut().insert(path);
+            }
+            list.remove_at(index);
             drop(list);
             sync_audio_list(&ui, &queue, &metas);
-        });
-    }
-    {
-        // Клик по строке панели: мгновенный запуск выбранного трека
-        // (прыжок курсора плейлиста + открытие через open_path).
-        let playlist = Rc::clone(&playlist);
-        let open = Rc::clone(&open_resolved);
-        let track_metas = Rc::clone(&track_metas);
-        let track_meta_in_flight = Rc::clone(&track_meta_in_flight);
-        let track_meta_pending = Rc::clone(&track_meta_pending);
-        let track_jobs = track_jobs_tx.clone();
-        let start_aux = Rc::clone(&start_aux);
-        let weak = ui.as_weak();
-        let guard = Rc::clone(&can_leave);
-        ui.on_audio_list_item_clicked(move |path| {
-            let Some(ui) = weak.upgrade() else { return };
-            let path = PathBuf::from(path.as_str());
-            if ui.get_media_mode() != 2
-                || !guard(LeaveImage::Open(path.clone(), router::MediaKind::Audio))
-                || !playlist.borrow_mut().jump_to(&path)
-            {
-                return;
-            }
-            sync_audio_list(&ui, &playlist, &track_metas);
-            // Окно метаданных вокруг нового текущего трека.
-            if request_track_meta(
-                &playlist,
-                &track_metas,
-                &track_meta_in_flight,
-                &track_meta_pending,
-                &track_jobs,
-            ) > 0
-            {
-                start_aux();
-            }
-            if playlist
-                .borrow()
-                .current()
-                .is_some_and(|m| m.kind == router::MediaKind::Audio)
-            {
-                open(path, Some(router::MediaKind::Audio));
-            }
         });
     }
     {
@@ -7275,7 +7357,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     let post_prefetch = Arc::clone(&prefetch_cache);
     let post_media = Rc::clone(&current_media);
     let post_aux = Rc::clone(&start_aux);
-    let open_path_drop = Rc::clone(&open_path);
+    let open_path_drop = collection::drop_handler(open_files);
     let wake_hud_mouse = Rc::clone(&wake_hud);
     let eyedropper_ui = ui.as_weak();
     let eyedropper_editor = Rc::clone(&editor);
@@ -7395,6 +7477,11 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         .map(str::trim)
     {
         match panel {
+            "collection" => {
+                let panel = ui.global::<Collection>();
+                panel.set_opened(true);
+                panel.invoke_project(0, false);
+            }
             // Панели редактора изображений (проверка вёрстки поверх живого кадра).
             "crop" => {
                 editor.borrow_mut().crop_begin();

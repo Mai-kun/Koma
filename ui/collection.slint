@@ -1,0 +1,174 @@
+import { ActionButton, Design } from "controls.slint";
+import { ComboBox, LineEdit, ListView } from "std-widgets.slint";
+
+export struct CollectionRow {
+    index: int,
+    name: string,
+    folder: string,
+    path: string,
+}
+
+export global Collection {
+    in-out property <bool> opened;
+    in-out property <string> query;
+    in property <string> status;
+    in property <bool> busy;
+    in property <int> current;
+    in property <[CollectionRow]> rows;
+    callback project(int, bool);
+    callback ready();
+    callback append();
+    callback activate(int, string);
+    callback dismiss();
+
+    public function show() {
+        self.opened = true;
+        self.project(0, false);
+    }
+}
+
+export component CollectionPanel inherits Rectangle {
+    background: #000a;
+    TouchArea { clicked => { Collection.dismiss(); } }
+    card := FocusScope {
+        width: min(660px * Design.scale, parent.width - 16px);
+        height: min(600px * Design.scale, parent.height - 16px);
+        x: round((parent.width - self.width) / 2px) * 1px;
+        y: round((parent.height - self.height) / 2px) * 1px;
+        init => { search.focus(); }
+        focus-on-tab-navigation: false;
+        focus-on-click: false;
+        key-pressed(ev) => {
+            if ev.text == Key.Escape { Collection.dismiss(); }
+            if ev.text == Key.Tab || ev.text == Key.Backtab { return reject; }
+            return accept;
+        }
+        Rectangle {
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Design.line;
+            background: Design.panel;
+            TouchArea {}
+        }
+        VerticalLayout {
+            padding: Design.gap * 1.5;
+            spacing: Design.gap;
+            HorizontalLayout {
+                height: Design.control;
+                spacing: Design.gap;
+                Text {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    text: "Очередь файлов";
+                    color: Design.text;
+                    font-size: Design.section;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                ActionButton {
+                    width: Design.control;
+                    icon: @image-url("icons/close.svg");
+                    description: "Закрыть очередь";
+                    show-icon: true;
+                    clicked => { Collection.dismiss(); }
+                }
+            }
+            HorizontalLayout {
+                height: Design.control;
+                spacing: Design.gap;
+                search := LineEdit {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    placeholder-text: "Имя или папка";
+                    accessible-label: "Поиск по имени файла или папке";
+                    text <=> Collection.query;
+                    edited => { Collection.project(0, false); }
+                }
+                ActionButton {
+                    label: "Добавить…";
+                    enabled: !Collection.busy;
+                    clicked => { Collection.append(); }
+                }
+            }
+            HorizontalLayout {
+                height: Design.control;
+                spacing: Design.gap;
+                key := ComboBox {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    model: ["По имени", "По дате изменения", "По размеру", "По типу"];
+                    current-index: 0;
+                    accessible-label: "Порядок всей очереди";
+                }
+                ActionButton {
+                    label: "↑";
+                    width: Design.control;
+                    description: "Вся очередь по возрастанию";
+                    enabled: !Collection.busy;
+                    clicked => { Collection.project(key.current-index + 1, false); }
+                }
+                ActionButton {
+                    label: "↓";
+                    width: Design.control;
+                    description: "Вся очередь по убыванию";
+                    enabled: !Collection.busy;
+                    clicked => { Collection.project(key.current-index + 1, true); }
+                }
+            }
+            Text {
+                min-width: 0px;
+                text: Collection.status;
+                color: Design.muted;
+                font-size: Design.note;
+                overflow: elide;
+            }
+            ListView {
+                vertical-stretch: 1;
+                min-height: 0px;
+                for row in Collection.rows: Rectangle {
+                    height: Design.control + Design.gap * 2;
+                    border-radius: Design.radius;
+                    background: nav.has-focus || hit.has-hover ? #2b3348 : row.index == Collection.current ? #25395c : transparent;
+                    accessible-role: button;
+                    accessible-label: row.path;
+                    accessible-action-default => { if !Collection.busy { Collection.activate(row.index, row.path); } }
+                    nav := FocusScope {
+                        enabled: !Collection.busy;
+                        key-pressed(ev) => {
+                            if ev.text == Key.Return || ev.text == " " {
+                                if !ev.repeat { Collection.activate(row.index, row.path); }
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+                    VerticalLayout {
+                        padding-left: Design.gap;
+                        padding-right: Design.gap;
+                        alignment: center;
+                        Text {
+                            min-width: 0px;
+                            text: row.name;
+                            font-size: Design.body;
+                            color: row.index == Collection.current ? Design.accent : Design.text;
+                            overflow: elide;
+                        }
+                        Text {
+                            min-width: 0px;
+                            text: row.folder;
+                            font-size: Design.menu-hint;
+                            color: Design.muted;
+                            overflow: elide;
+                        }
+                    }
+                    hit := TouchArea {
+                        enabled: !Collection.busy;
+                        mouse-cursor: pointer;
+                        clicked => { Collection.activate(row.index, row.path); }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -22,6 +22,7 @@ import { GlassRect } from "image_tools.slint";
 // (пустые, пока не прочитаны в фоне), текст длительности ("" — не read),
 // готовая мини-обложка (пустая — иконка-заглушка).
 export struct TrackRow {
+    queue-index: int,
     path: string,
     name: string,
     title: string,
@@ -40,8 +41,8 @@ export component AudioPlaylistPanel inherits Rectangle {
     in-out property <int> view-mode: 0;
 
     callback close();
-    callback remove-item(string);
-    callback item-clicked(string); // путь выбранного трека
+    callback remove-item(int, string);
+    callback item-clicked(int, string); // путь выбранного трека
 
     // Курсор над панелью (шапка + строки): Rust не скрывает HUD.
     out property <bool> ui-hover: panel-ta.has-hover || root.items-hovered > 0
@@ -191,7 +192,7 @@ export component AudioPlaylistPanel inherits Rectangle {
 
                     row-ta := TouchArea {
                         mouse-cursor: pointer;
-                        clicked => { root.item-clicked(it.path); }
+                        clicked => { root.item-clicked(it.queue-index, it.path); }
                         changed has-hover => {
                             if self.has-hover {
                                 root.items-hovered += 1;
@@ -219,7 +220,7 @@ export component AudioPlaylistPanel inherits Rectangle {
                         border-radius: 6px;
                         background: remove-ta.has-hover ? #ffffff22 : transparent;
                         CloseGlyph { ink: #b6bed0; }
-                        remove-ta := TouchArea { mouse-cursor: pointer; clicked => { root.remove-item(it.path); } }
+                        remove-ta := TouchArea { mouse-cursor: pointer; clicked => { root.remove-item(it.queue-index, it.path); } }
                     }
                     // ---- Режим «Только названия» (~36 px) ----
                     if root.view-mode == 0: HorizontalLayout {

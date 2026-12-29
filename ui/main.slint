@@ -34,6 +34,9 @@ import { VideoToolbar, VideoGeoPopover, VideoColorPanel, VideoCropOverlay } from
 import { Filmstrip, FilmstripItem } from "filmstrip.slint";
 import { AudioPlaylistPanel, TrackRow } from "audio_playlist.slint";
 import { ContextMenu } from "context_menu.slint";
+import { Collection, CollectionPanel } from "collection.slint";
+export { Collection }
+export { CollectionRow } from "collection.slint";
 
 // Строка окна форматов пипетки: название формата + готовое значение,
 // клик - копирование в буфер.
@@ -83,7 +86,7 @@ export component MainWindow inherits Window {
     icon: @image-url("../packaging/assets/Koma.svg");
     callback transport-command();
     callback transport-refresh(bool);
-    out property <bool> transport-blocked: root.unsaved-open || root.export-modal || root.settings-open
+    out property <bool> transport-blocked: Collection.opened || root.unsaved-open || root.export-modal || root.settings-open
         || root.audio-export-open || root.audio-tags-open || root.audio-edit-open || root.video-crop-open
         || root.batch-open || root.rename-open || root.save-open || root.overwrite-open || root.edit-busy;
     changed playing => { root.transport-refresh(true); }
@@ -572,7 +575,6 @@ export component MainWindow inherits Window {
     callback slideshow-toggle();
     callback slideshow-interval-changed(int);
     callback filmstrip-toggle();
-    callback filmstrip-clicked(string);
     callback pointer-down();           // клик по кадру (пауза слайдшоу)
     callback copy-image();             // Ctrl+C: изображение с правками
     callback delete-file();            // Delete: в корзину
@@ -649,8 +651,7 @@ export component MainWindow inherits Window {
     callback audio-tags-save();
     // Панель «Треки»: тумблер (кнопка/клавиша T/пункт меню) и клик по строке.
     callback audio-list-toggle();
-    callback audio-list-item-clicked(string);
-    callback audio-list-remove(string);
+    callback audio-list-remove(int, string);
 
     // ---- Коллбэки видео-режима ----
     callback video-step(int);          // +1/-1 кадр (ставит на паузу)
@@ -1204,7 +1205,7 @@ export component MainWindow inherits Window {
         items: root.filmstrip-items;
         current-index: root.filmstrip-current;
 
-        item-clicked(path) => { root.filmstrip-clicked(path); }
+        item-clicked(i, path) => { Collection.activate(i, path); }
     }
 
     // Режим пипетки: верхний перехватчик клика для открытия окна выбора формата.
@@ -1587,8 +1588,8 @@ export component MainWindow inherits Window {
         view-mode <=> root.audio-list-mode;
 
         close => { root.audio-list-open = false; }
-        item-clicked(path) => { root.audio-list-item-clicked(path); }
-        remove-item(path) => { root.audio-list-remove(path); }
+        item-clicked(i, path) => { Collection.activate(i, path); }
+        remove-item(i, path) => { root.audio-list-remove(i, path); }
     }
 
     // ---- Видео-режим: стеклянный тулбар над HUD + панели инструментов ----
@@ -2333,6 +2334,7 @@ export component MainWindow inherits Window {
         rename => root.rename-requested();
         show-folder => root.show-in-folder();
         delete-file => root.delete-file();
+        collection => { Collection.show(); }
         info => root.info-toggle();
         settings => { root.ctx-open = false; root.settings-toggle(); }
     }
@@ -2358,6 +2360,10 @@ export component MainWindow inherits Window {
         y: 48px;
     }
     if root.export-modal: VideoExportDialog { width: 100%; height: 100%; }
+
+    property <bool> collection-open: Collection.opened;
+    changed collection-open => { if !root.collection-open { app-keys.focus(); } }
+    if root.collection-open && !root.unsaved-open && !root.export-modal: CollectionPanel { width: 100%; height: 100%; }
 
     // Key resolution is shared with the settings editor and all shortcut labels.
     // The overlay stack still owns cancellation and tool-specific input.
@@ -2391,6 +2397,11 @@ export component MainWindow inherits Window {
                     if ExportPanel.close-prompt { ExportPanel.confirm-close(false); }
                     else { ExportPanel.dismiss(); }
                 }
+                return accept;
+            }
+            if root.collection-open {
+                if e.text == Key.Escape { Collection.dismiss(); }
+                if e.text == Key.Tab || e.text == Key.Backtab { return reject; }
                 return accept;
             }
             if self.recording {
@@ -2514,6 +2525,7 @@ export component MainWindow inherits Window {
             // Only dispatch through the same callbacks used by pointer controls.
             if action == "open-file" { root.open-file(); return accept; }
             if action == "paste-file" { root.paste-file(); return accept; }
+            if action == "show-queue" { root.ctx-open = false; Collection.show(); return accept; }
             if action == "settings-toggle" { root.settings-toggle(); return accept; }
             if action == "info-toggle" { root.info-toggle(); return accept; }
             if action == "toggle-fullscreen" { root.toggle-fullscreen(); return accept; }
