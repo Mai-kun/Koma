@@ -1,8 +1,8 @@
 # Koma
 
-[Download Koma 0.1.2 for Windows x64](https://github.com/Mai-kun/Koma/releases/download/v0.1.2/Koma-0.1.2-windows-x64-setup.exe) · [Release notes, checksums and source](https://github.com/Mai-kun/Koma/releases/tag/v0.1.2) · [Installation and system requirements](docs/DISTRIBUTION.md)
+[Download Koma 0.1.3 for Windows x64](https://github.com/Mai-kun/Koma/releases/download/v0.1.3/Koma-0.1.3-windows-x64-setup.exe) · [Release notes, checksums and source](https://github.com/Mai-kun/Koma/releases/tag/v0.1.3) · [Installation and system requirements](docs/DISTRIBUTION.md)
 
-Already using Koma? Keep your current installation. With automatic updates enabled, Koma downloads 0.1.2 on its next scheduled check and installs it when you exit normally. You can also check now in [Settings](docs/UPDATES.md).
+Already using Koma? Keep your current installation. With automatic updates enabled, Koma downloads 0.1.3 on its next scheduled check and installs it when you exit normally. You can also check now in [Settings](docs/UPDATES.md).
 
 On a new installation, choose which media types Koma offers to open. Leave **Open Windows Default Apps after setup** checked to choose Koma for particular file types in Windows Settings. Setup follows your Windows theme and supports English and Russian.
 
