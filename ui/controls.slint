@@ -13,6 +13,9 @@ export global Design {
     out property <length> radius: 8px * self.scale;
     out property <length> gap: 8px * self.scale;
     out property <length> icon: 20px * self.scale;
+    out property <length> menu-row: 36px * self.scale;
+    out property <length> menu-hint: 13px * self.scale;
+    out property <length> menu-inset: 12px * self.scale;
 
     out property <color> text: #f2f5ff;
     out property <color> muted: #b4bfd6;
@@ -22,6 +25,53 @@ export global Design {
     out property <color> line: #39445b;
     out property <color> focus: #8bf3de;
     out property <color> blue: #8ab1ff;
+}
+
+// Keep shortcuts aligned on the right. Give long labels another line when
+// the viewport constrains the menu, including at the largest interface scale.
+export component MenuRow inherits Rectangle {
+    in property <string> label;
+    in property <string> hint;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    out property <bool> has-hover: hit.has-hover;
+    callback clicked();
+
+    min-width: 0px;
+    height: max(Design.menu-row, caption.preferred-height + Design.gap);
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    border-radius: Design.radius;
+    background: !root.enabled ? transparent : hit.pressed ? #323f58
+        : root.active ? #25395c : hit.has-hover ? #2b3348 : transparent;
+    border-width: root.active ? 1px : 0px;
+    border-color: #7aa2ff66;
+
+    caption := Text {
+        x: Design.menu-inset;
+        width: max(1px, shortcut.x - self.x - (root.hint == "" ? 0px : Design.gap));
+        text: root.label;
+        font-size: Design.body;
+        color: !root.enabled ? #939db3 : root.active ? Design.accent : Design.text;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    shortcut := Text {
+        x: parent.width - Design.menu-inset - self.width;
+        width: root.hint == "" ? 0px : min(self.preferred-width, parent.width * 0.4);
+        text: root.hint;
+        font-size: Design.menu-hint;
+        color: root.enabled ? Design.muted : #939db3;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => root.clicked();
+    }
 }
 
 // Compact panels keep their own hit targets and hover treatments. Use

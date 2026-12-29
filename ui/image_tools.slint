@@ -1,3 +1,4 @@
+import { Design, MenuRow } from "controls.slint";
 import { Shortcuts } from "shortcuts.slint";
 
 // Инструменты редактора изображений: тулбар из векторных SVG-иконок с
@@ -318,44 +319,31 @@ component PresetChip inherits Rectangle {
     }
 }
 
-// Строка поповера (Трансформация / Вид / Файл): подпись слева, подсказка
-// хоткея справа. Плотная тёмная плашка поповера - контраст поверх кадра.
-component PopoverItem inherits Rectangle {
-    in property <string> label;
-    in property <string> hint;
-    in property <bool> active: false;
-    in property <bool> enabled: true;
-    out property <bool> has-hover: item-ta.has-hover;
-    callback clicked();
+// Popups stay anchored above the toolbar, outside the scrolling button strip.
+// Their bounds also drive the glass underlay and hover timeout.
+component ImageMenu inherits Rectangle {
+    in property <bool> open;
+    in property <length> available-height;
+    out property <bool> has-hover: backdrop.has-hover;
+    visible: self.opacity > 0.01;
+    opacity: root.open ? 1.0 : 0.0;
+    animate opacity { duration: 140ms; easing: ease-out; }
+    animate y { duration: 140ms; easing: ease-out; }
+    height: min(rows.preferred-height, max(0px, root.available-height));
+    border-radius: 10px;
+    background: #141722ee;
+    border-width: 1px;
+    border-color: Design.line;
 
-    height: 30px;
-    border-radius: 7px;
-    background: root.active ? #7aa2ff2e : item-ta.has-hover ? #ffffff1c : transparent;
-    border-width: root.active ? 1px : 0px;
-    border-color: #7aa2ff66;
-
-    item-ta := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => root.clicked();
-    }
-    HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
-        spacing: 8px;
-        Text {
-            text: root.label;
-            font-size: 12px;
-            color: root.enabled ? #f3f5fa : #6a6a78;
-            vertical-alignment: center;
-            horizontal-stretch: 1;
-            overflow: elide;
-        }
-        if root.hint != "": Text {
-            text: root.hint;
-            font-size: 10px;
-            color: #8a92a8;
-            vertical-alignment: center;
+    backdrop := TouchArea {}
+    Flickable {
+        content-width: self.width;
+        content-height: rows.preferred-height;
+        interactive: self.content-height > self.height;
+        rows := VerticalLayout {
+            padding: Design.gap;
+            spacing: 2px;
+            @children
         }
     }
 }
@@ -504,11 +492,11 @@ export component ImageToolbar inherits Rectangle {
     callback popover-hover-changed(bool);
 
     // Наведение на кнопки поповеров и сами поповеры с дочерними элементами (не сбрасывается вложенными TouchArea)
-    property <bool> trans-pop-hovered: trans-ta.has-hover
+    property <bool> trans-pop-hovered: trans-pop.has-hover
         || t1.has-hover || t2.has-hover || t3.has-hover || t4.has-hover || t5.has-hover;
-    property <bool> view-pop-hovered: view-ta.has-hover
+    property <bool> view-pop-hovered: view-pop.has-hover
         || v1.has-hover || v2.has-hover || v3.has-hover || v4.has-hover || v5.has-hover || zoom-edit.has-focus;
-    property <bool> file-pop-hovered: file-ta.has-hover
+    property <bool> file-pop-hovered: file-pop.has-hover
         || f1.has-hover || f2.has-hover || f3.has-hover || f4.has-hover || f5.has-hover || f6.has-hover;
 
     // Наведение на любую кнопку тулбара (учитываем дочерние кнопки TouchArea)
@@ -1597,181 +1585,140 @@ export component ImageToolbar inherits Rectangle {
 }
 
     // ---- Поповер «Трансформация» (над своей кнопкой) ----
-    trans-pop := Rectangle {
-        visible: self.opacity > 0.01;
-        opacity: root.trans-popover-open ? 1.0 : 0.0;
-        animate opacity { duration: 140ms; easing: ease-out; }
-        width: trans-col.preferred-width + 16px;
-        height: trans-col.preferred-height + 16px;
+    trans-pop := ImageMenu {
+        open: root.trans-popover-open;
+        available-height: bar-panel.absolute-position.y - 16px;
+        width: min(304px * Design.scale, root.width - 24px);
         x: root.pop-x(trans-btn.absolute-position.x, trans-btn.width, self.width);
-        y: bar-panel.y - self.height - (root.trans-popover-open ? 8px : 0px);
-        animate y { duration: 140ms; easing: ease-out; }
-        border-radius: 10px;
-        background: #0e1017c7;
-        border-width: 1px;
-        border-color: #ffffff29;
-
-        trans-ta := TouchArea {}
-
-        trans-col := VerticalLayout {
-            padding: 8px;
-            spacing: 2px;
-            t1 := PopoverItem {
-                label: "Повернуть влево (−90°)";
-                hint: Shortcuts.hint("rotate-ccw");
-                clicked => { root.rotate-ccw(); root.trans-popover-open = false; }
-            }
-            t2 := PopoverItem {
-                label: "Повернуть вправо (+90°)";
-                hint: Shortcuts.hint("rotate-cw");
-                clicked => { root.rotate-cw(); root.trans-popover-open = false; }
-            }
-            t3 := PopoverItem {
-                label: "Развернуть на 180°";
-                clicked => { root.rotate-180(); root.trans-popover-open = false; }
-            }
-            t4 := PopoverItem {
-                label: "Отразить по горизонтали";
-                hint: Shortcuts.hint("flip-h");
-                clicked => { root.flip-h(); root.trans-popover-open = false; }
-            }
-            t5 := PopoverItem {
-                label: "Отразить по вертикали";
-                hint: Shortcuts.hint("flip-v");
-                clicked => { root.flip-v(); root.trans-popover-open = false; }
-            }
+        y: bar-panel.y - self.height - (self.open ? 8px : 0px);
+        t1 := MenuRow {
+            label: "Повернуть влево (−90°)";
+            hint: Shortcuts.hint("rotate-ccw");
+            clicked => { root.rotate-ccw(); root.trans-popover-open = false; }
+        }
+        t2 := MenuRow {
+            label: "Повернуть вправо (+90°)";
+            hint: Shortcuts.hint("rotate-cw");
+            clicked => { root.rotate-cw(); root.trans-popover-open = false; }
+        }
+        t3 := MenuRow {
+            label: "Развернуть на 180°";
+            clicked => { root.rotate-180(); root.trans-popover-open = false; }
+        }
+        t4 := MenuRow {
+            label: "Отразить по горизонтали";
+            hint: Shortcuts.hint("flip-h");
+            clicked => { root.flip-h(); root.trans-popover-open = false; }
+        }
+        t5 := MenuRow {
+            label: "Отразить по вертикали";
+            hint: Shortcuts.hint("flip-v");
+            clicked => { root.flip-v(); root.trans-popover-open = false; }
         }
     }
 
     // ---- Поповер «Вид» (масштаб, вписывание, фон, слайдшоу) ----
-    view-pop := Rectangle {
-        visible: self.opacity > 0.01;
-        opacity: root.view-popover-open ? 1.0 : 0.0;
-        animate opacity { duration: 140ms; easing: ease-out; }
-        width: 224px;
-        height: view-col.preferred-height + 16px;
+    view-pop := ImageMenu {
+        open: root.view-popover-open;
+        available-height: bar-panel.absolute-position.y - 16px;
+        width: min(304px * Design.scale, root.width - 24px);
         x: root.pop-x(view-btn.absolute-position.x, view-btn.width, self.width);
-        y: bar-panel.y - self.height - (root.view-popover-open ? 8px : 0px);
-        animate y { duration: 140ms; easing: ease-out; }
-        border-radius: 10px;
-        background: #0e1017c7;
-        border-width: 1px;
-        border-color: #ffffff29;
-
-        view-ta := TouchArea {}
-
-        view-col := VerticalLayout {
-            padding: 8px;
-            spacing: 2px;
-            v1 := PopoverItem {
-                label: "Вписать в окно";
-                hint: "2× клик";
-                active: root.fit-state == 0;
-                clicked => { root.fit-selected(0); root.view-popover-open = false; }
+        y: bar-panel.y - self.height - (self.open ? 8px : 0px);
+        v1 := MenuRow {
+            label: "Вписать в окно";
+            hint: "2× клик";
+            active: root.fit-state == 0;
+            clicked => { root.fit-selected(0); root.view-popover-open = false; }
+        }
+        v2 := MenuRow {
+            label: "Заполнить экран";
+            active: root.fit-state == 1;
+            clicked => { root.fit-selected(1); root.view-popover-open = false; }
+        }
+        v3 := MenuRow {
+            label: "Масштаб 1:1";
+            hint: Shortcuts.hint("zoom-100");
+            active: root.fit-state == 2;
+            clicked => { root.fit-selected(2); root.view-popover-open = false; }
+        }
+        // Точный ввод масштаба: заголовок внутри рамки поповера, синхронизирован
+        HorizontalLayout {
+            spacing: 8px;
+            padding-left: Design.menu-inset;
+            padding-right: Design.menu-inset;
+            padding-top: 4px;
+            padding-bottom: 4px;
+            Text {
+                text: "Масштаб %";
+                font-size: Design.body;
+                color: Design.text;
+                overflow: elide;
+                vertical-alignment: center;
             }
-            v2 := PopoverItem {
-                label: "Заполнить экран";
-                active: root.fit-state == 1;
-                clicked => { root.fit-selected(1); root.view-popover-open = false; }
-            }
-            v3 := PopoverItem {
-                label: "Масштаб 1:1";
-                hint: Shortcuts.hint("zoom-100");
-                active: root.fit-state == 2;
-                clicked => { root.fit-selected(2); root.view-popover-open = false; }
-            }
-            // Точный ввод масштаба: заголовок внутри рамки поповера, синхронизирован
-            HorizontalLayout {
-                spacing: 8px;
-                padding-left: 6px;
-                padding-right: 6px;
-                padding-top: 4px;
-                padding-bottom: 4px;
-                Text {
-                    text: "Масштаб %";
-                    font-size: 12px;
-                    color: #f3f5fa;
-                    vertical-alignment: center;
-                }
-                Rectangle { horizontal-stretch: 1; }
-                zoom-edit := LineEdit {
-                    height: 28px;
-                    width: 72px;
-                    font-size: 12px;
-                    input-type: InputType.number;
-                    text: root.zoom-percent;
-                    placeholder-text: "100";
-                    accepted => {
-                        root.zoom-entered(self.text);
-                        root.view-popover-open = false;
-                    }
+            Rectangle { horizontal-stretch: 1; }
+            zoom-edit := LineEdit {
+                height: Design.menu-row;
+                width: min(84px * Design.scale, parent.width * 0.4);
+                font-size: Design.body;
+                input-type: InputType.number;
+                text: root.zoom-percent;
+                placeholder-text: "100";
+                accepted => {
+                    root.zoom-entered(self.text);
+                    root.view-popover-open = false;
                 }
             }
-            v4 := PopoverItem {
-                label: "Цвет фона вокруг кадра";
-                active: root.bg-open;
-                clicked => { root.bg-toggle(); root.view-popover-open = false; }
-            }
-            v5 := PopoverItem {
-                label: root.slideshow-running ? "Остановить слайдшоу" : "Запустить слайдшоу";
-                hint: root.slideshow-running ? Shortcuts.hint("toggle-play") : "";
-                active: root.slideshow-running;
-                clicked => { root.slideshow-toggle(); root.view-popover-open = false; }
-            }
+        }
+        v4 := MenuRow {
+            label: "Цвет фона вокруг кадра";
+            active: root.bg-open;
+            clicked => { root.bg-toggle(); root.view-popover-open = false; }
+        }
+        v5 := MenuRow {
+            label: root.slideshow-running ? "Остановить слайдшоу" : "Запустить слайдшоу";
+            hint: root.slideshow-running ? Shortcuts.hint("toggle-play") : "";
+            active: root.slideshow-running;
+            clicked => { root.slideshow-toggle(); root.view-popover-open = false; }
         }
     }
 
     // ---- Поповер «Файл» ----
-    file-pop := Rectangle {
-        visible: self.opacity > 0.01;
-        opacity: root.file-popover-open ? 1.0 : 0.0;
-        animate opacity { duration: 140ms; easing: ease-out; }
-        width: 240px;
-        height: file-col.preferred-height + 16px;
+    file-pop := ImageMenu {
+        open: root.file-popover-open;
+        available-height: bar-panel.absolute-position.y - 16px;
+        width: min(304px * Design.scale, root.width - 24px);
         x: root.pop-x(file-btn.absolute-position.x, file-btn.width, self.width);
-        y: bar-panel.y - self.height - (root.file-popover-open ? 8px : 0px);
-        animate y { duration: 140ms; easing: ease-out; }
-        border-radius: 10px;
-        background: #0e1017c7;
-        border-width: 1px;
-        border-color: #ffffff29;
-
-        file-ta := TouchArea {}
-
-        file-col := VerticalLayout {
-            padding: 8px;
-            spacing: 2px;
-            f1 := PopoverItem {
-                label: "Сохранить";
-                hint: Shortcuts.hint("save-direct");
-                enabled: !root.busy;
-                clicked => { root.save-direct-requested(); root.file-popover-open = false; }
-            }
-            f2 := PopoverItem {
-                label: "Сохранить как…";
-                hint: Shortcuts.hint("save-as");
-                enabled: !root.busy;
-                clicked => { root.save-requested(); root.file-popover-open = false; }
-            }
-            f3 := PopoverItem {
-                label: "Пакетная обработка";
-                enabled: !root.busy;
-                clicked => { root.batch-requested(); root.file-popover-open = false; }
-            }
-            f4 := PopoverItem {
-                label: "Переименовать";
-                hint: Shortcuts.hint("rename");
-                clicked => { root.rename-requested(); root.file-popover-open = false; }
-            }
-            f5 := PopoverItem {
-                label: "Корзина";
-                hint: Shortcuts.hint("delete-file");
-                clicked => { root.delete-file(); root.file-popover-open = false; }
-            }
-            f6 := PopoverItem {
-                label: "Показать в папке";
-                clicked => { root.show-in-folder(); root.file-popover-open = false; }
-            }
+        y: bar-panel.y - self.height - (self.open ? 8px : 0px);
+        f1 := MenuRow {
+            label: "Сохранить";
+            hint: Shortcuts.hint("save-direct");
+            enabled: !root.busy;
+            clicked => { root.save-direct-requested(); root.file-popover-open = false; }
+        }
+        f2 := MenuRow {
+            label: "Сохранить как…";
+            hint: Shortcuts.hint("save-as");
+            enabled: !root.busy;
+            clicked => { root.save-requested(); root.file-popover-open = false; }
+        }
+        f3 := MenuRow {
+            label: "Пакетная обработка";
+            enabled: !root.busy;
+            clicked => { root.batch-requested(); root.file-popover-open = false; }
+        }
+        f4 := MenuRow {
+            label: "Переименовать";
+            hint: Shortcuts.hint("rename");
+            clicked => { root.rename-requested(); root.file-popover-open = false; }
+        }
+        f5 := MenuRow {
+            label: "Корзина";
+            hint: Shortcuts.hint("delete-file");
+            clicked => { root.delete-file(); root.file-popover-open = false; }
+        }
+        f6 := MenuRow {
+            label: "Показать в папке";
+            clicked => { root.show-in-folder(); root.file-popover-open = false; }
         }
     }
 

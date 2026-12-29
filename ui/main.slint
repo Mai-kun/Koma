@@ -27,7 +27,7 @@ export { Design }
 import { InfoPanel, InfoRow } from "info.slint";
 import { ImageToolbar, CropOverlay, ResizePanel, SavePanel, OverwritePanel, RenamePanel, BatchPanel, GlassRect } from "image_tools.slint";
 import { AudioToolbar, SpeedPopover, EqualizerPanel, SpectrumVisualizer, WaveformView, AudioEditPanel, AudioExportModal, AudioTagEditorModal, WaveformPoint, VolumePopover } from "audio_tools.slint";
-import { VideoToolbar, VideoSpeedPopover, VideoGeoPopover, VideoColorPanel, VideoCropOverlay } from "video_tools.slint";
+import { VideoToolbar, VideoGeoPopover, VideoColorPanel, VideoCropOverlay } from "video_tools.slint";
 import { Filmstrip, FilmstripItem } from "filmstrip.slint";
 import { AudioPlaylistPanel, TrackRow } from "audio_playlist.slint";
 import { ContextMenu } from "context_menu.slint";
@@ -1394,6 +1394,8 @@ export component MainWindow inherits Window {
     audio-speed-pop := SpeedPopover {
         open: root.is-audio && root.audio-speed-open && !root.settings-open && !root.info-open;
         x: Math.clamp(audio-toolbar.speed-btn-abs-x + audio-toolbar.speed-btn-w / 2 - self.width / 2, 12px, Math.max(12px, parent.width - self.width - 12px));
+        width: min(328px * Design.scale, parent.width - 24px);
+        height: min(self.content-size, max(100px, audio-toolbar.y - 20px));
         y: Math.max(12px, audio-toolbar.y - self.height - 8px);
         speed: root.audio-speed;
         speed-text: root.audio-speed-text;
@@ -1482,7 +1484,7 @@ export component MainWindow inherits Window {
         TouchArea {}
     }
     audio-export-modal := AudioExportModal {
-        height: min(300px, parent.height - 24px);
+        height: min(320px * Design.scale, parent.height - 24px);
         lossy: root.audio-export-lossy;
         open: root.is-audio && root.audio-export-open;
         width: Math.min(480px, parent.width - 24px);
@@ -1642,9 +1644,12 @@ export component MainWindow inherits Window {
     }
 
     // Поповер скорости видео (строго над кнопкой скорости).
-    video-speed-pop := VideoSpeedPopover {
+    video-speed-pop := SpeedPopover {
+        video: true;
         open: root.is-video && root.video-speed-open && !root.settings-open && !root.info-open;
         x: Math.clamp(video-toolbar.speed-btn-abs-x + video-toolbar.speed-btn-w / 2 - self.width / 2, 12px, Math.max(12px, parent.width - self.width - 12px));
+        width: min(328px * Design.scale, parent.width - 24px);
+        height: min(self.content-size, max(100px, video-toolbar.y - 20px));
         y: Math.max(12px, video-toolbar.y - self.height - 8px);
         speed: root.video-speed;
         speed-text: root.video-speed-text;
@@ -1652,13 +1657,15 @@ export component MainWindow inherits Window {
 
         close => { root.video-speed-open = false; }
         select-preset(p) => root.video-set-speed(p);
-        slider-changed(v) => root.video-set-speed(v);
+        slider-changed(v) => root.video-set-speed(0.25 + v * 3.75);
         reset-speed => root.video-set-speed(1.0);
         toggle-preserve-pitch(on) => root.video-toggle-preserve-pitch(on);
     }
 
     // Поповер геометрии (строго над кнопкой геометрии).
     video-geo-pop := VideoGeoPopover {
+        width: min(350px * Design.scale, parent.width - 24px);
+        height: min(self.content-size, max(100px, video-toolbar.y - 20px));
         open: root.is-video && root.video-geo-open && !root.settings-open && !root.info-open;
         x: Math.clamp(video-toolbar.geo-btn-abs-x + video-toolbar.geo-btn-w / 2 - self.width / 2, 12px, Math.max(12px, parent.width - self.width - 12px));
         y: Math.max(12px, video-toolbar.y - self.height - 8px);

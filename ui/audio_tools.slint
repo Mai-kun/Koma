@@ -1,4 +1,4 @@
-import { CloseGlyph } from "controls.slint";
+import { ActionButton, CloseGlyph, Design } from "controls.slint";
 import { Shortcuts } from "shortcuts.slint";
 
 // Стеклянный тулбар управления воспроизведением аудио и панель 10-полосного эквалайзера.
@@ -682,8 +682,8 @@ export component SpeedPopover inherits Rectangle {
     background: #0f1118f5;
     border-width: 1px;
     border-color: #ffffff29;
-    width: 270px;
-    height: 156px;
+    in property <bool> video;
+    out property <length> content-size: body.preferred-height;
 
     pop-ta := TouchArea {
         width: 100%;
@@ -691,72 +691,65 @@ export component SpeedPopover inherits Rectangle {
         pointer-event(ev) => {}
     }
 
-    VerticalLayout {
-        padding: 12px;
-        spacing: 10px;
+    ScrollView {
+        content-height: body.preferred-height;
+        content-width: max(260px * Design.scale, self.visible-width);
+        body := VerticalLayout {
+            padding: Design.menu-inset;
+            spacing: Design.gap;
 
-        HorizontalLayout {
-            Text {
-                text: "Скорость";
-                font-size: 13px;
-                font-weight: 700;
-                color: #e8e8f0;
-                vertical-alignment: center;
-            }
-            Rectangle { horizontal-stretch: 1; }
-            Text {
-                text: root.speed-text;
-                font-size: 13px;
-                font-weight: 700;
-                color: #7aa2ff;
-                vertical-alignment: center;
-            }
-        }
-
-        // Пресеты
-        HorizontalLayout {
-            spacing: 5px;
-            alignment: space-between;
-            for p in [
-                { v: 0.5, t: "0.5x" },
-                { v: 0.75, t: "0.75x" },
-                { v: 1.0, t: "1.0x" },
-                { v: 1.25, t: "1.25x" },
-                { v: 1.5, t: "1.5x" },
-                { v: 2.0, t: "2.0x" },
-            ]: Rectangle {
-                height: 24px;
-                width: 36px;
-                border-radius: 5px;
-                background: (root.speed - p.v).abs() < 0.02 ? #7aa2ff33 : p-ta.has-hover ? #ffffff1c : #ffffff0a;
-                border-width: 1px;
-                border-color: (root.speed - p.v).abs() < 0.02 ? #7aa2ff88 : #ffffff14;
-                p-ta := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => root.select-preset(p.v);
-                }
+            HorizontalLayout {
                 Text {
-                    text: p.t;
-                    font-size: 10px;
-                    color: (root.speed - p.v).abs() < 0.02 ? #ffffff : #c0c6d8;
-                    horizontal-alignment: center;
+                    text: "Скорость";
+                    font-size: Design.body;
+                    font-weight: 600;
+                    color: Design.text;
+                    vertical-alignment: center;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Text {
+                    text: root.speed-text;
+                    font-size: Design.body;
+                    font-weight: 600;
+                    color: Design.accent;
                     vertical-alignment: center;
                 }
             }
-        }
 
-        // Плавный слайдер 0.25x .. 4.0x (нормализованный 0..1: 0.25 + v * 3.75)
-        AudioHSlider {
-            value: (root.speed - 0.25) / 3.75;
-            center: (1.0 - 0.25) / 3.75; // риска на 1.0x
-            changed(v) => root.slider-changed(v);
-            reset_requested => root.reset-speed();
-        }
+            // Keep the longer fractional labels readable without widening the toolbar.
+            HorizontalLayout {
+                spacing: Design.gap;
+                for p in [0.5, 0.75, 1.0]: ActionButton {
+                    height: Design.menu-row;
+                    label: p + "×";
+                    active: (root.speed - p).abs() < 0.02;
+                    clicked => root.select-preset(p);
+                }
+            }
+            HorizontalLayout {
+                spacing: Design.gap;
+                for p in [1.25, 1.5, 2.0]: ActionButton {
+                    height: Design.menu-row;
+                    label: p + "×";
+                    active: (root.speed - p).abs() < 0.02;
+                    clicked => root.select-preset(p);
+                }
+                if root.video: ActionButton {
+                    height: Design.menu-row;
+                    label: "3×";
+                    active: (root.speed - 3.0).abs() < 0.02;
+                    clicked => root.select-preset(3.0);
+                }
+            }
 
-        // Чекбокс «Сохранять высоту тона»
-        HorizontalLayout {
-            spacing: 6px;
-            cb := CheckBox {
+            AudioHSlider {
+                value: (root.speed - 0.25) / 3.75;
+                center: (1.0 - 0.25) / 3.75;
+                changed(v) => root.slider-changed(v);
+                reset_requested => root.reset-speed();
+            }
+
+            CheckBox {
                 text: "Сохранять высоту тона";
                 checked: root.preserve-pitch;
                 toggled => root.toggle-preserve-pitch(self.checked);
@@ -909,7 +902,7 @@ export component AudioToolbar inherits Rectangle {
 
             // Скорость воспроизведения (кнопка открывает поповер)
             spd-btn := Rectangle {
-                width: 62px;
+                width: 78px;
                 height: 36px;
                 border-radius: 9px;
                 background: root.speed-open ? #7aa2ff2e : spd-ta.has-hover ? #ffffff1c : transparent;
@@ -927,20 +920,20 @@ export component AudioToolbar inherits Rectangle {
                     padding-right: 6px;
                     alignment: center;
                     Rectangle {
-                        width: 14px;
+                        width: 18px;
                         height: 36px;
                         Image {
                             x: (parent.width - self.width) / 2;
                             y: (parent.height - self.height) / 2;
-                            width: 14px;
-                            height: 14px;
+                            width: 18px;
+                            height: 18px;
                             source: @image-url("icons/speed.svg");
                             colorize: root.speed-open || (root.speed - 1.0).abs() > 0.02 ? #a8c4ff : #d8d8e4;
                         }
                     }
                     Text {
                         text: root.speed-text;
-                        font-size: 11px;
+                        font-size: 13px;
                         font-weight: 600;
                         color: root.speed-open || (root.speed - 1.0).abs() > 0.02 ? #a8c4ff : #d8d8e4;
                         vertical-alignment: center;
@@ -1699,8 +1692,8 @@ export component AudioExportModal inherits Rectangle {
             HorizontalLayout {
                 Text {
                     text: "Экспорт аудио";
-                    font-size: 15px;
-                    font-weight: 700;
+                    font-size: Design.section;
+                    font-weight: 600;
                     color: #e8e8f0;
                     vertical-alignment: center;
                 }
@@ -1716,12 +1709,16 @@ export component AudioExportModal inherits Rectangle {
             }
 
             ComboBox {
+                height: Design.menu-row;
+                min-width: 0px;
                 model: root.available-formats;
                 current-index: root.selected-format;
                 enabled: !root.exporting;
                 selected(value) => { root.select-format(self.current-index); }
             }
             if root.lossy: ComboBox {
+                height: Design.menu-row;
+                min-width: 0px;
                 model: ["96 kbps", "128 kbps", "192 kbps", "256 kbps", "320 kbps"];
                 current-index: root.selected-bitrate;
                 enabled: !root.exporting;
@@ -1732,13 +1729,14 @@ export component AudioExportModal inherits Rectangle {
                 spacing: 8px;
                 Text {
                     text: root.output-path;
-                    font-size: 11px;
+                    font-size: Design.menu-hint;
                     color: #d8d8e4;
                     vertical-alignment: center;
                     overflow: elide;
                     horizontal-stretch: 1;
                 }
-                if !root.exporting: AudioTextButton {
+                if !root.exporting: ActionButton {
+                    width: 96px * Design.scale;
                     label: "Обзор…";
                     clicked => root.browse-path();
                 }
@@ -1748,9 +1746,9 @@ export component AudioExportModal inherits Rectangle {
             if root.exporting: VerticalLayout {
                 spacing: 4px;
                 HorizontalLayout {
-                    Text { text: root.status-text; overflow: elide; font-size: 11px; color: #a8c4ff; }
+                    Text { text: root.status-text; overflow: elide; font-size: Design.menu-hint; color: #a8c4ff; }
                     Rectangle { horizontal-stretch: 1; }
-                    Text { text: Math.round(root.progress * 100) + "%"; font-size: 11px; color: #d8d8e4; }
+                    Text { text: Math.round(root.progress * 100) + "%"; font-size: Design.menu-hint; color: #d8d8e4; }
                 }
                 Rectangle {
                     height: 6px;
@@ -1770,66 +1768,20 @@ export component AudioExportModal inherits Rectangle {
 
             // Кнопки действия
             HorizontalLayout {
-                spacing: 10px;
-                Rectangle { horizontal-stretch: 1; }
-
-                if root.exporting: Rectangle {
-                    width: 90px;
-                    height: 30px;
-                    border-radius: 6px;
-                    background: cancel-exp-ta.has-hover ? #e055554d : #ffffff14;
-                    border-width: 1px;
-                    border-color: #ffffff24;
-                    cancel-exp-ta := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => root.cancel-export();
-                    }
-                    Text {
-                        text: "Отмена";
-                        font-size: 11px;
-                        color: #d8d8e4;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
+                spacing: Design.gap;
+                if root.exporting: ActionButton {
+                    label: "Отмена";
+                    danger: true;
+                    clicked => root.cancel-export();
                 }
-
-                if !root.exporting: Rectangle {
-                    width: 80px;
-                    height: 30px;
-                    border-radius: 6px;
-                    background: cancel-btn-ta.has-hover ? #ffffff1c : transparent;
-                    border-width: 1px;
-                    border-color: #ffffff1f;
-                    cancel-btn-ta := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => root.close();
-                    }
-                    Text {
-                        text: "Отмена";
-                        font-size: 11px;
-                        color: #d8d8e4;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
+                if !root.exporting: ActionButton {
+                    label: "Отмена";
+                    clicked => root.close();
                 }
-
-                if !root.exporting: Rectangle {
-                    width: 110px;
-                    height: 30px;
-                    border-radius: 6px;
-                    background: save-btn-ta.pressed ? #6088e8 : save-btn-ta.has-hover ? #88aaff : #7aa2ff;
-                    save-btn-ta := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => root.start-export();
-                    }
-                    Text {
-                        text: "Сохранить";
-                        font-size: 11px;
-                        font-weight: 700;
-                        color: #0b0c10;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
+                if !root.exporting: ActionButton {
+                    label: "Сохранить";
+                    primary: true;
+                    clicked => root.start-export();
                 }
             }
         }
@@ -2074,8 +2026,8 @@ export component VolumePopover inherits Rectangle {
     callback toggle-mute();
     out property <bool> has-hover: pop-ta.has-hover || slider-ta.has-hover || icon-ta.has-hover || txt-ta.has-hover;
 
-    width: 44px;
-    height: 156px;
+    width: 54px * Design.scale;
+    height: 150px + 24px * Design.scale;
     border-radius: 10px;
     background: #0f1118f5;
     border-width: 1px;
@@ -2103,8 +2055,8 @@ export component VolumePopover inherits Rectangle {
         HorizontalLayout {
             alignment: center;
             Rectangle {
-                width: 38px;
-                height: 16px;
+                width: 50px * Design.scale;
+                height: 24px * Design.scale;
                 txt-ta := TouchArea {
                     mouse-cursor: pointer;
                     clicked => root.toggle-mute();
@@ -2113,8 +2065,8 @@ export component VolumePopover inherits Rectangle {
                     x: Math.round(((parent.width - self.width) / 2) / 1px) * 1px;
                     y: Math.round(((parent.height - self.height) / 2) / 1px) * 1px;
                     text: root.muted ? "Mute" : (Math.round(root.volume * 100) + "%");
-                    font-size: 10px;
-                    font-weight: 700;
+                    font-size: Design.note;
+                    font-weight: 600;
                     color: root.muted ? #ff8a8a : #e8e8f0;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -2186,8 +2138,8 @@ export component VolumePopover inherits Rectangle {
         HorizontalLayout {
             alignment: center;
             Rectangle {
-                width: 18px;
-                height: 18px;
+                width: 24px;
+                height: 24px;
                 icon-ta := TouchArea {
                     mouse-cursor: pointer;
                     clicked => root.toggle-mute();
@@ -2195,8 +2147,8 @@ export component VolumePopover inherits Rectangle {
                 Image {
                     x: Math.round(((parent.width - self.width) / 2) / 1px) * 1px;
                     y: Math.round(((parent.height - self.height) / 2) / 1px) * 1px;
-                    width: 14px;
-                    height: 14px;
+                    width: 18px;
+                    height: 18px;
                     source: root.muted ? @image-url("icons/volume-mute.svg") : @image-url("icons/volume.svg");
                     colorize: root.muted ? #ff8a8a : (icon-ta.pressed ? #ffffff : #a8a8b8);
                 }

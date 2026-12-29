@@ -1,4 +1,4 @@
-import { CloseGlyph } from "controls.slint";
+import { CloseGlyph, Design } from "controls.slint";
 import { Shortcuts } from "shortcuts.slint";
 
 // Видео-режим: стеклянный тулбар над HUD и панели инструментов — тот же
@@ -15,7 +15,7 @@ import { Shortcuts } from "shortcuts.slint";
 // подсказкой 13px) и интерактивный кроп-оверлей (рамка + 8 ручек + пресеты).
 
 import { GlassRect } from "image_tools.slint";
-import { CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { LineEdit, ScrollView } from "std-widgets.slint";
 
 // Кнопка тулбара: SVG-иконка + тултип.
 component VideoToolButton inherits Rectangle {
@@ -282,9 +282,10 @@ component VideoChip inherits Rectangle {
     out property <bool> has-hover: chip-ta.has-hover;
     callback clicked();
 
-    height: 26px;
-    width: chip-text.preferred-width + 18px;
-    border-radius: 13px;
+    in property <bool> compact;
+    height: root.compact ? 28px : Design.menu-row;
+    width: max(self.height, chip-text.preferred-width + 2 * Design.gap);
+    border-radius: self.height / 2;
     background: root.active ? #7aa2ff2e : chip-ta.has-hover ? #ffffff1c : #ffffff0d;
     border-width: 1px;
     border-color: root.active ? #7aa2ff : #ffffff2c;
@@ -295,7 +296,7 @@ component VideoChip inherits Rectangle {
     }
     chip-text := Text {
         text: root.label;
-        font-size: 11px;
+        font-size: root.compact ? 13px : Design.note;
         color: root.active ? #a8c4ff : #f3f5fa;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -474,7 +475,7 @@ export component VideoToolbar inherits Rectangle {
 
             // Скорость (кнопка открывает поповер 0.25x..4x).
             spd-btn := Rectangle {
-                width: 62px;
+                width: 78px;
                 height: 36px;
                 border-radius: 9px;
                 background: root.speed-open ? #7aa2ff2e : spd-ta.has-hover ? #ffffff1c : transparent;
@@ -492,20 +493,20 @@ export component VideoToolbar inherits Rectangle {
                     padding-right: 6px;
                     alignment: center;
                     Rectangle {
-                        width: 14px;
+                        width: 18px;
                         height: 36px;
                         Image {
                             x: (parent.width - self.width) / 2;
                             y: (parent.height - self.height) / 2;
-                            width: 14px;
-                            height: 14px;
+                            width: 18px;
+                            height: 18px;
                             source: @image-url("icons/speed.svg");
                             colorize: root.speed-open || root.speed-not-1 ? #a8c4ff : #d8d8e4;
                         }
                     }
                     Text {
                         text: root.speed-text;
-                        font-size: 11px;
+                        font-size: 13px;
                         font-weight: 600;
                         color: root.speed-open || root.speed-not-1 ? #a8c4ff : #d8d8e4;
                         vertical-alignment: center;
@@ -628,122 +629,6 @@ export component VideoToolbar inherits Rectangle {
 }
 
 // ---------------------------------------------------------------------------
-// Поповер скорости: 0.25x..4x, пресеты, слайдер, тумблер «Сохранять тон».
-// ---------------------------------------------------------------------------
-export component VideoSpeedPopover inherits Rectangle {
-    in property <bool> open: false;
-    in property <float> speed: 1.0;
-    in property <string> speed-text: "1.00x";
-    in property <bool> preserve-pitch: true;
-
-    callback close();
-    callback select-preset(float);
-    callback slider-changed(float);
-    callback reset-speed();
-    callback toggle-preserve-pitch(bool);
-
-    out property <bool> ui-hover: pop-ta.has-hover;
-    out property <GlassRect> pop-rect: root.visible ? {
-        x: root.absolute-position.x / 1px,
-        y: root.absolute-position.y / 1px,
-        w: root.width / 1px,
-        h: root.height / 1px,
-        radius: 12,
-    } : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
-
-    opacity: root.open ? 1.0 : 0.0;
-    visible: self.opacity > 0.01;
-    animate opacity { duration: 150ms; easing: ease-out; }
-
-    border-radius: 12px;
-    background: #0f1118f5;
-    border-width: 1px;
-    border-color: #ffffff29;
-    width: 272px;
-    height: 162px;
-
-    // Перехват ввода фоном поповера (не тащит окно, не закрывает себя).
-    pop-ta := TouchArea {
-        width: 100%;
-        height: 100%;
-        pointer-event(ev) => {}
-    }
-
-    VerticalLayout {
-        padding: 12px;
-        spacing: 10px;
-
-        HorizontalLayout {
-            Text {
-                text: "Скорость";
-                font-size: 13px;
-                font-weight: 700;
-                color: #e8e8f0;
-                vertical-alignment: center;
-            }
-            Rectangle { horizontal-stretch: 1; }
-            Text {
-                text: root.speed-text;
-                font-size: 13px;
-                font-weight: 700;
-                color: #7aa2ff;
-                vertical-alignment: center;
-            }
-        }
-
-        // Пресеты (включая крайние 3.0x; 0.25x..4x — слайдером).
-        HorizontalLayout {
-            spacing: 5px;
-            alignment: space-between;
-            for p in [
-                { v: 0.5, t: "0.5x" },
-                { v: 0.75, t: "0.75x" },
-                { v: 1.0, t: "1.0x" },
-                { v: 1.25, t: "1.25x" },
-                { v: 1.5, t: "1.5x" },
-                { v: 2.0, t: "2.0x" },
-                { v: 3.0, t: "3.0x" },
-            ]: Rectangle {
-                height: 24px;
-                width: 32px;
-                border-radius: 5px;
-                background: (root.speed - p.v).abs() < 0.02 ? #7aa2ff33 : p-ta.has-hover ? #ffffff1c : #ffffff0a;
-                border-width: 1px;
-                border-color: (root.speed - p.v).abs() < 0.02 ? #7aa2ff88 : #ffffff14;
-                p-ta := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => root.select-preset(p.v);
-                }
-                Text {
-                    text: p.t;
-                    font-size: 10px;
-                    color: (root.speed - p.v).abs() < 0.02 ? #ffffff : #c0c6d8;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-            }
-        }
-
-        // Плавный слайдер 0.25x..4x (нормализация: 0.25 + v * 3.75).
-        VideoHSlider {
-            value: (root.speed - 0.25) / 3.75;
-            center: (1.0 - 0.25) / 3.75; // риска на 1.0x
-            changed(v) => root.slider-changed(0.25 + v * 3.75);
-            reset_requested => root.reset-speed();
-        }
-
-        HorizontalLayout {
-            spacing: 6px;
-            cb := CheckBox {
-                text: "Сохранять высоту тона";
-                checked: root.preserve-pitch;
-                toggled => root.toggle-preserve-pitch(self.checked);
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Поповер геометрии: поворот (4 режима), отражения, соотношение сторон.
 // ---------------------------------------------------------------------------
 export component VideoGeoPopover inherits Rectangle {
@@ -779,8 +664,7 @@ export component VideoGeoPopover inherits Rectangle {
     background: #0f1118f5;
     border-width: 1px;
     border-color: #ffffff29;
-    width: 264px;
-    height: 344px;
+    out property <length> content-size: body.preferred-height;
 
     pop-ta := TouchArea {
         width: 100%;
@@ -788,113 +672,103 @@ export component VideoGeoPopover inherits Rectangle {
         pointer-event(ev) => {}
     }
 
-    VerticalLayout {
-        padding: 12px;
-        spacing: 8px;
+    ScrollView {
+        content-height: body.preferred-height;
+        content-width: max(324px * Design.scale, self.visible-width);
+        body := VerticalLayout {
+            padding: Design.menu-inset;
+            spacing: Design.gap;
 
-        HorizontalLayout {
-            Text {
-                text: "Геометрия";
-                font-size: 13px;
-                font-weight: 700;
-                color: #e8e8f0;
-                vertical-alignment: center;
-            }
-            Rectangle { horizontal-stretch: 1; }
-            // Кнопка закрытия
-            Rectangle {
-                width: 26px;
-                height: 26px;
-                border-radius: 6px;
-                background: close-ta.has-hover ? #e055554d : transparent;
-                close-ta := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => root.close();
-                }
-                CloseGlyph { }
-            }
-        }
-
-        Text {
-            text: "Поворот";
-            font-size: 11px;
-            color: #8a92a8;
-            vertical-alignment: center;
-        }
-        HorizontalLayout {
-            spacing: 6px;
-            alignment: space-between;
-            for r in [
-                { q: 0, t: "0°" },
-                { q: 1, t: "+90°" },
-                { q: 2, t: "180°" },
-                { q: 3, t: "-90°" },
-            ]: Rectangle {
-                height: 26px;
-                width: (parent.width - 18px) / 4;
-                border-radius: 13px;
-                background: root.quarter-turns == r.q ? #7aa2ff2e : gr-ta.has-hover ? #ffffff1c : #ffffff0d;
-                border-width: 1px;
-                border-color: root.quarter-turns == r.q ? #7aa2ff88 : #ffffff14;
-                gr-ta := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => root.set-rotation(r.q);
-                }
+            HorizontalLayout {
                 Text {
-                    text: r.t;
-                    font-size: 11px;
+                    text: "Геометрия";
+                    font-size: Design.body;
                     font-weight: 600;
-                    color: root.quarter-turns == r.q ? #a8c4ff : #c0c6d8;
-                    horizontal-alignment: center;
+                    color: Design.text;
                     vertical-alignment: center;
                 }
+                Rectangle { horizontal-stretch: 1; }
+                // Кнопка закрытия
+                Rectangle {
+                    width: Design.menu-row;
+                    height: Design.menu-row;
+                    border-radius: 6px;
+                    background: close-ta.has-hover ? #e055554d : transparent;
+                    close-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => root.close();
+                    }
+                    CloseGlyph { }
+                }
             }
-        }
 
-        Text {
-            text: "Отражение";
-            font-size: 11px;
-            color: #8a92a8;
-            vertical-alignment: center;
-        }
-        HorizontalLayout {
-            spacing: 6px;
-            VideoChip { label: "Горизонталь"; active: root.flip-h; clicked => root.toggle-flip-h(); }
-            VideoChip { label: "Вертикаль"; active: root.flip-v; clicked => root.toggle-flip-v(); }
-            Rectangle { horizontal-stretch: 1; }
-            VideoChip { label: "Сброс"; active: false; clicked => root.reset-geo(); }
-        }
+            Text {
+                text: "Поворот";
+                font-size: Design.note;
+                color: Design.muted;
+                vertical-alignment: center;
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: space-between;
+                for r in [
+                    { q: 0, t: "0°" },
+                    { q: 1, t: "+90°" },
+                    { q: 2, t: "180°" },
+                    { q: 3, t: "-90°" },
+                ]: VideoChip {
+                    label: r.t;
+                    width: 68px * Design.scale;
+                    active: root.quarter-turns == r.q;
+                    clicked => root.set-rotation(r.q);
+                }
+            }
 
-        Text {
-            text: "Соотношение сторон";
-            font-size: 11px;
-            color: #8a92a8;
-            vertical-alignment: center;
-        }
-        HorizontalLayout {
-            spacing: 6px;
-            alignment: space-between;
-            VideoChip { label: "Авто"; active: root.aspect == 0; clicked => root.set-aspect(0); }
-            VideoChip { label: "16:9"; active: root.aspect == 1; clicked => root.set-aspect(1); }
-            VideoChip { label: "4:3"; active: root.aspect == 2; clicked => root.set-aspect(2); }
-            VideoChip { label: "21:9"; active: root.aspect == 3; clicked => root.set-aspect(3); }
-        }
-        HorizontalLayout {
-            spacing: 6px;
-            VideoChip { label: "1:1"; active: root.aspect == 4; clicked => root.set-aspect(4); }
-            VideoChip { label: "Заполнить окно"; active: root.aspect == 5; clicked => root.set-aspect(5); }
-            Rectangle { horizontal-stretch: 1; }
-        }
-        HorizontalLayout {
-            spacing: 4px;
-            alignment: space-between;
-            VideoChip { label: "−"; clicked => root.adjust-view(-1,0,0); }
-            VideoChip { label: "\{root.zoom-percent}%"; active: root.zoom-percent > 100; clicked => root.adjust-view(0,0,0); }
-            VideoChip { label: "+"; clicked => root.adjust-view(1,0,0); }
-            VideoChip { label: "←"; clicked => root.adjust-view(0,-1,0); }
-            VideoChip { label: "↑"; clicked => root.adjust-view(0,0,-1); }
-            VideoChip { label: "↓"; clicked => root.adjust-view(0,0,1); }
-            VideoChip { label: "→"; clicked => root.adjust-view(0,1,0); }
+            Text {
+                text: "Отражение";
+                font-size: Design.note;
+                color: Design.muted;
+                vertical-alignment: center;
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                VideoChip { label: "Горизонталь"; active: root.flip-h; clicked => root.toggle-flip-h(); }
+                VideoChip { label: "Вертикаль"; active: root.flip-v; clicked => root.toggle-flip-v(); }
+                Rectangle { horizontal-stretch: 1; }
+                VideoChip { label: "Сброс"; active: false; clicked => root.reset-geo(); }
+            }
+
+            Text {
+                text: "Соотношение сторон";
+                font-size: Design.note;
+                color: Design.muted;
+                vertical-alignment: center;
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: space-between;
+                VideoChip { label: "Авто"; active: root.aspect == 0; clicked => root.set-aspect(0); }
+                VideoChip { label: "16:9"; active: root.aspect == 1; clicked => root.set-aspect(1); }
+                VideoChip { label: "4:3"; active: root.aspect == 2; clicked => root.set-aspect(2); }
+                VideoChip { label: "21:9"; active: root.aspect == 3; clicked => root.set-aspect(3); }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                VideoChip { label: "1:1"; active: root.aspect == 4; clicked => root.set-aspect(4); }
+                VideoChip { label: "Заполнить окно"; active: root.aspect == 5; clicked => root.set-aspect(5); }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            HorizontalLayout {
+                spacing: 4px;
+                alignment: space-between;
+                VideoChip { label: "−"; clicked => root.adjust-view(-1,0,0); }
+                VideoChip { label: "\{root.zoom-percent}%"; active: root.zoom-percent > 100; clicked => root.adjust-view(0,0,0); }
+                VideoChip { label: "+"; clicked => root.adjust-view(1,0,0); }
+                VideoChip { label: "←"; clicked => root.adjust-view(0,-1,0); }
+                VideoChip { label: "↑"; clicked => root.adjust-view(0,0,-1); }
+                VideoChip { label: "↓"; clicked => root.adjust-view(0,0,1); }
+                VideoChip { label: "→"; clicked => root.adjust-view(0,1,0); }
+            }
         }
     }
 }
@@ -1326,12 +1200,12 @@ export component VideoCropOverlay inherits Rectangle {
             spacing: 6px;
             alignment: center;
 
-            VideoChip { label: "Сброс"; active: false; clicked => root.preset(-1); }
-            VideoChip { label: "Свободно"; active: root.ratio-index == 0; clicked => root.preset(0); }
-            VideoChip { label: "1:1"; active: root.ratio-index == 1; clicked => root.preset(1); }
-            VideoChip { label: "16:9"; active: root.ratio-index == 2; clicked => root.preset(2); }
-            VideoChip { label: "4:3"; active: root.ratio-index == 3; clicked => root.preset(3); }
-            VideoChip { label: "21:9"; active: root.ratio-index == 4; clicked => root.preset(4); }
+            VideoChip { compact: true; label: "Сброс"; active: false; clicked => root.preset(-1); }
+            VideoChip { compact: true; label: "Свободно"; active: root.ratio-index == 0; clicked => root.preset(0); }
+            VideoChip { compact: true; label: "1:1"; active: root.ratio-index == 1; clicked => root.preset(1); }
+            VideoChip { compact: true; label: "16:9"; active: root.ratio-index == 2; clicked => root.preset(2); }
+            VideoChip { compact: true; label: "4:3"; active: root.ratio-index == 3; clicked => root.preset(3); }
+            VideoChip { compact: true; label: "21:9"; active: root.ratio-index == 4; clicked => root.preset(4); }
             Rectangle { width: 6px; }
             if root.width > 680px: Text {
                 text: root.size-text;

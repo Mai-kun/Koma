@@ -1,3 +1,4 @@
+import { Design } from "controls.slint";
 // Values in this global are the draft. Rust owns the submitted request.
 import { ComboBox, CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
 
@@ -60,15 +61,15 @@ export global ExportPanel {
 }
 
 component Hint inherits Text {
-    color: #b7c0d7;
-    font-size: 12px;
+    color: Design.muted;
+    font-size: min(Design.note, 15px);
     wrap: word-wrap;
     vertical-alignment: center;
 }
 
 component Label inherits Text {
-    color: #dce1ed;
-    font-size: 12px;
+    color: Design.text;
+    font-size: min(Design.note, 15px);
     vertical-alignment: center;
     overflow: elide;
 }
@@ -81,7 +82,7 @@ component Action inherits Rectangle {
     callback clicked();
     min-width: 0px;
     horizontal-stretch: 1;
-    height: 32px;
+    height: min(Design.menu-row, 40px);
     border-radius: 7px;
     border-width: 1px;
     border-color: !root.enabled ? #343643 : root.active ? #82abff
@@ -111,7 +112,7 @@ component Action inherits Rectangle {
         text: root.label;
         color: !root.enabled ? #828998 : root.danger ? #ffb6ba : #f2f5ff;
         horizontal-alignment: center;
-        font-weight: root.active ? 700 : 500;
+        font-weight: root.active ? 600 : 400;
     }
     hit := TouchArea {
         enabled: root.enabled;
@@ -122,7 +123,7 @@ component Action inherits Rectangle {
 
 component Row inherits HorizontalLayout {
     in property <string> label;
-    height: 32px;
+    height: min(Design.menu-row, 40px);
     spacing: 8px;
     Label { text: root.label; width: 92px; }
     @children
@@ -131,13 +132,13 @@ component Row inherits HorizontalLayout {
 component Field inherits LineEdit {
     min-width: 0px;
     horizontal-stretch: 1;
-    height: 32px;
+    height: min(Design.menu-row, 40px);
     edited => ExportPanel.change();
 }
 
 component Choice inherits ComboBox {
     min-width: 0px;
-    height: 32px;
+    height: min(Design.menu-row, 40px);
     horizontal-stretch: 1;
     selected(value) => ExportPanel.change();
 }
@@ -396,7 +397,7 @@ export component VideoExportDialog inherits FocusScope {
             padding: 16px;
             spacing: 10px;
             HorizontalLayout {
-                height: 32px;
+                height: min(Design.menu-row, 40px);
                 Text {
                     text: ExportPanel.published ? "Файл сохранён" : ExportPanel.busy ? "Экспорт видео" : "Обрезка и экспорт";
                     horizontal-stretch: 1;
@@ -426,7 +427,7 @@ export component VideoExportDialog inherits FocusScope {
             }
             Rectangle { height: 1px; background: #394157; }
             HorizontalLayout {
-                height: 32px;
+                height: min(Design.menu-row, 40px);
                 spacing: 8px;
                 Label {
                     text: ExportPanel.destination == "" ? "Выберите новый файл" : ExportPanel.destination;
