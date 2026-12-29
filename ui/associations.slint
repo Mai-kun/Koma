@@ -1,0 +1,130 @@
+import { ActionButton, Design } from "controls.slint";
+import { CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
+
+export struct AssociationRow {
+    key: string,
+    title: string,
+    status: string,
+    group: bool,
+    expanded: bool,
+    selected: bool,
+    current: bool,
+}
+
+component Hint inherits Text {
+    min-width: 0px;
+    color: Design.muted;
+    font-size: Design.note;
+    wrap: word-wrap;
+}
+
+component FormatRow inherits HorizontalLayout {
+    in property <AssociationRow> item;
+    in property <bool> editable;
+    callback action(string, string);
+    spacing: Design.gap;
+    min-height: Design.control;
+    // A standard checkbox owns its checked value after keyboard/pointer
+    // activation. Keep it synchronized on group and Select All changes.
+    property <bool> selected: root.item.selected;
+    changed selected => { choice.checked = root.selected; }
+    choice := CheckBox {
+        checked: root.selected;
+        text: root.item.group ? "" : "." + root.item.key;
+        accessible-label: root.item.title;
+        enabled: root.editable;
+        width: (root.item.group ? 30px : 108px) * Design.scale;
+        toggled => { root.action("toggle", root.item.key); }
+    }
+    if root.item.group: ActionButton {
+        active: root.item.expanded;
+        label: root.item.title;
+        description: (root.item.expanded ? "Свернуть " : "Развернуть ") + root.item.title;
+        icon: @image-url("icons/chevron-down.svg");
+        show-icon: true;
+        clicked => { root.action("expand", root.item.key); }
+    }
+    if !root.item.group: VerticalLayout {
+        min-width: 0px;
+        horizontal-stretch: 1;
+        spacing: 2px;
+        Hint { text: root.item.title; color: Design.text; font-size: Design.body; }
+        Hint { text: root.item.status; color: root.item.current ? Design.focus : Design.muted; }
+    }
+}
+
+// Keep the full set of actions reachable in short windows. Apply and Back
+// stay in the Settings footer even while a long category scrolls.
+export component AssociationManager inherits ScrollView {
+    in property <[AssociationRow]> rows;
+    in property <bool> busy;
+    in property <bool> ready;
+    in property <string> status;
+    in property <string> count;
+    callback action(string, string);
+    callback defaults();
+    property <bool> narrow: self.visible-width < 390px * Design.scale;
+    min-width: 0px;
+    min-height: 0px;
+    vertical-stretch: 1;
+    horizontal-scrollbar-policy: always-off;
+    content-width: self.visible-width;
+    content-height: body.preferred-height;
+    body := VerticalLayout {
+        alignment: start;
+        spacing: 1.25 * Design.gap;
+        padding-right: 16px;
+        padding-bottom: 16px;
+        Hint {
+            text: "Отметьте форматы и примените выбор, чтобы добавить Koma в список приложений. Затем выберите Koma по умолчанию для каждого формата в Windows.";
+        }
+        ActionButton {
+            label: root.narrow ? "Параметры Windows" : "Приложения по умолчанию в Windows";
+            enabled: !root.busy;
+            clicked => { root.defaults(); }
+        }
+        HorizontalLayout {
+            spacing: Design.gap;
+            height: Design.control;
+            LineEdit {
+                min-width: 0px;
+                height: Design.control;
+                horizontal-stretch: 1;
+                placeholder-text: "Поиск по расширению";
+                accessible-label: "Поиск по расширению";
+                edited => { root.action("search", self.text); }
+            }
+            ActionButton {
+                icon: @image-url("icons/reset.svg");
+                show-icon: true;
+                width: Design.control;
+                description: "Обновить сведения Windows";
+                enabled: !root.busy;
+                clicked => { root.action("refresh", ""); }
+            }
+        }
+        HorizontalLayout {
+            spacing: Design.gap;
+            height: Design.control;
+            ActionButton {
+                label: "Выбрать всё";
+                enabled: root.ready && !root.busy;
+                clicked => { root.action("all", "yes"); }
+            }
+            ActionButton {
+                label: "Снять всё";
+                enabled: root.ready && !root.busy;
+                clicked => { root.action("all", "no"); }
+            }
+        }
+        Hint { text: root.count; color: Design.accent; font-weight: 600; }
+        if root.status != "": Hint { text: root.status; color: root.ready ? Design.text : #ffda92; }
+        if root.rows.length == 0: Hint { text: "Расширение не найдено."; }
+        for row in root.rows: FormatRow {
+            item: row;
+            editable: root.ready && !root.busy;
+            action(op, arg) => { root.action(op, arg); }
+        }
+        Hint { text: "Для H.264, HEVC и AAC нужны системные декодеры Windows. Поддержка зависит от содержимого файла."; }
+    }
+}

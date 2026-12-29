@@ -24,6 +24,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+mod associations;
 mod audio;
 mod batch;
 mod clipboard;
@@ -7196,6 +7198,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     ui.show()?;
     #[cfg(windows)]
     let updates = updates::install(&ui, profile.clone(), can_leave.clone());
+    #[cfg(windows)]
+    associations::install(&ui);
     #[cfg(any(windows, target_os = "linux"))]
     transport::install(
         &ui,
@@ -7232,6 +7236,12 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     let window_profile = profile.clone();
     ui.window().on_winit_window_event(move |slint_window, event| {
         match event {
+            #[cfg(windows)]
+            winit::event::WindowEvent::Focused(true) => {
+                if let Some(ui) = eyedropper_ui.upgrade() {
+                    associations::refresh(&ui);
+                }
+            }
             winit::event::WindowEvent::RedrawRequested => {
                 if !flag.get() {
                     flag.set(true);

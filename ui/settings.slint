@@ -1,4 +1,5 @@
 import { Design, ActionButton } from "controls.slint";
+import { AssociationManager, AssociationRow } from "associations.slint";
 // Temporary panel state stays here. Rust owns and validates durable choices.
 import { Shortcuts } from "shortcuts.slint";
 import { ComboBox, CheckBox, ScrollView, LineEdit } from "std-widgets.slint";
@@ -29,6 +30,13 @@ export global Options {
     callback update-action(string, int);
     callback update-result(string);
     callback restart-verified();
+    in-out property <bool> associations-open;
+    in property <bool> associations-busy;
+    in property <bool> associations-ready;
+    in property <string> associations-status;
+    in property <string> associations-count;
+    in property <[AssociationRow]> associations;
+    callback association-action(string, string);
     callback shortcut(int, int);
     callback recent(int, int);
     callback preset(string, int);
@@ -143,6 +151,7 @@ export component SettingsOverlay inherits Rectangle {
     property <bool> confirming: false;
     changed open => {
         root.confirming = false;
+        Options.associations-open = false;
         if root.open { panel.focus(); }
     }
     in property <bool> video;
@@ -209,6 +218,7 @@ export component SettingsOverlay inherits Rectangle {
     function select-page(i: int) {
         if Shortcuts.recording { Shortcuts.capture("", false, false, false); }
         root.confirming = false;
+        Options.associations-open = false;
         Options.page = i;
     }
 
@@ -220,6 +230,7 @@ export component SettingsOverlay inherits Rectangle {
         key-pressed(ev) => {
             if ev.text == Key.Escape {
                 if Shortcuts.recording { Shortcuts.capture("", false, false, false); }
+                else if Options.associations-open { Options.associations-open = false; }
                 else if root.confirming { root.confirming = false; }
                 else { root.close(); }
                 return accept;
@@ -301,7 +312,7 @@ export component SettingsOverlay inherits Rectangle {
                 spacing: Design.gap;
                 height: Design.control;
                 if root.wide: Text {
-                    text: root.titles[Options.page];
+                    text: Options.associations-open ? "Форматы файлов" : root.titles[Options.page];
                     font-size: Design.title;
                     font-weight: 600;
                     color: Design.text;
@@ -326,7 +337,7 @@ export component SettingsOverlay inherits Rectangle {
             }
             Rectangle { height: 1px; background: #303649; }
 
-            if root.open && Options.page == 0: Page {
+            if root.open && Options.page == 0 && !Options.associations-open: Page {
                 SectionTitle { text: "При запуске"; }
                 CheckBox {
                     text: "Запоминать размер окна";
@@ -340,10 +351,24 @@ export component SettingsOverlay inherits Rectangle {
                     text: "Чтобы открывать файлы в Koma двойным щелчком, выберите нужные форматы в параметрах Windows.";
                 }
                 if Options.windows: ActionButton {
-                    label: panel.width - root.rail - 2 * root.margin < 375px * Design.scale ? "Выбрать Koma" : "Сделать Koma приложением по умолчанию";
-                    description: "Сделать Koma приложением по умолчанию";
-                    clicked => { Options.update-action("defaults", 0); }
+                    label: "Форматы файлов";
+                    description: "Выбрать форматы и проверить приложения по умолчанию";
+                    enabled: !Options.associations-busy;
+                    clicked => {
+                        root.confirming = false;
+                        Options.associations-open = true;
+                        Options.association-action("open", "");
+                    }
                 }
+            }
+            if root.open && Options.associations-open: AssociationManager {
+                rows: Options.associations;
+                busy: Options.associations-busy;
+                ready: Options.associations-ready;
+                status: Options.associations-status;
+                count: Options.associations-count;
+                action(op, arg) => { Options.association-action(op, arg); }
+                defaults => { Options.update-action("defaults", 0); }
             }
 
             if root.open && Options.page == 1: Page {
@@ -790,14 +815,28 @@ export component SettingsOverlay inherits Rectangle {
                 }
             }
 
-            if Options.notice != "": Note {
+            if Options.notice != "" && !Options.associations-open: Note {
                 text: Options.notice;
                 color: #ffda92;
                 max-height: min(64px * Design.scale, panel.height * 0.18);
                 overflow: elide;
             }
             Rectangle { height: 1px; background: #303649; }
-            HorizontalLayout {
+            if Options.associations-open: HorizontalLayout {
+                height: Design.control;
+                spacing: Design.gap;
+                ActionButton {
+                    label: "Назад";
+                    clicked => { Options.associations-open = false; }
+                }
+                ActionButton {
+                    label: panel.width - root.rail < 450px * Design.scale ? "Применить" : "Применить и восстановить";
+                    primary: true;
+                    enabled: Options.associations-ready && !Options.associations-busy;
+                    clicked => { Options.association-action("apply", ""); }
+                }
+            }
+            if !Options.associations-open: HorizontalLayout {
                 height: Design.control;
                 spacing: Design.gap;
                 ActionButton {
