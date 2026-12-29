@@ -672,10 +672,14 @@ export component VideoGeoPopover inherits Rectangle {
         pointer-event(ev) => {}
     }
 
-    ScrollView {
+    geometry := ScrollView {
         content-height: body.preferred-height;
-        content-width: max(324px * Design.scale, self.visible-width);
+        // Keep the entire row visible at 480px and 150%. On even smaller
+        // surfaces preserve room for the translated flip and reset labels.
+        content-width: max(288px * Design.scale, self.visible-width);
+        property <length> row-width: self.content-width - 2 * Design.menu-inset;
         body := VerticalLayout {
+            min-width: 0px;
             padding: Design.menu-inset;
             spacing: Design.gap;
 
@@ -718,7 +722,7 @@ export component VideoGeoPopover inherits Rectangle {
                     { q: 3, t: "-90°" },
                 ]: VideoChip {
                     label: r.t;
-                    width: 68px * Design.scale;
+                    width: min(68px * Design.scale, (geometry.row-width - 3 * parent.spacing) / 4);
                     active: root.quarter-turns == r.q;
                     clicked => root.set-rotation(r.q);
                 }
@@ -761,13 +765,14 @@ export component VideoGeoPopover inherits Rectangle {
             HorizontalLayout {
                 spacing: 4px;
                 alignment: space-between;
-                VideoChip { label: "−"; clicked => root.adjust-view(-1,0,0); }
-                VideoChip { label: "\{root.zoom-percent}%"; active: root.zoom-percent > 100; clicked => root.adjust-view(0,0,0); }
-                VideoChip { label: "+"; clicked => root.adjust-view(1,0,0); }
-                VideoChip { label: "←"; clicked => root.adjust-view(0,-1,0); }
-                VideoChip { label: "↑"; clicked => root.adjust-view(0,0,-1); }
-                VideoChip { label: "↓"; clicked => root.adjust-view(0,0,1); }
-                VideoChip { label: "→"; clicked => root.adjust-view(0,1,0); }
+                property <length> step: min(Design.menu-row, (geometry.row-width - zoom.width) / 6 - self.spacing);
+                VideoChip { width: parent.step; label: "−"; clicked => root.adjust-view(-1,0,0); }
+                zoom := VideoChip { label: "\{root.zoom-percent}%"; active: root.zoom-percent > 100; clicked => root.adjust-view(0,0,0); }
+                VideoChip { width: parent.step; label: "+"; clicked => root.adjust-view(1,0,0); }
+                VideoChip { width: parent.step; label: "←"; clicked => root.adjust-view(0,-1,0); }
+                VideoChip { width: parent.step; label: "↑"; clicked => root.adjust-view(0,0,-1); }
+                VideoChip { width: parent.step; label: "↓"; clicked => root.adjust-view(0,0,1); }
+                VideoChip { width: parent.step; label: "→"; clicked => root.adjust-view(0,1,0); }
             }
         }
     }
