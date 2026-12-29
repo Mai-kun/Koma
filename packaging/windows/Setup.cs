@@ -429,6 +429,7 @@ static partial class Setup
             work.Commit();
             work.Phase("Removing");
             if (!sandbox) Shell.Remove(target);
+            else Shell.RemoveTest(target);
             if (Directory.Exists(previous)) Retire(previous);
             Retire(target);
             return;
@@ -466,7 +467,11 @@ static partial class Setup
                 if (!sandbox)
                 {
                     work.Phase("Registering");
-                    try { Shell.Install(target, next.version, desktop, images, audio, video, old != null, undo); }
+                    // A previously enabled group can now contain individual opt-outs.
+                    // Only expand a category newly requested in this installation.
+                    try { Shell.Install(target, next.version, desktop, images && (old == null || !old.images),
+                            audio && (old == null || !old.audio), video && (old == null || !old.video),
+                            old != null, undo); }
                     catch (IOException e) { throw new SetupFailure("Conflict", e); }
                 }
                 work.Phase("Finalizing");
@@ -536,6 +541,39 @@ static partial class Setup
             bool testPrerequisites = false, missingRuntime = false;
             silent = Array.IndexOf(args, "--silent") >= 0;
             parent = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs");
+#if UNINSTALLER
+            // Handle this before remove is set. Malformed management commands
+            // must never fall through to uninstall or accept an arbitrary target.
+            if (Array.IndexOf(args, "--associations") >= 0)
+            {
+                int count = args.Length;
+                if (count >= 4 && args[count - 2] == "--test-root")
+                {
+                    sandbox = true;
+                    parent = args[count - 1];
+                    Require(Regex.IsMatch(parent, @"^[A-Za-z]:[\\/]") && Directory.Exists(parent), "Invalid test directory.");
+                    parent = Path.GetFullPath(parent);
+                    count -= 2;
+                }
+                Require((count == 2 || (count == 3 && args[2].StartsWith("--apply=", StringComparison.Ordinal)))
+                        && args[0] == "--silent" && args[1] == "--associations", "Invalid association request.");
+                target = Path.Combine(parent, "Koma");
+                Require(String.Equals(Self.Location, Path.Combine(target, Uninstaller), StringComparison.OrdinalIgnoreCase),
+                        "Only the installed copy can manage file types.");
+                bool acquired;
+                using (var gate = new Mutex(true, @"Local\org.koma.Koma.Setup", out acquired))
+                {
+                    if (!acquired) throw new SetupFailure("Busy");
+                    try
+                    {
+                        CheckParent();
+                        Shell.Associations(target, Verify(target).version, count == 3 ? args[2].Substring(8) : null, sandbox);
+                    }
+                    finally { gate.ReleaseMutex(); }
+                }
+                return 0;
+            }
+#endif
             for (int i = 0; i < args.Length; ++i)
                 switch (args[i])
                 {

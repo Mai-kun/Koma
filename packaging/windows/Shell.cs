@@ -4,6 +4,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
 
@@ -18,12 +20,62 @@ internal static class Shell
     [DllImport("shell32.dll")]
     static extern void SHChangeNotify(int change, uint flags, IntPtr first, IntPtr second);
 
+    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    static extern int AssocQueryStringW(uint flags, uint kind, string extension, string extra,
+        StringBuilder value, ref uint length);
+
+    static string Query(string ext, uint kind)
+    {
+        // ASSOCF_INIT_IGNOREUNKNOWN | ASSOCF_NOFIXUPS | ASSOCF_NOTRUNCATE.
+        // Query the current user's default verb, without the Unknown fallback.
+        uint length = 512;
+        var buffer = new StringBuilder((int)length);
+        int hr = AssocQueryStringW(0x520, kind, "." + ext, null, buffer, ref length);
+        if (hr != 0 && length > 512 && length <= 32768)
+        {
+            buffer = new StringBuilder((int)length);
+            hr = AssocQueryStringW(0x520, kind, "." + ext, null, buffer, ref length);
+        }
+        // Distinguish ERROR_NO_ASSOCIATION from a failed lookup. An unexpected
+        // failure must not make it safe to remove a potential active handler.
+        if (hr == unchecked((int)0x80070483)) return "";
+        return hr == 0 ? buffer.ToString() : null;
+    }
+
+    static string Identity(string exe, string progId, string executable, string appId)
+    {
+        // A packaged app may have only an AppUserModelID, or a broker as
+        // its executable. A ProgID without a usable command can be stale.
+        if (progId.Length == 0 || progId.Equals("Unknown", StringComparison.OrdinalIgnoreCase))
+            return "unknown";
+        if (progId.StartsWith("AppX", StringComparison.OrdinalIgnoreCase))
+            return appId.Contains("!") ? "other" : "unknown";
+        if (exe.Equals(executable, StringComparison.OrdinalIgnoreCase)) return "koma";
+        if (progId.StartsWith(Id + ".", StringComparison.OrdinalIgnoreCase) ||
+            !Regex.IsMatch(executable, @"^[A-Za-z]:[\\/]")) return "unknown";
+        return "other";
+    }
+
+    static string Effective(string dir, string ext)
+    {
+        // ASSOCSTR_PROGID, ASSOCSTR_EXECUTABLE and ASSOCSTR_APPID (shlwapi.h).
+        string progId = Query(ext, 20) ?? "";
+        return Identity(Path.Combine(dir, "Koma.exe"), progId, Query(ext, 2) ?? "",
+            progId.StartsWith("AppX", StringComparison.OrdinalIgnoreCase) ? Query(ext, 21) ?? "" : "");
+    }
+
+    static bool Protect(string ext)
+    {
+        string progId = Query(ext, 20);
+        return progId == null || progId.Equals(Id + "." + ext, StringComparison.OrdinalIgnoreCase);
+    }
+
     static string[] Selected(string dir, bool images, bool audio, bool video)
     {
         var result = new List<string>();
         foreach (var line in File.ReadAllLines(Path.Combine(dir, "extensions.txt")))
         {
-            if (!Regex.IsMatch(line, @"^(image|audio|video):[a-z0-9]+$"))
+            if (!Regex.IsMatch(line, @"\A(image|audio|video):[a-z0-9]+\z"))
                 throw new InvalidDataException("Invalid media extension list.");
             var pair = line.Split(':');
             if (pair[0] == "image" ? images : pair[0] == "audio" ? audio : video)
@@ -35,12 +87,13 @@ internal static class Shell
     // Keep an explicit list of values, including those in shared shell keys.
     // Uninstall never deletes entire registry trees or touches UserChoice.
     static IEnumerable<Tuple<string, string, string>> Values(
-        string dir, string version, bool desktop, string[] extensions)
+        string dir, string version, bool desktop, string[] extensions, string selection = null)
     {
         var exe = Path.Combine(dir, "Koma.exe");
         var icon = "\"" + exe + "\",0";
         yield return Tuple.Create(Uninstall, "KomaOwner", exe);
         yield return Tuple.Create(Uninstall, "KomaExtensions", string.Join(",", extensions));
+        if (selection != null) yield return Tuple.Create(Uninstall, "KomaSelection", selection);
         yield return Tuple.Create(Uninstall, "KomaDesktop", desktop.ToString());
         yield return Tuple.Create(Uninstall, "DisplayName", "Koma");
         yield return Tuple.Create(Uninstall, "DisplayVersion", version);
@@ -54,7 +107,7 @@ internal static class Shell
         yield return Tuple.Create(Capabilities, "ApplicationIcon", icon);
         foreach (var ext in extensions)
         {
-            if (!Regex.IsMatch(ext, @"^[a-z0-9]+$")) throw new InvalidDataException("Unexpected extension.");
+            if (!Regex.IsMatch(ext, @"\A[a-z0-9]+\z")) throw new InvalidDataException("Unexpected extension.");
             var progId = Id + "." + ext;
             yield return Tuple.Create(Classes + progId, "", "Koma " + ext.ToUpperInvariant());
             yield return Tuple.Create(Classes + progId + @"\DefaultIcon", "", icon);
@@ -85,11 +138,32 @@ internal static class Shell
         }
     }
 
+    static string[] Split(string csv)
+    {
+        return csv.Length == 0 ? new string[0] : csv.Split(',');
+    }
+
+    static void Delete(RegistryKey root, Tuple<string,string,string> entry, Stack<Action> undo)
+    {
+        using (var key = root.OpenSubKey(entry.Item1, true))
+        {
+            if (key == null || !entry.Item3.Equals(key.GetValue(entry.Item2, null,
+                    RegistryValueOptions.DoNotExpandEnvironmentNames))) return;
+            key.DeleteValue(entry.Item2, false);
+        }
+        if (undo != null) undo.Push(() => {
+            if (Read(root, entry.Item1, entry.Item2) != null) return;
+            using (var key = root.CreateSubKey(entry.Item1))
+                key.SetValue(entry.Item2, entry.Item3, RegistryValueKind.String);
+        });
+        Prune(root, entry.Item1);
+    }
+
     // A caller can exercise the exact registry operations under a disposable
     // private test key without invoking shortcuts or shell notifications.
     internal static void Register(RegistryKey root, string dir, string version,
         bool desktop, bool images, bool audio, bool video, bool upgrade, bool remove,
-        Stack<Action> undo = null)
+        Stack<Action> undo = null, string[] replacement = null, Func<string,bool> protect = null)
     {
         string exe = Path.Combine(dir, "Koma.exe");
         bool owned = exe.Equals(Read(root, Uninstall, "KomaOwner"));
@@ -101,27 +175,28 @@ internal static class Shell
                     throw new IOException("An unrelated Koma registration exists.");
         }
         string old = Read(root, Uninstall, "DisplayVersion") as string ?? "";
-        var previous = (Read(root, Uninstall, "KomaExtensions") as string ?? "")
-            .Split(new[]{','}, StringSplitOptions.RemoveEmptyEntries);
+        var previous = Split(Read(root, Uninstall, "KomaExtensions") as string ?? "");
+        var priorSelection = Read(root, Uninstall, "KomaSelection") as string;
         bool wasDesktop = "True".Equals(Read(root, Uninstall, "KomaDesktop"));
         var before = new List<Tuple<string, string, string>>();
-        if (owned) before.AddRange(Values(dir, old, wasDesktop, previous));
+        if (owned) before.AddRange(Values(dir, old, wasDesktop, previous, priorSelection));
         if (remove)
         {
             before.Reverse();
-            foreach (var entry in before)
-            {
-                if (!entry.Item3.Equals(Read(root, entry.Item1, entry.Item2))) continue;
-                using (var key = root.OpenSubKey(entry.Item1, true))
-                    key.DeleteValue(entry.Item2, false);
-                Prune(root, entry.Item1);
-            }
+            foreach (var entry in before) Delete(root, entry, null);
             return;
         }
 
-        var selected = new List<string>(Selected(dir, images, audio, video));
+        var choices = new List<string>(replacement ?? Selected(dir, images, audio, video));
+        // Legacy installations recorded the registered set only. Once a user
+        // deselects a current default, preserve its working handler separately
+        // until Windows has a different default and the user applies again.
+        if (replacement == null)
+            foreach (var ext in priorSelection == null ? previous : Split(priorSelection))
+                if (!choices.Contains(ext)) choices.Add(ext);
+        var selected = new List<string>(choices);
         foreach (var ext in previous)
-            if (!selected.Contains(ext)) selected.Add(ext);
+            if (!selected.Contains(ext) && (replacement == null || protect(ext))) selected.Add(ext);
         if (previous.Length == 0 && selected.Count > 0)
             using (var key = root.OpenSubKey(Capabilities))
                 if (key != null) throw new IOException("Application capabilities already registered.");
@@ -129,12 +204,21 @@ internal static class Shell
             if (Array.IndexOf(previous, ext) < 0)
                 using (var key = root.OpenSubKey(Classes + Id + "." + ext))
                     if (key != null) throw new IOException("Program identifier already registered.");
-        var entries = new List<Tuple<string, string, string>>(Values(dir, version, desktop || wasDesktop, selected.ToArray()));
+        var entries = new List<Tuple<string, string, string>>(Values(dir, version,
+            desktop || wasDesktop, selected.ToArray(), string.Join(",", choices)));
         foreach (var entry in entries)
         {
             object value = Read(root, entry.Item1, entry.Item2);
-            if (value != null && !before.Contains(Tuple.Create(entry.Item1, entry.Item2, value as string)))
-                throw new IOException("A shell registration is already in use: " + entry.Item1);
+            var actual = Tuple.Create(entry.Item1, entry.Item2, value as string);
+            if (value == null || before.Contains(actual)) continue;
+            // An explicit repair may restore missing quotes around our own
+            // command. Never adopt a redirected command or someone else's key.
+            if (replacement != null && before.Contains(entry) &&
+                entry.Item3 == "\"" + exe + "\" \"%1\"" &&
+                (actual.Item3 == exe + " \"%1\"" || actual.Item3 == "\"" + exe + "\" %1" ||
+                 actual.Item3 == exe + " %1"))
+                before.Add(actual);
+            else throw new IOException("A shell registration is already in use: " + entry.Item1);
         }
         foreach (var entry in entries)
         {
@@ -154,6 +238,83 @@ internal static class Shell
                 if (original == null) Prune(root, entry.Item1);
             });
         }
+        if (replacement != null)
+        {
+            before.Reverse();
+            foreach (var entry in before)
+                if (!entries.Exists(e => e.Item1 == entry.Item1 && e.Item2 == entry.Item2))
+                    Delete(root, entry, undo);
+        }
+    }
+
+    static bool Registered(RegistryKey root, string dir, string ext)
+    {
+        foreach (var entry in Values(dir, "", false, new[]{ext}))
+            if (entry.Item1 != Uninstall && !entry.Item3.Equals(Read(root, entry.Item1, entry.Item2)))
+                return false;
+        return true;
+    }
+
+    static void Manage(RegistryKey root, string dir, string version, string apply, bool sandbox)
+    {
+        string[] inventory = Selected(dir, true, true, true);
+        if (apply != null)
+        {
+            string[] requested = Split(apply);
+            var seen = new HashSet<string>();
+            foreach (string ext in requested)
+                if (!seen.Add(ext) || Array.IndexOf(inventory, ext) < 0)
+                    throw new InvalidDataException("Invalid extension selection.");
+
+            var undo = new Stack<Action>();
+            try
+            {
+                Register(root, dir, version, false, false, false, false, true, false, undo, requested,
+                    ext => !sandbox && Protect(ext));
+            }
+            catch { Rollback(undo); throw; }
+            if (!sandbox) SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        var choices = new HashSet<string>(Split(Read(root, Uninstall, "KomaSelection") as string ??
+            Read(root, Uninstall, "KomaExtensions") as string ?? ""));
+        // The helper emits only a bounded ASCII protocol over the parent's
+        // redirected stdout. No paths or other applications' names cross it.
+        foreach (string ext in inventory)
+            Console.WriteLine("{0}\t{1}\t{2}\t{3}", ext, choices.Contains(ext) ? 1 : 0,
+                Registered(root, dir, ext) ? 1 : 0, sandbox ? "unknown" : Effective(dir, ext));
+    }
+
+    static string TestKey(string dir)
+    {
+        using (var hash = SHA256.Create())
+            return @"Software\Koma-test-" + BitConverter.ToString(
+                hash.ComputeHash(Encoding.Unicode.GetBytes(dir.ToUpperInvariant()))).Replace("-", "");
+    }
+
+    // Setup verifies both the installation and its sandbox flag before
+    // dispatch. Test roots cannot touch live registrations or notify Explorer.
+    internal static void Associations(string dir, string version, string apply, bool sandbox)
+    {
+        if (sandbox)
+        {
+            using (var root = Registry.CurrentUser.CreateSubKey(TestKey(dir)))
+            {
+                if (root.ValueCount == 0 && root.SubKeyCount == 0)
+                    Register(root, dir, version, false, false, false, false, false, false);
+                Manage(root, dir, version, apply, true);
+            }
+            return;
+        }
+        Manage(Registry.CurrentUser, dir, version, apply, false);
+    }
+
+    internal static void RemoveTest(string dir)
+    {
+        string test = TestKey(dir);
+        using (var root = Registry.CurrentUser.OpenSubKey(test))
+            if (root == null || !Path.Combine(dir, "Koma.exe").Equals(Read(root, Uninstall, "KomaOwner"))) return;
+        Registry.CurrentUser.DeleteSubKeyTree(test);
     }
 
     static void Shortcut(Environment.SpecialFolder folder, string dir, bool remove, bool upgrade,
@@ -233,6 +394,53 @@ internal static class Shell
     }
 
 #if SHELL_TEST
+    static void CheckSelection(RegistryKey root, string dir)
+    {
+        string exe = Path.Combine(dir, "Koma.exe");
+        if (Identity(exe, Id + ".mp4", exe, "") != "koma" ||
+            Identity(exe, Id + ".mp4", "", "") != "unknown" ||
+            Identity(exe, Id + ".mp4", @"C:\Other\Koma.exe", "") != "unknown" ||
+            Identity(exe, "Other.Player", @"C:\Other\Koma.exe", "") != "other" ||
+            Identity(exe, "AppX123", "", "Example_abc!App") != "other" ||
+            Identity(exe, "AppX123", "", "") != "unknown" ||
+            Identity(exe, "", exe, "") != "unknown")
+            throw new IOException("Ambiguous default handler.");
+
+        Register(root, dir, "0.1.3", false, true, true, true, false, false);
+        using (var key = root.OpenSubKey(Uninstall, true)) key.DeleteValue("KomaSelection");
+        var all = Selected(dir, true, true, true);
+        string command = Classes + Id + @".mp4\shell\open\command";
+        using (var key = root.OpenSubKey(command, true)) key.SetValue("", exe + " %1");
+        using (var key = root.OpenSubKey(Capabilities + @"\FileAssociations", true))
+            key.DeleteValue(".png");
+        if (Registered(root, dir, "mp4") || Registered(root, dir, "png"))
+            throw new IOException("Did not detect damaged handlers.");
+        var undo = new Stack<Action>();
+        Register(root, dir, "0.1.4", false, false, false, false, true, false, undo,
+                 new[]{"mp4", "png"}, ext => false);
+        if (!Registered(root, dir, "png") || !Registered(root, dir, "mp4") ||
+            Registered(root, dir, "mp3")) throw new IOException("Failed individual selection.");
+        Rollback(undo);
+        if (Read(root, Uninstall, "KomaSelection") != null || !Registered(root, dir, "mp3") ||
+            !(exe + " %1").Equals(Read(root, command, "")) || Registered(root, dir, "png"))
+            throw new IOException("Failed to undo individual selection.");
+        Register(root, dir, "0.1.4", false, false, false, false, true, false, undo,
+                 new[]{"png"}, ext => ext == "mp4");
+        Register(root, dir, "0.1.5", false, false, false, false, true, false);
+        if (!"png".Equals(Read(root, Uninstall, "KomaSelection")) ||
+            !Registered(root, dir, "mp4") || !Registered(root, dir, "png") || Registered(root, dir, "mp3"))
+            throw new IOException("Lost individual choices or broke a default during upgrade.");
+        Register(root, dir, "0.1.5", false, false, false, false, true, false, undo,
+                 new string[0], ext => false);
+        if (Read(root, Apps, Id) != null || Read(root, command, "") != null)
+            throw new IOException("Deselect All left a stale registration.");
+        Register(root, dir, "0.1.5", false, false, false, false, true, false, undo, all, ext => false);
+        foreach (var ext in all)
+            if (!Registered(root, dir, ext)) throw new IOException("Missing " + ext);
+        Register(root, dir, "", false, false, false, false, true, true);
+        Console.WriteLine("Handler identity, MP4 repair, selection, rollback, defaults and upgrade PASS");
+    }
+
     // Test the package's complete router inventory independently of Selected().
     // Each category must stand alone, and upgrading must keep prior choices.
     static void CheckCategory(RegistryKey root, string dir, string category)
@@ -292,6 +500,7 @@ internal static class Shell
             using (var key = root.CreateSubKey(Apps)) key.SetValue("Other.Player", "untouched");
             foreach (string category in new[] {"image", "audio", "video"})
                 CheckCategory(root, dir, category);
+            CheckSelection(root, dir);
             Register(root, dir, "0.0.1", true, true, false, false, false, false);
             string png = Classes + @".png\OpenWithProgids";
             string mp3 = Classes + @".mp3\OpenWithProgids";
