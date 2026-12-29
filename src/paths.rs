@@ -3,6 +3,9 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+#[cfg(windows)]
+pub(crate) mod defaults;
+
 /// Non-interactive helpers must never allocate a console beside the GUI.
 /// Leave redirection, cancellation and ownership of the child to each caller.
 pub(crate) fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Command {

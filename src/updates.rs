@@ -242,6 +242,20 @@ pub fn install(
         let Some(ui) = weak.upgrade() else { return };
         let o = ui.global::<Options>();
         let op = action.as_str();
+        if op == "defaults" {
+            if let Err(error) = crate::paths::defaults::open() {
+                tracing::warn!(%error, "Windows Default Apps activation failed");
+                let message = format!(
+                    "Откройте «Параметры Windows → Приложения → Приложения по умолчанию». {error}"
+                );
+                if o.get_associations_open() {
+                    o.set_associations_status(message.into());
+                } else {
+                    o.set_notice(message.into());
+                }
+            }
+            return;
+        }
         if op == "help" || op == "notices" {
             show_guide(
                 &ui,
@@ -275,13 +289,11 @@ pub fn install(
             }
             return;
         }
-        if matches!(op, "defaults" | "notes" | "repo" | "releases") {
+        if matches!(op, "notes" | "repo" | "releases") {
             let link = if op == "repo" {
                 "https://github.com/Mai-kun/Koma".to_owned()
             } else if op == "releases" {
                 "https://github.com/Mai-kun/Koma/releases".to_owned()
-            } else if op == "defaults" {
-                "ms-settings:defaultapps?registeredAppUser=org.koma.Koma".to_owned()
             } else {
                 format!(
                     "https://github.com/Mai-kun/Koma/releases/tag/v{}",

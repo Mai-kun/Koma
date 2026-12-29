@@ -380,14 +380,39 @@ internal static class Shell
         SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero);
     }
 
+    static bool SupportsAppPage(int build, int revision)
+    {
+        // Same April 2023 cumulative update boundary as src/paths/defaults.rs.
+        return build >= 22631 || (build == 22621 && revision >= 1555) ||
+               (build == 22000 && revision >= 1817);
+    }
+
     internal static void OpenDefaults(bool registered)
     {
+        const string page = "ms-settings:defaultapps";
         if (registered)
         {
-            try { Process.Start("ms-settings:defaultapps?registeredAppUser=" + Id); return; }
+            try
+            {
+                const string key = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+                int build;
+                var revision = Read(Registry.LocalMachine, key, "UBR");
+                if (Int32.TryParse(Read(Registry.LocalMachine, key, "CurrentBuildNumber") as string, out build)
+                    && SupportsAppPage(build, revision is int ? (int)revision : 0)
+                    && Capabilities.Equals(Read(Registry.CurrentUser, Apps, Id))
+                    && "Koma".Equals(Read(Registry.CurrentUser, Capabilities, "ApplicationName")))
+                {
+                    var target = page + "?registeredAppUser=" + Uri.EscapeDataString(Id);
+                    Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
+                    return;
+                }
+            }
             catch (System.ComponentModel.Win32Exception) {}
+            catch (UnauthorizedAccessException) {}
+            catch (System.Security.SecurityException) {}
+            catch (IOException) {}
         }
-        Process.Start("ms-settings:defaultapps");
+        Process.Start(new ProcessStartInfo(page) { UseShellExecute = true });
     }
 
     internal static void Remove(string dir)
@@ -403,6 +428,9 @@ internal static class Shell
 #if SHELL_TEST
     static void CheckSelection(RegistryKey root, string dir)
     {
+        if (SupportsAppPage(19045, 6000) || SupportsAppPage(22000, 1816) || SupportsAppPage(22621, 1554)
+            || !SupportsAppPage(22000, 1817) || !SupportsAppPage(22621, 1555) || !SupportsAppPage(26100, 0))
+            throw new IOException("Unexpected Default Apps support threshold.");
         string exe = Path.Combine(dir, "Koma.exe");
         if (Identity(exe, Id + ".mp4", exe, "") != "koma" ||
             Identity(exe, Id + ".mp4", "", "") != "unknown" ||
