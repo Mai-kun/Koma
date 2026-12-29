@@ -5,17 +5,9 @@
 
 use crate::files::FileVersion;
 use std::collections::VecDeque;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-
-use symphonia::core::codecs::CodecParameters;
-use symphonia::core::codecs::audio::AudioDecoderOptions;
-use symphonia::core::formats::FormatOptions;
-use symphonia::core::formats::probe::Hint;
-use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
-use symphonia::core::meta::MetadataOptions;
 
 /// Точка волновой формы: минимальная и максимальная амплитуда (-1.0 .. 1.0).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -243,14 +235,12 @@ fn compute_peaks_from_samples(
     envelope.finish()
 }
 
-#[cfg(all(windows, feature = "windows-system-codecs"))]
-fn aac_peaks(
+fn compute_waveform_peaks(
     path: &Path,
     num_bins: usize,
     current: &impl Fn() -> bool,
 ) -> anyhow::Result<Vec<WaveformPoint>> {
-    let mut source = crate::media::audio_dec::AacSource::open(path)?;
-    let channels = usize::from(source.format().1);
+    let mut source = super::pcm::Source::open(path)?;
     let mut envelope = Envelope::new(num_bins);
     let mut pcm = Vec::new();
     loop {
@@ -258,78 +248,9 @@ fn aac_peaks(
         if !source.read(&mut pcm)? {
             break;
         }
-        envelope.extend(&pcm, channels);
-    }
-    anyhow::ensure!(envelope.frames > 0, "empty audio stream");
-    Ok(envelope.finish())
-}
-
-fn compute_waveform_peaks(
-    path: &Path,
-    num_bins: usize,
-    current: &impl Fn() -> bool,
-) -> anyhow::Result<Vec<WaveformPoint>> {
-    let file = File::open(path)?;
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension() {
-        hint.with_extension(&ext.to_string_lossy());
-    }
-
-    let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
-    let reader = symphonia::default::get_probe().probe(
-        &hint,
-        mss,
-        FormatOptions::default(),
-        MetadataOptions::default(),
-    );
-    #[cfg(all(windows, feature = "windows-system-codecs"))]
-    if matches!(&reader, Err(symphonia::core::errors::Error::Unsupported(_))) {
-        return aac_peaks(path, num_bins, current);
-    }
-    let mut reader = reader?;
-
-    let track = reader
-        .tracks()
-        .iter()
-        .find(|t| matches!(t.codec_params, Some(CodecParameters::Audio(_))))
-        .ok_or_else(|| anyhow::anyhow!("нет аудиодорожки в контейнере"))?
-        .clone();
-
-    let track_id = track.id;
-    let codec_params = match track.codec_params {
-        Some(CodecParameters::Audio(p)) => p,
-        _ => return Err(anyhow::anyhow!("не аудиодорожка")),
-    };
-
-    #[cfg(all(windows, feature = "windows-system-codecs"))]
-    if codec_params.codec == symphonia::core::codecs::audio::well_known::CODEC_ID_AAC {
-        drop(reader);
-        return aac_peaks(path, num_bins, current);
-    }
-
-    let mut decoder = symphonia::default::get_codecs()
-        .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())?;
-
-    let mut envelope = Envelope::new(num_bins);
-    let mut pcm_buf = Vec::new();
-    loop {
-        anyhow::ensure!(current(), "cancelled");
-        let Some(packet) = reader.next_packet()? else {
-            break;
-        };
-        if packet.track_id != track_id {
-            continue;
+        if !pcm.is_empty() {
+            envelope.extend(&pcm, usize::from(source.format().1));
         }
-        let decoded = decoder.decode(&packet)?;
-        let channels = decoded.spec().channels().count();
-        anyhow::ensure!(channels != 0, "empty channel layout");
-        anyhow::ensure!(
-            decoded.frames().saturating_mul(channels) <= 4 * 1024 * 1024,
-            "oversized PCM packet"
-        );
-        pcm_buf.clear();
-        decoded.copy_to_vec_interleaved::<f32>(&mut pcm_buf);
-        envelope.extend(&pcm_buf, channels);
     }
     anyhow::ensure!(envelope.frames > 0, "empty audio stream");
     Ok(envelope.finish())
@@ -358,6 +279,172 @@ mod tests {
         assert_eq!(trim, pcm[9600..]);
         assert!(slice(0., 0.1, true).is_err());
         assert!(slice(0., 1000., false).is_err());
+    }
+
+    #[test]
+    #[ignore = "KOMA_TEST_PCM_LEGACY and KOMA_TEST_AUDIO_VARIANTS synthetic 48 kHz stereo tones"]
+    fn offline_pcm_formats() {
+        for (root, names) in [
+            (
+                "KOMA_TEST_PCM_LEGACY",
+                &[
+                    "source.ac3",
+                    "source.eac3",
+                    "source.mp2",
+                    "source.wma",
+                    "source.aiff",
+                    "source.caf",
+                    "source.alac",
+                    "source.m4a",
+                ][..],
+            ),
+            (
+                "KOMA_TEST_AUDIO_VARIANTS",
+                &[
+                    "alac.m4b",
+                    "aac.m4b",
+                    "le.aifc",
+                    "ima.aifc",
+                    "alac.caf",
+                    "pcm24.aif",
+                    "flac.mka",
+                    "opus.weba",
+                    "wave.wave",
+                ][..],
+            ),
+        ] {
+            let dir = PathBuf::from(std::env::var_os(root).unwrap());
+            for name in names {
+                eprintln!("offline PCM: {name}");
+                check_offline_pcm(&dir.join(name));
+            }
+        }
+    }
+
+    fn check_offline_pcm(file: &Path) {
+        use crate::audio::{
+            dsp::DspSharedParams,
+            edit::{
+                AudioEditState, apply_edits_to_pcm, compute_normalization_gain, find_peak_amplitude,
+            },
+            export::{
+                AudioExportFormat, AudioExportOptions, decode_audio_slice, export_audio_async,
+                selection_gain,
+            },
+        };
+        use std::{
+            sync::{atomic::AtomicBool, mpsc},
+            time::Duration,
+        };
+
+        let original = std::fs::read(file).unwrap();
+        let peaks = waveform(file, 31, || true).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (pcm, rate, channels) = decode_audio_slice(file, 0., 1., &cancel, |_| {}).unwrap();
+        assert_eq!((rate, channels), (48_000, 2));
+        assert!((27_000..34_000).contains(&(pcm.len() / 2)));
+        assert!(pcm.iter().all(|s| s.is_finite()));
+        assert!(find_peak_amplitude(&pcm) > 0.03);
+        assert_eq!(*peaks, compute_peaks_from_samples(&pcm, 2, 31));
+        let edit = AudioEditState {
+            trim_start_sec: 0.1,
+            trim_end_sec: 0.4,
+            fade_in_sec: 0.03,
+            fade_out_sec: 0.025,
+            gain_db: 4.0,
+            include_eq_and_speed: false,
+        };
+        let expected = &pcm[9600..38_400];
+        let mut normalized = expected.to_vec();
+        apply_edits_to_pcm(
+            &mut normalized,
+            rate,
+            channels,
+            &AudioEditState {
+                gain_db: 0.,
+                ..edit.clone()
+            },
+        );
+        let measured = selection_gain(file, edit.clone(), &cancel).unwrap();
+        assert!(
+            (measured - compute_normalization_gain(find_peak_amplitude(&normalized))).abs() < 0.001
+        );
+        let mut adjusted = expected.to_vec();
+        apply_edits_to_pcm(&mut adjusted, rate, channels, &edit);
+        let dir = crate::files::test_dir();
+        let target = dir.join("selection.wav");
+        for abort in [true, false] {
+            let (tx, rx) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            export_audio_async(
+                file.to_path_buf(),
+                target.clone(),
+                AudioExportOptions {
+                    source_version: Some(FileVersion::read(file).unwrap()),
+                    format: AudioExportFormat::Wav32Float,
+                    edit: edit.clone(),
+                    ..Default::default()
+                },
+                DspSharedParams::new(),
+                cancel.clone(),
+                move |_| cancel.store(abort, Ordering::Relaxed),
+                move |result| tx.send(result).unwrap(),
+            )
+            .unwrap();
+            let result = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            if abort {
+                assert!(result.is_err());
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+            } else {
+                result.unwrap();
+            }
+        }
+        let bytes = std::fs::read(&target).unwrap();
+        assert_eq!(&bytes[20..24], &[3, 0, 2, 0]);
+        assert_eq!(&bytes[24..28], &rate.to_le_bytes());
+        assert_eq!(bytes.len(), 44 + 4 * adjusted.len());
+        for (i, (chunk, expected)) in bytes[44..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(adjusted)
+            .enumerate()
+        {
+            let actual = f32::from_le_bytes(*chunk);
+            assert!(
+                (actual - expected).abs() < 1e-5,
+                "sample {i}: {actual} vs {expected}"
+            );
+        }
+        assert_eq!(std::fs::read(file).unwrap(), original);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "KOMA_TEST_PCM_LAYOUTS with mono.ac3 (44.1 kHz), surround.eac3 (5.1) and two.mka (two AC-3 tracks)"]
+    fn offline_pcm_layouts() {
+        use crate::audio::export::decode_audio_slice;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = PathBuf::from(std::env::var_os("KOMA_TEST_PCM_LAYOUTS").unwrap());
+        let slice =
+            |name| decode_audio_slice(&dir.join(name), 0.1, 0.2, &AtomicBool::new(false), |_| {});
+        let (pcm, rate, channels) = slice("mono.ac3").unwrap();
+        assert_eq!((rate, channels, pcm.len()), (44_100, 1, 4410));
+        assert!(pcm.iter().any(|s| *s > 0.1));
+        assert!(
+            waveform(&dir.join("surround.eac3"), 31, || true)
+                .unwrap()
+                .iter()
+                .any(|p| p.max > 0.03)
+        );
+        assert!(
+            slice("surround.eac3")
+                .unwrap_err()
+                .to_string()
+                .contains("моно")
+        );
+        assert!(slice("two.mka").unwrap_err().to_string().contains("одна"));
     }
 
     #[test]

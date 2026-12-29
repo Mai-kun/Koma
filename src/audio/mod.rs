@@ -5,6 +5,7 @@ pub mod dsp;
 pub mod edit;
 pub mod export;
 pub mod output;
+mod pcm;
 pub mod tags;
 pub mod tracklist;
 pub mod visualizer;

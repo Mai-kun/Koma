@@ -6,7 +6,6 @@
 //! 3. Для вывода используем уже открытый файл, без повторного открытия по пути.
 //! 4. Фоновый экспорт с отменой и прогрессом.
 
-use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -328,39 +327,48 @@ pub fn selection_gain(
 
 const MAX_SAMPLES: u64 = 64 * 1024 * 1024;
 
-#[cfg(all(windows, feature = "windows-system-codecs"))]
-fn decode_aac_slice(
-    path: &Path,
-    start: f64,
-    end: f64,
-    cancel: &AtomicBool,
-    progress: impl Fn(f32),
+/// Декодирование исходных кадров [start..end) в interleaved f32 PCM.
+pub fn decode_audio_slice(
+    source_path: &Path,
+    trim_start_sec: f64,
+    trim_end_sec: f64,
+    cancel_flag: &AtomicBool,
+    on_progress: impl Fn(f32),
 ) -> anyhow::Result<(Vec<f32>, u32, u16)> {
-    let mut source = crate::media::audio_dec::AacSource::open(path)?;
-    let (rate, channels) = source.format();
-    // The edit/export WAV bridge carries no multichannel speaker mask.
     anyhow::ensure!(
-        channels <= 2,
-        "Для монтажа AAC требуется моно или стерео. Многоканальные записи доступны для прослушивания."
+        trim_start_sec.is_finite()
+            && trim_start_sec >= 0.0
+            && trim_end_sec.is_finite()
+            && trim_end_sec > trim_start_sec,
+        "Некорректное выделение"
     );
-    let mut skip = (start * f64::from(rate)).round() as u64;
-    let count = ((end * f64::from(rate)).round() as u64).saturating_sub(skip);
+    let check_cancel = || -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !cancel_flag.load(Ordering::Relaxed),
+            "экспорт отменён пользователем"
+        );
+        Ok(())
+    };
+    check_cancel()?;
+    let mut source = super::pcm::Source::open(source_path)?;
+    let (rate, channels) = source.edit_format()?;
+    let mut skip = (trim_start_sec * f64::from(rate)).round() as u64;
+    let count = ((trim_end_sec * f64::from(rate)).round() as u64).saturating_sub(skip);
     anyhow::ensure!(count > 0, "Пустое выделение");
     anyhow::ensure!(
         count <= MAX_SAMPLES / u64::from(channels),
         "Слишком длинное выделение (лимит PCM 256 МиБ)"
     );
-    // Decode the prefix sequentially to preserve AAC overlap, priming and
-    // sample-accurate trim. Only the selected region accumulates in memory.
+    check_cancel()?;
+    if source.seek(trim_start_sec)? {
+        skip = 0;
+    }
     let channels_per_frame = usize::from(channels);
     let limit = count as usize * channels_per_frame;
     let mut pcm = Vec::new();
     let mut packet = Vec::new();
     while pcm.len() < limit {
-        anyhow::ensure!(
-            !cancel.load(Ordering::Relaxed),
-            "экспорт отменён пользователем"
-        );
+        check_cancel()?;
         if !source.read(&mut packet)? {
             break;
         }
@@ -369,189 +377,11 @@ fn decode_aac_slice(
         let next = &packet[drop_frames as usize * channels_per_frame..];
         if !next.is_empty() {
             pcm.extend_from_slice(&next[..next.len().min(limit - pcm.len())]);
-            progress((pcm.len() as f32 / limit as f32).min(0.95) * 0.7);
+            on_progress((pcm.len() as f32 / limit as f32).min(0.95) * 0.7);
         }
     }
+    check_cancel()?;
     Ok((pcm, rate, channels))
-}
-
-/// Декодирование фрагмента аудиофайла в память (interleaved PCM)
-/// с применением Trim [start..end].
-pub fn decode_audio_slice(
-    source_path: &Path,
-    trim_start_sec: f64,
-    trim_end_sec: f64,
-    cancel_flag: &AtomicBool,
-    on_progress: impl Fn(f32),
-) -> anyhow::Result<(Vec<f32>, u32, u16)> {
-    use symphonia::core::codecs::CodecParameters;
-    use symphonia::core::codecs::audio::AudioDecoderOptions;
-    use symphonia::core::formats::FormatOptions;
-    use symphonia::core::formats::probe::Hint;
-    use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
-    use symphonia::core::meta::MetadataOptions;
-    use symphonia::core::units::Time;
-
-    anyhow::ensure!(
-        trim_start_sec.is_finite()
-            && trim_start_sec >= 0.0
-            && trim_end_sec.is_finite()
-            && trim_end_sec > trim_start_sec,
-        "Некорректное выделение"
-    );
-    let file = File::open(source_path)?;
-    let mut hint = Hint::new();
-    if let Some(ext) = source_path.extension() {
-        hint.with_extension(&ext.to_string_lossy());
-    }
-
-    let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
-    let reader = symphonia::default::get_probe().probe(
-        &hint,
-        mss,
-        FormatOptions::default(),
-        MetadataOptions::default(),
-    );
-    // Symphonia's ADTS reader is part of the disabled software AAC crate.
-    // AacSource checks the actual codec before accepting this fallback.
-    #[cfg(all(windows, feature = "windows-system-codecs"))]
-    if matches!(&reader, Err(symphonia::core::errors::Error::Unsupported(_))) {
-        return decode_aac_slice(
-            source_path,
-            trim_start_sec,
-            trim_end_sec,
-            cancel_flag,
-            on_progress,
-        );
-    }
-    let mut reader = reader?;
-
-    let track = reader
-        .tracks()
-        .iter()
-        .find(|t| matches!(t.codec_params, Some(CodecParameters::Audio(_))))
-        .ok_or_else(|| anyhow::anyhow!("нет аудиодорожки"))?
-        .clone();
-
-    let track_id = track.id;
-    let codec_params = match track.codec_params {
-        Some(CodecParameters::Audio(p)) => p,
-        _ => return Err(anyhow::anyhow!("не аудиодорожка")),
-    };
-
-    #[cfg(all(windows, feature = "windows-system-codecs"))]
-    if codec_params.codec == symphonia::core::codecs::audio::well_known::CODEC_ID_AAC {
-        drop(reader);
-        return decode_aac_slice(
-            source_path,
-            trim_start_sec,
-            trim_end_sec,
-            cancel_flag,
-            on_progress,
-        );
-    }
-
-    let sample_rate = codec_params.sample_rate.unwrap_or(0);
-    let channels = codec_params
-        .channels
-        .as_ref()
-        .map(|c| c.count() as u16)
-        .unwrap_or(0);
-
-    anyhow::ensure!(channels > 0 && sample_rate > 0, "некорректный аудиоформат");
-    let mut decoder = symphonia::default::get_codecs()
-        .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())?;
-
-    // Если trim_start > 0, перемотать близко к началу
-    let mut seek_target = None;
-    if trim_start_sec > 0.05 && track.time_base.is_some() {
-        let seek_time = Time::from_nanos_u64((trim_start_sec * 1_000_000_000.0) as u64);
-        let reached = reader.seek(
-            symphonia::core::formats::SeekMode::Accurate,
-            symphonia::core::formats::SeekTo::Time {
-                time: seek_time,
-                track_id: Some(track_id),
-            },
-        )?;
-        seek_target = Some(reached.required_ts);
-        decoder.reset();
-    }
-
-    let mut all_pcm = Vec::new();
-    let mut packet_pcm = Vec::new();
-    let start_frame = (trim_start_sec * sample_rate as f64).round() as u64;
-    let end_frame = if trim_end_sec > trim_start_sec {
-        (trim_end_sec * sample_rate as f64).round() as u64
-    } else {
-        u64::MAX
-    };
-
-    anyhow::ensure!(end_frame > start_frame, "Пустое выделение");
-    // Reserve room for the decoded selection, optional DSP and the encoder.
-    anyhow::ensure!(
-        (end_frame - start_frame) <= MAX_SAMPLES / u64::from(channels),
-        "Слишком длинное выделение (лимит PCM 256 МиБ)"
-    );
-    let mut current_frame = 0u64;
-    let expected_frames = if end_frame < u64::MAX {
-        end_frame.saturating_sub(start_frame).max(1)
-    } else {
-        sample_rate as u64 * 180 // фолбэк для прогресса ~3 мин
-    };
-
-    while let Some(packet) = reader.next_packet()? {
-        if cancel_flag.load(Ordering::Relaxed) {
-            return Err(anyhow::anyhow!("экспорт отменён пользователем"));
-        }
-        if packet.track_id != track_id {
-            continue;
-        }
-
-        let decoded = decoder.decode(&packet)?;
-
-        packet_pcm.clear();
-        decoded.copy_to_vec_interleaved::<f32>(&mut packet_pcm);
-        let packet_frames = (packet_pcm.len() / channels as usize) as u64;
-
-        if let (Some(target), Some(tb)) = (seek_target, track.time_base) {
-            let ticks = target.get().saturating_sub(packet.pts.get()).max(0) as u128;
-            let skip = (ticks * u128::from(tb.numer.get()) * u128::from(sample_rate))
-                .div_ceil(u128::from(tb.denom.get()));
-            if skip >= u128::from(packet_frames) {
-                continue;
-            }
-            current_frame = start_frame.saturating_sub(skip as u64);
-            seek_target = None;
-        }
-        if current_frame + packet_frames <= start_frame {
-            current_frame += packet_frames;
-            continue;
-        }
-
-        let frame_offset = start_frame.saturating_sub(current_frame) as usize;
-        let pcm_offset = frame_offset * channels as usize;
-
-        if current_frame + packet_frames >= end_frame {
-            let frames_needed = end_frame.saturating_sub(current_frame.max(start_frame)) as usize;
-            let samples_needed = frames_needed * channels as usize;
-            if pcm_offset < packet_pcm.len() {
-                let take = (packet_pcm.len() - pcm_offset).min(samples_needed);
-                all_pcm.extend_from_slice(&packet_pcm[pcm_offset..pcm_offset + take]);
-            }
-            break;
-        }
-
-        if pcm_offset < packet_pcm.len() {
-            all_pcm.extend_from_slice(&packet_pcm[pcm_offset..]);
-        }
-        current_frame += packet_frames;
-
-        let frames_decoded = (all_pcm.len() / channels as usize) as u64;
-        let progress = (frames_decoded as f32 / expected_frames as f32).clamp(0.0, 0.95);
-        on_progress(progress * 0.7); // 0..70% на декодирование
-    }
-
-    Ok((all_pcm, sample_rate, channels))
 }
 
 /// Запуск процесса экспорта аудио в фоновом потоке.

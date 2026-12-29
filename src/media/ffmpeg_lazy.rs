@@ -471,12 +471,22 @@ pub mod ffi {
             let mut out_layout: av::AVChannelLayout = unsafe { core::mem::zeroed() };
             // SAFETY: out_layout — валидный out-параметр (стерео-раскладка).
             unsafe { av::av_channel_layout_default(&mut out_layout, 2) };
+            Self::to_f32(in_layout, in_fmt, in_rate, &out_layout, out_rate)
+        }
+
+        pub fn to_f32(
+            in_layout: &av::AVChannelLayout,
+            in_fmt: av::AVSampleFormat,
+            in_rate: c_int,
+            out_layout: &av::AVChannelLayout,
+            out_rate: c_int,
+        ) -> Result<Self, AvError> {
             let mut ptr: *mut av::SwrContext = core::ptr::null_mut();
             // SAFETY: все указатели/значения валидны; out — interleaved f32.
             let code = unsafe {
                 av::swr_alloc_set_opts2(
                     &mut ptr,
-                    &out_layout,
+                    out_layout,
                     av::AVSampleFormat::AV_SAMPLE_FMT_FLT,
                     out_rate,
                     in_layout,

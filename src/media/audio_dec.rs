@@ -511,7 +511,8 @@ impl SymphoniaDecoder {
             _ => return Err(AudioError::UnsupportedFormat("не аудиодорожка".into())),
         };
 
-        // Длительность: из time_base контейнера, фолбэк — num_frames/rate.
+        // Prefer track timing. Matroska may declare only the segment duration,
+        // which need not describe the selected track in a multitrack file.
         let sample_rate = codec_params.sample_rate.unwrap_or(target_rate);
         if sample_rate == 0 {
             return Err(AudioError::Symphonia("нулевая частота дорожки".into()));
@@ -520,11 +521,19 @@ impl SymphoniaDecoder {
             .time_base
             .zip(track.duration)
             .and_then(|(tb, dur)| tb.calc_duration(dur))
-            .map(|t| u64::try_from(t.as_micros()).unwrap_or(u64::MAX))
+            .and_then(|t| u64::try_from(t.as_micros()).ok())
             .or_else(|| {
                 track
                     .num_frames
                     .map(|n| n.saturating_mul(1_000_000) / u64::from(sample_rate))
+            })
+            .or_else(|| {
+                if reader.tracks().len() != 1 {
+                    return None;
+                }
+                let media = reader.media_info();
+                let duration = media.time_base?.calc_duration(media.duration?)?;
+                u64::try_from(duration.as_micros()).ok()
             });
 
         // Теги (медиа-уровень, затем дорожка-уровень) — для панели «ⓘ».
@@ -626,15 +635,35 @@ impl SymphoniaDecoder {
 
     /// Перемотка без восстановления: seek ридера + сброс декодера/ресемплера.
     fn seek_internal(&mut self, pos_us: u64) -> Result<(), AudioError> {
+        use symphonia::core::{
+            codecs::audio::well_known::CODEC_ID_FLAC, formats::well_known::FORMAT_ID_MKV,
+        };
+
+        // Symphonia can skip the containing SimpleBlock when Matroska
+        // omits its duration. Seek one maximum FLAC block earlier (the
+        // STREAMINFO block size is 16-bit) and trim to the original PTS.
         let time = Time::from_nanos_u64(pos_us.saturating_mul(1_000));
+        let target = self.time_base.and_then(|tb| tb.calc_timestamp(time));
+        let preroll_us = if self.reader.format_info().format == FORMAT_ID_MKV
+            && self.codec_params.codec == CODEC_ID_FLAC
+            && target.is_some()
+        {
+            (u64::from(u16::MAX) * 1_000_000).div_ceil(u64::from(self.sample_rate))
+        } else {
+            0
+        };
         let reached = self.reader.seek(
             SeekMode::Accurate,
             SeekTo::Time {
-                time,
+                time: Time::from_nanos_u64(pos_us.saturating_sub(preroll_us).saturating_mul(1_000)),
                 track_id: Some(self.track_id),
             },
         )?;
-        self.seek_target = Some(reached.required_ts);
+        self.seek_target = if preroll_us > 0 {
+            target
+        } else {
+            Some(reached.required_ts)
+        };
         self.decoder.reset();
         self.resampler.reset();
         self.inter_buf.clear();
@@ -870,6 +899,7 @@ pub struct FfmpegAudioDecoder {
     start_ts: i64,
     seek_target: Option<i64>,
     skip_frames: usize,
+    caf_alac: bool,
     codec: super::ffmpeg_lazy::ffi::AvCodecCtx,
     swr: super::ffmpeg_lazy::ffi::Swr,
     pkt: super::ffmpeg_lazy::ffi::AvPacket,
@@ -890,6 +920,12 @@ pub struct FfmpegAudioDecoder {
 
 impl FfmpegAudioDecoder {
     pub fn open(path: &Path, target_rate: u32) -> Result<Self, AudioError> {
+        Self::open_inner(path, Some(target_rate))
+    }
+
+    // Only the offline reader omits a playback target. Never mix, clamp or
+    // change the source sample rate when reading samples for edits.
+    fn open_inner(path: &Path, playback_rate: Option<u32>) -> Result<Self, AudioError> {
         // Инвариант №2: инициализация строго здесь (фолбэк symphonia).
         super::ffmpeg_lazy::FfmpegRuntime::get().map_err(|e| AudioError::Ffmpeg(e.to_string()))?;
         let version = crate::files::FileVersion::read(path).ok();
@@ -897,6 +933,11 @@ impl FfmpegAudioDecoder {
         let stream_index = fmt.best_stream(av::AVMediaType::AVMEDIA_TYPE_AUDIO)?;
         let stream = unsafe { fmt.stream(stream_index) };
         let codec = super::ffmpeg_lazy::ffi::AvCodecCtx::open_decoder(stream)?;
+        // SAFETY: the live format owns the selected demuxer's static name.
+        let caf_alac = unsafe {
+            (*codec.as_ptr()).codec_id == av::AVCodecID::AV_CODEC_ID_ALAC
+                && std::ffi::CStr::from_ptr((*(*fmt.as_ptr()).iformat).name) == c"caf"
+        };
 
         let (time_base, codecpar_duration) = unsafe {
             let tb = (*stream).time_base;
@@ -928,27 +969,39 @@ impl FfmpegAudioDecoder {
                 .and_then(|us| u64::try_from(us).ok())
         });
 
-        let swr = super::ffmpeg_lazy::ffi::Swr::to_stereo_f32(
-            unsafe { &(*codec.as_ptr()).ch_layout },
-            sample_fmt,
-            in_rate,
-            target_rate as i32,
-        )?;
+        // SAFETY: codec owns this layout until the next decode call.
+        let layout = unsafe { &(*codec.as_ptr()).ch_layout };
+        let (swr, target_rate) = if let Some(rate) = playback_rate {
+            (
+                super::ffmpeg_lazy::ffi::Swr::to_stereo_f32(
+                    layout,
+                    sample_fmt,
+                    in_rate,
+                    rate as i32,
+                )?,
+                rate,
+            )
+        } else {
+            if !(1..=8).contains(&channels) || !(1..=384_000).contains(&in_rate) {
+                return Err(AudioError::Ffmpeg("Неподдерживаемый формат PCM".into()));
+            }
+            (
+                super::ffmpeg_lazy::ffi::Swr::to_f32(layout, sample_fmt, in_rate, layout, in_rate)?,
+                in_rate as u32,
+            )
+        };
 
         // Теги контейнера + имя кодека + битрейт декодера (панель «ⓘ»).
         // SAFETY: чтение полей валидного контекста/контейнера.
         let (codec_name, bit_rate, bits_per_sample) = unsafe {
             let c = &*codec.as_ptr();
             let name = av::avcodec_get_name(c.codec_id);
+            // Decoder output precision (often float32) says nothing about the
+            // original bit depth of e.g. AAC or Opus.
             let bits = if c.bits_per_raw_sample > 0 {
-                Some(c.bits_per_raw_sample as u32)
+                c.bits_per_raw_sample
             } else {
-                let bytes = av::av_get_bytes_per_sample(c.sample_fmt);
-                if bytes > 0 {
-                    Some(bytes as u32 * 8)
-                } else {
-                    None
-                }
+                av::av_get_exact_bits_per_sample(c.codec_id)
             };
             (
                 if !name.is_null() {
@@ -959,7 +1012,7 @@ impl FfmpegAudioDecoder {
                     "неизвестный кодек".into()
                 },
                 (c.bit_rate > 0).then(|| u64::try_from(c.bit_rate).unwrap_or(0)),
-                bits,
+                (bits > 0).then_some(bits as u32),
             )
         };
         let meta = unsafe { (*fmt.as_ptr()).metadata };
@@ -1025,6 +1078,7 @@ impl FfmpegAudioDecoder {
             start_ts,
             seek_target: None,
             skip_frames: 0,
+            caf_alac,
             codec,
             swr,
             pkt: super::ffmpeg_lazy::ffi::AvPacket::new(),
@@ -1110,15 +1164,50 @@ impl FfmpegAudioDecoder {
     }
 }
 
+// The CAF demuxer subtracts the packet table remainder from the final
+// duration (in samples) and also passes it to the decoder as discard padding.
+// Some encoders already write a short ALAC block. Preserve real padding,
+// priming and all unrelated side data.
+fn correct_caf_alac_tail(packet: &mut super::ffmpeg_lazy::ffi::AvPacket) {
+    // SAFETY: the packet returned by av_read_frame owns its side data.
+    // Inspect only the first seven payload bytes and the 10-byte skip record.
+    unsafe {
+        let pkt = packet.as_mut_ptr();
+        if (*pkt).size < 7 || (*pkt).duration <= 0 || (*pkt).data.is_null() {
+            return;
+        }
+        let mut size = 0;
+        let side = av::av_packet_get_side_data(
+            pkt,
+            av::AVPacketSideDataType::AV_PKT_DATA_SKIP_SAMPLES,
+            &mut size,
+        );
+        if side.is_null() || size < 10 {
+            return;
+        }
+        let header = &*(*pkt).data.cast::<[u8; 7]>();
+        let skip = &mut *side.cast::<[u8; 10]>();
+        if skip[..4] == [0; 4] && skip[9] == 0 && alac_short_block(header, (*pkt).duration) {
+            skip[4..8].fill(0);
+        }
+    }
+}
+
+fn alac_short_block(header: &[u8; 7], duration: i64) -> bool {
+    // ALAC element header (libavcodec/alac.c, decode_element): explicit
+    // length flag at bit 19, then a 32-bit sample count starting at bit 23.
+    let [_, _, a, b, c, d, e] = *header;
+    let count = (u32::from_be_bytes([a, b, c, d]) << 7) | u32::from(e >> 1);
+    a & 0x10 != 0 && i64::from(count) == duration
+}
+
 // Offline editing must retain mono and multichannel samples before any
 // playback downmix. Reuse the same input, skip sample and drain logic.
-#[cfg(all(windows, feature = "windows-system-codecs"))]
-pub(crate) struct AacSource(FfmpegAudioDecoder);
+pub(crate) struct FfmpegPcmSource(FfmpegAudioDecoder);
 
-#[cfg(all(windows, feature = "windows-system-codecs"))]
-impl AacSource {
+impl FfmpegPcmSource {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
-        let decoder = FfmpegAudioDecoder::open(path, 48_000)?;
+        let decoder = FfmpegAudioDecoder::open_inner(path, None)?;
         // Symphonia selected the first audio track, while libavformat uses
         // best_stream. Reject ambiguous selections instead of editing another track.
         let streams = (0..decoder.fmt.nb_streams())
@@ -1132,10 +1221,10 @@ impl AacSource {
             .count();
         anyhow::ensure!(
             streams == 1
-                && decoder.info.codec == "aac"
-                && (1..=6).contains(&decoder.channels)
-                && (8_000..=48_000).contains(&decoder.sample_rate),
-            "Для редактирования нужна одна поддерживаемая дорожка AAC"
+                && (decoder.info.codec != "aac"
+                    || ((1..=6).contains(&decoder.channels)
+                        && (8_000..=48_000).contains(&decoder.sample_rate))),
+            "Для редактирования нужна одна поддерживаемая аудиодорожка"
         );
         Ok(Self(decoder))
     }
@@ -1165,18 +1254,47 @@ impl FfmpegAudioDecoder {
                         // SAFETY: receive_frame returned a live ref-counted AVFrame.
                         let f = unsafe { &*self.frame.as_ptr() };
                         self.swr.validate_input(f)?;
-                        let data = f.data[0].cast::<f32>();
-                        if f.format != av::AVSampleFormat::AV_SAMPLE_FMT_FLT as i32
-                            || !(1..=8192).contains(&f.nb_samples)
-                            || f.linesize[0] < f.nb_samples * i32::from(self.channels) * 4
-                            || data.is_null()
-                            || !data.is_aligned()
+                        let channels = usize::from(self.channels);
+                        // SAFETY: the decoder supplied this format and validate_input
+                        // matched it against the configured conversion.
+                        let fmt = unsafe { (*self.codec.as_ptr()).sample_fmt };
+                        // SAFETY: only query the format descriptor.
+                        let (planar, width) = unsafe {
+                            (
+                                av::av_sample_fmt_is_planar(fmt) != 0,
+                                av::av_get_bytes_per_sample(fmt),
+                            )
+                        };
+                        let planes = if planar { channels } else { 1 };
+                        let samples = (f.nb_samples as usize).saturating_mul(channels);
+                        if f.format != fmt as i32
+                            || f.nb_samples <= 0
+                            || samples > 4 * 1024 * 1024
+                            || width <= 0
+                            || i64::from(f.linesize[0])
+                                < (samples / planes) as i64 * i64::from(width)
+                            || f.data[..planes].iter().any(|p| p.is_null())
                         {
-                            return Err(AudioError::Ffmpeg("Неверный буфер AAC".into()));
+                            return Err(AudioError::Ffmpeg("Неверный буфер PCM".into()));
                         }
-                        let n = f.nb_samples as usize * usize::from(self.channels);
-                        // SAFETY: packed floats in the checked first plane, copied before reuse.
-                        out_pcm.extend_from_slice(unsafe { std::slice::from_raw_parts(data, n) });
+                        out_pcm.resize(samples, 0.0);
+                        let output = [out_pcm.as_mut_ptr().cast::<u8>()];
+                        // SAFETY: checked, live decoder planes. The single packed
+                        // float output plane holds all channels of the frame.
+                        let converted = unsafe {
+                            av::swr_convert(
+                                self.swr.as_mut_ptr(),
+                                output.as_ptr(),
+                                f.nb_samples,
+                                f.data.as_ptr().cast(),
+                                f.nb_samples,
+                            )
+                        };
+                        // Layout and rate are unchanged. Only sample format
+                        // conversion is expected, with no delay to flush.
+                        if converted != f.nb_samples {
+                            return Err(AudioError::Ffmpeg("Неполное преобразование PCM".into()));
+                        }
                         return Ok(DecodeStatus::Progress);
                     }
                     self.convert_frame(out_pcm)?;
@@ -1219,6 +1337,9 @@ impl FfmpegAudioDecoder {
                         // Не аудио-дорожка (обложки/тексты) — пропускаем.
                         unsafe { av::av_packet_unref(self.pkt.as_mut_ptr()) };
                         continue;
+                    }
+                    if self.caf_alac {
+                        correct_caf_alac_tail(&mut self.pkt);
                     }
                     // SAFETY: пакет и контекст валидны.
                     let code = unsafe {
@@ -1594,6 +1715,89 @@ mod tests {
             checked >= 4,
             "ожидались файлы FLAC/MP3/OGG/AAC, найдено: {checked}"
         );
+    }
+
+    #[test]
+    fn alac_explicit_tail_must_match_caf_duration() {
+        let short = [0x20, 0, 0x10, 0, 0, 0x10, 0];
+        assert!(alac_short_block(&short, 2048));
+        assert!(!alac_short_block(&short, 1024));
+        let mut implicit = short;
+        implicit[2] = 0;
+        assert!(!alac_short_block(&implicit, 2048));
+    }
+
+    /// Fixture names below use the indicated codecs, 640 ms at 48 kHz, stereo,
+    /// 375 Hz on the left and 750 Hz on the right, peak amplitude 1/16.
+    #[test]
+    #[ignore = "requires KOMA_TEST_AUDIO_VARIANTS with the stereo tone fixtures"]
+    fn additional_audio_variants_decode_and_seek() {
+        let dir = PathBuf::from(std::env::var_os("KOMA_TEST_AUDIO_VARIANTS").unwrap());
+        for name in [
+            "alac.m4b",
+            "aac.m4b",
+            "le.aifc",
+            "ima.aifc",
+            "alac.caf",
+            "pcm24.aif",
+            "flac.mka",
+            "opus.weba",
+            "wave.wave",
+        ] {
+            let mut dec =
+                open_decoder(&dir.join(name), 48_000).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let info = dec.track_info();
+            assert_eq!((info.sample_rate, info.channels), (48_000, 2), "{name}");
+            assert!(
+                matches!(info.duration_us, Some(630_000..=660_000)),
+                "{name}: {info:?}"
+            );
+            if name == "pcm24.aif" {
+                assert_eq!(info.bits_per_sample, Some(24));
+            }
+            for start in [0, 320_000] {
+                if start > 0 {
+                    dec.seek(start).unwrap_or_else(|e| panic!("{name}: {e}"));
+                }
+                let mut pcm = Vec::new();
+                let mut packets = 0;
+                let mut frames = 0;
+                let mut power = [0.0_f64; 2];
+                let mut crossings = [0; 2];
+                let mut positive = [false; 2];
+                while dec.decode_next_packet(&mut pcm).unwrap() == DecodeStatus::Progress {
+                    packets += 1;
+                    assert!(packets <= 1024, "{name}: decoder did not reach EOF");
+                    assert!(frames < 36_000, "{name}: excess samples");
+                    for frame in pcm.as_chunks::<2>().0 {
+                        for ch in 0..2 {
+                            power[ch] += f64::from(frame[ch]).powi(2);
+                            // Hysteresis excludes low-level padding and codec noise.
+                            if frame[ch] > 0.02 && !positive[ch] {
+                                crossings[ch] += 1;
+                                positive[ch] = true;
+                            } else if frame[ch] < -0.02 {
+                                positive[ch] = false;
+                            }
+                        }
+                        frames += 1;
+                    }
+                }
+                eprintln!("{name} @ {start} us: {frames} frames, {crossings:?} cycles");
+                let expected = if start == 0 { 30_720_i32 } else { 15_360 };
+                assert!(expected.abs_diff(frames) < 2_500, "{name}");
+                if matches!(name, "alac.caf" | "flac.mka") {
+                    assert_eq!(frames, expected, "{name}");
+                }
+                for (ch, period) in [128, 64].into_iter().enumerate() {
+                    assert!(
+                        (0.001..0.003).contains(&(power[ch] / f64::from(frames))),
+                        "{name}"
+                    );
+                    assert!((expected / period).abs_diff(crossings[ch]) < 30, "{name}");
+                }
+            }
+        }
     }
 
     #[test]
