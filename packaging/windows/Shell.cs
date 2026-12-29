@@ -187,13 +187,20 @@ internal static class Shell
             return;
         }
 
+        var supported = new HashSet<string>(Selected(dir, true, true, true));
+        var recorded = new HashSet<string>(previous);
+        if (recorded.Count != previous.Length || !recorded.IsSubsetOf(supported))
+            throw new InvalidDataException("Invalid registration record.");
         var choices = new List<string>(replacement ?? Selected(dir, images, audio, video));
         // Legacy installations recorded the registered set only. Once a user
         // deselects a current default, preserve its working handler separately
         // until Windows has a different default and the user applies again.
         if (replacement == null)
             foreach (var ext in priorSelection == null ? previous : Split(priorSelection))
+            {
+                if (!recorded.Contains(ext)) throw new InvalidDataException("Invalid saved selection.");
                 if (!choices.Contains(ext)) choices.Add(ext);
+            }
         var selected = new List<string>(choices);
         foreach (var ext in previous)
             if (!selected.Contains(ext) && (replacement == null || protect(ext))) selected.Add(ext);
@@ -407,6 +414,13 @@ internal static class Shell
             throw new IOException("Ambiguous default handler.");
 
         Register(root, dir, "0.1.3", false, true, true, true, false, false);
+        using (var key = root.OpenSubKey(Uninstall, true)) key.SetValue("KomaSelection", "mp4,exe");
+        try
+        {
+            Register(root, dir, "0.1.4", false, false, false, false, true, false);
+            throw new InvalidOperationException("Accepted unknown saved extension.");
+        }
+        catch (InvalidDataException) {}
         using (var key = root.OpenSubKey(Uninstall, true)) key.DeleteValue("KomaSelection");
         var all = Selected(dir, true, true, true);
         string command = Classes + Id + @".mp4\shell\open\command";
