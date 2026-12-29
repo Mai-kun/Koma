@@ -77,6 +77,7 @@ export component ContextMenu inherits Rectangle {
     callback video-crop();
     callback video-color();
     callback video-snapshot(bool);
+    callback video-display-shot();
     callback video-export();
     callback video-toggle-subs();
     callback video-cycle-track(bool);
@@ -204,6 +205,7 @@ export component ContextMenu inherits Rectangle {
                 CtxItem { label: "Цвет видео"; active: root.video-color-open; clicked => { root.video-color(); root.close-requested(); } }
                 CtxItem { label: "Обрезка и экспорт…"; hint: Shortcuts.hint("video-export"); clicked => { root.close-requested(); root.video-export(); } }
                 CtxItem { label: "Кадр с правками"; hint: Shortcuts.hint("snapshot"); clicked => { root.video-snapshot(false); root.close-requested(); } }
+                CtxItem { label: "Видео без интерфейса"; hint: Shortcuts.hint("snapshot-display"); clicked => { root.video-display-shot(); root.close-requested(); } }
                 CtxItem { label: "Исходный кадр"; hint: Shortcuts.hint("snapshot-source"); clicked => { root.video-snapshot(true); root.close-requested(); } }
                 Rectangle { height: 1px; background: #ffffff24; }
                 CtxItem { label: "Следующая аудиодорожка"; hint: Shortcuts.hint("cycle-audio"); clicked => { root.video-cycle-track(true); root.close-requested(); } }

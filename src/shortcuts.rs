@@ -174,6 +174,13 @@ pub const ACTIONS: &[Action] = &[
         &["Ctrl+E"],
         false,
     ),
+    action(
+        "snapshot-display",
+        "Видео без интерфейса",
+        VIDEO,
+        &[],
+        false,
+    ),
     action("snapshot", "Снимок кадра", VIDEO, &["F12"], false),
     action(
         "snapshot-source",

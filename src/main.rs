@@ -2121,7 +2121,13 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     // Decide before moving the playlist cursor or invalidating the current document.
     #[cfg(windows)]
     let accepted_exit = Rc::new(Cell::new(false));
+    // Bound all three snapshot modes together. Never exit during publication.
+    let slots = [
+        Rc::new(slint::Timer::default()),
+        Rc::new(slint::Timer::default()),
+    ];
     let can_leave: Rc<dyn Fn(LeaveImage) -> bool> = {
+        let saves = slots.clone();
         #[cfg(windows)]
         let accepted_exit = accepted_exit.clone();
         let history = Rc::clone(&audio_edit_history);
@@ -2138,6 +2144,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 return false;
             }
             ui.global::<ColorPresets>().set_opened(false);
+            if action.closes() && saves.iter().any(|slot| slot.running()) {
+                ui.set_status_text("Дождитесь сохранения снимков".into());
+                return false;
+            }
             if action.closes() && ui.global::<ExportPanel>().get_busy() {
                 #[cfg(windows)]
                 if matches!(action, LeaveImage::Restart) {
@@ -5338,47 +5348,81 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let renderer = Rc::clone(&renderer);
         let current_media = Rc::clone(&current_media);
         let show_toast = Rc::clone(&show_toast);
-        // Two independent saves allow a quick pair without retaining an
-        // unbounded number of decoded frames, PNG buffers or timers.
-        let slots = [
-            Rc::new(slint::Timer::default()),
-            Rc::new(slint::Timer::default()),
-        ];
-        ui.on_video_snapshot(move |source_pixels| {
-            let Some((path, router::MediaKind::Video)) = current_media.borrow().clone() else { return };
+        let weak = ui.as_weak();
+        enum Shot {
+            Raster(render::video_pass::SnapshotCapture),
+            Display(crossbeam_channel::Receiver<render::video_pass::DisplayPixels>),
+        }
+        let snapshot = Rc::new(move |source_pixels: bool, display: bool| {
+            let Some((path, router::MediaKind::Video)) = current_media.borrow().clone() else {
+                return;
+            };
             let Some(slot) = slots.iter().find(|timer| !timer.running()) else {
                 show_toast("Дождитесь сохранения снимков");
                 return;
             };
-            let Some(capture) = renderer.borrow().video_pass().snapshot_capture(source_pixels) else {
-                show_toast("Нет кадра для снимка");
-                return;
+            let (shot, label, suffix) = if display {
+                let Some(ui) = weak.upgrade() else { return };
+                let Some(rx) = renderer
+                    .borrow_mut()
+                    .video_pass_mut()
+                    .request_display(&path)
+                else {
+                    show_toast("Дождитесь отрисовки кадра");
+                    return;
+                };
+                ui.window().request_redraw();
+                (Shot::Display(rx), "Видео без интерфейса", "_display")
+            } else {
+                let Some(capture) = renderer
+                    .borrow()
+                    .video_pass()
+                    .snapshot_capture(source_pixels)
+                else {
+                    show_toast("Нет кадра для снимка");
+                    return;
+                };
+                if source_pixels {
+                    (Shot::Raster(capture), "Исходный кадр", "_source")
+                } else {
+                    (Shot::Raster(capture), "Снимок кадра", "")
+                }
             };
-            let label = if source_pixels { "Исходный кадр" } else { "Снимок кадра" };
             let save = move || -> anyhow::Result<PathBuf> {
                 let mut file_name = media::snapshot::snapshot_file_name(Some(&path));
-                if source_pixels && let Some(base) = file_name.strip_suffix(".png") {
-                    file_name = format!("{base}_source.png");
+                if !suffix.is_empty()
+                    && let Some(base) = file_name.strip_suffix(".png")
+                {
+                    file_name = format!("{base}{suffix}.png");
                 }
                 let dirs = media::snapshot::snapshot_dirs(Some(&path));
-                let job = media::snapshot::SnapshotJob {
-                    frame: capture.frame,
-                    crop: capture.crop,
-                    quarters: capture.quarters,
-                    flip_h: capture.flip_h,
-                    flip_v: capture.flip_v,
-                    color: capture.color,
-                    file_name,
+                let png = match shot {
+                    Shot::Raster(capture) => {
+                        let job = media::snapshot::SnapshotJob {
+                            frame: capture.frame,
+                            crop: capture.crop,
+                            quarters: capture.quarters,
+                            flip_h: capture.flip_h,
+                            flip_v: capture.flip_v,
+                            color: capture.color,
+                            file_name,
+                        };
+                        // SAFETY: job owns the captured reference through PNG conversion.
+                        let png = unsafe { media::snapshot::render_snapshot_png(&job) }?;
+                        file_name = job.file_name;
+                        png
+                    }
+                    Shot::Display(rx) => media::snapshot::display_png(rx)?,
                 };
-                // SAFETY: job owns the captured reference through PNG conversion.
-                let png = unsafe { media::snapshot::render_snapshot_png(&job) }?;
-                let saved = media::snapshot::write_png(&png, &job.file_name, &dirs)?;
+                let saved = media::snapshot::write_png(&png, &file_name, &dirs)?;
                 if std::env::var_os("KOMA_NO_CLIPBOARD").is_none() {
                     let _ = crate::clipboard::copy_image_png(&png);
                 }
                 Ok(saved)
             };
-            let worker = std::thread::Builder::new().name("video-png".into()).spawn(save);
+            let worker = std::thread::Builder::new()
+                .name("video-png".into())
+                .spawn(save);
             let mut worker = match worker {
                 Ok(worker) => Some(worker),
                 Err(err) => {
@@ -5406,6 +5450,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 }
             });
         });
+        let raster = Rc::clone(&snapshot);
+        ui.on_video_snapshot(move |original| raster(original, false));
+        ui.on_video_display_shot(move || snapshot(false, true));
     }
 
     // ---- Спектроанализатор аудио ----

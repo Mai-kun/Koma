@@ -695,6 +695,7 @@ export component MainWindow inherits Window {
     callback video-reset-edits();
     callback video-compare-hold(bool);
     callback video-snapshot(bool);
+    callback video-display-shot();
 
     // Есть ли вообще контент (картинка или аудио): для заглушки HUD.
     property <bool> has-media: root.has-image || root.has-audio || root.has-video;
@@ -2322,6 +2323,7 @@ export component MainWindow inherits Window {
         video-crop => { root.video-crop-toggle(); }
         video-color => { root.video-color-open = !root.video-color-open; }
         video-snapshot(source) => root.video-snapshot(source);
+        video-display-shot => root.video-display-shot();
         video-export => ExportPanel.open-panel();
         video-toggle-subs => root.cycle-sub-mode();
         video-cycle-track(audio) => root.cycle-video-track(audio);
@@ -2621,6 +2623,7 @@ export component MainWindow inherits Window {
                 if action == "cycle-sub-mode" { root.cycle-sub-mode(); return accept; }
                 if action == "video-export" { ExportPanel.open-panel(); return accept; }
                 if action == "video-diagnostics" { root.video-stats-open = !root.video-stats-open; return accept; }
+                if action == "snapshot-display" { root.video-display-shot(); return accept; }
                 if action == "snapshot" || action == "snapshot-source" {
                     root.video-snapshot(action == "snapshot-source");
                     return accept;

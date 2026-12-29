@@ -1020,6 +1020,32 @@ fn write_ppm(out: &mut impl Write, w: u32, h: u32, rgba: &[u8]) -> io::Result<()
     out.flush()
 }
 
+pub(crate) type DisplayPixels = anyhow::Result<(u32, u32, Vec<u8>)>;
+pub(crate) const DISPLAY_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct DisplayRequest {
+    serial: u64,
+    requested: Instant,
+    sender: crossbeam_channel::Sender<DisplayPixels>,
+}
+
+impl DisplayRequest {
+    fn read(self, guard: &GlStateGuard<'_>, serial: u64) {
+        if serial != self.serial || self.requested.elapsed() >= DISPLAY_TIMEOUT {
+            return;
+        }
+        let [x, y, w, h] = guard.viewport();
+        // One 8K RGBA8 surface at most. Koma renders at the origin.
+        let result =
+            if x == 0 && y == 0 && w > 0 && h > 0 && i64::from(w) * i64::from(h) <= 8192 * 4320 {
+                guard.read_rgba()
+            } else {
+                Err(anyhow::anyhow!("Размер области видео не поддерживается"))
+            };
+        let _ = self.sender.try_send(result);
+    }
+}
+
 /// Видео-пасс. Живёт в `Renderer` (UI-поток), кадры приходят из очереди
 /// видеосессии.
 pub struct VideoPass {
@@ -1027,6 +1053,7 @@ pub struct VideoPass {
     /// Буфер переупорядочивания кадров (после pull из очереди сессии).
     queue: VecDeque<VideoFrame>,
     current: Option<Current>,
+    display_shot: Option<DisplayRequest>,
     /// pl_gpu, сохранённый при первой загрузке — для уничтожения в Drop.
     gpu: Option<placebo::pl_gpu>,
     /// Кэш текстур планов текущей геометрии: переиспользуется между кадрами
@@ -1104,6 +1131,7 @@ impl VideoPass {
             source: None,
             queue: VecDeque::new(),
             current: None,
+            display_shot: None,
             gpu: None,
             tex_cache: Vec::new(),
             pending_tex: Vec::new(),
@@ -1169,6 +1197,32 @@ impl VideoPass {
 
     pub fn step_resume_pts(&self) -> Option<u64> {
         self.step_resume
+    }
+
+    /// The next successful media draw for this source and seek serial.
+    /// No GL handles or references cross the worker boundary.
+    pub(crate) fn request_display(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Option<Receiver<DisplayPixels>> {
+        let source = self.source.as_ref()?;
+        let serial = source.serial.load(Ordering::Acquire);
+        if path != source.path
+            || self.current.as_ref()?.frame.serial != serial
+            || self
+                .display_shot
+                .as_ref()
+                .is_some_and(|s| s.requested.elapsed() < DISPLAY_TIMEOUT)
+        {
+            return None;
+        }
+        let (sender, receiver) = crossbeam_channel::bounded(1);
+        self.display_shot = Some(DisplayRequest {
+            serial,
+            sender,
+            requested: Instant::now(),
+        });
+        Some(receiver)
     }
 
     /// Захват показанного кадра для снимка: `av_frame_ref` (дёшево, без
@@ -1454,6 +1508,7 @@ impl VideoPass {
     /// Уведомление о seek: сброс локальных `Instant`-часов и монотонности
     /// показа (позиция после seek может быть ниже прежней).
     pub fn on_seek(&mut self) {
+        self.display_shot = None;
         self.audio_deadline = None;
         self.queue.clear();
         self.current = None;
@@ -1472,6 +1527,7 @@ impl VideoPass {
     /// Субтитровый слой тоже сбрасывается: контекст подключается заново на
     /// новой сессии.
     pub fn clear(&mut self) {
+        self.display_shot = None;
         self.source = None;
         self.queue.clear();
         self.current = None;
@@ -1664,6 +1720,8 @@ impl VideoPass {
     /// `BeforeRendering` (GL current). Возвращает `true`, если кадр
     /// отрисован.
     pub fn render(&mut self, ctx: &PlaceboContext, gl: &glow::Context) -> anyhow::Result<bool> {
+        // An unsuccessful or missing draw drops the sender and cancels the save.
+        let shot = self.display_shot.take();
         let t_render = Instant::now();
         let guard = GlStateGuard::new(gl);
         // gpu/шейдеры/ICC до заёма `self.source` (update_* требуют &mut self).
@@ -1930,6 +1988,7 @@ impl VideoPass {
             return Ok(false);
         };
 
+        let rendered_serial = cur.frame.serial;
         let pts_us = cur.frame.pts_us;
 
         // ---- Геометрия правок (снимок значений: «До/После» — без правок) ----
@@ -2024,6 +2083,18 @@ impl VideoPass {
         };
 
         result?;
+        // Both rendering paths have finished (including libass), Slint has
+        // not drawn its captions, controls, dialogs or other overlays yet.
+        if let Some(shot) = shot
+            && rendered_serial == cur_serial
+            && self
+                .source
+                .as_ref()
+                .is_some_and(|s| s.serial.load(Ordering::Acquire) == cur_serial)
+        {
+            tracing::debug!(target:"video", pts_us, serial=cur_serial, vp_w, vp_h, "display PNG readback");
+            shot.read(&guard, cur_serial);
+        }
         if !self.first_displayed {
             self.first_displayed = true;
             tracing::info!(target: "video", pts_us, elapsed_ms = crate::prof::elapsed_ms(), "видео: первый кадр показан");
@@ -3117,6 +3188,28 @@ mod tests {
         assert_eq!(due_index(pts.into_iter(), 319_000), Some(4));
         assert_eq!(due_index(std::iter::empty(), 200), None);
         assert_eq!(due_index([u64::MAX].into_iter(), u64::MAX), Some(0));
+    }
+
+    #[test]
+    fn pending_display_save_cannot_cross_seek_or_source_change() {
+        let mut pass = VideoPass::new();
+        for seek in [true, false] {
+            let (sender, receiver) = crossbeam_channel::bounded(1);
+            pass.display_shot = Some(DisplayRequest {
+                requested: Instant::now(),
+                serial: 1,
+                sender,
+            });
+            if seek {
+                pass.on_seek();
+            } else {
+                pass.clear();
+            }
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(crossbeam_channel::TryRecvError::Disconnected)
+            ));
+        }
     }
 
     #[test]

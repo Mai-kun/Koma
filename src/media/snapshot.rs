@@ -214,6 +214,39 @@ pub unsafe fn render_snapshot_png(job: &SnapshotJob) -> anyhow::Result<Vec<u8>> 
     }
 }
 
+/// This is the live SDR framebuffer after GPU color processing. The GL
+/// backbuffer alpha is not transparency in the saved media composition.
+pub(crate) fn display_png(
+    rx: crossbeam_channel::Receiver<crate::render::video_pass::DisplayPixels>,
+) -> anyhow::Result<Vec<u8>> {
+    use image::ImageEncoder;
+    let (w, h, mut rgba) = rx
+        .recv_timeout(crate::render::video_pass::DISPLAY_TIMEOUT)
+        .map_err(|_| anyhow::anyhow!("Кадр изменился или не отрисован"))??;
+    anyhow::ensure!(
+        w > 0
+            && h > 0
+            && u64::from(w) * u64::from(h) <= 8192 * 4320
+            && rgba.len() == w as usize * h as usize * 4
+    );
+    let stride = w as usize * 4;
+    for y in 0..h as usize / 2 {
+        let (top, bottom) = rgba.split_at_mut((h as usize - 1 - y) * stride);
+        top[y * stride..(y + 1) * stride].swap_with_slice(&mut bottom[..stride]);
+    }
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel[3] = 255;
+    }
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png).write_image(
+        &rgba,
+        w,
+        h,
+        image::ExtendedColorType::Rgba8,
+    )?;
+    Ok(png)
+}
+
 /// Ориентация RGBA8-буфера: поворот CW на `quarters` четверти, затем
 /// отражения отображения (flip_h — зеркало по x, flip_v — по y).
 /// Порядок соответствует `flip(R(q)(frame))` — как в `crop_to_frame`.
@@ -753,6 +786,24 @@ mod integration {
         let (iw, ih) = png_dimensions(&png);
         let (ew, eh) = if crop.is_some() { (h / 2, w) } else { (h, w) };
         assert_eq!((iw, ih), (ew, eh), "размеры PNG после кропа+поворота");
+    }
+
+    #[test]
+    fn display_png_is_top_down_opaque_and_rejects_bad_readback() {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx.try_send(Ok((1, 3, vec![1, 2, 3, 0, 4, 5, 6, 42, 7, 8, 9, 99])))
+            .unwrap();
+        let png = display_png(rx.clone()).unwrap();
+        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(decoded.dimensions(), (1, 3));
+        assert_eq!(
+            decoded.as_raw(),
+            &[7, 8, 9, 255, 4, 5, 6, 255, 1, 2, 3, 255]
+        );
+        tx.try_send(Ok((u32::MAX, u32::MAX, vec![]))).unwrap();
+        assert!(display_png(rx.clone()).is_err());
+        drop(tx);
+        assert!(display_png(rx).is_err());
     }
 
     /// Размеры IHDR PNG (без зависимостей).
