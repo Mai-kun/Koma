@@ -1038,33 +1038,76 @@ impl Drop for VideoSession {
     }
 }
 
-/// PTS кадра в микросекундах относительно старта потока.
-///
-/// Порядок источников строго: `best_effort_timestamp` (FFmpeg сам
-/// восстанавливает показное время из pts/контейнера), затем `frame.pts`.
-/// `pkt_dts` НЕ используется: в потоках с B-кадрами DTS идёт в порядке
-/// декодирования и прыгает назад относительно показа — синхронизация по
-/// нему «отматывала» бы видео. `pkt_timebase` контекста = time_base потока
-/// (выставляется при открытии и после отката HW->SW).
-unsafe fn frame_pts_us(frame: *const av::AVFrame, time_base: av::AVRational, base_us: i64) -> u64 {
-    unsafe {
-        let f = &*frame;
-        let p = if f.best_effort_timestamp != AV_NOPTS_VALUE {
-            f.best_effort_timestamp
-        } else if f.pts != AV_NOPTS_VALUE {
-            f.pts
+/// End of the previous *displayed-order* decoder frame, in stream ticks.
+/// MPEG-PS can omit the last PTS and the decoder has no next packet at
+/// drain. Never use packet DTS for presentation, especially with B-frames.
+#[derive(Default)]
+struct PresentationTime {
+    next: Option<i64>,
+}
+
+impl PresentationTime {
+    fn ticks(&mut self, best: i64, pts: i64, duration: i64) -> Option<i64> {
+        let current = if best != AV_NOPTS_VALUE {
+            best
+        } else if pts != AV_NOPTS_VALUE {
+            pts
         } else {
-            0
+            self.next?
         };
-        let us = av::av_rescale_q(
-            p,
-            time_base,
-            av::AVRational {
-                num: 1,
-                den: 1_000_000,
-            },
-        );
+        // Without a usable duration hold the last timestamp. Do not invent
+        // a cadence or clamp later explicit timestamps to the prediction.
+        self.next = Some(current.checked_add(duration.max(0)).unwrap_or(current));
+        Some(current)
+    }
+
+    fn frame_us(&mut self, f: &av::AVFrame, time_base: av::AVRational, base_us: i64) -> u64 {
+        let Some(ticks) = self.ticks(f.best_effort_timestamp, f.pts, f.duration) else {
+            return 0;
+        };
+        // SAFETY: pkt_timebase on both the initial and fallback decoder is
+        // the stream time base. Rescale once after adding the duration.
+        let us = unsafe { av::av_rescale_q(ticks, time_base, AV_US) };
         us.saturating_sub(base_us).max(0) as u64
+    }
+}
+
+/// MPEG-PS and TS can land on a non-key packet even with BACKWARD, and
+/// FLV may have no seek index. Remember only observed random-access points
+/// from this open input. The first is retained for rewind on long files.
+#[derive(Default)]
+struct SeekAnchors(VecDeque<(i64, i64)>);
+
+impl SeekAnchors {
+    fn record(&mut self, pts: i64, dts: i64) {
+        if pts == AV_NOPTS_VALUE || dts == AV_NOPTS_VALUE || dts > pts {
+            return;
+        }
+        if self.0.contains(&(pts, dts)) {
+            return;
+        }
+        if self.0.len() == 32 {
+            self.0.remove(1);
+        }
+        self.0.push_back((pts, dts));
+    }
+
+    fn seek_ticks(&self, target: i64, limit: i64) -> i64 {
+        // Keep extra preroll within the interleave/reorder allowance of a
+        // paused audio queue. Do not scan from the start on a distant seek.
+        let Some(&(_, dts)) = self
+            .0
+            .iter()
+            .filter(|&&(pts, _)| pts <= target)
+            .max_by_key(|&&(pts, _)| pts)
+        else {
+            return target;
+        };
+        if target.saturating_sub(dts) <= limit {
+            dts
+        } else {
+            target
+        }
     }
 }
 
@@ -1187,6 +1230,7 @@ fn video_thread(
     // кадры в монотонном PTS-порядке; регрессия без нового поколения (seek)
     // — аномалия контейнера/декодера, источник «отмоток» и дёрганого темпа.
     let mut last_pts_us: Option<u64> = None;
+    let mut presentation = PresentationTime::default();
 
     // Откат на программный декодер: пересоздать контекст из копии параметров.
     macro_rules! fallback_to_sw {
@@ -1203,6 +1247,7 @@ fn video_thread(
             // нельзя — пропуск до ближайшего ключевого кадра.
             replay = std::mem::take(&mut recovery.packets);
             replay_until = last_pts_us;
+            presentation = PresentationTime::default();
             await_keyframe = replay.is_empty();
             skipped_pkts = 0;
             // SAFETY: codec_params — валидная копия параметров потока.
@@ -1249,7 +1294,7 @@ fn video_thread(
                         // SAFETY: the decoder returned an owned frame. On a
                         // hardware frame read the timestamp before transfer.
                         let pts_us = unsafe {
-                            frame_pts_us(owned_frame.as_ptr(), time_base, base_us)
+                            presentation.frame_us(&*owned_frame.as_ptr(), time_base, base_us)
                         };
                         // Keep a recovery GOP while simulating a device. From
                         // the loss point on, real transfer of the software
@@ -1414,6 +1459,7 @@ fn video_thread(
                     pkts_since_frame = 0;
                     await_keyframe = false;
                     last_pts_us = None;
+                    presentation = PresentationTime::default();
                     recovery.packets.clear();
                     replay_until = None;
                     // SAFETY: эксклюзивный доступ к контексту.
@@ -1511,6 +1557,7 @@ fn video_thread(
                     recovery.packets.clear();
                     my_serial = generation;
                     last_pts_us = None;
+                    presentation = PresentationTime::default();
                     replay_until = None;
                     unsafe { av::avcodec_flush_buffers(codec.as_mut_ptr()) };
                 }
@@ -2079,6 +2126,10 @@ fn demux_thread(
     let mut just_seeked = false;
     // Staging видеопакетов при полном канале (развязка с аудио — см. ниже).
     let mut video_staging: VecDeque<OwnedPacket> = VecDeque::new();
+    // SAFETY: avformat_open_input selected a demuxer with a static name.
+    let demuxer = unsafe { CStr::from_ptr((*(*fmt.as_ptr()).iformat).name) };
+    let mut anchors =
+        matches!(demuxer.to_bytes(), b"mpeg" | b"mpegts" | b"flv").then(SeekAnchors::default);
     // Never stamp packets read before av_seek_frame with the new generation.
     let mut generation = 0;
     while !quit.load(Ordering::Relaxed) {
@@ -2112,10 +2163,15 @@ fn demux_thread(
                     },
                     (*stream).time_base,
                 );
+                // Only change where decoding begins. The player still
+                // selects frames and trims audio at the requested time.
+                let seek_ts = anchors.as_ref().map_or(ts, |a| {
+                    a.seek_ticks(ts, av::av_rescale_q(1_000_000, AV_US, (*stream).time_base))
+                });
                 seek_code = av::av_seek_frame(
                     fmt.as_mut_ptr(),
                     parts.video_index as i32,
-                    ts,
+                    seek_ts,
                     av::AVSEEK_FLAG_BACKWARD,
                 );
                 if seek_code < 0 {
@@ -2208,6 +2264,16 @@ fn demux_thread(
         // SAFETY: чтение индекса валидного пакета.
         let idx = unsafe { (*pkt.as_mut_ptr()).stream_index } as usize;
         if idx == parts.video_index {
+            if let Some(anchors) = &mut anchors {
+                // SAFETY: this thread still owns the successfully read packet.
+                let p = unsafe { &*pkt.as_ptr() };
+                // In MPEG-PS a key picture may begin inside an earlier
+                // packet. Seeking directly to that DTS loses the PES
+                // header and timestamp. Keep the preceding addressable key.
+                if p.flags & av::AV_PKT_FLAG_KEY != 0 && p.pos >= 0 {
+                    anchors.record(p.pts, p.dts);
+                }
+            }
             if just_seeked {
                 just_seeked = false;
                 // SAFETY: чтение штампов валидного пакета.
@@ -3041,6 +3107,90 @@ mod tests {
         finish_workers(Some(opener)).unwrap();
         received.try_recv().expect("decoder joined");
         assert!(WORKERS.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn drained_picture_uses_previous_duration_only_for_missing_pts() {
+        let missing = AV_NOPTS_VALUE;
+        let mut clock = PresentationTime::default();
+        assert_eq!(clock.ticks(missing, missing, 3600), None);
+        assert_eq!(clock.ticks(131400, missing, 3600), Some(131400));
+        assert_eq!(clock.ticks(missing, missing, 3600), Some(135000));
+        // Explicit VFR times, including regressions, remain observable.
+        assert_eq!(clock.ticks(132000, 133000, 500), Some(132000));
+        assert_eq!(clock.ticks(missing, missing, 0), Some(132500));
+        assert_eq!(clock.ticks(missing, missing, 0), Some(132500));
+        assert_eq!(clock.ticks(missing, -10, 4), Some(-10));
+        assert_eq!(clock.ticks(missing, missing, 5), Some(-6));
+    }
+
+    #[test]
+    fn seek_uses_only_nearby_preceding_observed_key_packets() {
+        let mut anchors = SeekAnchors::default();
+        anchors.record(48600, 45000);
+        anchors.record(84600, 81000);
+        anchors.record(48600, AV_NOPTS_VALUE);
+        assert_eq!(anchors.seek_ticks(48600, 90000), 45000);
+        assert_eq!(anchors.seek_ticks(84600, 90000), 81000);
+        assert_eq!(anchors.seek_ticks(84599, 90000), 45000);
+        assert_eq!(anchors.seek_ticks(200000, 90000), 200000);
+        for i in 1..100 {
+            anchors.record(i * 90000, i * 90000);
+        }
+        assert_eq!(anchors.0.len(), 32);
+        assert_eq!(anchors.seek_ticks(48600, 90000), 45000);
+    }
+
+    #[test]
+    #[ignore = "KOMA_REPRO_FILE: 25-frame 25 fps MPEG-PS/VOB or FLV fixture"]
+    fn koma_short_video_drain_and_rewind() {
+        let _workers = fixture_workers();
+        let path = std::env::var("KOMA_REPRO_FILE").expect("KOMA_REPRO_FILE");
+        let session = VideoSession::open(
+            Path::new(&path),
+            48_000,
+            VideoOpenOptions {
+                hwaccel: std::env::var_os("KOMA_DECODER_SW").is_none(),
+                audio_pref: Some(None),
+                ..Default::default()
+            },
+        )
+        .expect("open fixture");
+        for target in [
+            None,
+            Some(0),
+            Some(480_000),
+            Some(0),
+            Some(800_000),
+            Some(0),
+        ] {
+            if let Some(target) = target {
+                session.seek(160_000);
+                session.seek(target);
+            }
+            let serial = session.serial.load(Ordering::Acquire);
+            let mut actual = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let msg = session
+                    .frame_rx
+                    .recv_deadline(deadline)
+                    .unwrap_or_else(|e| panic!("{serial}: {e}: {:?}", session.take_error()));
+                match msg {
+                    FrameMsg::Frame(frame) if frame.serial == serial => actual.push(frame.pts_us),
+                    FrameMsg::Eof(s) if s == serial => break,
+                    _ => {}
+                }
+            }
+            eprintln!("serial={serial} target={target:?} frames={actual:?}");
+            let start = target.unwrap_or(0);
+            actual.retain(|&t| t >= start);
+            assert_eq!(
+                actual,
+                (start..1_000_000).step_by(40_000).collect::<Vec<_>>()
+            );
+            assert!(session.take_error().is_none());
+        }
     }
 
     #[test]
