@@ -108,7 +108,7 @@ fn frame_color_space(hdr: bool) -> placebo::pl_color_space {
 
 /// Bound encoded input and a single packed frame independently. This is
 /// not a process-wide memory limit (planes and previews also need storage).
-const MAX_IMAGE_BYTES: usize = 1 << 30;
+pub(super) const MAX_IMAGE_BYTES: usize = 1 << 30;
 
 fn interleave_rgba<T: Copy + Default + 'static>(
     img: &zune_image::image::Image,
@@ -141,6 +141,8 @@ fn interleave_rgba<T: Copy + Default + 'static>(
 /// диска не касается.
 #[derive(Debug, Clone, Default)]
 pub struct ImageMeta {
+    /// Duration of the first frame if this source supports animated playback.
+    pub(crate) animation_delay: Option<Duration>,
     /// Цветовая модель источника: «RGB», «RGBA», «Grayscale», …
     pub channels: String,
     /// Есть ли альфа-канал у источника.
@@ -380,9 +382,17 @@ pub fn decode_image_file(path: &Path) -> anyhow::Result<DecodedImage> {
     drop(bytes);
     decoded.file_version = version;
     decoded.file_size = file_size;
-    decoded.format = format_name(&ext);
+    if decoded.format.is_empty() {
+        decoded.format = format_name(&ext);
+    }
     decoded.exif = exif;
-    decoded.meta.signature = signature;
+    // The animation signature must never satisfy the single-image
+    // direct-save check for a PNG or WebP source.
+    decoded.meta.signature = if decoded.meta.animation_delay.is_some() {
+        decoded.format.clone()
+    } else {
+        signature
+    };
     decoded.meta.mtime = mtime;
     let dec_dur = t_dec.elapsed();
 
@@ -414,7 +424,10 @@ pub const PROXY_MAX_SIDE: u32 = 2560;
 /// Для изображений ≤2560px возвращает исходный кадр без лишних аллокаций.
 pub fn make_proxy_image(mut decoded: DecodedImage) -> DecodedImage {
     let (w, h) = (decoded.width, decoded.height);
-    if w.max(h) <= PROXY_MAX_SIDE || matches!(decoded.pixels.as_ref(), Pixels::F32(_)) {
+    if decoded.meta.animation_delay.is_some()
+        || w.max(h) <= PROXY_MAX_SIDE
+        || matches!(decoded.pixels.as_ref(), Pixels::F32(_))
+    {
         return decoded;
     }
     let scale = PROXY_MAX_SIDE as f32 / w.max(h) as f32;
@@ -492,6 +505,43 @@ fn check_frame_size(
     Ok(())
 }
 
+/// Validate the packed RGBA contract before a codec hands its buffer to the renderer.
+pub(crate) fn from_pixels(
+    label: &str,
+    width: u32,
+    height: u32,
+    pixels: Pixels,
+    format: &str,
+    alpha: bool,
+) -> anyhow::Result<DecodedImage> {
+    use zune_core::bit_depth::BitDepth;
+    let (samples, depth) = match &pixels {
+        Pixels::U8(v) => (v.len(), BitDepth::Eight),
+        Pixels::U16(v) => (v.len(), BitDepth::Sixteen),
+        Pixels::F32(v) => (v.len(), BitDepth::Float32),
+    };
+    check_frame_size(width as usize, height as usize, depth)?;
+    anyhow::ensure!(
+        samples == width as usize * height as usize * 4,
+        "Неверная длина растра {format}"
+    );
+    Ok(DecodedImage {
+        path: label.into(),
+        width,
+        height,
+        pixels: Arc::new(pixels),
+        hdr: depth == BitDepth::Float32,
+        format: format.into(),
+        bit_depth: source_depth_bits(depth),
+        meta: ImageMeta {
+            channels: if alpha { "RGBA" } else { "RGB" }.into(),
+            alpha,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
 fn decode_raster(bytes: &[u8], label: &str) -> anyhow::Result<DecodedImage> {
     use zune_core::bytestream::ZCursor;
     use zune_image::codecs::ImageFormat;
@@ -500,6 +550,16 @@ fn decode_raster(bytes: &[u8], label: &str) -> anyhow::Result<DecodedImage> {
         bytes.len() <= MAX_IMAGE_BYTES,
         "Файл изображения превышает 1 ГиБ"
     );
+    if let Some(decoded) = crate::animation::first_frame(bytes, label)? {
+        return Ok(decoded);
+    }
+    if let Some(decoded) = super::stills::decode(bytes, label)? {
+        return Ok(decoded);
+    }
+    #[cfg(windows)]
+    if let Some(decoded) = super::wic::decode(bytes, label)? {
+        return Ok(decoded);
+    }
     let options = zune_core::options::DecoderOptions::default()
         .set_max_width(1 << 24)
         .set_max_height(1 << 24)
@@ -566,7 +626,7 @@ fn decode_raster(bytes: &[u8], label: &str) -> anyhow::Result<DecodedImage> {
     Ok(decoded)
 }
 
-fn apply_exif_orientation(decoded: &mut DecodedImage, value: u16) {
+pub(crate) fn apply_exif_orientation(decoded: &mut DecodedImage, value: u16) {
     // Orientation applies vertical reflection before clockwise quarter turns.
     let (quarter_turns, flip_v) = match value {
         2 => (2, true),
@@ -645,6 +705,7 @@ fn image_to_decoded(
             icc_name,
             mtime: String::new(),
             signature: String::new(),
+            animation_delay: None,
         },
         bg_thumb: None,
         hist_thumb: None,
@@ -702,7 +763,13 @@ fn format_mtime(t: std::time::SystemTime) -> String {
 
 /// Формат по сигнатуре файла (magic bytes) - для сверки с расширением.
 fn sniff_signature(bytes: &[u8]) -> &'static str {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+    #[cfg(windows)]
+    if let Some(name) = super::wic::detect(bytes) {
+        return name;
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "GIF"
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         "PNG"
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         "JPEG"
@@ -710,6 +777,8 @@ fn sniff_signature(bytes: &[u8]) -> &'static str {
         "WebP"
     } else if bytes.starts_with(b"\x00\x00\x00\x0CJXL") || bytes.starts_with(&[0xFF, 0x0A]) {
         "JPEG XL"
+    } else if bytes.starts_with(b"\0\0\x01\0") {
+        "ICO"
     } else if bytes.starts_with(b"BM") {
         "BMP"
     } else if bytes.starts_with(b"qoif") {
@@ -721,7 +790,7 @@ fn sniff_signature(bytes: &[u8]) -> &'static str {
     } else if bytes.first() == Some(&b'P')
         && bytes
             .get(1)
-            .is_some_and(|c| matches!(c, b'5'..=b'7' | b'f' | b'F'))
+            .is_some_and(|c| matches!(c, b'1'..=b'7' | b'f' | b'F'))
     {
         "Netpbm"
     } else {
@@ -731,7 +800,7 @@ fn sniff_signature(bytes: &[u8]) -> &'static str {
 
 /// Размытая миниатюра фона из декодированных пикселей (рабочий поток).
 /// HDR/16-бит приводятся к 8 битам - фон не требует точности.
-fn make_bg_thumb(pixels: &Pixels, width: u32, height: u32) -> Option<Arc<BgThumb>> {
+pub(crate) fn make_bg_thumb(pixels: &Pixels, width: u32, height: u32) -> Option<Arc<BgThumb>> {
     let rgba = match pixels {
         Pixels::U8(v) => std::borrow::Cow::Borrowed(v),
         other => std::borrow::Cow::Owned(other.to_rgba8()),
@@ -751,7 +820,7 @@ fn make_bg_thumb(pixels: &Pixels, width: u32, height: u32) -> Option<Arc<BgThumb
 
 /// Чистая миниатюра гистограммы ≤256px (рабочий поток, без блюра -
 /// гистограмма и пипетка должны видеть реальные тона).
-fn make_hist_thumb(pixels: &Pixels, width: u32, height: u32) -> Option<Arc<HistThumb>> {
+pub(crate) fn make_hist_thumb(pixels: &Pixels, width: u32, height: u32) -> Option<Arc<HistThumb>> {
     let rgba = match pixels {
         Pixels::U8(v) => std::borrow::Cow::Borrowed(v),
         other => std::borrow::Cow::Owned(other.to_rgba8()),
@@ -989,6 +1058,24 @@ impl ImagePass {
         // Release the previous textures in render() with a current context.
         self.pending = Some(img);
         self.reset_edit_state();
+    }
+
+    /// Change the canvas without resetting the viewport. Invalidate the
+    /// texture key only. ensure_uploaded releases old textures while current.
+    pub(crate) fn animation_frame(&mut self, frame: &DecodedImage) {
+        let Some(img) = self.active_or_pending_mut() else {
+            return;
+        };
+        if img.meta.animation_delay.is_none()
+            || img.baked
+            || (img.width, img.height) != (frame.width, frame.height)
+        {
+            return;
+        }
+        img.pixels = frame.pixels.clone();
+        self.hist_thumb = frame.hist_thumb.clone();
+        self.bg_thumb = frame.bg_thumb.clone();
+        self.uploaded_key = None;
     }
 
     // ---- Фон и стеклянные панели (UI-поток) ----

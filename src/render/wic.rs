@@ -1,0 +1,361 @@
+//! Worker-only Windows still decoding. Open a specific installed decoder
+//! over the already bounded file snapshot, never by reopening its path.
+
+use super::image_pass::{DecodedImage, Pixels, apply_exif_orientation, from_pixels};
+use crate::media::exif;
+use anyhow::{Context, Result, ensure};
+use std::ptr::null;
+use windows::Win32::{
+    Foundation::RPC_E_CHANGED_MODE,
+    Graphics::Imaging::*,
+    System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    },
+};
+
+pub(super) fn detect(bytes: &[u8]) -> Option<&'static str> {
+    if exif::is_tiff(bytes) {
+        return Some("TIFF");
+    }
+    if bytes.get(4..8)? != b"ftyp" {
+        return None;
+    }
+    match bytes.get(8..12)? {
+        b"avif" => Some("AVIF"),
+        b"heic" | b"heix" => Some("HEIC"),
+        b"mif1" => Some("HEIF"),
+        _ => None,
+    }
+}
+
+struct Apartment;
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        // SAFETY: exactly one matching successful CoInitializeEx on this thread.
+        unsafe { CoUninitialize() };
+    }
+}
+
+fn dimensions(width: u32, height: u32, wide: bool) -> Result<usize> {
+    // Leave room for the codec's own buffers and for a possible orientation bake.
+    let pixels = u64::from(width) * u64::from(height);
+    ensure!(
+        width != 0
+            && height != 0
+            && width.max(height) <= 65_535
+            && pixels <= (256 << 20) / if wide { 8 } else { 4 },
+        "Размер изображения превышает предел декодера Windows"
+    );
+    Ok(pixels as usize * 4)
+}
+
+// On some systems the HEIF decoder returns opaque BGR8 even for a 10-bit
+// or transparent AVIF. Inspect only item properties, never the compressed
+// image. Check all items conservatively, including auxiliary images.
+fn check_heif(bytes: &[u8], wide: bool, alpha: bool) -> Result<()> {
+    fn properties(
+        mut data: &[u8],
+        depth: u8,
+        budget: &mut usize,
+        wide: bool,
+        alpha: bool,
+    ) -> Result<()> {
+        const BAD: &str = "Некорректные метаданные HEIF";
+        while !data.is_empty() {
+            *budget = budget.checked_sub(1).context(BAD)?;
+            let head = data.first_chunk::<8>().context(BAD)?;
+            let kind = &head[4..];
+            let (start, end) = match u32::from_be_bytes(head[..4].try_into()?) {
+                0 => (8, data.len()),
+                1 => (
+                    16,
+                    usize::try_from(u64::from_be_bytes(
+                        data.get(8..16).context(BAD)?.try_into()?,
+                    ))?,
+                ),
+                n => (8, n as usize),
+            };
+            let payload = data.get(start..end).context(BAD)?;
+            data = &data[end..];
+            match (depth, kind) {
+                (0, b"meta") => properties(payload.get(4..).context(BAD)?, 1, budget, wide, alpha)?,
+                (1, b"iprp") | (2, b"ipco") => properties(payload, depth + 1, budget, wide, alpha)?,
+                (3, b"auxC") if !alpha => {
+                    let name = payload
+                        .get(4..)
+                        .context(BAD)?
+                        .split(|&b| b == 0)
+                        .next()
+                        .context(BAD)?;
+                    ensure!(
+                        !name.ends_with(b":alpha") && !name.ends_with(b":auxid:1"),
+                        "Декодер Windows не передаёт прозрачность HEIF"
+                    );
+                }
+                (3, _) if !wide => {
+                    let high = match kind {
+                        b"pixi" => {
+                            let samples = payload.get(5..).context(BAD)?;
+                            ensure!(samples.len() == usize::from(payload[4]), BAD);
+                            samples.iter().any(|&v| v > 8)
+                        }
+                        b"av1C" => payload.get(2).context(BAD)? & 0x40 != 0,
+                        b"hvcC" => payload.get(17..19).context(BAD)?.iter().any(|v| v & 7 != 0),
+                        _ => false,
+                    };
+                    ensure!(!high, "Декодер Windows снижает глубину цвета HEIF до 8 бит");
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    properties(bytes, 0, &mut 2048, wide, alpha)
+}
+
+fn profile_name(factory: &IWICImagingFactory, frame: &IWICBitmapFrameDecode) -> Option<String> {
+    // SAFETY: optional metadata only. Both COM objects belong to this worker.
+    unsafe {
+        let mut count = 0;
+        let context = factory.CreateColorContext().ok()?;
+        let mut contexts = [Some(context)];
+        frame.GetColorContexts(&mut contexts, &mut count).ok()?;
+        let profile = contexts[0].as_ref()?;
+        if count != 1 || profile.GetType().ok()? != WICColorContextProfile {
+            return None;
+        }
+        let mut len = 0;
+        profile.GetProfileBytes(&mut [], &mut len).ok()?;
+        if !(132..=4_194_304).contains(&len) {
+            return None;
+        }
+        let mut data = vec![0; len as usize];
+        profile.GetProfileBytes(&mut data, &mut len).ok()?;
+        exif::icc_profile_name(data.get(..len as usize)?)
+    }
+}
+
+pub(super) fn decode(bytes: &[u8], label: &str) -> Result<Option<DecodedImage>> {
+    let Some(format) = detect(bytes) else {
+        return Ok(None);
+    };
+    ensure!(bytes.len() <= 1 << 30, "Файл изображения превышает 1 ГиБ");
+    let (class, hint) = match format {
+        "TIFF" => (CLSID_WICTiffDecoder, "Проверьте файл TIFF и тип сжатия"),
+        "AVIF" => (
+            CLSID_WICHeifDecoder,
+            "Проверьте файл AVIF и наличие расширений HEIF и AV1 в Windows",
+        ),
+        _ => (
+            CLSID_WICHeifDecoder,
+            "Проверьте файл HEIF и наличие расширений HEIF и HEVC в Windows",
+        ),
+    };
+    // A worker might already have a different COM apartment. Never change
+    // that apartment or balance an initialization owned by another caller.
+    let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _apartment = if init == RPC_E_CHANGED_MODE {
+        None
+    } else {
+        init.ok()?;
+        Some(Apartment)
+    };
+    // SAFETY: all interfaces are local and dropped before the worker's
+    // apartment and the immutable input. Only the decoder reads this stream.
+    let (factory, frame) = unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let stream = factory.CreateStream()?;
+        stream.InitializeFromMemory(bytes)?;
+        let decoder: IWICBitmapDecoder =
+            CoCreateInstance(&class, None, CLSCTX_INPROC_SERVER).context(hint)?;
+        decoder
+            .Initialize(&stream, WICDecodeMetadataCacheOnDemand)
+            .context(hint)?;
+        // First TIFF page only. Avoid ambiguous image collections and
+        // sequences where frame zero may not be the requested primary item.
+        if format != "TIFF" {
+            ensure!(
+                decoder.GetFrameCount().context(hint)? == 1,
+                "Поддерживается только один снимок {format}"
+            );
+        }
+        let frame = decoder.GetFrame(0).context(hint)?;
+        (factory, frame)
+    };
+    let (mut width, mut height) = (0, 0);
+    // SAFETY: frame is live and pointers refer to writable local integers.
+    let src = unsafe {
+        frame.GetSize(&mut width, &mut height).context(hint)?;
+        frame.GetPixelFormat().context(hint)?
+    };
+    #[expect(non_upper_case_globals, reason = "WIC GUID names from windows-rs")]
+    let (wide, alpha) = match src {
+        GUID_WICPixelFormat16bppGray
+        | GUID_WICPixelFormat48bppRGB
+        | GUID_WICPixelFormat48bppBGR
+        | GUID_WICPixelFormat64bppRGB => (true, false),
+        GUID_WICPixelFormat64bppBGRA
+        | GUID_WICPixelFormat64bppRGBA
+        | GUID_WICPixelFormat64bppPRGBA
+        | GUID_WICPixelFormat64bppPBGRA => (true, true),
+        GUID_WICPixelFormatBlackWhite
+        | GUID_WICPixelFormat2bppGray
+        | GUID_WICPixelFormat4bppGray
+        | GUID_WICPixelFormat8bppGray
+        | GUID_WICPixelFormat1bppIndexed
+        | GUID_WICPixelFormat2bppIndexed
+        | GUID_WICPixelFormat4bppIndexed
+        | GUID_WICPixelFormat8bppIndexed
+        | GUID_WICPixelFormat24bppBGR
+        | GUID_WICPixelFormat24bppRGB
+        | GUID_WICPixelFormat32bppBGR
+        | GUID_WICPixelFormat32bppRGB => (false, false),
+        GUID_WICPixelFormat32bppBGRA
+        | GUID_WICPixelFormat32bppRGBA
+        | GUID_WICPixelFormat32bppPBGRA
+        | GUID_WICPixelFormat32bppPRGBA => (false, true),
+        _ => anyhow::bail!(
+            "{format}: неподдерживаемая глубина или цветовая модель Windows ({src:?})"
+        ),
+    };
+    if format != "TIFF" {
+        check_heif(bytes, wide, alpha)?;
+    }
+    let count = dimensions(width, height, wide)?;
+    let dst = if wide {
+        GUID_WICPixelFormat64bppRGBA
+    } else {
+        GUID_WICPixelFormat32bppRGBA
+    };
+    // SAFETY: output size, stride and byte count fit WIC's UINT arguments.
+    // A u16 buffer has no padding and all output bit patterns are valid.
+    let pixels = unsafe {
+        let converter = factory.CreateFormatConverter()?;
+        let gray16 = src == GUID_WICPixelFormat16bppGray;
+        if !gray16 {
+            converter
+                .Initialize(
+                    &frame,
+                    &dst,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .context("Windows не может преобразовать изображение в RGBA")?;
+        }
+        if wide {
+            let mut data = Vec::<u16>::new();
+            data.try_reserve_exact(count)?;
+            data.resize(count, 0);
+            let raw = std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<u8>(), count * 2);
+            if gray16 {
+                // WIC's Gray16 -> RGBA64 converter can round low bits. Expand
+                // native grayscale in place, backwards to preserve unread samples.
+                frame
+                    .CopyPixels(null(), width * 2, &mut raw[..count / 2])
+                    .context(hint)?;
+                for i in (0..count / 4).rev() {
+                    let v = data[i];
+                    data[4 * i..][..4].copy_from_slice(&[v, v, v, u16::MAX]);
+                }
+            } else {
+                converter.CopyPixels(null(), width * 8, raw).context(hint)?;
+            }
+            Pixels::U16(data)
+        } else {
+            let mut data = Vec::new();
+            data.try_reserve_exact(count)?;
+            data.resize(count, 0);
+            converter
+                .CopyPixels(null(), width * 4, &mut data)
+                .context(hint)?;
+            Pixels::U8(data)
+        }
+    };
+    let mut image = from_pixels(label, width, height, pixels, format, alpha)?;
+    image.meta.icc_name = profile_name(&factory, &frame);
+    // HEIF item transforms are the decoder's responsibility. TIFF orientation
+    // belongs to the primary IFD, before proxy, histogram and thumbnail creation.
+    if format == "TIFF"
+        && let Some(value) = exif::orientation(bytes)
+    {
+        apply_exif_orientation(&mut image, value);
+    }
+    tracing::info!(target:"render", format, width, height, ?src, wide, alpha, "WIC image decoded");
+    Ok(Some(image))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_generic_mp4_or_multi_image_route() {
+        assert_eq!(detect(b"\0\0\0\x10ftypmp42"), None);
+        assert_eq!(detect(b"\0\0\0\x10ftypavis"), None);
+        assert_eq!(detect(b"\0\0\0\x10ftypavif"), Some("AVIF"));
+        assert_eq!(detect(b"\0\0\0\x10ftypheic"), Some("HEIC"));
+        assert_eq!(detect(b"\0\0\0\x10ftypmif1"), Some("HEIF"));
+        assert!(dimensions(0, 1, false).is_err());
+        assert!(dimensions(u32::MAX, u32::MAX, true).is_err());
+        assert!(dimensions(8192, 8192, true).is_err());
+    }
+
+    #[test]
+    fn reject_silent_loss_of_depth_or_alpha_and_invalid_boxes() {
+        let mut bytes = b"\0\0\0\0meta\0\0\0\0\0\0\0\0iprp\0\0\0\0ipco".to_vec();
+        let base = bytes.len();
+        bytes.extend_from_slice(b"\0\0\0\0pixi\0\0\0\0\x03\x0a\x0a\x0a");
+        assert!(check_heif(&bytes, false, false).is_err());
+        assert!(check_heif(&bytes, true, false).is_ok());
+        bytes.truncate(base);
+        bytes.extend_from_slice(
+            b"\0\0\0\0auxC\0\0\0\0urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\0",
+        );
+        assert!(check_heif(&bytes, false, false).is_err());
+        assert!(check_heif(&bytes, false, true).is_ok());
+        for bad in [
+            b"\0\0\0\x03meta",
+            b"\0\0\0\x01meta",
+            b"\xff\xff\xff\xffmeta",
+        ] {
+            assert!(check_heif(bad, false, false).is_err());
+        }
+    }
+
+    #[test]
+    fn gray16_samples_survive_wic_and_single_orientation_bake() {
+        // A 2x1 uncompressed BlackIsZero TIFF with orientation 6.
+        let entries = [
+            (256u16, 4u16, 2u32),
+            (257, 4, 1),
+            (258, 3, 16),
+            (259, 3, 1),
+            (262, 3, 1),
+            (273, 4, 134),
+            (274, 3, 6),
+            (277, 3, 1),
+            (278, 4, 1),
+            (279, 4, 4),
+        ];
+        let mut file = b"II*\0\x08\0\0\0\x0a\0".to_vec();
+        for (tag, kind, value) in entries {
+            file.extend_from_slice(&tag.to_le_bytes());
+            file.extend_from_slice(&kind.to_le_bytes());
+            file.extend_from_slice(&1u32.to_le_bytes());
+            file.extend_from_slice(&value.to_le_bytes());
+        }
+        file.extend_from_slice(&[0, 0, 0, 0, 0xb1, 2, 0xfe, 0xff]);
+        let image = decode(&file, "fixture").unwrap().unwrap();
+        assert_eq!((image.width, image.height, image.bit_depth), (1, 2, 16));
+        let Pixels::U16(data) = image.pixels.as_ref() else {
+            panic!("truncated gray TIFF")
+        };
+        assert_eq!(data, &[689, 689, 689, 65535, 65534, 65534, 65534, 65535]);
+        assert!(decode(&file[..12], "truncated").is_err());
+    }
+}

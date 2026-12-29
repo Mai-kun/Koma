@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod animation;
 #[cfg(windows)]
 mod associations;
 mod audio;
@@ -1435,6 +1436,12 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     let fs_busy = Rc::new(Cell::new(false));
     let editor =
         image_editor::ImageEditor::new(Rc::clone(&renderer), ui.as_weak(), Rc::clone(&fs_busy));
+    animation::install(
+        &ui,
+        renderer.clone(),
+        editor.clone(),
+        image_generation.clone(),
+    );
     // Плейлист объявлен до poll-цикла: готовые сканы из фонового потока
     // применяются в poll/audio_poll (см. spawn_playlist_scan).
     let playlist: Rc<RefCell<router::Playlist>> =
@@ -1704,6 +1711,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let Some(ui) = ui.upgrade() else { return };
             previous.borrow_mut().take();
             let is_cover = img.path == "cover-art";
+            let animated = !is_cover && img.meta.animation_delay.is_some();
             let is_proxy = img.is_proxy;
             if is_cover {
                 let rgba = match img.pixels.as_ref() {
@@ -1727,6 +1735,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             }
             ui.set_status_text(String::new().into());
             renderer.borrow_mut().image_pass_mut().set_decoded(img);
+            if animated {
+                ui.invoke_animation_source(true);
+            }
             if !is_cover {
                 editor.borrow_mut().on_image_loaded();
                 spawn_prefetch(&prefetch_cache, &playlist, &current_media, &first_frame);
@@ -1830,6 +1841,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                                 .image_pass_mut()
                                 .restore_edit(snapshot);
                             editor.borrow_mut().on_image_loaded();
+                            ui.invoke_animation_source(true);
                             scan(path);
                             ui.window().request_redraw();
                         } else if ui.get_media_mode() == 1 {
@@ -1975,6 +1987,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let t0 = Instant::now();
             let t_ui0 = Instant::now();
             image_generation.fetch_add(1, Ordering::SeqCst);
+            if let Some(ui) = ui.upgrade() {
+                ui.invoke_animation_source(false);
+            }
             upgrade.stop();
             if previous.borrow().is_none() && !editor.borrow().is_dirty() {
                 *previous.borrow_mut() = renderer.borrow().image_pass().edit_snapshot();
@@ -2548,6 +2563,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             profile.checkpoint(player.borrow().position_us());
             pending.set(kind == Some(router::MediaKind::Audio));
             generation.fetch_add(1, Ordering::SeqCst);
+            ui.invoke_animation_source(false);
             audio::waveform::cancel_waveform();
             *history.borrow_mut() = Default::default();
             ui.set_settings_open(false);
@@ -3684,6 +3700,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         thumbs.borrow_mut().remove(&old);
                         match result {
                             Ok(_) => {
+                                ui.invoke_animation_source(false);
                                 editor.borrow_mut().reset_for_new_file();
                                 renderer.borrow_mut().clear_image();
                                 let next = playlist.borrow_mut().remove(&old).cloned();
@@ -6882,6 +6899,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 return;
             };
             if kind != router::MediaKind::Image {
+                return;
+            }
+            if ui.get_animation_active() {
+                ui.invoke_save_requested();
                 return;
             }
             if ui.get_overwrite_dont_ask() {

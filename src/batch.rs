@@ -192,6 +192,10 @@ fn process_one(
     progress: &BatchProgress,
 ) -> anyhow::Result<Option<PathBuf>> {
     let img = crate::render::image_pass::decode_image_file(path)?;
+    anyhow::ensure!(
+        img.meta.animation_delay.is_none(),
+        "Для анимации выберите «Сохранить кадр» в окне просмотра"
+    );
     let version = img
         .file_version
         .ok_or_else(|| anyhow::anyhow!("не удалось проверить версию исходника"))?;

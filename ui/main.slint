@@ -20,6 +20,7 @@ export { ExportPanel }
 import { TitleBar } from "titlebar.slint";
 import { ListView } from "std-widgets.slint";
 import { Hud } from "hud.slint";
+import { AnimationControls } from "animation.slint";
 import { SettingsOverlay, Options } from "settings.slint";
 export { Options }
 export { AssociationRow } from "associations.slint";
@@ -97,6 +98,13 @@ export component MainWindow inherits Window {
     property <bool> is-audio: root.media-mode == 2;
     property <bool> is-video: root.media-mode == 3;
     in property <bool> has-image: root.is-image;
+    in property <bool> animation-active;
+    in property <bool> animation-playing;
+    in property <bool> animation-previous;
+    in property <int> animation-number;
+    callback animation-source(bool);
+    callback animation-ready();
+    callback animation-action(int);
     in property <bool> has-audio: root.is-audio;
     // Видео активно (для горячих клавиш и слоя субтитров).
     in property <bool> has-video: root.is-video;
@@ -133,6 +141,7 @@ export component MainWindow inherits Window {
     // Курсор над панелью управления, тулбаром/панелями редактора, лентой
     // миниатюр, панелью «Треки», аудио- или видео-панелями (не скрывать HUD).
     in property <bool> hud-hover: hud.hud-hover || toolbar.ui-hover || filmstrip.strip-hover
+        || (animation-bar.visible && animation-bar.hover)
         || audio-toolbar.ui-hover || audio-speed-pop.ui-hover || audio-eq-panel.ui-hover
         || audio-edit-panel.ui-hover || audio-export-modal.ui-hover || audio-tag-modal.ui-hover
         || audio-list-panel.ui-hover
@@ -1212,6 +1221,21 @@ export component MainWindow inherits Window {
     // ниже читается прямыми биндингами из Rust каждый кадр - условные
     // элементы недоступны по имени, а changed-коллбэки не срабатывают для
     // ленивых биндингов геометрии.
+    animation-bar := AnimationControls {
+        visible: root.animation-active && toolbar.visible && !root.color-open
+            && !root.trans-popover-open && !root.view-popover-open && !root.file-popover-open
+            && !root.bg-open && !root.ctx-open && !root.eyedropper-active;
+        width: min(442px * Design.scale, parent.width - 24px);
+        x: (parent.width - self.width) / 2;
+        y: max(0px, toolbar.y - self.height - Design.gap);
+        playing: root.animation-playing;
+        previous: root.animation-previous;
+        locked: root.edited || root.can-undo || root.can-redo || root.edit-busy;
+        frame: root.animation-number;
+        action(delta) => { root.animation-action(delta); }
+        export-frame => { root.save-requested(); }
+    }
+
     toolbar := ImageToolbar {
         visible: root.is-image && !root.crop-open && !root.resize-open && !root.save-open
             && !root.rename-open && !root.overwrite-open && !root.batch-open
@@ -1913,7 +1937,7 @@ export component MainWindow inherits Window {
         format-index: root.save-format-index;
         quality: root.save-quality;
         file-name: root.save-file-name;
-        size-text: root.save-size-text;
+        size-text: root.animation-active ? "Только текущий кадр  ·  " + root.save-size-text : root.save-size-text;
 
         apply(fmt, q) => root.save-apply(fmt, q);
         cancel => root.save-cancel();

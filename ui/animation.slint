@@ -1,0 +1,67 @@
+import { ActionButton, Design } from "controls.slint";
+
+export component AnimationControls inherits Rectangle {
+    in property <bool> playing;
+    in property <bool> previous;
+    in property <bool> locked;
+    in property <int> frame;
+    out property <bool> hover: hit.has-hover;
+    callback action(int);
+    callback export-frame();
+
+    height: Design.control + Design.gap * 2;
+    border-radius: Design.radius + 3px;
+    border-width: 1px;
+    border-color: Design.line;
+    background: Design.panel;
+    property <bool> compact: self.width < 404px * Design.scale;
+    property <length> side: min(Design.control, (self.width - Design.gap * 5) / 4);
+
+    hit := TouchArea {}
+    HorizontalLayout {
+        padding: Design.gap;
+        spacing: Design.gap;
+        ActionButton {
+            icon: @image-url("icons/step-back.svg");
+            show-icon: true;
+            description: "Предыдущий кадр";
+            width: root.side;
+            enabled: root.previous && !root.locked;
+            clicked => { root.action(-1); }
+        }
+        ActionButton {
+            icon: root.playing ? @image-url("icons/pause.svg") : @image-url("icons/play.svg");
+            show-icon: true;
+            description: root.playing ? "Приостановить анимацию" : "Воспроизвести анимацию";
+            width: root.side;
+            enabled: !root.locked;
+            active: root.playing;
+            clicked => { root.action(0); }
+        }
+        ActionButton {
+            icon: @image-url("icons/step-fwd.svg");
+            show-icon: true;
+            description: "Следующий кадр";
+            width: root.side;
+            enabled: !root.locked;
+            clicked => { root.action(1); }
+        }
+        if root.width >= 300px * Design.scale: Text {
+            text: root.locked ? "Стоп-кадр" : "Кадр " + root.frame;
+            font-size: Design.note;
+            color: Design.muted;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            overflow: elide;
+        }
+        ActionButton {
+            icon: @image-url("icons/save.svg");
+            show-icon: true;
+            label: root.compact ? "Кадр" : "Сохранить кадр";
+            description: "Сохранить текущий кадр как изображение";
+            clicked => { root.export-frame(); }
+        }
+    }
+}

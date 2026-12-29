@@ -9,7 +9,10 @@ pub mod gfx;
 pub mod gl_state;
 pub mod image_edit;
 pub mod image_pass;
+mod stills;
 pub mod video_pass;
+#[cfg(windows)]
+mod wic;
 
 use core::ffi::CStr;
 use std::ffi::CString;

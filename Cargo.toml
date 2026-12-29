@@ -34,7 +34,8 @@ slint = { version = "1.18.1", default-features = false, features = [
 # (дешифровка 16-бит JXL в коде; без него zune-image 0.5.0 не собирается:
 # webp.rs безусловно импортирует jxl_oxide — апстрим-баг). Отсечены только
 # psd/exif-метаданные/serde. simd/threads — скорость декодирования (старт).
-# TGA и PBM не входят в список форматов открытия.
+# Additional raster codecs share the existing image-rs runtime dependency.
+image = { version = "0.25.10", default-features = false, features = ["tga", "ico", "pnm", "png", "webp", "gif"] }
 zune-image = { version = "0.5.0", default-features = false, features = [
     "bmp", "hdr", "farbfeld", "jpeg", "png", "ppm", "qoi", "webp", "jpeg-xl",
     "simd", "threads",
@@ -70,7 +71,8 @@ zbus = "5.19.0"
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = [
     "Media", "Win32_System_WinRT", "Win32_Foundation", "Win32_System_Registry",
-    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Imaging",
+    "Win32_System_Com",
 ] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]

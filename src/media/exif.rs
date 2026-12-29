@@ -1,7 +1,7 @@
 //! Лёгкий парсер EXIF-метаданных изображений (только std, без зависимостей).
 //!
-//! Поддержка: JPEG (APP1-сегмент «Exif\0\0») и PNG (чанк `eXIf` — там лежит
-//! тот же TIFF-блоб). Извлекаются популярные теги съёмки: камера, объектив,
+//! Поддержка: TIFF, JPEG (APP1-сегмент «Exif\0\0»), PNG, WebP и JPEG XL.
+//! Извлекаются популярные теги съёмки: камера, объектив,
 //! выдержка, диафрагма, ISO, фокусное расстояние, дата съёмки. Любой мусор
 //! возвращает пустой список — метаданные опциональны, ошибки не фатальны.
 //!
@@ -19,8 +19,15 @@ pub struct GpsCoords {
     pub altitude: Option<f64>,
 }
 
+pub(crate) fn is_tiff(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*")
+}
+
 // Use the same container as the pixel decoder, even for renamed files.
 fn raster_exif(bytes: &[u8]) -> Option<&[u8]> {
+    if is_tiff(bytes) {
+        return Some(bytes);
+    }
     jpeg_exif_blob(bytes)
         .or_else(|| png_exif_blob(bytes))
         .or_else(|| webp_exif_blob(bytes))
@@ -741,6 +748,7 @@ mod tests {
     fn tiff_tags_reads_synth_exif() {
         let tiff = synth_tiff();
         let tags = tiff_tags(&tiff);
+        assert_eq!(parse(&tiff, "tif"), tags);
         assert_eq!(
             tags.iter()
                 .find(|(l, _)| l == "Камера")
@@ -765,6 +773,16 @@ mod tests {
                 .map(|(_, v)| v.as_str()),
             Some("ISO 400")
         );
+    }
+
+    #[test]
+    fn tiff_primary_orientation_uses_file_byte_order() {
+        let le = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        let be = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x08\0\0\0\0\0\0";
+        assert_eq!(orientation(le), Some(6));
+        assert_eq!(orientation(be), Some(8));
+        assert_eq!(orientation(&be[..18]), None);
+        assert_eq!(orientation(b"II*\0\xff\xff\xff\xff"), None);
     }
 
     #[test]

@@ -5,7 +5,10 @@ The three extension slices in src/router.rs drive the open dialog, folder discov
 | Extensions | Format and decoder | Coverage and limits |
 |---|---|---|
 | jpg jpeg jpe jfif | JPEG via zune-image | New jpe and jfif routes reuse JPEG decoding. EXIF orientation 6 and JFIF APP0 samples opened via signature fallback in 0.1.3. |
-| png bmp webp qoi | Still rasters via zune-image | RGBA16 PNG and 8-bit BMP, WebP and QOI samples. Static images only. |
+| png bmp webp qoi | Still rasters via zune-image | RGBA16 PNG and 8-bit BMP, WebP and QOI samples. Animated WebP uses the animation path. |
+| gif apng | GIF and animated PNG via image | Playback with frame composition. Editing and exports target a still frame. |
+| pbm pnm tga ico | Netpbm, Truevision and Windows icons via image | Single raster. ICO selects by depth then area. |
+| tif tiff avif heic heif | Windows Imaging Component | First TIFF page or primary still. AVIF and HEIF require compatible installed codecs. |
 | pgm ppm pam pfm | Portable graymap, pixmap, arbitrary map and float map | Binary P5/P6, RGBA8 PAM and floating RGB PFM samples. |
 | jxl hdr ff farbfeld | JPEG XL via jxl-oxide, Radiance HDR, Farbfeld | Floating JPEG XL and HDR, 16-bit RGBA Farbfeld. No animated or multipage guarantee. |
 | flac mp3 ogg oga wav | FLAC, Layer III, Ogg audio and WAVE | Symphonia first for supported streams. PCM, FLAC and Vorbis depend on the stream. |
@@ -20,4 +23,4 @@ The three extension slices in src/router.rs drive the open dialog, folder discov
 
 These sample observations and routes use the unchanged [system codec configuration](WINDOWS_CODECS.md). AVC, HEVC and AAC depend on installed Windows components. The app does not install codecs. There is no new video decoder. The still path limits the encoded file and the RGBA frame separately to 1 GiB. See [color and orientation](COLOR_PIPELINE.md).
 
-TIFF, TGA, ICO, AVIF, HEIF/HEIC, OpenEXR, generic PNM, PBM, APE, WavPack, Musepack, generic ASF and MXF remain outside registration. No matching still decoder was enabled for TIFF through OpenEXR. A WavPack sample failed on the audio route. The MXF fixture did not decode correctly. Opening renamed WMV bytes does not qualify generic ASF.
+OpenEXR, APE, WavPack, Musepack, generic ASF and MXF remain outside registration. A WavPack sample failed on the audio route. The MXF fixture did not decode correctly. Opening renamed WMV bytes does not qualify generic ASF.

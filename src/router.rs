@@ -19,7 +19,8 @@ pub enum MediaKind {
 // literal slice syntax consumed by scripts/portable.py::extensions.
 pub(crate) const IMAGE_EXTS: &[&str] = &[
     "jpg", "jpeg", "jpe", "jfif", "png", "bmp", "webp", "qoi", "ppm", "pgm", "pam", "pfm", "jxl",
-    "hdr", "ff", "farbfeld",
+    "hdr", "ff", "farbfeld", "tga", "ico", "pbm", "pnm", "tif", "tiff", "avif", "heic", "heif",
+    "gif", "apng",
 ];
 pub(crate) const AUDIO_EXTS: &[&str] = &[
     "flac", "mp3", "ogg", "oga", "opus", "wav", "m4a", "aac", "aif", "aiff", "alac", "caf", "ac3",
@@ -37,7 +38,15 @@ pub(crate) const PLAYLIST_EXTS: &[&str] = &["m3u", "m3u8"];
 pub(crate) fn format_family(ext: &str) -> &'static str {
     match ext {
         "jpg" | "jpeg" | "jpe" | "jfif" => "JPEG",
-        "png" => "PNG",
+        "png" | "apng" => "PNG",
+        "gif" => "GIF",
+        "tga" => "Truevision TGA",
+        "ico" => "Windows Icon",
+        "pbm" => "Portable Bitmap",
+        "pnm" => "Portable Anymap",
+        "tif" | "tiff" => "TIFF",
+        "avif" => "AVIF · декодер Windows",
+        "heic" | "heif" => "HEIF · декодер Windows",
         "bmp" => "Windows Bitmap",
         "webp" => "WebP",
         "qoi" => "Quite OK Image",
@@ -151,13 +160,16 @@ fn signature(bytes: &[u8], hint: Option<MediaKind>) -> Option<MediaKind> {
         || starts(b"GIF87a")
         || starts(b"GIF89a")
         || starts(b"BM")
+        || starts(b"II*\0")
+        || starts(b"MM\0*")
+        || starts(b"\0\0\x01\0")
         || starts(b"qoif")
         || starts(b"farbfeld")
         || starts(b"#?RADIANCE")
         || starts(b"#?RGBE")
         || starts(b"\xff\x0a")
         || starts(b"\0\0\0\x0cJXL \r\n\x87\n")
-        || matches!(bytes, [b'P', b'5' | b'6' | b'7' | b'f' | b'F', space, ..] if space.is_ascii_whitespace())
+        || matches!(bytes, [b'P', b'1'..=b'7' | b'f' | b'F', space, ..] if space.is_ascii_whitespace())
     {
         return Some(Image);
     }
@@ -795,7 +807,7 @@ mod tests {
             );
         }
         for ext in ["pbm", "tga"] {
-            assert!(!IMAGE_EXTS.contains(&ext));
+            assert!(IMAGE_EXTS.contains(&ext));
         }
         for name in ["tracks.m3u", "TRACKS.M3U8"] {
             let path = Path::new(name);
