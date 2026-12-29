@@ -1103,7 +1103,7 @@ export component MainWindow inherits Window {
     }
 
     // Панель настроек (оверлей поверх всего).
-    SettingsOverlay {
+    settings-overlay := SettingsOverlay {
         open: root.settings-open;
         decoder-summary: root.decoder-summary;
         video: root.has-video;
@@ -2320,6 +2320,12 @@ export component MainWindow inherits Window {
     // Key resolution is shared with the settings editor and all shortcut labels.
     // The overlay stack still owns cancellation and tool-specific input.
     changed settings-open => { if !root.settings-open { app-keys.focus(); } }
+    // A restart can raise the unsaved-work prompt above Settings. While
+    // it is visible, Escape must cancel that prompt, not close Settings.
+    changed unsaved-open => {
+        if root.unsaved-open { app-keys.focus(); }
+        else if root.settings-open { settings-overlay.focus(); }
+    }
     app-keys := FocusScope {
         property <bool> recording: Shortcuts.recording && root.settings-open;
         changed recording => {

@@ -149,6 +149,7 @@ component DelayControl inherits HorizontalLayout {
 }
 
 export component SettingsOverlay inherits Rectangle {
+    forward-focus: panel;
     in property <bool> open: false;
     property <bool> confirming: false;
     changed open => {
