@@ -61,7 +61,8 @@ def extensions():
     values = set()
     for kind in ("IMAGE", "AUDIO", "VIDEO"):
         block = re.search(rf"const {kind}_EXTS:.*?= &\[(.*?)\];", source, re.S)
-        if not block or not re.fullmatch(r'(?:\s*"[a-z0-9]+"\s*,)+\s*', block[1]):
+        # WIC-only formats are part of the Windows package inventory.
+        if not block or not re.fullmatch(r'(?:\s*"[a-z0-9]+"\s*,)+\s*', block[1].replace('#[cfg(windows)]', '')):
             raise ValueError(f"Cannot read {kind} extensions")
         for item in re.findall(r'"([a-z0-9]+)"', block[1]):
             if any(row.endswith(":" + item) for row in values):

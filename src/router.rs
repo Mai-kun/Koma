@@ -18,17 +18,46 @@ pub enum MediaKind {
 // Dialog filters, folder membership and Windows registrations. Keep the
 // literal slice syntax consumed by scripts/portable.py::extensions.
 pub(crate) const IMAGE_EXTS: &[&str] = &[
-    "jpg", "jpeg", "jpe", "jfif", "png", "bmp", "webp", "qoi", "ppm", "pgm", "pam", "pfm", "jxl",
-    "hdr", "ff", "farbfeld", "tga", "ico", "pbm", "pnm", "tif", "tiff", "avif", "heic", "heif",
-    "gif", "apng",
+    "jpg",
+    "jpeg",
+    "jpe",
+    "jfif",
+    "png",
+    "bmp",
+    "webp",
+    "qoi",
+    "ppm",
+    "pgm",
+    "pam",
+    "pfm",
+    "jxl",
+    "hdr",
+    "ff",
+    "farbfeld",
+    "tga",
+    "ico",
+    "pbm",
+    "pnm",
+    #[cfg(windows)]
+    "tif",
+    #[cfg(windows)]
+    "tiff",
+    #[cfg(windows)]
+    "avif",
+    #[cfg(windows)]
+    "heic",
+    #[cfg(windows)]
+    "heif",
+    "gif",
+    "apng",
 ];
 pub(crate) const AUDIO_EXTS: &[&str] = &[
     "flac", "mp3", "ogg", "oga", "opus", "wav", "m4a", "aac", "aif", "aiff", "alac", "caf", "ac3",
-    "eac3", "wma", "mp2",
+    "eac3", "wma", "mp2", "aifc", "m4b", "mka", "weba", "wave",
 ];
 pub(crate) const VIDEO_EXTS: &[&str] = &[
     "mp4", "mkv", "webm", "avi", "mov", "ts", "m2ts", "flv", "wmv", "mpg", "mpeg", "m4v", "ogv",
-    "3gp", "vob",
+    "3gp", "vob", "asf", "mts", "m2t",
 ];
 pub(crate) const PLAYLIST_EXTS: &[&str] = &["m3u", "m3u8"];
 
@@ -65,10 +94,13 @@ pub(crate) fn format_family(ext: &str) -> &'static str {
         "wma" => "Windows Media Audio",
         "ogg" | "oga" => "Ogg Audio",
         "opus" => "Ogg Opus",
-        "wav" => "Waveform Audio",
-        "m4a" => "MPEG-4 Audio",
+        "wav" | "wave" => "Waveform Audio",
+        "m4a" | "m4b" => "MPEG-4 Audio",
         "aac" => "AAC · декодер Windows",
-        "aif" | "aiff" => "AIFF",
+        "mka" => "Matroska Audio",
+        "weba" => "WebM Audio",
+        "asf" => "Advanced Systems Format",
+        "aif" | "aiff" | "aifc" => "AIFF",
         "alac" => "Apple Lossless",
         "caf" => "Core Audio Format",
         "mp4" | "m4v" => "MPEG-4 Video",
@@ -76,7 +108,7 @@ pub(crate) fn format_family(ext: &str) -> &'static str {
         "webm" => "WebM",
         "avi" => "Audio Video Interleave",
         "mov" => "QuickTime",
-        "ts" | "m2ts" => "MPEG Transport Stream",
+        "ts" | "m2ts" | "mts" | "m2t" => "MPEG Transport Stream",
         "flv" => "Flash Video",
         "wmv" => "Windows Media Video",
         "mpg" | "mpeg" => "MPEG Video",
@@ -200,7 +232,10 @@ fn signature(bytes: &[u8], hint: Option<MediaKind>) -> Option<MediaKind> {
             _ => Some(Video),
         };
     }
-    if starts(b"\x1a\x45\xdf\xa3") || starts(b"FLV\x01") || starts(b"\0\0\x01\xba") {
+    if starts(b"\x1a\x45\xdf\xa3") {
+        return Some(if hint == Some(Audio) { Audio } else { Video });
+    }
+    if starts(b"FLV\x01") || starts(b"\0\0\x01\xba") {
         return Some(Video);
     }
     if hint.is_none() {

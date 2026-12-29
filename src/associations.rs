@@ -437,10 +437,11 @@ mod tests {
         manager.filter = "matroska".into();
         manager.select("", Some(true));
         assert!(manager.selected.contains("mkv"));
+        assert!(manager.selected.contains("mka"));
         manager.filter = "no such format".into();
         assert!(manager.rows(true).is_empty());
         manager.select("", Some(false));
-        assert_eq!(manager.selected.len(), 2);
+        assert_eq!(manager.selected.len(), 3);
     }
 
     #[test]

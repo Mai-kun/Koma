@@ -32,9 +32,9 @@ class PortableTests(unittest.TestCase):
         groups = dict(row.split(":")[::-1] for row in rows)
         self.assertEqual(len(groups), len(rows))
         for kind, members in (
-            ("image", "png jpg jpeg jfif jpe ff farbfeld jxl"),
-            ("audio", "mp3 aif aiff m4a alac ac3 eac3"),
-            ("video", "mp4 m4v mpg mpeg"),
+            ("image", "png jpg jpeg jfif jpe ff farbfeld jxl gif apng tga ico tif tiff avif heic heif pbm pnm"),
+            ("audio", "mp3 aif aiff m4a alac ac3 eac3 aifc m4b mka weba wave"),
+            ("video", "mp4 m4v mpg mpeg asf mts m2t"),
         ):
             for ext in members.split():
                 self.assertEqual(groups[ext], kind)
