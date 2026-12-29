@@ -77,12 +77,13 @@ component ToolButton inherits Rectangle {
 component ToolTextButton inherits Rectangle {
     in property <string> label;
     in property <string> tooltip;
+    in property <bool> menu: false;
     in property <bool> active: false;
     out property <bool> has-hover: btn-ta.has-hover;
     callback clicked();
 
     height: 36px;
-    width: label-text.preferred-width + 20px;
+    width: label-text.preferred-width + 20px + (root.menu ? 18px : 0px);
     border-radius: 9px;
     background: root.active ? #7aa2ff2e : btn-ta.has-hover ? #ffffff1c : transparent;
     border-width: root.active ? 1px : 0px;
@@ -93,11 +94,22 @@ component ToolTextButton inherits Rectangle {
         clicked => root.clicked();
     }
     label-text := Text {
+        x: 10px;
+        width: self.preferred-width;
         text: root.label;
-        font-size: 12px;
+        font-size: root.menu ? 14px : 12px;
         color: root.active ? #a8c4ff : btn-ta.pressed ? #ffffff : #f3f5fa;
         vertical-alignment: center;
         horizontal-alignment: center;
+    }
+    if root.menu: Image {
+        x: parent.width - 24px;
+        y: (parent.height - self.height) / 2;
+        width: 14px;
+        height: 14px;
+        source: @image-url("icons/chevron-down.svg");
+        colorize: label-text.color;
+        accessible-role: none;
     }
 }
 
@@ -665,7 +677,8 @@ export component ImageToolbar inherits Rectangle {
 
                 // Группа 1: Трансформация (поповер).
                 trans-btn := ToolTextButton {
-                    label: "Трансформация ▾";
+                    label: "Трансформация";
+                    menu: true;
                     tooltip: "Повороты и отражения";
                     active: root.trans-popover-open;
                     clicked => {
@@ -676,7 +689,8 @@ export component ImageToolbar inherits Rectangle {
                 }
                 // Группа 2: Вид (поповер) - масштаб, вписывание, фон, слайдшоу.
                 view-btn := ToolTextButton {
-                    label: "Вид (\{root.zoom-percent}%) ▾";
+                    label: "Вид (\{root.zoom-percent}%)";
+                    menu: true;
                     tooltip: "Масштаб и режим отображения";
                     active: root.view-popover-open;
                     clicked => {
@@ -751,7 +765,8 @@ export component ImageToolbar inherits Rectangle {
 
                 // Группа 5: файловые операции (поповер) + характеристики.
                 file-btn := ToolTextButton {
-                    label: "Файл ▾";
+                    label: "Файл";
+                    menu: true;
                     tooltip: "Операции с файлом";
                     active: root.file-popover-open;
                     clicked => {
