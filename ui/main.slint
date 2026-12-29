@@ -15,6 +15,8 @@
 
 import { Shortcuts } from "shortcuts.slint";
 export { Shortcuts }
+import { ColorPresets, PresetDialog } from "presets.slint";
+export { ColorPresets }
 import { ExportPanel, VideoExportDialog, ExportBadge } from "video_export.slint";
 export { ExportPanel }
 import { TitleBar } from "titlebar.slint";
@@ -89,7 +91,7 @@ export component MainWindow inherits Window {
     icon: @image-url("../packaging/assets/Koma.svg");
     callback transport-command();
     callback transport-refresh(bool);
-    out property <bool> transport-blocked: Collection.opened || root.unsaved-open || root.export-modal || root.settings-open
+    out property <bool> transport-blocked: ColorPresets.opened || Collection.opened || root.unsaved-open || root.export-modal || root.settings-open
         || root.audio-export-open || root.audio-tags-open || root.audio-edit-open || root.video-crop-open
         || SavedLists.opened
         || root.batch-open || root.rename-open || root.save-open || root.overwrite-open || root.edit-busy;
@@ -2377,6 +2379,13 @@ export component MainWindow inherits Window {
     changed collection-open => { if !root.collection-open { app-keys.focus(); } }
     if root.collection-open && !root.unsaved-open && !root.export-modal: CollectionPanel { width: 100%; height: 100%; }
 
+    private property <bool> presets-open: ColorPresets.opened;
+    changed presets-open => { if !root.presets-open { app-keys.focus(); } }
+    if root.presets-open && !root.unsaved-open && !root.export-modal: PresetDialog {
+        width: 100%; height: 100%;
+        video: root.is-video;
+    }
+
     // Key resolution is shared with the settings editor and all shortcut labels.
     // The overlay stack still owns cancellation and tool-specific input.
     changed settings-open => { if !root.settings-open { app-keys.focus(); } }
@@ -2418,6 +2427,11 @@ export component MainWindow inherits Window {
             }
             if SavedLists.opened {
                 if e.text == Key.Escape && !SavedLists.busy { SavedLists.opened = false; }
+                if e.text == Key.Tab || e.text == Key.Backtab { return reject; }
+                return accept;
+            }
+            if root.presets-open {
+                if e.text == Key.Escape && !ColorPresets.busy { ColorPresets.opened = false; }
                 if e.text == Key.Tab || e.text == Key.Backtab { return reject; }
                 return accept;
             }

@@ -320,7 +320,8 @@ const SEPIA_B: [f32; 3] = [0.272, 0.534, 0.131];
 /// Все операции точечные (пиксель = функция пикселя + радиус виньетки),
 /// кроме резкости — отдельный пространственный проход `sharpen_pixels`,
 /// применяемый ДО цветокоррекции и на GPU, и на CPU.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ColorAdjustment {
     /// Яркость: −1..1 (0 — нейтрально, 1 — сплошной белый).
     pub brightness: f32,

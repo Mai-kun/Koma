@@ -53,6 +53,7 @@ mod paths;
 mod player;
 mod playlists;
 mod preferences;
+mod presets;
 mod preview;
 mod prof;
 mod render;
@@ -2133,9 +2134,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let Some(ui) = weak.upgrade() else {
                 return false;
             };
-            if pending.borrow().is_some() {
+            if pending.borrow().is_some() || ui.global::<ColorPresets>().get_busy() {
                 return false;
             }
+            ui.global::<ColorPresets>().set_opened(false);
             if action.closes() && ui.global::<ExportPanel>().get_busy() {
                 #[cfg(windows)]
                 if matches!(action, LeaveImage::Restart) {
@@ -2251,6 +2253,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     // Неразрушающий стек правок видео (undo/redo/сброс, «До/После»).
     let video_history: Rc<RefCell<video_tools::VideoEditHistory>> =
         Rc::new(RefCell::new(video_tools::VideoEditHistory::default()));
+    presets::install(&ui, editor.clone(), renderer.clone(), video_history.clone());
     // Активная рамка кропа (редактирование; применяется по «Применить»).
     let video_crop_editing: Rc<RefCell<Option<video_tools::CropRect>>> =
         Rc::new(RefCell::new(None));
@@ -5247,34 +5250,21 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             sync_video_edits(&ui, &renderer, &history);
         });
     }
-    // Цвет видео: живой драг (без записи шага — undo-шаг фиксируется на
-    // drag-end), ручной ввод, сброс параметра/всех.
+    // Keep the pre-drag entry intact, including a just-applied preset.
+    // The first real change creates an undo step. Coalesce only later samples.
     {
-        let history = Rc::clone(&video_history);
-        let color_undo: Rc<RefCell<Option<VideoEdits>>> = Rc::new(RefCell::new(None));
-        ui.on_video_color_drag_start(move |_| {
-            // Состояние ДО движения — будущий undo-шаг.
-            *color_undo.borrow_mut() = Some(history.borrow().current().clone());
-        });
-    }
-    {
-        let history = Rc::clone(&video_history);
-        let renderer = Rc::clone(&renderer);
-        let color_undo: Rc<RefCell<Option<VideoEdits>>> = Rc::new(RefCell::new(None));
+        let dragging = Rc::new(Cell::new(false));
+        let flag = dragging.clone();
+        ui.on_video_color_drag_start(move |_| flag.set(false));
+        let flag = dragging.clone();
+        let edits = Rc::clone(&video_history);
+        let target = Rc::clone(&renderer);
         let weak = ui.as_weak();
         ui.on_video_color_drag_end(move |_| {
+            flag.set(false);
             let Some(ui) = weak.upgrade() else { return };
-            if let Some(pre) = color_undo.borrow_mut().take() {
-                let cur = history.borrow().current().clone();
-                // Шаг истории: pre (до жеста) затем итоговый cur — undo
-                // возвращает pre, dedup не создаёт пустых шагов.
-                history.borrow_mut().push_state(pre);
-                history.borrow_mut().push_state(cur);
-            }
-            sync_video_edits(&ui, &renderer, &history);
+            sync_video_edits(&ui, &target, &edits);
         });
-    }
-    {
         let history = Rc::clone(&video_history);
         let renderer = Rc::clone(&renderer);
         let weak = ui.as_weak();
@@ -5283,8 +5273,14 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let field = field.clamp(0, video_tools::COLOR_FIELDS as i32 - 1) as usize;
             let mut cur = history.borrow().current().clone();
             video_tools::set_color_field(&mut cur.color, field, v.clamp(0.0, 1.0));
-            // Живой предпросмотр без записи шага истории (push на drag-end).
-            history.borrow_mut().update_current(cur.clone());
+            if history.borrow().current() == &cur {
+                return;
+            }
+            if dragging.replace(true) {
+                history.borrow_mut().update_current(cur.clone());
+            } else {
+                history.borrow_mut().push_state(cur.clone());
+            }
             renderer
                 .borrow_mut()
                 .video_pass_mut()

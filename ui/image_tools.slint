@@ -1,4 +1,5 @@
 import { Design, MenuRow } from "controls.slint";
+import { PresetButton } from "presets.slint";
 import { Shortcuts } from "shortcuts.slint";
 
 // Инструменты редактора изображений: тулбар из векторных SVG-иконок с
@@ -1095,13 +1096,16 @@ export component ImageToolbar inherits Rectangle {
             HorizontalLayout {
                 spacing: 8px;
                 Text {
-                    text: "Цветокоррекция";
+                    text: root.color-panel-w < 470px ? "" : "Цветокоррекция";
+                    min-width: 0px;
+                    overflow: elide;
                     font-size: 12px;
                     font-weight: 700;
                     color: #7aa2ff;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
                 }
+                PresetButton { }
                 ToolTextButton {
                     label: "Копировать";
                     tooltip: Shortcuts.tip("Копировать коррекцию", "copy-correction");

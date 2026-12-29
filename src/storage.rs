@@ -106,6 +106,11 @@ impl<T: Default + Clone + PartialEq + Serialize + DeserializeOwned> Store<T> {
         Self::open_bounded(path, name, LIMIT)
     }
 
+    pub(crate) fn color_presets() -> (Self, T, Option<String>) {
+        let name = "color-presets.json";
+        Self::open(location(false).map(|p| p.with_file_name(name)), name)
+    }
+
     pub(crate) fn playlists() -> (Self, T, Option<String>) {
         let name = "playlists.json";
         Self::open_bounded(

@@ -593,9 +593,13 @@ impl ImageEditor {
         }
     }
 
-    /// Чтение параметра коррекции по индексу (только тесты: сверка нейтралей
-    /// таблицы с ColorAdjustment::default).
-    #[cfg(test)]
+    pub(crate) fn accepts_color(c: ColorAdjustment) -> bool {
+        (0..12).all(|field| {
+            let (lo, hi, _) = Self::color_range(field);
+            (lo..=hi).contains(&Self::color_get(c, field))
+        })
+    }
+
     fn color_get(c: ColorAdjustment, field: usize) -> f32 {
         match field {
             0 => c.brightness,
@@ -725,6 +729,20 @@ impl ImageEditor {
     }
 
     // ------------------------- Пресеты / фильтры ----------------------
+
+    pub(crate) fn apply_named_color(&mut self, color: ColorAdjustment) -> bool {
+        if self.edits_frozen() || self.is_busy() || !self.pass().has_image() {
+            return false;
+        }
+        if self.pass().color() != color {
+            self.push_undo();
+            self.pass().set_color(color);
+            self.preset_index = self.detect_preset();
+            self.sync_color_sliders();
+            self.request_redraw();
+        }
+        true
+    }
 
     /// Пресет цветокоррекции: 0 Оригинал, 1 Ч/Б, 2 Сепия, 3 Контраст,
     /// 4 Тёплая плёнка, 5 Холодный тон, 6 Мягкий (Matte). Один пресет -

@@ -1,4 +1,5 @@
 import { CloseGlyph, Design } from "controls.slint";
+import { PresetButton } from "presets.slint";
 import { Shortcuts } from "shortcuts.slint";
 
 // Видео-режим: стеклянный тулбар над HUD и панели инструментов — тот же
@@ -853,12 +854,15 @@ export component VideoColorPanel inherits Rectangle {
             spacing: 8px;
             Text {
                 text: "Цвет видео";
+                min-width: 0px;
+                overflow: elide;
                 font-size: 14px;
                 font-weight: 700;
                 color: #e8e8f0;
                 vertical-alignment: center;
             }
             Rectangle { horizontal-stretch: 1; }
+            PresetButton { }
             Rectangle {
                 width: 56px;
                 height: 26px;

@@ -1,0 +1,199 @@
+import { ActionButton, Design } from "controls.slint";
+import { ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+
+export global ColorPresets {
+    in-out property <bool> opened;
+    in-out property <bool> busy;
+    in-out property <bool> has-copy;
+    in-out property <[string]> names;
+    in-out property <int> current: -1;
+    in-out property <string> form;
+    in-out property <string> status;
+    callback action(string, string);
+    callback completed();
+}
+
+// Leave the host panel's original header height unchanged.
+export component PresetButton inherits ActionButton {
+    label: "Пресеты";
+    description: "Мои пресеты цвета";
+    height: 28px;
+    width: 88px;
+    clicked => { ColorPresets.action("open", ""); }
+}
+
+component Row inherits HorizontalLayout {
+    spacing: Design.gap;
+    height: Design.control;
+}
+
+component Button inherits ActionButton {
+    enabled: !ColorPresets.busy;
+}
+
+component Note inherits Text {
+    font-size: Design.note;
+    color: Design.muted;
+    wrap: word-wrap;
+    min-width: 0px;
+}
+
+export component PresetDialog inherits Rectangle {
+    in property <bool> video;
+    private property <bool> has-item: ColorPresets.current >= 0;
+    private property <bool> editing: ColorPresets.form != "";
+    private property <bool> usable: root.has-item && !ColorPresets.busy;
+    background: #070a13a0;
+
+    function dismiss() {
+        if ColorPresets.busy { return; }
+        if root.editing { ColorPresets.form = ""; ColorPresets.status = ""; }
+        else { ColorPresets.opened = false; }
+    }
+
+    TouchArea { clicked => { root.dismiss(); } }
+    panel := FocusScope {
+        width: min(490px * Design.scale, parent.width - 16px);
+        height: min(438px * Design.scale, parent.height - 16px);
+        x: round((parent.width - self.width) / 2px) * 1px;
+        y: round((parent.height - self.height) / 2px) * 1px;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        init => { self.focus(); }
+        key-pressed(ev) => {
+            if ev.text == Key.Escape { root.dismiss(); }
+            if ev.text == Key.Tab || ev.text == Key.Backtab { return reject; }
+            return accept;
+        }
+        Rectangle {
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Design.line;
+            background: Design.panel;
+            TouchArea {}
+        }
+        VerticalLayout {
+            padding: panel.width < 400px * Design.scale ? Design.gap : 2 * Design.gap;
+            spacing: Design.gap;
+            Row {
+                Text {
+                    text: root.video ? "Пресеты цвета · Видео" : "Пресеты цвета · Фото";
+                    color: Design.text;
+                    font-size: panel.width < 420px * Design.scale ? Design.section : Design.title;
+                    font-weight: 600;
+                    min-width: 0px;
+                    overflow: elide;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Button {
+                    width: Design.control;
+                    description: "Закрыть";
+                    icon: @image-url("icons/close.svg");
+                    show-icon: true;
+                    clicked => { ColorPresets.opened = false; }
+                }
+            }
+            scroll := ScrollView {
+                vertical-stretch: 1;
+                horizontal-scrollbar-policy: always-off;
+                min-height: 0px;
+                min-width: 0px;
+                content-width: self.visible-width;
+                content-height: max(self.visible-height, body.preferred-height);
+                body := VerticalLayout {
+                    padding-right: Design.gap;
+                    spacing: Design.gap;
+                    alignment: start;
+                    Note { text: "Сохраняются только настройки цвета и резкости. Кадрирование и поворот останутся прежними."; }
+                    if !root.editing: VerticalLayout {
+                        spacing: Design.gap;
+                        if root.has-item: Row {
+                            ComboBox {
+                                enabled: root.usable;
+                                min-width: 0px;
+                                horizontal-stretch: 1;
+                                model: ColorPresets.names;
+                                current-index: ColorPresets.current;
+                                accessible-label: "Выберите пресет";
+                                selected(value) => { ColorPresets.current = self.current-index; ColorPresets.status = ""; }
+                            }
+                            Button {
+                                label: "Применить";
+                                primary: true;
+                                horizontal-stretch: 0;
+                                clicked => { ColorPresets.action("apply", ""); }
+                            }
+                        }
+                        Row {
+                            Button {
+                                label: "Сохранить как…";
+                                primary: !root.has-item;
+                                clicked => { ColorPresets.status = ""; ColorPresets.form = "new"; }
+                            }
+                            Button {
+                                label: "Обновить";
+                                enabled: root.usable;
+                                clicked => { ColorPresets.status = ""; ColorPresets.form = "update"; }
+                            }
+                        }
+                        if root.has-item: Row {
+                            Button {
+                                label: "Переименовать";
+                                clicked => { ColorPresets.status = ""; ColorPresets.form = "rename"; }
+                            }
+                            Button {
+                                label: "Удалить";
+                                danger: true;
+                                clicked => { ColorPresets.status = ""; ColorPresets.form = "delete"; }
+                            }
+                        }
+                        Row {
+                            Button { label: "Импорт"; clicked => { ColorPresets.action("import", ""); } }
+                            Button { label: "Экспорт"; enabled: root.usable; clicked => { ColorPresets.action("export", ""); } }
+                        }
+                        Rectangle { height: 1px; background: Design.line; }
+                        Row {
+                            Button { label: "Копировать"; clicked => { ColorPresets.action("copy", ""); } }
+                            Button { label: "Вставить"; enabled: !ColorPresets.busy && ColorPresets.has-copy; clicked => { ColorPresets.action("paste", ""); } }
+                            Button { label: "Сбросить"; clicked => { ColorPresets.action("reset", ""); } }
+                        }
+                    }
+                    if root.editing: VerticalLayout {
+                        spacing: Design.gap;
+                        Note {
+                            text: ColorPresets.form == "delete" ? "Удалить пресет «" + ColorPresets.names[ColorPresets.current] + "»?"
+                                : ColorPresets.form == "update" ? "Заменить пресет «" + ColorPresets.names[ColorPresets.current] + "» текущими настройками цвета?"
+                                : ColorPresets.form == "new" ? "Сохранить текущие настройки цвета" : "Новое название пресета";
+                        }
+                        name := LineEdit {
+                            visible: ColorPresets.form == "new" || ColorPresets.form == "rename";
+                            enabled: !ColorPresets.busy;
+                            accessible-label: "Название пресета";
+                            placeholder-text: "Название пресета";
+                            min-width: 0px;
+                            height: Design.control;
+                            text: ColorPresets.form == "rename" ? ColorPresets.names[ColorPresets.current] : "";
+                            init => { if self.visible { self.focus(); } }
+                            accepted => { if self.text != "" { confirm.clicked(); } }
+                        }
+                        Row {
+                            Button { label: "Отмена"; clicked => { root.dismiss(); } }
+                            confirm := Button {
+                                enabled: !ColorPresets.busy && (!name.visible || name.text != "");
+                                label: ColorPresets.form == "delete" ? "Удалить" : ColorPresets.form == "update" ? "Обновить" : "Сохранить";
+                                danger: ColorPresets.form == "delete";
+                                primary: !self.danger;
+                                clicked => { ColorPresets.action(ColorPresets.form, name.text); }
+                            }
+                        }
+                    }
+                    Note {
+                        text: ColorPresets.busy ? "Подождите…" : ColorPresets.status;
+                        color: Design.accent;
+                    }
+                }
+            }
+        }
+    }
+}

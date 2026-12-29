@@ -530,7 +530,7 @@ pub fn wall_delay_us(pts_us: u64, clock_us: u64, speed: f32) -> u64 {
 pub const COLOR_FIELDS: usize = 12;
 
 /// Диапазоны параметров (min, max): позиция слайдера 0..1 масштабируется.
-fn color_range(field: usize) -> (f32, f32) {
+pub(crate) fn color_range(field: usize) -> (f32, f32) {
     match field {
         0 => (-1.0, 1.0),      // brightness
         1 => (0.25, 3.0),      // contrast
@@ -799,8 +799,7 @@ impl VideoEditHistory {
     }
 
     /// Изменить текущее состояние БЕЗ записи шага истории (живой драг
-    /// слайдера: шаг фиксируется `push_state` на drag-end — состояние ДО
-    /// движения вызывающий сохраняет и кладёт первым).
+    /// слайдера после первого изменения, записанного через push_state).
     pub fn update_current(&mut self, state: VideoEdits) {
         if self.stack.is_empty() {
             self.stack.push(state);
