@@ -6,7 +6,7 @@ Use the stable workflow input and a regular GitHub release for numeric versions.
 
 For 0.1.3 require [desktop verification](TESTING.md#desktop-verification) and the [installer visual and signed compatibility checks](TESTING.md#installer-presentation) on top of the protected-tag process. Review the actual hosted windows and installer, and verify a genuine 0.1.2 to 0.1.3 automatic upgrade after publication.
 
-The owner approved Mai-kun/Koma as the public repository and the same Windows system codec scope for 0.1.1 through 0.1.4. The owner authorized a one-time migration of dev to sanitized history. It is complete. Never transfer historical cache objects or private build material. Start from a fresh clone and push only explicit reviewed refs. Repository visibility does not clear binary distribution. Resolve [licensing](LICENSE_REVIEW.md), corresponding source, installer authenticity, prerequisites and clean-client verification. The local packages carry internal-only labeling. Reassess the exact payload and authorization before any distribution.
+The owner approved Mai-kun/Koma as the public repository and the same Windows system codec scope for 0.1.1 through 0.1.5. The owner authorized a one-time migration of dev to sanitized history. It is complete. Never transfer historical cache objects or private build material. Start from a fresh clone and push only explicit reviewed refs. Repository visibility does not clear binary distribution. Resolve [licensing](LICENSE_REVIEW.md), corresponding source, installer authenticity, prerequisites and clean-client verification. The local packages carry internal-only labeling. Reassess the exact payload and authorization before any distribution.
 
 ## Standing authorization
 
@@ -18,7 +18,9 @@ Obtain separate owner approval for destructive operations, changes to repository
 
 ## Local verification
 
-For 0.1.4 use the stable channel and the existing public verifier. Run packaging/windows/tests/patch-compat.ps1 with the published 0.1.3 portable ZIP. Before publication repeat with -Candidate pointing to the signed draft and require the previous helper to verify the exact installer and reject a modified signature. Test restart separately using the [offline laboratory protocol](TESTING.md#desktop-patch-014). After publication observe the installed 0.1.3 process fetching the genuine update from anonymous GitHub and upgrading on normal exit. Preserve individual file choices and verify that the six new registrations remain opt-in for existing installations.
+For 0.1.5 use the stable channel. Run packaging/windows/tests/patch-compat.ps1 with the published 0.1.4 portable ZIP. Before publication repeat with -Candidate pointing to the signed draft. Require the previous helper to verify the exact installer and reject a modified signature. Keep the existing [offline laboratory protocol](TESTING.md#desktop-patch-014) separate from the public upgrade.
+
+Use fresh isolated Windows guests for explicit restart and ordinary exit. Exercise both Default Apps buttons and confirm the visible Settings destination. Preserve a partial extension selection. Confirm the new extensions stay unselected. After publication let the original 0.1.4 client discover and download 0.1.5 directly from the public endpoint. Match the attested installer, check unsaved-work protection, select Update and Restart, and verify one relaunched installed process with the new identity. Require zero relaunches for ordinary exit. Check history, presets, preferences, shortcuts and registration ownership across the upgrade.
 
 Use [BUILDING.md](../BUILDING.md) and [DISTRIBUTION.md](DISTRIBUTION.md). Only the package version in Cargo.toml determines the client version. Do not promote two different builds under one SemVer. Use a strictly increasing version for each upgrade, a prerelease suffix for preview and the corresponding v-prefixed tag. Build metadata does not change precedence.
 

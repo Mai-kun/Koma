@@ -6,6 +6,12 @@ An icon-only ActionButton measures only its artwork. The 24-unit close SVG is sy
 
 General opens a nested file format manager without adding a navigation category. The installed helper queries Windows on demand and again when focus returns. It preserves draft changes on refresh. Apply commits the installed selection separately from profile saves. See [format coverage](FORMATS.md) and [Windows consent](DISTRIBUTION.md#file-types-and-defaults).
 
+## Desktop changes in 0.1.5
+
+The manager groups related suffixes within a media category. Category and family rows show none, partial or full selection. A partial selection toggles to full. A search expands matching groups. Group and bulk actions apply only to matches, while the summary counts all eligible, selected and confirmed default extensions. A query beginning with a dot uses prefix matching on suffixes. Searching for JPEG can also find JPEG XL, which stays separate from the JPEG family.
+
+Both General and the manager activate a fixed Settings URI through ShellExecuteW. Koma checks the Windows build, per-user registration and installed owner path before asking for the application page. The fallback is the general Default Apps page. Shell activation, handler registration and effective default detection require separate checks. Only Windows can approve a change of default.
+
 ## Shared underlay
 
 Slint owns the window and GL context. The transparent root lets the image or video pass draw before FemtoVG. A second swapchain would break ordering. GlStateGuard must cover setup work inside the render callback as well as drawing. The renderer must release borrowed texture views before replacing their backing storage. The GL state audit remains open for non-active units and failure paths.
@@ -38,7 +44,9 @@ At draw time the renderer maps that region into decoded pixel coordinates. Sampl
 
 F12 takes a reference to the current decoded frame. A worker converts via swscale to full-resolution RGBA, then crops, orients, applies CPU color math and encodes PNG. Converting before an odd crop preserves the full-frame chroma phase at the cost of a full RGBA buffer. The pool must leave referenced storage untouched. The snapshot shares SDR matrix and range selection but omits display ICC, GPU tone mapping, user shaders, sharpening and subtitle overlays. BT.2020 CL is approximated by NCL in swscale. RGB conversions can ignore range flags. A PNG is not evidence of display parity.
 
-Shift+F12 takes the decoded raster before any crop, metadata orientation, user transformation or adjustment. It still converts to 8-bit PNG. Both actions use the same staged publication and collision retry logic. Two save slots bound outstanding frame references and PNG workers. Wait for save confirmation before closing the application.
+Shift+F12 takes the decoded raster before any crop, metadata orientation, user transformation or adjustment. It still converts to 8-bit PNG.
+
+The context menu's **Видео без интерфейса** command requests the next successful draw of the active video underlay. Pause for a specific frame. The GL owner checks source and seek serial before a single guarded read, before Slint draws. Source changes and seeks invalidate pending reads. Only owned bytes cross to the PNG worker. A five-second timeout covers a missing draw. All three commands share two save slots, staged publication and collision retry. Close and restart wait for publication. See [the capture matrix](COLOR_PIPELINE.md#video-reference-paths).
 
 ## Image revisions and file publication
 
@@ -60,7 +68,11 @@ F2 renames in place when the extension stays the same. A different supported ext
 
 ## Music queue and preview
 
-The folder playlist can contain images, audio and video. During music playback, Previous and Next wrap among audio files. PageUp and PageDown step through the mixed folder. At audio EOF, repeat Off stops at the end of the audio order, All wraps and Track repeats the current item. Shuffle retains one permutation across wrap so Previous can retrace Next. With the same current path, a rescan preserves surviving paths in order and appends new ones. Removing another track hides it for the current folder. Opening it explicitly or leaving that folder clears the corresponding exclusion. The queue lives in memory. M3U import and gapless transitions are unsupported.
+The folder playlist can contain images, audio and video. During music playback, Previous and Next wrap among audio files. PageUp and PageDown step through the mixed queue. At audio EOF, repeat Off stops at the end of the audio order, All wraps and Track repeats the current item. Shuffle retains one permutation across wrap so Previous can retrace Next. With the same current path, a folder rescan preserves surviving paths in order and appends new ones. Removing another track hides it for the current folder. Opening it explicitly or leaving that folder clears the corresponding exclusion.
+
+Multi-file opening keeps the supplied order across folders. Ctrl+L searches the current queue by path. Sorting changes the whole order and remaps the current occurrence and shuffle history. A filter only changes visible rows. Appending or sorting creates an explicit queue independent of folder discovery. The current queue lives in memory. Playing a [saved audio playlist](CONFIGURATION.md#saved-playlists-and-color-presets) creates a separate queue. Reordering the saved list leaves ongoing playback alone.
+
+Track transitions can contain silence. EOF waits for queued audio to drain before the UI selects a successor. Loading a new track requires a callback to acknowledge the generation change with silence. Reusing an output device alone cannot deliver sample continuity.
 
 Speed and EQ apply to playback separately from the edit history. Preview applies gain and linear fades on the source timeline, then changes speed, then applies EQ. A new gain or EQ setting transitions over about 5 ms. EQ provides ten bands and a preamp, each within ±12 dB. The active bank soft-clips magnitudes above 0.75. Bypass skips the preamp and clamps to full scale. Output volume and mute follow DSP in the [device callback](ARCHITECTURE.md#music-playback-and-output).
 
@@ -68,14 +80,14 @@ Speed and EQ apply to playback separately from the edit history. Preview applies
 
 The editor requires a known positive duration. Selection playback clears A/B, seeks to the start and uses the decode worker's loop. The preview silences source samples outside the selected interval before speed processing. Scheduling and seek latency can still produce gaps. Closing the panel ends the preview and retains the edit state. Undo keeps up to 128 prior states for the track. A successful export marks the submitted state as the checkpoint. Later changes stay dirty. Failure or cancellation leaves the checkpoint unchanged. When leaving with pending edits, Export opens the dialog, Cancel stays and Discard continues the requested action.
 
-The waveform, normalization and export readers use Symphonia separately from playback. A track playable through [FFmpeg fallback](ARCHITECTURE.md#music-playback-and-output) can lack these tools. Normalization and export require a declared sample rate and channel count. They round the time endpoints to source frames and decode the selection from the inclusive start to the exclusive end. The selected float PCM is limited to 256 MiB, about 11 min 39 s at 48 kHz stereo. The optional speed pass also rejects an estimated result above 256 MiB, so slow playback reduces the maximum selection length. Working buffers can require additional memory.
+Waveform, normalization and export share the worker-only reader in `src/audio/pcm.rs`. It tries Symphonia first. An unsupported open can use a single unambiguous audio stream through the [FFmpeg fallback](ARCHITECTURE.md#music-playback-and-output). The fallback retains source rate and channels and decodes the prefix sequentially for trim accuracy. Its waveform can cover multichannel input, but editing requires mono or stereo. Normalization and export require a declared sample rate and channel count. They round the time endpoints to source frames and decode the selection from the inclusive start to the exclusive end. The selected float PCM is limited to 256 MiB, about 11 min 39 s at 48 kHz stereo. The optional speed pass also rejects an estimated result above 256 MiB, so slow playback reduces the maximum selection length. Working buffers can require additional memory.
 
 Fade lengths range from 0 to 10 seconds. Overlapping fades multiply. Normalize measures the largest absolute sample across channels after fades, before EQ, and replaces gain with a value targeting −0.1 dBFS within ±24 dB. Silence yields 0 dB gain. This is sample peak normalization. Subsequent EQ, rate changes and lossy encoding can change peaks. Optional EQ and speed export requires stereo and uses a snapshot of EQ, speed and pitch settings. Playback volume, mute and preview gain are excluded from that snapshot. The export worker applies the edit gain once.
 
 | Output | Encoding contract |
 | --- | --- |
 | WAV | Rust writes RIFF PCM16 or PCM24 with full-scale clamping and rounding, or IEEE float32 which can retain values above full scale. Odd data lengths receive one pad byte. |
-| FLAC, MP3, AAC in M4A | An external `ffmpeg` on PATH must expose `flac` / `flac`, `libmp3lame` / `mp3` or `aac` / `ipod` as encoder / muxer. |
+| FLAC, MP3, AAC in M4A | [CLI discovery](VIDEO_EXPORT.md#installed-cli-discovery) checks encoder and muxer pairs. FLAC uses `flac`, MP3 uses `libmp3lame` and M4A uses `ipod` with `aac_mf` in the Windows system profile or `aac` in the development reference. |
 | Ogg | The external encoder is `libopus` if available, otherwise `libvorbis`, with the `ogg` muxer. |
 
 Compressed export also requires the CLI's `fd` output protocol. The worker pipes float WAV into the child and directs output to a seekable staged handle. A format listing cannot guarantee a requested bitrate or channel layout. Cancellation is cooperative. The worker can terminate the encoder, checks for cancellation and verifies the source version before publishing to a new name with the selected extension. Source tags and artwork are not copied into exports.
@@ -97,6 +109,10 @@ The playback clock advances from consumed audio at the speed attached to each st
 When hardware transfers fail at EOF, a short tail can end before the normal failure threshold. If the recovery queue still has packets, replay that bounded GOP in software and skip the already published prefix. Simulated transfer errors exercise this branch. Real device loss and recovery beyond the retained GOP need separate verification.
 
 ### Video navigation and synchronization
+
+Timeline hover shows the pointer timestamp immediately. After a short pause, a separate worker requests a nearby source frame. It accounts for the video's signed origin, sample aspect and metadata rotation. Long GOPs, sparse indexes and variable frame times can affect the result. The preview excludes live edits and captions. Without a usable decoder or frame the timestamp remains available. Moving away retires the request without seeking the player.
+
+For MPEG program streams, transport streams and FLV, demux can seek to an observed key packet's decode time to preserve preroll. The requested display time stays unchanged. Presentation uses the decoder's best timestamp, then frame PTS. If both are missing, use the previous presentation timestamp plus its known duration in stream ticks. With no duration, hold the previous timestamp. Seek, flush and software fallback clear the prediction. Never substitute packet DTS for presentation time.
 
 Timeline movement previews a local pointer position and commits one seek on release. Ordinary seeks retain the requested clock even if the frame covering it began earlier. The seek target stays below the known duration. Frame stepping starts from the last displayed timestamp and searches decoded presentation order. The backward search seeks earlier to allow preroll, then chooses the last timestamp strictly below the anchor. Forward chooses the first strictly greater timestamp. Equal timestamps cannot be distinguished. Repeated commands while the search is pending coalesce. At resume, the player seeks to the selected timestamp to invalidate preroll audio before restarting output. Unusual keyframe indexes and damaged timestamps can limit accuracy.
 
@@ -127,9 +143,9 @@ The worker launches tools by absolute path with structured arguments and restric
 
 ## System actions
 
-OS playback actions target the current session and remain subject to modal and unsaved-edit checks. Updates never initiate a close or cancel active media work. Only a successful guarded close can authorize the pending installer. Default app selection always belongs to the user. See [distribution](DISTRIBUTION.md).
+OS playback actions target the current session and remain subject to modal and unsaved-edit checks. Automatic installation waits for an approved close. Explicit Update and Restart requests the same guarded close after verification. Neither path cancels an active export. Default app selection always belongs to the user. See [distribution](DISTRIBUTION.md).
 
-The empty window exposes Settings alongside Open. Settings actions have keyboard focus outlines and semantic labels. General groups Default Apps, channel, policy, verification status, pending installation and About. Keep cancellation distinct from disabling future checks. The OS owns final default-app consent. The interface remains primarily Russian. Accessibility semantics require separate assistive-technology qualification.
+The empty window exposes Settings alongside Open. Settings actions have keyboard focus outlines and semantic labels. General contains Default Apps. Updates owns policy, verification status and pending installation. About links to project information. Keep cancellation distinct from disabling future checks. The interface remains primarily Russian. Accessibility semantics require separate assistive-technology qualification.
 
 ## Windows installer
 

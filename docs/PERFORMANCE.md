@@ -1,5 +1,16 @@
 # Performance measurements
 
+## 0.1.5 targeted checks
+
+Use the [desktop maintenance fixtures](TESTING.md#desktop-maintenance-015) on the prebuilt release. Keep timing separate from compilation, screen capture and logging. Record per-process memory and child lifetimes, idle redraws, frame drops, device underruns and time to exit. Compare with the same media and host admission on the baseline. Retain rejected samples and identify the active decoder. The following limits describe implementation choices, not measured working sets.
+
+* Alternate a long animation with static images. Test pause, stepping, repeated loops and switching while decoding. Encoded input is limited to 64 MiB, a side to 8192 pixels and one RGBA canvas to 32 MiB. History retains two to eight frames depending on dimensions. Account separately for the pending frame, codec buffers, source bytes and GPU textures.
+* Sweep the timeline during playback and then leave it. Verify no preview child at startup, one active decode at most and replacement of queued requests. The hover delay is 120 ms and samples use 250 ms intervals. Twelve cached RGBA frames up to 256 × 144 occupy at most 1.69 MiB of pixels. Measure the separate decoder process and check cancellation on switch and close.
+* Compare playback with and without a single display PNG request. Measure render-thread readback separately from worker encoding. The pixel budget of 8192 × 4320 permits up to 135 MiB per RGBA readback. Check slot exhaustion and release after failed publication.
+* Sort and filter a 20,000-file synthetic collection with duplicate names, Unicode and missing files. Check that sorting by size or date leaves decoding lazy and that rapidly replacing a scan releases its results. Exercise the limits for [saved playlists](CONFIGURATION.md#saved-playlists-and-color-presets) separately.
+
+Keep the median targets of 250 ms for an image, 350 ms for software video, 500 ms for hardware video and 10 ms for cached navigation. Representative steady playback should drop less than 0.1% of frames. The 20 ms clock aim measures internal synchronization only. A focused check cannot settle physical timing or extended stability.
+
 ## Wave 06 admission and frame coverage
 
 See [Wave 06](WAVE-06.md) for the comparison revisions, blocked cells and diagnostic results. Before a large series, check the desktop and require six consecutive five-second aggregate host samples at or below 22%. Keep the paired startup checks below. Share a bounded waiting allowance across preflight, extra startup waits and sustained cases. Stop early when the workstation stays loaded.

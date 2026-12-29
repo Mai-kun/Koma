@@ -1,5 +1,53 @@
 # Testing Koma
 
+## Desktop maintenance 0.1.5
+
+These are acceptance procedures. Keep results with the exact revision and binary hashes. Use disposable fixtures, a fresh absolute `KOMA_HOME` inherited by every process and a separate output directory. In the staged [Windows release codec profile](../BUILDING.md#windows-release-codec-profile) run the following from the root, stopping on each nonzero exit. Keep compilation and measurements separate.
+
+```powershell
+$mgr = "$env:LOCALAPPDATA/BuildMgr/buildmgr.exe"
+$profileArgs = @('--locked', '--no-default-features', '--features', 'windows-system-codecs')
+cargo fmt --all -- --check
+& $mgr run --agent codex cargo check @profileArgs --all-targets
+& $mgr run --agent codex cargo test @profileArgs
+& $mgr run --agent codex cargo clippy @profileArgs --all-targets -- -D warnings
+python -B -m unittest discover -s scripts
+. ./scripts/release_paths.ps1
+& $mgr run --agent codex cargo build @profileArgs --release
+```
+
+For focused reruns, set `$testExe` to the current prebuilt application test executable from Cargo. Use the candidate's private CLI pair for preview and export. Supply the following fixture directories and inspect the matched test names and counts. A zero-test run cannot establish coverage.
+
+* `KOMA_TEST_AUDIO_VARIANTS` and `KOMA_TEST_PCM_LEGACY` contain synthetic stereo 48 kHz tones with the exact names in [offline_pcm_formats](../src/audio/waveform.rs). Set `KOMA_TEST_AUDIO_DIR` to the Wave 03 audio directory containing `03.m4a`.
+* `KOMA_TEST_PCM_LAYOUTS` contains 44.1 kHz mono `mono.ac3`, 5.1 `surround.eac3` and `two.mka` with two AC-3 tracks. Check channel mapping, duration, decoded content, trim, fade, gain, normalization and cancellation against independent PCM.
+* `KOMA_TEST_VIDEO_EXPORT` uses the [Wave 05 fixture matrix](#wave-05-video-export), including `cfr.mp4`, `vfr.mkv` and `bframes.mp4`. For the last command, point `KOMA_REPRO_FILE` at each one-second 25 fps fixture in turn. Use a VOB missing the final PTS and FLVs with and without a complete index. Repeat in default and forced software modes.
+
+```powershell
+& $testExe animation:: wic:: stills:: associations:: router:: collection:: playlists:: presets:: preview:: history:: diagnostics:: --nocapture
+& $testExe additional_audio_variants_decode_and_seek offline_pcm_formats offline_pcm_layouts system_aac_editor_and_waveform --ignored --nocapture
+& $testExe preview_seek_and_cancel rgb_filters_match_point_math --ignored --nocapture
+& $testExe koma_short_video_drain_and_rewind --ignored --nocapture
+```
+
+### Packaged application
+
+Use the [desktop procedure](#desktop-verification) with both the published 0.1.4 baseline and the candidate. Keep native-resolution captures at 100%, 110%, 125% and 150% interface scale, including narrow windows, keyboard focus and scrolling. Require an independent review. Diagnostic panel hooks can help with captures. Also exercise the actual controls.
+
+| Area | Evidence to collect |
+|---|---|
+| Default Apps | In a disposable guest click both General and the manager button. Capture the actual foreground process and visible Settings page, including the fallback on unsupported Windows builds. A successful launch return cannot establish the destination. Check refresh on return, a competing handler, MP4, unknown results, JPEG aliases, partial selection, filtered actions, repair and uninstall. Never automate Windows default choices. |
+| Images | Compare [format fixtures](FORMATS.md) against independent dimensions, orientation, depth, alpha and pixels. Test missing codecs, invalid headers and oversized images. For GIF, WebP and APNG compare composited frame hashes, delays, loop counts and disposal. Exercise pause, steps, zoom, media switch and current-frame export. |
+| Video | Check the last displayed VOB frame, FLV paused and repeated seeks, nonzero starts, long GOP, reordered frames, VFR and EOF. Scrub above the timeline during playback, leave and switch media. Require correct timestamps, cancellation and no playback seek. Compare three PNG modes and run the original [Main 10 checks](COLOR_PIPELINE.md#application-checks). Compare export sharpening before lossy encoding. |
+| Collections | Use multi-file CLI, dialog and drop across folders. Sort, filter and reorder around the active item. Exercise duplicate occurrences, missing files, relative and Unicode M3U entries, remote references, HLS rejection, export collisions and source preservation. Reopen authored lists in a second process. |
+| Editing and history | Restart after saving, renaming and updating image and video presets. Check paste, incompatible ranges, undo, delete and import. Exercise all resume choices including cancellation, replacement, near-start, completion, disabled history and existing automatic profiles. |
+| Privacy and reliability | Generate, refresh and copy diagnostics using synthetic path and tag markers. Confirm they never appear in the report. Compare source hashes after edits, failed saves and cancellation. Check process exit during preview and cross-mode switches, including the [targeted resource checks](PERFORMANCE.md#015-targeted-checks). |
+
+### Upgrade from the public 0.1.4 client
+
+Repeat the [installer and offline cases](#desktop-patch-014). In Windows PowerShell run `packaging/windows/tests/patch-compat.ps1 -Portable $zip014 -Candidate $signed015` against the original published ZIP and each signed candidate directory. Require the previous helper to reject an altered signature. Follow the [release controls](RELEASING.md) for independent attestation and authentication at each stage.
+
+In a clean guest use the installed public 0.1.4 client and the anonymous public feed. Retain the authenticated setup hash and ready-state capture. Exercise unsaved changes, active export and cancellation before a safe **Update and Restart**. Record process identities through finalization and require exactly one automatic relaunch of installed 0.1.5. Compare history, preferences, presets, shortcuts, association selections, handler registrations, effective defaults and media hashes. Repeat from a separate 0.1.4 installation with ordinary exit and require zero relaunches. Keep laboratory results separate.
+
 ## Wave 06 hardening
 
 Run the locked suite and the Python regressions from the root with a disposable absolute `KOMA_HOME`. In the staged Windows shell use the [performance procedure](PERFORMANCE.md#wave-06-admission-and-frame-coverage) for release observations. Keep the [Wave 05 fixture matrix](#wave-05-video-export), real device and [profile restart checks](#wave-04-profiles). Use separate output folders for each run.
@@ -38,7 +86,7 @@ Run the release application directly with a fresh absolute KOMA_HOME and disposa
 
 ## Wave 02 application checks
 
-Use [the current verification record](WAVE-02.md) for results, [color verification](COLOR_PIPELINE.md) for the capture contract and [performance](PERFORMANCE.md) for paired startup runs, sustained playback and decoder throughput. The [Wave 01.4](WAVE-01.4.md), [Wave 01.3](WAVE-01.3.md), [Wave 01.2](WAVE-01.2.md) and [Wave 01.1](WAVE-01.1.md) reports and Wave 01 results below are historical. The locked package has no selectable project features. The local winit patch stays enabled.
+Use [the Wave 02 verification record](WAVE-02.md) for historical results, [color verification](COLOR_PIPELINE.md) for the capture contract and [performance](PERFORMANCE.md) for paired startup runs, sustained playback and decoder throughput. The [Wave 01.4](WAVE-01.4.md), [Wave 01.3](WAVE-01.3.md), [Wave 01.2](WAVE-01.2.md) and [Wave 01.1](WAVE-01.1.md) reports and Wave 01 results below are historical. For current Windows release features see [desktop maintenance](#desktop-maintenance-015).
 
 ### Linux hardware and clipboard
 
@@ -292,7 +340,7 @@ Use [DISTRIBUTION.md](DISTRIBUTION.md) and [UPDATES.md](UPDATES.md). Run python 
 
 Run the locked checks, prebuilt fixtures and color probes in the staged environment. Run `python -B -m unittest discover -s scripts` and `./scripts/sign_update.ps1 -Action SelfTest`. Run the candidate workflow described in [distribution](DISTRIBUTION.md) and `python -B packaging/windows/tests/lifecycle.py SETUP FRESH_DIRECTORY`. This last test uses an isolated setup root. Verify prerequisites, missing runtime, delayed helper after uninstall, duplicate update, interrupted extraction, creation failure on restart, interrupted swaps, rollback, refusal of unrelated files and preservation at uninstall. Test SHELL_TEST only in its synthetic registry tree.
 
-Production requires fresh Windows without developer tooling or private credentials. Obtain RC1 anonymously from the approved public release, authenticate it independently, install and check Start Menu, Installed Apps, Explorer, Open With and consent for each category. Leave update preferences untouched. Verify that RC2 arrives through the real feed, stays pending during unsaved edits and export and installs on normal exit. Compare embedded versions, preserved files, history, shortcuts, presets and associations, then verify restart, playback, export and uninstall. Repeat negative authentication and downgrade cases with isolated lab keys. An offline feed cannot complete the production test. See [Wave 08](WAVE-08.md).
+Production requires fresh Windows without developer tooling or private credentials. Obtain the previous published client anonymously, authenticate it independently, install and check Start Menu, Installed Apps, Explorer, Open With and consent for each category. Leave update preferences untouched. Exercise the [current upgrade procedure](#upgrade-from-the-public-014-client), playback, export and uninstall. Repeat negative authentication and downgrade cases with isolated lab keys. An offline feed cannot complete the production test. See [Wave 08](WAVE-08.md) for the historical RC exercise.
 
 Test installer provenance with the [independent verifier](RELEASING.md#installer-provenance). Reject a different installer, tag, repository, workflow, self-hosted builder, commit or absent attestation. Record actual hosted verification separately. Test downloaded installers and subsequent updates with SmartScreen and Smart App Control unchanged. A local copy cannot establish internet-download behavior.
 
@@ -325,7 +373,7 @@ Use the matching candidate from scripts/candidate.ps1 on an interactive Windows 
 
 Run python -B packaging/windows/tests/presentation.py with the runner, setup, a fresh disposable output folder and the original published 0.1.1 setup as positional arguments for the 0.1.2 release. It loads the real assembly in an STA process per case, uses --test-root, operates native automation peers and saves actual WPF client captures. Run packaging/windows/tests/lifecycle.py separately on the setup and a fresh root. Check a normal process launch separately and compare shell integration only in an isolated guest. [Review the screenshots](DESIGN.md#windows-installer) before publishing. The DPI captures rasterize the controls at scaled resolutions and cannot certify a physical display transition.
 
-Run packaging/windows/tests/patch-compat.ps1 in Windows PowerShell with the pinned 0.1.2 portable path and -Candidate pointing to each signed 0.1.3 directory. Require the previous helper to reject an altered signature. Require real public delivery and safe-exit installation in a separate clean Windows environment.
+The 0.1.3 compatibility check used the pinned 0.1.2 portable client. The [current test](#upgrade-from-the-public-014-client) pins the new predecessor.
 
 ## Published Windows 0.1.2
 

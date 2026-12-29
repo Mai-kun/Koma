@@ -2,6 +2,8 @@
 
 Keep extension membership in src/router.rs. Check the [format matrix](docs/FORMATS.md) against real files in the packaged profile and test the generated inventory. Treat the registration draft, installed selection, handler registration and effective Windows default separately. Never exercise Apply against a personal installation. Use a disposable --test-root or guest.
 
+Keep explicit queue order and duplicate identities through navigation and vetoes. Use local, bounded playlist parsing. Verify animation composition and timing, preview cancellation, media-only framebuffer ownership, and separate-process persistence for playlists and presets. Keep diagnostic reports opt-in and free of private paths.
+
 Set opening volume only at a new Player session. Keep explicit restart separate from automatic installation on exit. Exercise signed preflight, close vetoes, profile conflicts, replacement and the installed identity before approving [updates](docs/UPDATES.md).
 
 For [controlled performance](docs/PERFORMANCE.md), bound quiet-host admission before long runs. Use `--require-quiet` and a shared `--preflight-budget-s` for sustained playback. Keep rejected observations and decoded source identities with the evidence. Never count skipped cases as passes.

@@ -1,8 +1,28 @@
 # Koma development roadmap
 
+## 0.1.5 maintenance scope
+
+This section supersedes earlier sequencing plans and feature deferrals. The historical sections below retain their original release context. [Testing](TESTING.md#desktop-maintenance-015) lists the acceptance checks. Implementation alone does not establish a published result.
+
+| Area | Changes in the source | Remaining work |
+|---|---|---|
+| Windows integration | Default Apps protocol activation, file families, partial selection, search and separate counts for registration choices and confirmed defaults | Exercise both buttons and a competing handler on each supported Windows generation. Keep user consent in Windows. |
+| Images | [Additional still formats](FORMATS.md) and bounded GIF, WebP and APNG playback with current-frame editing | Qualify more Windows codec combinations, high-depth HEIF and transparency. Multi-page navigation, OpenEXR and full animation export remain outside scope. |
+| Playback | Additional music and video routes, shared offline music decoding, missing presentation timestamp recovery, observed seek anchors and independent timeline thumbnails | Expand long-GOP, broken-index and device-change fixtures. Require representative streams, distribution review and working seek before adding more containers or decoders. |
+| Collections | Multi-file queues, sorting, search, [authored audio playlists and local M3U interchange](CONFIGURATION.md#saved-playlists-and-color-presets) | Saved mixed-media lists and streaming playlists are outside the local audio policy. |
+| Editing | Named color presets, undoable application, display PNG and SDR export sharpening | Resolve the signed-channel sepia edge with a common reference. Verify high-resolution filter cost and additional color profiles. |
+| Recovery and diagnostics | Optional resume prompt, periodic bookmarks and a local diagnostic report | Reopening media is manual. Unsaved edits have no durable recovery journal. Investigate shutdown hangs with per-worker completion traces when reproducible. |
+
+### Remaining engineering work
+
+* **Gapless audio.** The current load handoff drains the ring and acknowledges a generation with a silent callback. A successor needs bounded preparation, cancellation on queue or device changes and an exact sample boundary for clock and gain ownership. Verify concatenated output against unsplit PCM before adding priming, resampling, DSP and speed changes. Ordinary advance and crossfade do not demonstrate continuity.
+* **Export.** Keep partial remux restricted to proven IDR cuts. HDR transcoding needs a defined transfer, mastering and output validation contract. Multi-track audio and richer subtitles need independent stream mapping, timing, language, font and attachment tests through cancellation and publication.
+* **Platform and reliability.** Measure extended RAM and VRAM use during repeated switches, disconnect real audio hardware and exercise physical GPU loss. Reproduce Linux shutdown and VA-API timeouts on native X11 and Wayland. Verify native dialogs, clipboard, publication semantics and HDR output independently.
+* **Maintenance.** Move more file-operation and session bindings out of the application entry point only with focused guard, cancellation and ownership tests. Preserve the [performance targets](PERFORMANCE.md) and rejected observations.
+
 ## Public updates
 
-The 0.1.4 patch focuses on desktop menus, installed file types, opening volume and verified restart. Keep [format qualification](FORMATS.md), actual default-handler consent and old-client upgrade evidence separate. Physical multi-monitor checks, additional file profiles and longer playback qualification remain open.
+[0.1.4](TESTING.md#published-windows-014) shipped desktop menu changes, individual registrations, opening volume and explicit restart. Its genuine predecessor upgrade used ordinary exit. The separate restart exercise used a laboratory successor. A public 0.1.4 to 0.1.5 restart requires new evidence.
 
 [Koma 0.1.1](https://github.com/Mai-kun/Koma/releases/tag/v0.1.1) shipped for Windows x64. Both released RC helpers discovered it. The [installed RC2 upgrade](TESTING.md#published-windows-011) passed in Windows Sandbox, including automatic installation on exit, restart, profile and file registration checks.
 
@@ -10,7 +30,7 @@ Regular public releases use MAJOR.MINOR.PATCH. PATCH covers fixes and compatible
 
 ## Windows Preview qualification
 
-[RC1 and RC2](TESTING.md#published-windows-preview) shipped as Windows x64 prereleases. The installed RC1 client upgraded automatically from the anonymous public feed and retained its user data. Windows Shell opening passed in the guest. Switching an existing user’s default choices remains a Windows consent step. Stable release and Linux desktop qualification remain open.
+[RC1 and RC2](TESTING.md#published-windows-preview) shipped as Windows x64 prereleases. The installed RC1 client upgraded automatically from the anonymous public feed and retained its user data. Windows Shell opening passed in the guest. Switching an existing user’s default choices remains a Windows consent step. Numeric Windows releases followed. Linux desktop qualification remains open.
 
 The public Windows x64 profile uses installed Media Foundation codecs for AVC, HEVC and AAC. A compatible HEVC component is optional. [Compatibility and limits](WINDOWS_CODECS.md) distinguish this profile from development and Linux. The owner accepted the identified residual distribution risk for this exact Preview configuration. Preserve the [release controls](RELEASING.md) and ship matching source.
 
@@ -27,7 +47,7 @@ The qualification machine passed frame and timestamp comparisons, the Main 10 un
 | Pacing and clock | Short primary controls accounted for every source frame. Verify 60 seconds per cell and investigate late controls and clock outliers. |
 | GPU | Main 10 and still parity probes passed on the fixtures. Measure GPU duration, presentation and the signed sepia edge separately. |
 | Real-time audio | Reduced WSOLA search work. Measure callback deadlines, endpoint latency and disconnect recovery. |
-| Export | Sparse grade faster, still slow. Keep IDR-only partial copies, no HDR transcode or sharpening, and verify Linux toolchains. |
+| Export | Sparse grade faster, still slow. Wave 06 excluded HDR transcoding and sharpening. See the [current export contract](VIDEO_EXPORT.md). |
 | Idle | Paused music can park. Trace wakeups and paused video CPU over longer intervals. |
 | Memory | Worker counts bounded in changed paths. Extend the 90-switch study to longer RAM and VRAM runs. |
 | Hardware recovery | Abandoned opens checked after teardown. Physical loss and permanently stuck native calls remain open. |
@@ -36,7 +56,7 @@ The qualification machine passed frame and timestamp comparisons, the Main 10 un
 | Malformed media | Added payload, subtitle and native path checks. Expand the bounded decoder corpus. |
 | Platform coverage | Verify native Linux X11 and Wayland, WSLg separately, HDR and physical A/V timing. |
 
-For Wave 07, prioritize clean-machine dependency and CLI checks, third-party licensing, distribution, signatures and reproducible release gates. Preserve the deferred feature list below, including hover thumbnails, display-matched screenshots, authored playlists and interchange, named adjustments, resume prompt and further decomposition. No new wave started.
+Wave 07 prioritized clean-machine dependency and CLI checks, third-party licensing, distribution, signatures and reproducible release gates. The 0.1.5 maintenance scope above revisits deferred desktop features.
 
 ## Wave 05 implementation
 
@@ -50,7 +70,7 @@ For Wave 07, prioritize clean-machine dependency and CLI checks, third-party lic
 | Software export | Trial-gated OpenH264, Kvazaar, libvpx VP9 and libaom AV1 profiles. |
 | Hardware encoding | NVIDIA H.264 and HEVC passed separate worker trials on the GTX 1660 SUPER. Other backends and physical device loss remain open. |
 | Geometry | Applied crop, quarter-turns, reflections, resize and fixed display aspect. Window-dependent Fill is excluded. |
-| Color processing | Eleven SDR point adjustments. Sharpening and display-matched rendering remain unsupported. |
+| Color processing | Wave 05 included eleven SDR point adjustments. Later work adds export sharpening and a separate display PNG. |
 | HDR | PQ FFV1 packet copy verified in MKV. No HDR encode or tone mapping. |
 | Audio | One track, removal or replacement. Advanced supports mono and stereo with pitch-changing speed and signed offsets. |
 | Subtitles and chapters | Advanced SubRip conversion or burn-in. Chapter retention is restricted to compatible whole-file MKV copies. ASS, fonts and bitmaps remain open. |
@@ -60,8 +80,6 @@ For Wave 07, prioritize clean-machine dependency and CLI checks, third-party lic
 | Platforms | Windows evidence only for this wave. WSL2 timeouts, native Linux and Wayland remain open. |
 
 For Wave 06, repeat controlled measurements on a quiet host. Keep median first render at or below 250 ms for images, 350 ms for software video and 500 ms for hardware video, cached navigation at or below 10 ms and representative steady drops below 0.1%. Profile the slow per-pixel RGB filter on representative material and compare against the pre-encode grid before changing it. Measure Koma and encoder memory separately during longer jobs, delayed cancellation and concurrent high-rate playback. Investigate Linux shutdown timeouts and verify dialog, child and stage cleanup on native desktops. Physical HDR, audio disconnect and GPU loss still need dedicated hardware tests.
-
-Keep timeline hover thumbnails, display-matched GPU capture, persistent user playlists, local M3U/M3U8 interchange, named image and video adjustment presets, an offer-to-resume dialog and further application decomposition on the backlog.
 
 ## Wave 04 review snapshot
 
@@ -81,7 +99,7 @@ The owner authorized [image and audio development](WAVE-03.md) following Wave 02
 
 For Wave 04, separate session-owned state from saved preferences, validate versioned defaults on load and publish updates transactionally. Keep transient edit history, pending workers, playback generations and dirty checkpoints out of global settings. Treat saved output IDs as preferences and revalidate them against current endpoints. Consider moving the file and output completion handlers behind focused session methods with tests. No authorization to start Wave 04 is implied.
 
-Gapless and local M3U remain separate proposals. Preserving queue order and duplicate paths requires a different ownership model from a sorted folder. Retain the Wave 02 hover and display-capture deferrals.
+Wave 03 left gapless audio and local M3U open. The later playlist design separates saved order and duplicate occurrences from sorted folder discovery.
 
 ## Wave 02 authorized
 
@@ -89,7 +107,7 @@ The owner authorized advanced video playback and presentation tools after [Wave 
 
 The dedicated performance and reliability wave will repeat the [controlled checks](PERFORMANCE.md). Keep startup medians ≤250 ms for images, ≤350 ms for software video and ≤500 ms for D3D11VA, cached navigation ≤10 ms, steady drops <0.1% and the 20 ms clock aim. The last controlled startup medians were 346 / 352 / 578 ms. Navigation reached 12.54 ms under load and sustained playback lacked quiet admission. Investigate confirmed new regressions in the wave introducing them.
 
-[Wave 02](WAVE-02.md) records the current video feature matrix, verification and review findings. Retain the independent hover decoder as P2 and defer display-matched capture until a proven offscreen rendering and color contract is available. The next wave needs a separate owner decision.
+[Wave 02](WAVE-02.md) records its video feature matrix, verification and review findings. Hover decoding and display capture were deferred at that point.
 
 ### Historical Wave 01 audit
 
@@ -181,13 +199,8 @@ Finish P0 verification first. Complete existing toolbars, inspector, A/B, tracks
 
 The [Wave 07 matrix](WAVE-07.md) tracks Windows DLL provenance, portable ZIP, installer, file associations and SMTC separately from Linux build, Wayland, X11, dialogs, DnD, MPRIS, VA-API and packages. It also tracks filesystem and FFprobe compatibility, CI, licenses, clean-machine coverage, performance and reliability. Preserve P01–P10, R01–R09 and D01 until each has its own acceptance evidence.
 
-The first release requires a verified GitHub installer, authenticated automatic upgrades and supported default application selection. Before launch, resolve licensing and access, sign and verify releases, test real installation and recovery on disposable systems, close critical defects and run controlled performance gates. The recommended next review covers release candidates, UX polish, accessibility, localization consistency, documentation and owner decisions. No later wave starts automatically.
+The [release controls](RELEASING.md) now govern hosted verification, authentication, public delivery and upgrades. Preserve the distinction between registering available handlers and choosing effective defaults in Windows.
 
 ## Wave 08 · Windows preview qualification
 
-See [Wave 08](WAVE-08.md) for what was actually tested. Retain all earlier functionality, restrictions and deferred features.
-
-* Two Windows x64 internal builds, default update policy for new installed profiles, pinned production verifier, protected release checks and local upgrade verification are implemented. Daily use and public preview qualification remain blocked. Every distributed version needs authenticated metadata.
-* Preserve the private remote until exposure review and an explicitly authorized history disposition. Koma-owned work uses GPL-3.0-only. Complete native source and rights review, independent installer bootstrap and hosted release controls before any distribution.
-* Demonstrate both actual releases, anonymous retrieval and automatic safe-exit upgrade on a separate clean Windows desktop. Confirm Explorer and Windows consent, upgrade, removal and retained data. Keep automatic update and user-choice controls accessible.
-* Retain P01–P10, R01–R09 and D01. Stable acceptance still needs controlled timing, hardware and long-session verification. Native Linux desktop, VA-API and Linux distribution remain independently unqualified. No stable release or subsequent wave is implied.
+See [Wave 08](WAVE-08.md) for the earlier internal builds. The [published Windows preview](TESTING.md#published-windows-preview) and subsequent numeric releases supersede its private-remote and first-publication plan. Keep P01–P10, R01–R09 and D01 tied to their individual evidence. Controlled timing, physical hardware and long-session verification remain open. Native Linux desktop, VA-API and Linux distribution require independent qualification.

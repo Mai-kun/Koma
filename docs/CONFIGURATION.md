@@ -12,16 +12,29 @@ Open Settings with **C** by default or use the context menu. General covers star
 
 An absolute `KOMA_HOME` overrides both locations. A relative override disables storage for that run. Use a fresh absolute directory for tests. The documents are local plaintext. Paths, device IDs and preset names can identify a user. Keep real profiles out of logs, fixtures and review archives.
 
-Both files use UTF-8 JSON objects, at most 256 KiB **each**. These rules apply to every field below.
+Preferences and state use UTF-8 JSON objects, at most 256 KiB **each**. The following migration rules apply to these two files. [Saved playlists and color presets](#saved-playlists-and-color-presets) have separate limits.
 
 - A missing file starts with defaults. A missing field receives its default. Version 1 is the first persistent schema. Omitted version or integer 0 uses the same keys, upgraded to 1 in memory. Migration alone does not force a write. Unknown fields are ignored and may disappear on rewrite. Back up files before using different builds.
 - Malformed JSON, an incompatible type, numeric overflow, a future version or an unreadable document gives defaults and disables writing that document. Preserve a copy, correct or move the file while Koma is closed, then restart. Reset cannot replace a protected file. For a valid document the application can save normalized values.
 - A changed document is staged and synced beside its destination. A short lock on a sibling `.lock` file coordinates Koma writers. The file can remain after the lock is released. An existing destination must still match its loaded file version. Creation requires a free name. On conflict, close other instances and reopen the saved profile before reapplying changes. There is no automatic merge.
 - The two publications are independent. If one fails, the other may succeed. Check the save notice before relying on changes, especially after clearing history. A crash can lose pending edits to preferences or the last playback position. Uncommitted staging files are ignored. No cross-file transaction or power-loss durability guarantee is implied.
 
-Reset all requires confirmation and clears saved choices, named presets, shortcut overrides and recent items. Normal close can then remember the current window again. Reset leaves media files and edit histories alone. Windows registrations are per installation and survive a profile reset. Apply them separately under General. The helper records selected extensions in KomaSelection and retained registrations in KomaExtensions. Older installations start with their recorded extension list.
+Reset all requires confirmation and clears preferences, named EQ presets, shortcut overrides and recent items. Normal close can then remember the current window again. Reset leaves media, edit histories, authored playlists and color presets alone. Windows registrations are per installation and survive a profile reset. Apply them separately under General. The helper records selected extensions in KomaSelection and retained registrations in KomaExtensions. Older installations start with their recorded extension list.
 
 The Audio opening policy takes effect on the next new music or video session, including playlist navigation. Manual adjustments leave the configured opening value intact. Seeking, looping, resuming and changing output devices do not open a new session. Mute remains independent. Returning to the remember policy keeps the current playback level.
+
+## Saved playlists and color presets
+
+These version 1 JSON documents load when needed. Each uses its own file version, staging and conflict checks. A failed save keeps the earlier saved copy. Reopen after changes from another Koma process. Their contents can include private names and local paths.
+
+| Document | Location and limits | Behavior |
+|---|---|---|
+| `playlists.json` | Beside `state.json`, up to 2 MiB. Up to 128 lists, 4,096 tracks total and 80 characters per list name. | Lists and individual occurrences have persistent IDs. Duplicate paths are allowed. Editing saves automatically. Play takes a snapshot of available local audio files. Missing tracks remain in the saved list. |
+| `color-presets.json` | Beside `preferences.json`, up to 256 KiB. Up to 96 entries and 48 characters per name. | Stable IDs survive rename and update. Apply, paste and reset use the target editor's undo history. Copy keeps only color parameters in the current window. |
+
+Names must be nonempty and unique within each document, ignoring case. Deleting a list or preset leaves the media unchanged. Each preset contains the twelve color adjustments, including sharpening. Geometry, timing, file and track selections stay with the open media. A target with narrower ranges rejects incompatible values. JSON interchange accepts a single version 1 preset up to 8 KiB. Export requires a new `.json` file.
+
+Open or import one local UTF-8 M3U/M3U8 file up to 2 MiB. Entries resolve relative to the playlist directory. Review the counts and save before playing. Import skips web URLs, UNC paths and non-audio entries. HLS playlists are rejected. The Windows playback check excludes mapped network drives and reparse points. Use only trusted local folders. Export publishes a new UTF-8 file containing absolute paths and duplicates. Folder addition scans one directory without recursion. Clearing history does not remove authored lists.
 
 ## Preferences matrix
 
@@ -37,7 +50,8 @@ The final column names test modules or scripts that cover the setting or its und
 | `frameless` | bool false | All modes, request borderless window through Winit. Window manager can override | UI check |
 | `remember_window` | bool true | All modes, capture on accepted close, restore on next launch. Disabling clears geometry | window_state, check_preferences.py |
 | `history` | bool false | Admit successful opens from all modes. Disabling in Settings clears the list and disables resume | history, check_preferences.py |
-| `resume` | bool false | Requires history. Automatic on eligible audio/video opens. Switching it off clears bookmarks | history, check_preferences.py |
+| `resume` | bool false | Requires history. Enables bookmarks for eligible audio and video. Switching it off in Settings clears positions | history, check_preferences.py |
+| `offer_resume` | bool false | With resume enabled, true asks before continuing, false resumes automatically. Earlier automatic profiles keep their behavior | resume_modes_preserve_legacy_automatic_and_respect_private_profiles |
 | `shortcuts` | string map `{}` | Local overrides, up to 128 entries. Mode and conflict rules below | shortcuts, check_preferences.py |
 | `background` | integer 0 | Image view, 0 blur, 1 dark, 2 checker, 3 custom. Empty view and album art keep blur | image_pass |
 | `bg_color` | string `#12121a` | Six hex digits with optional leading #, normalized to #RRGGBB form. Edit with image background picker | preferences |
@@ -47,8 +61,8 @@ The final column names test modules or scripts that cover the setting or its und
 | `fixed_opening_volume` | bool false | Use the configured level for new audio and video sessions. Older profiles retain their last volume by default | player, preferences |
 | `opening_volume` | number 0.5 | Finite level clamped to 0–1, displayed as 0–100%. Independent of manual playback volume | preferences, audio::output |
 | `output` | string or null, null | Opaque nonblank CPAL ID up to 1,024 bytes without controls. Null selects system default. First audio output open, or asynchronous switch in music mode | player |
-| `repeat` | integer 0 | Folder queue, 0 off, 1 track, 2 all. Selected in music mode | router |
-| `shuffle` | bool false | Folder queue traversal, chosen in music mode. Actual permutation stays in memory | router |
+| `repeat` | integer 0 | Playback queue, 0 off, 1 track, 2 all. Selected in music mode | router |
+| `shuffle` | bool false | Queue traversal, chosen in music mode. Actual permutation stays in memory | router |
 | `speed` | number 1 | 0.25–4×, shared music and video rate. Buffered audio retains its production speed | preferences, check_preferences.py |
 | `eq_enabled` | bool true | Playback EQ bypass when false | equalizer |
 | `bands` | ten numbers, all 0 | −12 to +12 dB each in ascending frequency order | preferences, equalizer |
@@ -66,7 +80,7 @@ The device ID is a preference. Koma tries the default once if an explicit device
 
 EQ band centers in Hz are 31, 62, 125, 250, 500, 1000, 2000, 4000, 8000 and 16000. Set the curve in the music EQ, then save it on the Audio tab. Names are case-sensitive, trimmed, 1–64 characters and free of control characters. Saving the same name replaces that curve. Applying one keeps bypass, speed and volume unchanged. Deleting a saved curve leaves current levels intact. Music export includes EQ and speed only with explicit opt-in.
 
-Resource paths must be absolute UTF-8 file paths up to 4,096 bytes without control characters. Koma reads selected files on a worker when video opens or the selection changes. Missing, empty or oversized resources are skipped with a warning. A readable file can still fail native parsing. Check logs, clear the selection and reselect to reload. Use trusted shader files. The [color contract](COLOR_PIPELINE.md) explains why video hooks and monitor ICC do not affect ordinary images or PNG snapshots.
+Resource paths must be absolute UTF-8 file paths up to 4,096 bytes without control characters. Koma reads selected files on a worker when video opens or the selection changes. Missing, empty or oversized resources are skipped with a warning. A readable file can still fail native parsing. Check logs, clear the selection and reselect to reload. Use trusted shader files. The [color contract](COLOR_PIPELINE.md) explains how video hooks and monitor ICC affect the display PNG. Ordinary images and both raster snapshots bypass these video resources.
 
 ## Keyboard controls
 
@@ -75,6 +89,8 @@ Select an action on Keys, click Assign, then press the chord. Escape cancels. Re
 The authoritative ID, scope, default and repeat list is `src/shortcuts.rs::ACTIONS`. IDs are stable strings such as `open-file`, `volume-down` and `snapshot-source`. Each override holds one chord. Unknown action IDs are inert. Invalid or conflicting known assignments read from disk fall back to defaults. Use optional modifiers in order `Ctrl+Shift+Alt+` and then A–Z, 0–9, comma, period, brackets, minus, equals, Space, Left, Right, Up, Down, PageUp, PageDown, Home, End, Insert, Delete or F1–F12. Meta maps to Ctrl. Logical key text depends on the platform and layout. The resolver handles Russian aliases and selected control codes. Escape, crop confirmation and press/release Compare remain tool gestures. Modal controls and focused text fields take priority. No global keyboard hook runs.
 
 The video-only `video-export` action defaults to Ctrl+E and ignores repeats. It uses the same assignment, reset and focus rules as other shortcuts. The trim interval, external inputs, destination, encoder choices and job progress stay in memory. Tool discovery adds no preference keys. See [video export](VIDEO_EXPORT.md).
+
+`show-queue` defaults to Ctrl+L while viewing media. The video action `snapshot-display` starts unassigned and is available from the context menu. F12 and Shift+F12 keep their raster capture defaults.
 
 ## State matrix
 
@@ -91,9 +107,17 @@ All rows below live in `state.json` and use the same schema and migration rules.
 | `recent[].path` | string, empty discarded | Absolute local path, same syntax limits as resource paths. Opening goes through normal file and unsaved-edit checks | history, check_preferences.py |
 | `recent[].source` | file version or null, null | `len` in bytes, `modified` as SystemTime, `identity` as two unsigned 64-bit platform identifiers. No eligible stamp means no resume | history, check_preferences.py |
 | `recent[].duration_us` | unsigned 64-bit integer 0 | Exact media duration in microseconds, at least 10 seconds to resume | history |
-| `recent[].position_us` | unsigned 64-bit integer 0 | Media clock at transition or clean close. At least 2 seconds elapsed and more than 3 seconds remaining, otherwise cleared | history, check_preferences.py |
+| `recent[].position_us` | unsigned 64-bit integer 0 | Media clock at a playback checkpoint, transition or clean close. At least 2 seconds elapsed and more than 3 seconds remaining, otherwise cleared | history, check_preferences.py |
 
 Resume also requires a matching path, source version and duration. Koma does not follow renames or hash entire media files. An in-place change preserving all identity fields can evade detection. A missing file follows ordinary open-error handling. Remove its entry manually. Resume uses the normal seek path. Switching tracks within a video must keep the active clock. Progress is not saved per frame.
+
+With **Offer to resume**, Continue seeks to the displayed time, Start from beginning clears the position, and Cancel or Escape leaves the new file paused with the old bookmark intact. Playing or seeking takes over the position. With history and resume enabled, Koma samples active playback about every 30 seconds. After an interruption, manually reopening the same file may recover the last saved position. Unsaved media edits cannot be recovered this way.
+
+## Local diagnostics
+
+In Settings → About, generate a report while the problem is visible. Refresh it after switching media or devices. The preview includes Koma and OS versions where available, architecture, graphics information, media characteristics, live decoder and playback statistics, CPAL output role, sample rate and underruns. Image and video fields depend on the active session. Koma reads the package revision from a matching `BUILD-INFO.json` and shows a dash if unavailable.
+
+The report includes up to eight startup phase names and times. It excludes raw logs, media paths, file tags, device names, history and profile data. Review the preview before selecting **Копировать отчёт**. This writes to the system clipboard, which may have its own history or sharing settings. Koma does not send the report anywhere.
 
 ## Runtime boundaries
 
@@ -104,7 +128,7 @@ Built-in defaults precede stored values. Explicit diagnostic overrides then affe
 | Per file | Edit history, dirty checkpoints, crop, rotation, correction sliders, zoom, selected streams, A/B points, delays, export job options |
 | Running instance | Mute, pitch preservation toggle, active device and decoder handles, visualization and panel state except filmstrip, diagnostics, current queue order and removals |
 | Derived cache | Directory scans, thumbnails, waveform, decoded pixels, frame queues, textures, shader bytes and native ICC objects |
-| Unsupported collections | M3U import/export and user-ordered persistent playlists. The generated folder queue has no independent saved document |
+| Temporary collections | Folder scans, multi-file selections, queue sorting, search filters and the in-window color copy |
 
 ## Synthetic preferences example
 
