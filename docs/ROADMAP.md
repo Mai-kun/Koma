@@ -2,6 +2,8 @@
 
 ## Public updates
 
+The 0.1.4 patch focuses on desktop menus, installed file types, opening volume and verified restart. Keep [format qualification](FORMATS.md), actual default-handler consent and old-client upgrade evidence separate. Physical multi-monitor checks, additional file profiles and longer playback qualification remain open.
+
 [Koma 0.1.1](https://github.com/Mai-kun/Koma/releases/tag/v0.1.1) shipped for Windows x64. Both released RC helpers discovered it. The [installed RC2 upgrade](TESTING.md#published-windows-011) passed in Windows Sandbox, including automatic installation on exit, restart, profile and file registration checks.
 
 Regular public releases use MAJOR.MINOR.PATCH. PATCH covers fixes and compatible improvements, MINOR covers substantial functional development and MAJOR marks major product or compatibility milestones. Reserve prerelease suffixes for explicitly authorized exceptional tests. Windows 0.1.1 moves both RC clients to the numeric feed while retaining their chosen policy. The controlled system profile and accepted residual distribution risk are unchanged. Existing performance targets and reliability work remain open.

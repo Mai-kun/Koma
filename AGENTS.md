@@ -1,5 +1,9 @@
 # Working on Koma
 
+Keep extension membership in src/router.rs. Check the [format matrix](docs/FORMATS.md) against real files in the packaged profile and test the generated inventory. Treat the registration draft, installed selection, handler registration and effective Windows default separately. Never exercise Apply against a personal installation. Use a disposable --test-root or guest.
+
+Set opening volume only at a new Player session. Keep explicit restart separate from automatic installation on exit. Exercise signed preflight, close vetoes, profile conflicts, replacement and the installed identity before approving [updates](docs/UPDATES.md).
+
 For [controlled performance](docs/PERFORMANCE.md), bound quiet-host admission before long runs. Use `--require-quiet` and a shared `--preflight-budget-s` for sustained playback. Keep rejected observations and decoded source identities with the evidence. Never count skipped cases as passes.
 
 Read [BUILDING.md](BUILDING.md) and [docs/TESTING.md](docs/TESTING.md) before changing native code. These rules supersede the legacy AGENT.md. Keep the numbering for source references.

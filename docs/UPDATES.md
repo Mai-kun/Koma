@@ -10,6 +10,14 @@ A single-shot Slint timer waits at least 30 seconds from scheduling and uses the
 
 The normal close guard must approve exit. Export prompts, pending edits, batch jobs and file operations retain their existing vetoes. Installation waits until shutdown, successful profile flushing and a final preferences identity check. A delayed update helper cannot recreate a removed installation or replace the same version. A diagnostic exit cannot approve replacement. Setup waits for both processes, checks the installed image and refuses a busy installation. The app does not force another instance closed. Automatic installation leaves Koma closed. Launch it normally next time.
 
+## Explicit restart in 0.1.4
+
+After a verified download, **Обновить и перезапустить** asks the helper to verify the cached ticket and file again and check for other running copies. Cancel during verification keeps the app open. A busy export, pending file operation or unsaved document can veto the close. Finish that work and try again. A cancelled close leaves the independent install-on-exit policy intact. Only the accepted restart path requests a relaunch.
+
+After normal shutdown and successful profile flush, the helper repeats authenticated verification while holding the installer open. Setup waits for both initiating processes and uses its regular transaction. The explicit action shows setup progress. Ordinary automatic installation stays silent. The transaction verifies the installed receipt and exact files against the staged identity before starting the installed Koma.exe once with no user-supplied arguments. A launch failure triggers rollback. A failed operation does not repeatedly launch the predecessor. Read the failure message before reopening Koma.
+
+The published 0.1.3 client uses its existing exit workflow to acquire 0.1.4. The new action first applies to updates offered to 0.1.4.
+
 ## Authenticity and recovery
 
 The fixed repository is Mai-kun/Koma. [GitHub Releases](https://docs.github.com/en/rest/releases/releases) supplies up to four pages of 100 releases. Check stable or preview SemVer precedence, ignore drafts, require the exact tag and uploaded asset names. The client constructs download paths itself. HTTPS asset redirects are limited to two hops to release-assets.githubusercontent.com or objects.githubusercontent.com with no userinfo, fragment or nonstandard port. Requests have 15 second network timeouts and separate overall deadlines. No credentials, file paths, profile or telemetry accompany discovery.

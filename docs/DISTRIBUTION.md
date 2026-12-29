@@ -22,6 +22,16 @@ The portable ZIP contains the MSVC Rust executable, the private playback DLL clo
 
 ## Rebuild and verify
 
+### File types and defaults
+
+In the installed app press **C**, then choose **Общие → Форматы файлов**. Expand Images, Audio or Video, or search for an extension such as `mp4`. Check the formats you want Koma to handle. **Применить и восстановить** saves the selection and repairs missing owned entries. Choose **Приложения по умолчанию в Windows** and confirm Koma for each desired extension. If Windows opens the general list, find Koma or search for the extension there. Return to Koma to refresh the current handler. Unknown means Windows did not return a reliable identity.
+
+Windows controls the [default application choice](https://learn.microsoft.com/en-us/windows/apps/develop/windows-integration/default-apps-platform). Koma requests the [per-user settings page](https://learn.microsoft.com/en-us/windows/apps/develop/launch/launch-default-apps-settings) for org.koma.Koma. A checked box describes registration intent. Windows can still open the file in another app. To stop using Koma, choose another default in Windows and apply your unchecked selection again. Koma retains a working registration when removing it might break the current default.
+
+Upgrades retain individual selections. Newly listed types can be selected in General. Portable copies cannot register themselves. See [format limits](FORMATS.md).
+
+### Candidate assembly
+
 Use the staged MSVC prefix and the exact locked release from [BUILDING.md](../BUILDING.md). Use a clean production checkout, retain the build log and hash of the release executable and run in PowerShell 7 from the repository root. The orchestrator calls BuildMgr for each local compiler and packaging stage. Do not nest it. A fresh output is required.
 
 ```powershell

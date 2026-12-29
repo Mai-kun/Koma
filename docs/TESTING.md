@@ -339,6 +339,14 @@ On Windows run python -B scripts/check_windows_console.py against the extracted 
 
 With a separate absolute KOMA_HOME, use KOMA_PANEL=settings and KOMA_SETTINGS_PAGE=0 through 8 for General, Appearance, Images, Audio, Video, Shortcuts, History, Updates and About. Capture the compiled application window at native resolution. Review both frame modes, fullscreen, narrow rows, empty actions, playback, image tools and keyboard focus. Change scale through Appearance and restart without the panel. Inspect 100%, 125%, 150% and 200% monitor scaling where available and record any simulated scale separately. Check the larger Settings and empty-state sizes independently of image zoom and crop.
 
+## Desktop patch 0.1.4
+
+Use the system prefix, isolated absolute KOMA_HOME and the [desktop procedure](#desktop-verification). Compare native General captures at ui_scale 0–3. Exercise KOMA_PANEL values trans, view, file, menu, speed, video_speed and video_geo on disposable media. Check the manager in a narrow window and verify search, category expansion, selection, refresh and keyboard dismissal. Test 0%, 50% and 100% on both media paths, including a separate process and the ignored music_output_switch_real_device test where supported.
+
+Compile Shell.cs with SHELL_TEST and run on the package inventory. Run `python -B packaging/windows/tests/associations.py SETUP_EXE FRESH_DIRECTORY` and the full lifecycle suite. The temporary registry key used for simulation is isolated from live Windows defaults. Require a disposable Windows guest for effective-handler, competing-app and Explorer tests.
+
+For offline restart, use a fresh TestSigner key for the lab manifest and compile a separate UPDATE_TEST helper with Offline.cs replacing GitHub.cs. Run packaging/windows/tests/restart.ps1 in PowerShell 7 with -PreviousSetup, -Helper, -Feed and a new -Out directory. Check for one new installed process on restart and zero for install. Verify modified files, open handles, cancellation and rollback. Never package a laboratory helper. A successful lab exercise cannot establish published-client delivery.
+
 ## Published Windows 0.1.3
 
 The [rehearsal](https://github.com/Mai-kun/Koma/actions/runs/52423105756) and [protected tag build](https://github.com/Mai-kun/Koma/actions/runs/52426574263) passed on `0b1c0ee7aabd3a91c6a8dfcdd388243eb6a5abca`. The [published installer](https://github.com/Mai-kun/Koma/releases/tag/v0.1.3) SHA-256 is `38c5b8ea06d9d2b5083a9bb418339c84537ab38705094d83a75e599fcc9c5032`. The anonymous download matched the attested installer and authenticated manifest. The prior client rejected a changed signature. Independent review covered 39 application and 22 setup captures. The host ran at 96 DPI. Higher scales were simulated. Physical monitor transitions, assistive technology and Windows 10 remain unverified.

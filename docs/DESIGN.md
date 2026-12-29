@@ -1,5 +1,11 @@
 # Rendering and playback decisions
 
+## Desktop refinements in 0.1.4
+
+An icon-only ActionButton measures only its artwork. The 24-unit close SVG is symmetric about (12,12). Keep the glyph centered within its hit target, including in compact editors. The shared menu row uses Design body text (15 logical pixels), 13-pixel shortcut hints, 12-pixel horizontal insets and a 36-pixel minimum row at 100%. Settings and media menus inherit the window font. Windows selects Segoe UI. Wrap long labels, clamp menus to the window and scroll when the available height is short. Both playback modes use SpeedPopover. The viewport and media zoom are independent of this scale.
+
+General opens a nested file format manager without adding a navigation category. The installed helper queries Windows on demand and again when focus returns. It preserves draft changes on refresh. Apply commits the installed selection separately from profile saves. See [format coverage](FORMATS.md) and [Windows consent](DISTRIBUTION.md#file-types-and-defaults).
+
 ## Shared underlay
 
 Slint owns the window and GL context. The transparent root lets the image or video pass draw before FemtoVG. A second swapchain would break ordering. GlStateGuard must cover setup work inside the render callback as well as drawing. The renderer must release borrowed texture views before replacing their backing storage. The GL state audit remains open for non-active units and failure paths.

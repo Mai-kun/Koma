@@ -10,6 +10,8 @@ The owner approved Mai-kun/Koma as the public repository and the same Windows sy
 
 ## Local verification
 
+For 0.1.4 use the stable channel and the existing public verifier. Run packaging/windows/tests/patch-compat.ps1 with the published 0.1.3 portable ZIP. Before publication repeat with -Candidate pointing to the signed draft and require the previous helper to verify the exact installer and reject a modified signature. Test restart separately using the [offline laboratory protocol](TESTING.md#desktop-patch-014). After publication observe the installed 0.1.3 process fetching the genuine update from anonymous GitHub and upgrading on normal exit. Preserve individual file choices and verify that the six new registrations remain opt-in for existing installations.
+
 Use [BUILDING.md](../BUILDING.md) and [DISTRIBUTION.md](DISTRIBUTION.md). Only the package version in Cargo.toml determines the client version. Do not promote two different builds under one SemVer. Use a strictly increasing version for each upgrade, a prerelease suffix for preview and the corresponding v-prefixed tag. Build metadata does not change precedence.
 
 Run scripts/release_manifest.py with the candidate directory, a fresh output directory, full revision, channel and matching tag argument. This is a packaging step subject to local admission. It creates versioned copies of setup, portable ZIP, corresponding-source ZIP, notices, notes, checksums and update-manifest.json. The script does not sign. Verify the installer payload independently against the portable manifest. A correct digest alone cannot authorize an installation.

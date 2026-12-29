@@ -19,7 +19,9 @@ Both files use UTF-8 JSON objects, at most 256 KiB **each**. These rules apply t
 - A changed document is staged and synced beside its destination. A short lock on a sibling `.lock` file coordinates Koma writers. The file can remain after the lock is released. An existing destination must still match its loaded file version. Creation requires a free name. On conflict, close other instances and reopen the saved profile before reapplying changes. There is no automatic merge.
 - The two publications are independent. If one fails, the other may succeed. Check the save notice before relying on changes, especially after clearing history. A crash can lose pending edits to preferences or the last playback position. Uncommitted staging files are ignored. No cross-file transaction or power-loss durability guarantee is implied.
 
-Reset all requires confirmation and clears saved choices, named presets, shortcut overrides and recent items. Normal close can then remember the current window again. Reset leaves media files and edit histories alone.
+Reset all requires confirmation and clears saved choices, named presets, shortcut overrides and recent items. Normal close can then remember the current window again. Reset leaves media files and edit histories alone. Windows registrations are per installation and survive a profile reset. Apply them separately under General. The helper records selected extensions in KomaSelection and retained registrations in KomaExtensions. Older installations start with their recorded extension list.
+
+The Audio opening policy takes effect on the next new music or video session, including playlist navigation. Manual adjustments leave the configured opening value intact. Seeking, looping, resuming and changing output devices do not open a new session. Mute remains independent. Returning to the remember policy keeps the current playback level.
 
 ## Preferences matrix
 
@@ -42,6 +44,8 @@ The final column names test modules or scripts that cover the setting or its und
 | `slideshow` | integer 1 | Image interval indices 0–3 select 2, 3, 5 or 10 seconds. Changing a running show restarts its interval | UI check |
 | `filmstrip` | bool false | Image thumbnail strip visibility | UI check |
 | `volume` | number 1 | 0–1, shared output level, also applied on lazy open | player, check_preferences.py |
+| `fixed_opening_volume` | bool false | Use the configured level for new audio and video sessions. Older profiles retain their last volume by default | player, preferences |
+| `opening_volume` | number 0.5 | Finite level clamped to 0–1, displayed as 0–100%. Independent of manual playback volume | preferences, audio::output |
 | `output` | string or null, null | Opaque nonblank CPAL ID up to 1,024 bytes without controls. Null selects system default. First audio output open, or asynchronous switch in music mode | player |
 | `repeat` | integer 0 | Folder queue, 0 off, 1 track, 2 all. Selected in music mode | router |
 | `shuffle` | bool false | Folder queue traversal, chosen in music mode. Actual permutation stays in memory | router |
