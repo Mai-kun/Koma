@@ -1,4 +1,4 @@
-import { ActionButton, Design } from "controls.slint";
+import { ActionButton, Design, DialogBoundary } from "controls.slint";
 import { ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
 
 export global ColorPresets {
@@ -39,6 +39,8 @@ component Note inherits Text {
 }
 
 export component PresetDialog inherits Rectangle {
+    forward-focus: panel;
+    changed editing => { if root.visible && !root.editing { panel.focus(); } }
     in property <bool> video;
     private property <bool> has-item: ColorPresets.current >= 0;
     private property <bool> editing: ColorPresets.form != "";
@@ -52,14 +54,15 @@ export component PresetDialog inherits Rectangle {
     }
 
     TouchArea { clicked => { root.dismiss(); } }
+    DialogBoundary { wrap-focus => { panel.focus(); } }
     panel := FocusScope {
+        enabled: root.visible;
         width: min(490px * Design.scale, parent.width - 16px);
         height: min(438px * Design.scale, parent.height - 16px);
         x: round((parent.width - self.width) / 2px) * 1px;
         y: round((parent.height - self.height) / 2px) * 1px;
         focus-on-click: false;
         focus-on-tab-navigation: false;
-        init => { self.focus(); }
         key-pressed(ev) => {
             if ev.text == Key.Escape { root.dismiss(); }
             if ev.text == Key.Tab || ev.text == Key.Backtab { return reject; }
@@ -196,4 +199,5 @@ export component PresetDialog inherits Rectangle {
             }
         }
     }
+    DialogBoundary { wrap-focus => { panel.focus(); } }
 }

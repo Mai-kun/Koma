@@ -2373,6 +2373,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     let panel_open = editor.borrow().is_dirty()
                         || editor.borrow().is_busy()
                         || busy.get()
+                        || ui.get_source_dialog_open()
                         || ui.get_unsaved_open()
                         || ui.get_crop_open()
                         || ui.get_color_open()
@@ -3225,7 +3226,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             }
             // Keep both cursors on the current track when an operation
             // prevents opening the next one. Park at zero as at the end of a queue.
-            let next_target = if can_leave(LeaveImage::Track(1)) {
+            // An automatic transition must not dismiss a form or change the
+            // source behind a dialog. Explicit Play/Activate still works.
+            let next_target = if !ui.get_source_dialog_open() && can_leave(LeaveImage::Track(1)) {
                 playlist.borrow_mut().on_track_ended().cloned()
             } else {
                 None
@@ -7461,6 +7464,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 }
             }
             winit::event::WindowEvent::DroppedFile(path) => {
+                if eyedropper_ui.upgrade().is_none_or(|ui| ui.get_source_dialog_open()) {
+                    return EventResult::PreventDefault;
+                }
                 // Настоящий drag-and-drop: X11/XWayland/Windows - апстримный
                 // winit; нативный Wayland - локальный патч winit
                 // (patches/winit: wl_data_device_manager, строгий Copy,

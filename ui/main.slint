@@ -93,9 +93,9 @@ export component MainWindow inherits Window {
     callback transport-command();
     callback transport-refresh(bool);
     private property <bool> resume-open: Options.resume-position != "";
-    out property <bool> transport-blocked: root.resume-open || ColorPresets.opened || Collection.opened || root.unsaved-open || root.export-modal || root.settings-open
+    out property <bool> source-dialog-open: root.resume-open || ColorPresets.opened || Collection.opened || SavedLists.opened;
+    out property <bool> transport-blocked: root.source-dialog-open || root.unsaved-open || root.export-modal || root.settings-open
         || root.audio-export-open || root.audio-tags-open || root.audio-edit-open || root.video-crop-open
-        || SavedLists.opened
         || root.batch-open || root.rename-open || root.save-open || root.overwrite-open || root.edit-busy;
     changed playing => { root.transport-refresh(true); }
     changed media-mode => { root.transport-refresh(true); }
@@ -780,6 +780,7 @@ export component MainWindow inherits Window {
             }
         }
         scroll-event(ev) => {
+            if root.source-dialog-open { return accept; }
             if root.has-image && !root.crop-open {
                 // Плавный зум: линейный отклик на дельту колеса/тачпада
                 // (delta - length, приводим к безразмерной через 1px).
@@ -2384,8 +2385,12 @@ export component MainWindow inherits Window {
     if root.collection-open && !root.unsaved-open && !root.export-modal: CollectionPanel { width: 100%; height: 100%; }
 
     private property <bool> presets-open: ColorPresets.opened;
-    changed presets-open => { if !root.presets-open { app-keys.focus(); } }
-    if root.presets-open && !root.unsaved-open && !root.export-modal: PresetDialog {
+    changed presets-open => {
+        if root.presets-open { presets-panel.focus(); }
+        else { app-keys.focus(); }
+    }
+    presets-panel := PresetDialog {
+        visible: root.presets-open && !root.unsaved-open && !root.export-modal;
         width: 100%; height: 100%;
         video: root.is-video;
     }

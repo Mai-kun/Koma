@@ -1,4 +1,4 @@
-import { ActionButton, Design } from "controls.slint";
+import { ActionButton, Design, DialogBoundary } from "controls.slint";
 import { ComboBox, LineEdit, ListView, ScrollView } from "std-widgets.slint";
 
 export struct PlaylistEntry {
@@ -114,6 +114,8 @@ export component PlaylistPanel inherits Rectangle {
     }
 
     TouchArea { clicked => { root.dismiss(); } }
+    changed editing => { if root.visible && !root.editing { panel.focus(); } }
+    DialogBoundary { wrap-focus => { panel.focus(); } }
     panel := FocusScope {
         enabled: SavedLists.opened;
         focus-on-click: false;
@@ -303,4 +305,5 @@ export component PlaylistPanel inherits Rectangle {
             }
         }
     }
+    DialogBoundary { wrap-focus => { panel.focus(); } }
 }

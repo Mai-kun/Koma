@@ -90,6 +90,16 @@ export component CloseGlyph inherits Rectangle {
     }
 }
 
+// A modal overlay shares the window's tab order. Redirect traversal at
+// either boundary before an obscured media control can receive a key.
+export component DialogBoundary inherits FocusScope {
+    callback wrap-focus();
+    focus-on-click: false;
+    width: 1px;
+    height: 1px;
+    changed has-focus => { if self.has-focus { self.wrap-focus(); } }
+}
+
 export component ActionButton inherits Rectangle {
     in property <string> label;
     in property <string> description: root.label;

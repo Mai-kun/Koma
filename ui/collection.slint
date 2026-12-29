@@ -1,4 +1,4 @@
-import { ActionButton, Design } from "controls.slint";
+import { ActionButton, Design, DialogBoundary } from "controls.slint";
 import { ComboBox, LineEdit, ListView } from "std-widgets.slint";
 
 export struct CollectionRow {
@@ -30,6 +30,7 @@ export global Collection {
 export component CollectionPanel inherits Rectangle {
     background: #000a;
     TouchArea { clicked => { Collection.dismiss(); } }
+    DialogBoundary { wrap-focus => { search.focus(); } }
     card := FocusScope {
         width: min(660px * Design.scale, parent.width - 16px);
         height: min(600px * Design.scale, parent.height - 16px);
@@ -171,4 +172,5 @@ export component CollectionPanel inherits Rectangle {
             }
         }
     }
+    DialogBoundary { wrap-focus => { search.focus(); } }
 }
