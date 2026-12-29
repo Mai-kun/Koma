@@ -17,14 +17,16 @@ impl Documents {
         config.and(session)
     }
 }
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct Profile {
     prefs: RefCell<Preferences>,
     state: RefCell<State>,
     active: RefCell<Option<PathBuf>>,
+    held_position: Cell<Option<u64>>,
+    sampled: Cell<Option<Instant>>,
     timer: slint::Timer,
     writer: RefCell<Option<std::thread::JoinHandle<()>>>,
     store: std::sync::Arc<std::sync::Mutex<Documents>>,
@@ -40,9 +42,11 @@ impl Profile {
             ui.global::<Options>().set_notice(message.into());
         }
         tracing::info!(target:"app", load_us=start.elapsed().as_micros() as u64,"state loaded");
-        Rc::new(Self {
+        let profile = Rc::new(Self {
             state: RefCell::new(state),
             active: Default::default(),
+            held_position: Cell::new(None),
+            sampled: Cell::new(None),
             prefs: RefCell::new(prefs),
             timer: Default::default(),
             store: std::sync::Arc::new(std::sync::Mutex::new(Documents {
@@ -51,7 +55,14 @@ impl Profile {
             })),
             writer: Default::default(),
             ui: ui.as_weak(),
-        })
+        });
+        let weak = Rc::downgrade(&profile);
+        ui.global::<Options>().on_resume_choice(move |choice| {
+            if let Some(profile) = weak.upgrade() {
+                profile.choose_position(choice);
+            }
+        });
+        profile
     }
 
     pub fn project(&self, ui: &MainWindow) {
@@ -78,7 +89,7 @@ impl Profile {
         options.set_fixed_opening_volume(p.fixed_opening_volume);
         options.set_opening_volume((p.opening_volume * 100.0).round() as i32);
         options.set_history(p.history);
-        options.set_resume(p.history && p.resume);
+        options.set_resume_mode(p.resume_mode());
         let mut rows = Vec::new();
         if p.history {
             for item in &self.state.borrow().recent {
@@ -105,7 +116,8 @@ impl Profile {
         None
     }
 
-    pub fn privacy(self: &Rc<Self>, ui: &MainWindow, id: &str, enabled: bool) {
+    pub fn privacy(self: &Rc<Self>, ui: &MainWindow, id: &str, value: i32) {
+        let enabled = value != 0;
         let mut state = self.state.borrow_mut();
         if id == "remember-window" {
             if !enabled {
@@ -117,14 +129,17 @@ impl Profile {
                 p.history = enabled;
                 if !enabled {
                     state.recent.clear();
-                    p.resume = false;
+                    p.set_resume_mode(0);
                 }
             });
         } else if id == "resume" {
-            self.change(|p| p.resume = enabled && p.history);
-            if !enabled {
+            self.change(|p| p.set_resume_mode(value));
+            if !self.read().resume {
                 state.forget_positions();
             }
+        }
+        if !self.read().resume {
+            self.release_position();
         }
         drop(state);
         self.project(ui);
@@ -157,19 +172,100 @@ impl Profile {
             .opened(&path, version, duration, resume);
         if duration > 0 {
             self.active.replace(Some(path));
+            self.sampled.set(None);
         }
         if ui.get_settings_open() {
             self.project(ui);
         }
         if let Some(us) = target {
-            ui.invoke_seek_to(us as f32 / 1e6);
-            tracing::info!(target:"app",position_us=us,"requested resume");
+            if self.read().offer_resume {
+                // Music is held by Player::play. A deliberate video pause also
+                // survives the render pass releasing its first-frame gate.
+                if ui.get_playing() {
+                    ui.invoke_toggle_play();
+                }
+                self.held_position.set(Some(us));
+                ui.global::<Options>()
+                    .set_resume_position(crate::fmt_time(us).into());
+                tracing::info!(target:"app",position_us=us,"offered resume");
+            } else {
+                Self::request_resume(ui, us);
+            }
         }
         self.schedule();
     }
 
+    fn request_resume(ui: &MainWindow, us: u64) {
+        ui.invoke_seek_to(us as f32 / 1e6);
+        tracing::info!(target:"app",position_us=us,"requested resume");
+    }
+
+    fn choose_position(self: &Rc<Self>, choice: i32) {
+        let (Some(ui), Some(us)) = (self.ui.upgrade(), self.held_position.get()) else {
+            return;
+        };
+        let options = ui.global::<Options>();
+        if options.get_resume_position().is_empty() {
+            return;
+        }
+        options.set_resume_position(Default::default());
+        // Cancel leaves the new file paused. Closing or switching while
+        // paused must not overwrite the old bookmark with a zero clock.
+        if !matches!(choice, 1 | 2) || self.read().resume_mode() != 1 {
+            return;
+        }
+        if choice == 1 {
+            Self::request_resume(&ui, us);
+            if ui.get_position_sec() == 0.0 {
+                return; // seek submission failed, keep the old bookmark
+            }
+        } else if let Some(path) = self.active.borrow().as_ref() {
+            self.state.borrow_mut().checkpoint(path, 0);
+            self.schedule();
+        }
+        self.held_position.set(None);
+        if !ui.get_playing() {
+            ui.invoke_toggle_play();
+        }
+    }
+
+    pub fn release_position(&self) {
+        if self.held_position.take().is_some()
+            && let Some(ui) = self.ui.upgrade()
+        {
+            ui.global::<Options>()
+                .set_resume_position(Default::default());
+        }
+    }
+
+    // Sample the existing playback tick only for opt-in users. The normal
+    // debounced writer persists the last good point even on a long session.
+    // No new crash marker, startup file probing or automatic reopening.
+    pub fn sample(self: &Rc<Self>, position: impl FnOnce() -> Option<u64>) {
+        if self.held_position.get().is_some() || !self.read().resume || !self.read().history {
+            return;
+        }
+        let active = self.active.borrow();
+        let Some(path) = active.as_ref() else { return };
+        let Some(last) = self.sampled.get() else {
+            self.sampled.set(Some(Instant::now()));
+            return;
+        };
+        if last.elapsed() >= Duration::from_secs(30) {
+            self.sampled.set(Some(Instant::now()));
+            if let Some(us) = position()
+                && self.state.borrow_mut().checkpoint(path, us)
+            {
+                self.schedule();
+            }
+        }
+    }
+
     pub fn checkpoint(self: &Rc<Self>, position: Option<u64>) {
+        let preserve = self.held_position.get().is_some();
+        self.release_position();
         if let Some(path) = self.active.take()
+            && !preserve
             && self.read().resume
             && self.read().history
         {
@@ -272,6 +368,7 @@ impl Profile {
         self.change(|p| *p = Preferences::default());
         *self.state.borrow_mut() = State::default();
         self.active.take();
+        self.release_position();
         self.project(ui);
     }
 

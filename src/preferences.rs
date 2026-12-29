@@ -29,6 +29,8 @@ pub struct Preferences {
     pub remember_window: bool,
     pub history: bool,
     pub resume: bool,
+    /// Modifier of the original resume flag. Older automatic profiles stay automatic.
+    pub offer_resume: bool,
     pub shortcuts: BTreeMap<String, String>,
 
     pub background: u8,
@@ -71,6 +73,7 @@ impl Default for Preferences {
             remember_window: true,
             history: false,
             resume: false,
+            offer_resume: false,
             shortcuts: BTreeMap::new(),
             background: 0,
             bg_color: "#12121a".into(),
@@ -129,6 +132,19 @@ fn valid_resource(path: &Path) -> bool {
 }
 
 impl Preferences {
+    pub fn resume_mode(&self) -> i32 {
+        match (self.history && self.resume, self.offer_resume) {
+            (false, _) => 0,
+            (true, true) => 1,
+            (true, false) => 2,
+        }
+    }
+
+    pub fn set_resume_mode(&mut self, mode: i32) {
+        self.resume = self.history && matches!(mode, 1 | 2);
+        self.offer_resume = self.resume && mode == 1;
+    }
+
     pub fn opening_level(&self) -> Option<f32> {
         self.fixed_opening_volume.then_some(self.opening_volume)
     }
@@ -158,6 +174,7 @@ impl Preferences {
     /// migration and read-only recovery before applying these bounds.
     pub fn validate(&mut self) {
         let defaults = Self::default();
+        self.set_resume_mode(self.resume_mode());
         for (index, max, fallback) in [
             (&mut self.ui_scale, 3, defaults.ui_scale),
             (&mut self.update_policy, 3, 0),
@@ -227,6 +244,33 @@ fn existing_profiles_never_opt_into_installation() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resume_modes_preserve_legacy_automatic_and_respect_private_profiles() {
+        for (data, expected) in [
+            (r#"{"version":1}"#, 0),
+            (r#"{"history":true,"resume":false}"#, 0),
+            (r#"{"history":true,"resume":true}"#, 2),
+            (r#"{"history":true,"resume":true,"offer_resume":true}"#, 1),
+            (r#"{"history":false,"resume":true,"offer_resume":true}"#, 0),
+        ] {
+            let mut p: Preferences = serde_json::from_str(data).unwrap();
+            p.validate();
+            assert_eq!(p.resume_mode(), expected);
+            assert_eq!(p.resume, expected > 0);
+            assert_eq!(p.offer_resume, expected == 1);
+            for mode in [0, 1, 2, 9] {
+                p.set_resume_mode(mode);
+                let mut saved: Preferences =
+                    serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+                saved.validate();
+                assert_eq!(
+                    saved.resume_mode(),
+                    if p.history && mode <= 2 { mode } else { 0 }
+                );
+            }
+        }
+    }
+
     #[test]
     fn opening_level_is_opt_in_validated_and_independent_of_manual_volume() {
         let mut p: Preferences = serde_json::from_str(r#"{"version":1,"volume":0.22}"#).unwrap();

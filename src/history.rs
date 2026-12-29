@@ -108,10 +108,12 @@ impl State {
     }
 
     // Never recreate a removed item when the window closes.
-    pub fn checkpoint(&mut self, path: &Path, position_us: u64) {
+    pub fn checkpoint(&mut self, path: &Path, position_us: u64) -> bool {
         if let Some(entry) = self.recent.iter_mut().find(|e| e.path == path) {
-            entry.position_us = entry.bookmark(position_us).unwrap_or_default();
+            let next = entry.bookmark(position_us).unwrap_or_default();
+            return std::mem::replace(&mut entry.position_us, next) != next;
         }
+        false
     }
 }
 
@@ -120,6 +122,36 @@ mod tests {
     use super::*;
     use crate::files::{StagedFile, test_dir};
     use std::fs;
+
+    #[test]
+    fn offer_uses_the_last_checkpoint_without_consuming_it_on_open() {
+        let dir = test_dir();
+        let path = dir.join("sample.wav");
+        fs::write(&path, b"source").unwrap();
+        let stamp = Some(FileVersion::read(&path).unwrap());
+        let mut state = State::default();
+        let duration = 180_000_000;
+        state.opened(&path, stamp, duration, true);
+        assert!(state.checkpoint(&path, 30_000_000));
+        assert!(!state.checkpoint(&path, 30_000_000));
+        let last = serde_json::to_vec(&state).unwrap();
+        let mut loaded: State = serde_json::from_slice(&last).unwrap();
+        loaded.validate();
+        for _ in 0..2 {
+            assert_eq!(
+                loaded.opened(&path, stamp, duration, true),
+                Some(30_000_000)
+            );
+        }
+        assert!(loaded.checkpoint(&path, 0));
+        assert_eq!(loaded.opened(&path, stamp, duration, true), None);
+        loaded.checkpoint(&path, 40_000_000);
+        loaded.forget_positions();
+        assert_eq!(loaded.opened(&path, stamp, duration, true), None);
+        loaded.recent.clear();
+        assert!(!loaded.checkpoint(&path, 60_000_000));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn resume_requires_same_path_identity_and_duration_after_restart() {

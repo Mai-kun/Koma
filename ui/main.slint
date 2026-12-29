@@ -25,6 +25,7 @@ import { Hud } from "hud.slint";
 import { TimelinePreview } from "preview.slint";
 import { AnimationControls } from "animation.slint";
 import { SettingsOverlay, Options } from "settings.slint";
+import { ResumePrompt } from "resume.slint";
 export { Options }
 export { AssociationRow } from "associations.slint";
 import { CloseGlyph, Design } from "controls.slint";
@@ -91,7 +92,8 @@ export component MainWindow inherits Window {
     icon: @image-url("../packaging/assets/Koma.svg");
     callback transport-command();
     callback transport-refresh(bool);
-    out property <bool> transport-blocked: ColorPresets.opened || Collection.opened || root.unsaved-open || root.export-modal || root.settings-open
+    private property <bool> resume-open: Options.resume-position != "";
+    out property <bool> transport-blocked: root.resume-open || ColorPresets.opened || Collection.opened || root.unsaved-open || root.export-modal || root.settings-open
         || root.audio-export-open || root.audio-tags-open || root.audio-edit-open || root.video-crop-open
         || SavedLists.opened
         || root.batch-open || root.rename-open || root.save-open || root.overwrite-open || root.edit-busy;
@@ -2390,7 +2392,8 @@ export component MainWindow inherits Window {
 
     // Key resolution is shared with the settings editor and all shortcut labels.
     // The overlay stack still owns cancellation and tool-specific input.
-    changed settings-open => { if !root.settings-open { app-keys.focus(); } }
+    changed resume-open => { if !root.resume-open { app-keys.focus(); } }
+    changed settings-open => { if !root.settings-open && !root.resume-open { app-keys.focus(); } }
     // A restart can raise the unsaved-work prompt above Settings. While
     // it is visible, Escape must cancel that prompt, not close Settings.
     changed unsaved-open => {
@@ -2409,6 +2412,11 @@ export component MainWindow inherits Window {
             if e.text == Key.Shift || e.text == Key.ShiftR || e.text == Key.Control
                 || e.text == Key.ControlR || e.text == Key.Alt || e.text == Key.AltGr
                 || e.text == Key.Meta || e.text == Key.MetaR || e.text == Key.CapsLock {
+                return accept;
+            }
+            if root.resume-open {
+                if e.text == Key.Escape { Options.resume-choice(0); }
+                if !e.repeat && e.text == Key.Return { Options.resume-choice(1); }
                 return accept;
             }
             if root.unsaved-open {
@@ -2650,6 +2658,11 @@ export component MainWindow inherits Window {
             return reject;
         }
         init => self.focus();
+    }
+    if root.resume-open: ResumePrompt {
+        z: 100;
+        width: 100%;
+        height: 100%;
     }
     if root.unsaved-open: Rectangle {
         background: #0009;

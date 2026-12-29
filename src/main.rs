@@ -3557,6 +3557,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             }
 
             ui.invoke_transport_refresh(false);
+            if ui.get_playing() {
+                profile.sample(|| player.borrow().position_us());
+            }
             // Таймлайн - только когда HUD видим и трек играет.
             if ui.get_playing()
                 && !ui.get_has_video()
@@ -4448,6 +4451,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let start_video_timer = Rc::clone(&start_video_timer);
         let renderer = Rc::clone(&renderer);
         let weak = ui.as_weak();
+        let profile = profile.clone();
         ui.on_toggle_play(move || {
             let Some(ui) = weak.upgrade() else { return };
             let mut player = player.borrow_mut();
@@ -4507,6 +4511,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     ui.set_position_sec(0.0);
                     ui.set_position_text("0:00".into());
                 }
+                profile.release_position();
                 player.resume();
                 ui.set_playing(true);
                 start_audio_poll();
@@ -4589,6 +4594,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let player = Rc::clone(&player);
             move || player.borrow().position_us().unwrap_or(0) as f32 / 1.0e6
         });
+        let profile = profile.clone();
         ui.on_seek_to(move |sec| {
             let Some(ui) = weak.upgrade() else { return };
             // Не перематывать ЗА конец потока: клик по таймлайну у самой
@@ -4605,6 +4611,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 ui.set_status_text(format!("Ошибка перемотки: {error}").into());
                 return;
             }
+            profile.release_position();
             // Видео: сброс локальных Instant-часов (кадры нового поколения),
             // пересборка трека субтитров (дубли перемотанного диапазона).
             renderer.borrow_mut().video_pass_mut().on_seek();
@@ -7327,7 +7334,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     ui.invoke_bg_mode_changed(value, color.into());
                 }
                 "slideshow" => ui.invoke_slideshow_interval_changed(value),
-                _ => profile.privacy(&ui, id.as_str(), value != 0),
+                _ => profile.privacy(&ui, id.as_str(), value),
             }
         });
     }

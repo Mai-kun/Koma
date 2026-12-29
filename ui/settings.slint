@@ -11,7 +11,9 @@ export global Options {
     in property <[string]> recents;
     in property <[string]> presets;
     in-out property <bool> history;
-    in-out property <bool> resume;
+    in property <int> resume-mode;
+    in property <string> resume-position;
+    callback resume-choice(int);
     in-out property <bool> remember-window;
     in-out property <bool> filmstrip;
     in property <int> slideshow;
@@ -722,13 +724,19 @@ export component SettingsOverlay inherits Rectangle {
                     toggled => { Options.preference("history", self.checked ? 1 : 0); }
                 }
                 Note { text: "Koma хранит пути к 24 последним файлам. Отключение истории очищает список и позиции воспроизведения."; }
-                CheckBox {
-                    text: "Помнить позицию";
+                SectionTitle { text: "При повторном открытии аудио и видео"; }
+                ComboBox {
+                    accessible-label: "Продолжение воспроизведения";
+                    model: ["Начинать сначала", "Спрашивать", "Продолжать автоматически"];
                     enabled: Options.history;
-                    checked <=> Options.resume;
-                    toggled => { Options.preference("resume", self.checked ? 1 : 0); }
+                    min-width: 0px;
+                    height: Design.control;
+                    current-index: Options.resume-mode;
+                    selected(value) => { Options.preference("resume", self.current-index); }
                 }
-                Note { text: "При повторном открытии Koma продолжит воспроизведение с места остановки. Отключение удалит сохранённые позиции."; }
+                Note { text: Options.history
+                    ? "Выбор «Начинать сначала» удалит сохранённые позиции. Почти досмотренные и короткие записи всегда начинаются сначала."
+                    : "Включите историю, чтобы сохранять позицию воспроизведения."; }
                 if Options.history: SectionTitle { text: "Недавние файлы"; }
                 if Options.history && Options.recents.length == 0: Note { text: "Список пока пуст."; }
                 if Options.history && Options.recents.length > 0: VerticalLayout {
