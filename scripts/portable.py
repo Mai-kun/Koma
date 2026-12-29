@@ -19,8 +19,9 @@ README = """Koma for Windows x64
 
 Extract the entire ZIP into a new trusted folder. Keep all files in their
 original directories. Open Koma.exe and press O to select a file, or drop a local
-file onto the window. Press C to open Settings. Under General, choose Default Apps and confirm
-the desired file types in Windows. Setup registers selected groups.
+file onto the window. Press C to open Settings. In the installed application,
+open General, select File formats and apply your choice. Confirm the default
+for each extension in Windows. Portable copies cannot change registration.
 
 New installed profiles check GitHub daily, download verified updates and
 install on safe exit. Choose manual checks or notifications only in Settings

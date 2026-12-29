@@ -104,13 +104,13 @@ def prepare(candidate, out, revision, channel, tag, *, require_public=False):
 
 Koma is an actively developed 0.x application. Performance and long-session
 reliability qualification remain open. Regular updates use numeric versions.
-Koma opens without a terminal window and uses one titlebar. The redesigned
-start screen pairs Open File and Settings with aligned icons. Press C to open
-Settings. Explore nine categories, use the compact selector in small windows
-and choose 100% to 150% in Appearance for Settings and the start screen.
-Media zoom stays unchanged. The inspector, playlist and context menu have
-clearer text. The application interface is in Russian. Setup supports English
-and Russian.
+Press C for Settings. General now lists individual file types, registration
+and the current Windows default. Apply a selection, then confirm defaults in
+Windows. Audio can start each new song or video at a fixed level. The default
+still remembers the last volume. Larger menus follow the interface scale.
+Koma 0.1.4 adds Update and Restart for future verified updates. The previous
+client still installs this version on safe exit. The app interface is in
+Russian. Setup supports English and Russian.
 Existing installations receive the update according to their saved policy.
 
 Windows x64, build 19041 or newer. Requires .NET Framework 4.8, Microsoft
