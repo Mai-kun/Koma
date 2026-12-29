@@ -629,6 +629,7 @@ static partial class Setup
                 return 0;
             }
             if (!silent) return new SetupWindow().Run(missingRuntime, helperPid != 0);
+            if (restart && helperPid != 0 && !remove) return new SetupWindow().RunRestart();
             Execute(helperPid != 0);
             return 0;
         }

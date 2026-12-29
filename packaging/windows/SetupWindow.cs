@@ -1,4 +1,4 @@
-// Framework WPF is used only for interactive setup. The uninstaller and
+// Framework WPF presents interactive setup and explicit restart progress. The uninstaller and
 // installer share this view and the same transaction in Setup.cs.
 using System;
 using System.Diagnostics;
@@ -298,6 +298,7 @@ static partial class Setup
 
         void Progress()
         {
+            if (restart && updating) body.Children.Add(Label(text["Restarting"],15,"Muted"));
             operation = Label(text[phase], 18, "Text", true);
             percent = Label("", 15, "Accent", true);
             var line = new DockPanel { Margin = new Thickness(0,20,0,14) };
@@ -358,7 +359,7 @@ static partial class Setup
                     catch (Exception) { notice = "LaunchFailed"; Draw(); }
                 });
             }
-            else if (!success && !stopped && error != "RecoveryFailed" && error != "Downgrade" && error != "MissingInstall")
+            else if (!silent && !success && !stopped && error != "RecoveryFailed" && error != "Downgrade" && error != "MissingInstall")
             {
                 Footer("Close","Quiet", Close);
                 Footer("Retry", error == "MissingVC" ? "Secondary" : "Primary", Inspect);
@@ -496,6 +497,18 @@ static partial class Setup
             if (e is InvalidDataException || e is FileNotFoundException || e is FormatException)
                 return "Modified";
             return "Repair";
+        }
+
+        // The helper has already authenticated this installer. Do not offer
+        // options, retry through a wizard, or launch again from a Finish page.
+        public int RunRestart()
+        {
+            updating = true;
+            Loaded += delegate {
+                StartWorker(() => Execute(true), () => { result = 0; Close(); });
+            };
+            ShowDialog();
+            return result;
         }
 
         public int Run(bool missing, bool update)

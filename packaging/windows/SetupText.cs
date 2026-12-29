@@ -16,6 +16,7 @@ internal sealed class SetupText
         { "Product", new[] { "View, play and edit your media", "Просмотр и редактирование медиафайлов" } },
         { "Install", new[] { "Install", "Установить" } },
         { "Upgrade", new[] { "Update", "Обновить" } },
+        { "Restarting", new[] { "Koma will reopen after the update.", "После обновления Koma откроется снова." } },
         { "Reinstall", new[] { "Reinstall", "Переустановить" } },
         { "Uninstall", new[] { "Uninstall", "Удалить" } },
         { "Cancel", new[] { "Cancel", "Отмена" } },

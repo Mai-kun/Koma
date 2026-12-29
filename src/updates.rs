@@ -142,6 +142,11 @@ impl Updates {
             let _ = job.join();
         }
         if !ok || !(s.approve || s.restart) || s.ticket.is_empty() {
+            if s.restart {
+                restart_failed(
+                    "Не удалось подтвердить сохранение настроек. Установка отменена. Откройте Koma и проверьте настройки.",
+                );
+            }
             return;
         }
         let action = if s.restart { "restart" } else { "install" };
@@ -152,8 +157,22 @@ impl Updates {
                 .spawn()
         }) {
             tracing::warn!(%error, "update helper launch failed");
+            if s.restart {
+                restart_failed(
+                    "Не удалось запустить обновление. Откройте Koma и повторите попытку.",
+                );
+            }
         }
     }
+}
+
+// The main event loop has already stopped. Ordinary exit remains silent.
+fn restart_failed(message: &str) {
+    rfd::MessageDialog::new()
+        .set_title("Обновление Koma")
+        .set_description(message)
+        .set_level(rfd::MessageLevel::Error)
+        .show();
 }
 
 fn schedule(ui: &MainWindow, timer: &slint::Timer, profile: &Profile, failed: bool) {
@@ -207,7 +226,7 @@ pub fn install(
         }
         // Never arm a later, unrelated exit on a veto. Only an explicit
         // discard retries this same close through the unsaved-changes dialog.
-        if !guard(LeaveImage::Restart) {
+        if o.get_associations_busy() || !guard(LeaveImage::Restart) {
             o.set_update_status(
                 "Завершите операции и повторите перезапуск, когда будете готовы.".into(),
             );
