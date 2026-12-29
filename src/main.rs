@@ -51,6 +51,7 @@ mod media;
 mod paths;
 mod player;
 mod preferences;
+mod preview;
 mod prof;
 mod render;
 mod resources;
@@ -980,6 +981,8 @@ fn attach_video(
 ) {
     {
         if let Some(session) = p.video_session() {
+            // The pointer can stay still across a source or track change.
+            ui.invoke_timeline_preview(ui.get_preview_target());
             let (audio, subtitles) = session.delays_ms();
             ui.set_audio_delay_ms(audio);
             ui.set_subtitle_delay_ms(subtitles);
@@ -1516,6 +1519,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             .as_ref()
             .map(|p| (p.clone(), router::MediaKind::Image)),
     ));
+    let preview = preview::Preview::install(&ui, player.clone(), current_media.clone());
     let audio_info: AudioInfoSlot = Rc::new(RefCell::new(None));
     // GPS-геометка изображения (кнопки «Открыть на карте» / «Копировать
     // координаты» панели «ⓘ»).
@@ -7988,6 +7992,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
 
     prof::mark("ui: entering event loop");
     let result = ui.run();
+    drop(preview);
     export.shutdown();
     profile.checkpoint(player.borrow().position_us());
     player.borrow_mut().stop();

@@ -8,6 +8,7 @@ mod geometry;
 mod grade;
 mod job;
 mod subtitle;
+pub(crate) mod thumbnail;
 mod transcode;
 
 pub use caps::Caps;

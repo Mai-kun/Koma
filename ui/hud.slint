@@ -79,6 +79,12 @@ export component Hud inherits Rectangle {
     out property <length> speaker-abs-y: speaker-btn.absolute-position.y;
     out property <length> speaker-w: speaker-btn.width;
     out property <length> speaker-h: speaker-btn.height;
+    // Expose the anchor outside the clipped playback bar. Keep rendering
+    // decoupled from the seek gesture and its keyboard/pointer ownership.
+    out property <length> timeline-x: timeline-ta.absolute-position.x
+        + timeline.pointer-ratio * timeline-ta.width;
+    out property <float> timeline-seconds: root.hud-visible && root.duration-sec > 0
+        && (timeline-ta.has-hover || root.scrubbing) ? root.duration-sec * timeline.pointer-ratio : -1;
 
     callback open-requested();
     callback toggle-play();
@@ -403,7 +409,7 @@ export component Hud inherits Rectangle {
                     }
 
                     // Всплывающее время при наведении на таймлайн
-                    if (timeline-ta.has-hover || root.scrubbing) && root.duration-sec > 0.0: Rectangle {
+                    if !root.has-video && root.timeline-seconds >= 0: Rectangle {
                         x: Math.clamp(timeline-ta.mouse-x - self.width / 2, 0px, parent.width - self.width);
                         y: -self.height - 6px;
                         width: hover-time-txt.preferred-width + 12px;

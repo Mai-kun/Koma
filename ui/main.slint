@@ -20,6 +20,7 @@ export { ExportPanel }
 import { TitleBar } from "titlebar.slint";
 import { ListView } from "std-widgets.slint";
 import { Hud } from "hud.slint";
+import { TimelinePreview } from "preview.slint";
 import { AnimationControls } from "animation.slint";
 import { SettingsOverlay, Options } from "settings.slint";
 export { Options }
@@ -478,6 +479,12 @@ export component MainWindow inherits Window {
     callback step-folder(int);
     callback next-track();
     callback prev-track();
+    callback timeline-preview(int);
+    in property <image> preview-image;
+    in property <bool> preview-loading;
+    out property <int> preview-target: root.video-toolbar-shown && !root.transport-blocked
+        && hud.timeline-seconds >= 0 ? Math.floor(hud.timeline-seconds * 4) : -1;
+    changed preview-target => { root.timeline-preview(root.preview-target); }
     callback seek-to(float); // секунды
     callback playback-position() -> float;
     callback adjust-volume(float);
@@ -1637,6 +1644,17 @@ export component MainWindow inherits Window {
         compare-hold(on) => root.video-compare-hold(on);
         snapshot => root.video-snapshot(false);
         export-video => ExportPanel.open-panel();
+    }
+
+    if root.preview-target >= 0: TimelinePreview {
+        z: 90;
+        x: Math.round(Math.clamp(hud.timeline-x - self.width / 2, 8px, parent.width - self.width - 8px) / 1px) * 1px;
+        y: Math.max(8px, video-toolbar.y - self.height - Design.gap);
+        available-width: parent.width - 16px;
+        available-height: video-toolbar.y - 44px - Design.gap;
+        frame: root.preview-image;
+        loading: root.preview-loading;
+        seconds: hud.timeline-seconds;
     }
 
     // Тултипы кнопок видео-тулбара (тот же рендер, что у аудио).

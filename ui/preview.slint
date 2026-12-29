@@ -1,0 +1,45 @@
+import { Design } from "controls.slint";
+
+// Visual only. Never steal the drag from the timeline.
+export component TimelinePreview inherits Rectangle {
+    in property <image> frame;
+    in property <bool> loading;
+    in property <float> seconds;
+    in property <length> available-height;
+    in property <length> available-width;
+    private property <length> label-height: 30px * Design.scale;
+    private property <length> preview-height: root.frame.width > 0
+        ? Math.clamp(root.available-height - self.label-height - Design.gap, 0px, 108px * Design.scale)
+        : 0px;
+    private property <int> total: max(0, Math.floor(root.seconds));
+    private property <int> hours: Math.floor(root.total / 3600);
+    private property <int> minutes: Math.floor(root.total / 60) - root.hours * 60;
+    private property <int> secs: root.total - Math.floor(root.total / 60) * 60;
+    width: min(root.available-width, max(stamp.preferred-width + 2 * Design.menu-inset,
+        self.preview-height * 16 / 9 + 2 * Design.gap));
+    height: self.label-height + (self.preview-height > 0px ? self.preview-height + Design.gap : 0px);
+    border-radius: Design.radius;
+    background: Design.panel;
+    border-color: Design.line;
+    border-width: 1px;
+    Image {
+        x: Design.gap;
+        y: Design.gap;
+        width: parent.width - 2 * Design.gap;
+        height: root.preview-height;
+        source: root.frame;
+        image-fit: contain;
+    }
+    stamp := Text {
+        y: parent.height - self.height;
+        height: root.label-height;
+        width: parent.width;
+        text: (root.hours > 0 ? root.hours + (root.minutes < 10 ? ":0" : ":") : "")
+            + root.minutes + (root.secs < 10 ? ":0" : ":") + root.secs + (root.loading ? "   …" : "");
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        font-size: Design.note;
+        font-weight: 500;
+        color: Design.text;
+    }
+}
