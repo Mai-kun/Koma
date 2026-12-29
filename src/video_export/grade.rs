@@ -1,4 +1,4 @@
-//! Point corrections on opaque SDR RGB after geometry, before subtitle burn-in.
+//! Sharpening and point corrections on opaque SDR RGB after geometry, before subtitle burn-in.
 //! Match ColorAdjustment::transform_rgb and gfx.rs. The surrounding chain owns
 //! the YUV matrix and range conversions. Never apply the display ICC or hooks.
 use crate::render::image_edit::ColorAdjustment;
@@ -10,16 +10,37 @@ pub(super) fn filters(c: ColorAdjustment) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
     ensure!(
-        c.sharpen == 0.0,
-        "Резкость при экспорте видео не поддерживается. Сбросьте резкость."
-    );
-    ensure!(
         (0..COLOR_FIELDS).all(|i| color_field_value(&c, i).is_finite())
+            && (0.0..=2.0).contains(&c.sharpen)
             && (0.25..=4.0).contains(&c.gamma)
             && (-3.0..=3.0).contains(&c.exposure),
         "Недопустимые параметры цветокоррекции"
     );
 
+    let mut chain = Vec::new();
+    if c.sharpen > 0.001 {
+        // VideoPass::FS_SHARPEN uses a box average, CLAMP_TO_EDGE and
+        // an RGBA8 intermediate before point corrections. Match that
+        // kernel on the export raster, independent of the window scale.
+        let mut kernel = String::from("geq=interpolation=nearest");
+        for ch in ["r", "g", "b"] {
+            let mut taps = Vec::with_capacity(9);
+            for y in ["Y-1", "Y", "Y+1"] {
+                for x in ["X-1", "X", "X+1"] {
+                    taps.push(format!("{ch}({x},{y})"));
+                }
+            }
+            kernel.push_str(&format!(
+                ":{ch}='round(clip({ch}(X,Y)+{}*({ch}(X,Y)-({})/9),0,255))'",
+                c.sharpen,
+                taps.join("+")
+            ));
+        }
+        chain.extend(["format=gbrp".into(), kernel]);
+    }
+    if !c.has_point_ops() {
+        return Ok(chain);
+    }
     let slope = c.exposure.exp2() * c.contrast;
     let offset = c.brightness;
     let gain = [
@@ -44,7 +65,8 @@ pub(super) fn filters(c: ColorAdjustment) -> Result<Vec<String>> {
             })
             .collect::<Vec<_>>()
             .join(":");
-        return Ok(vec!["format=rgb24".into(), format!("lutrgb={lut}")]);
+        chain.extend(["format=rgb24".into(), format!("lutrgb={lut}")]);
+        return Ok(chain);
     }
 
     // geq evaluates each plane separately. Only sepia needs all three
@@ -119,7 +141,11 @@ pub(super) fn filters(c: ColorAdjustment) -> Result<Vec<String>> {
         }
         geq.push_str(&format!(":{ch}='{setup}round(clip({value},0,1)*255)'"));
     }
-    Ok(vec!["format=gbrp".into(), geq])
+    if chain.is_empty() {
+        chain.push("format=gbrp".into());
+    }
+    chain.push(geq);
+    Ok(chain)
 }
 
 #[cfg(test)]
@@ -131,9 +157,21 @@ mod tests {
     fn neutral_bypasses_rgb_and_unsupported_edits_fail_closed() {
         let neutral = ColorAdjustment::default();
         assert!(filters(neutral).unwrap().is_empty());
+        let sharp = ColorAdjustment {
+            sharpen: 1.0,
+            ..neutral
+        };
+        assert_eq!(filters(sharp).unwrap().len(), 2);
+        let combo = filters(ColorAdjustment {
+            contrast: 0.8,
+            ..sharp
+        })
+        .unwrap();
+        assert!(combo[1].starts_with("geq="));
+        assert!(combo[3].starts_with("lutrgb="));
         assert!(
             filters(ColorAdjustment {
-                sharpen: 0.1,
+                sharpen: 2.1,
                 ..neutral
             })
             .is_err()
@@ -152,6 +190,24 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    // Independent 8-bit reference including edge taps and intermediate rounding.
+    fn sharpened(input: &[u8], i: usize, k: f32) -> [u8; 3] {
+        let x = (i % 128) as i32;
+        let y = (i / 128) as i32;
+        std::array::from_fn(|ch| {
+            let mut sum = 0u32;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let ix = (x + dx).clamp(0, 127) as usize;
+                    let iy = (y + dy).clamp(0, 79) as usize;
+                    sum += u32::from(input[3 * (128 * iy + ix) + ch]);
+                }
+            }
+            let center = f32::from(input[3 * i + ch]);
+            (center + k * (center - sum as f32 / 9.)).round() as u8
+        })
     }
 
     #[test]
@@ -209,6 +265,24 @@ mod tests {
             simple,
             combined,
             ColorAdjustment {
+                sharpen: 0.8,
+                ..Default::default()
+            },
+            ColorAdjustment {
+                sharpen: 2.0,
+                ..Default::default()
+            },
+            ColorAdjustment {
+                sharpen: 0.4,
+                contrast: 0.6,
+                ..Default::default()
+            },
+            ColorAdjustment {
+                sharpen: 1.0,
+                saturation: 0.8,
+                ..Default::default()
+            },
+            ColorAdjustment {
                 saturation: 2.8,
                 ..Default::default()
             },
@@ -236,6 +310,11 @@ mod tests {
             for (i, rgb) in input.as_chunks::<3>().0.iter().enumerate() {
                 let v =
                     c.vignette_factor((i % 128) as f32 + 0.5, (i / 128) as f32 + 0.5, 128., 80.);
+                let rgb = if c.sharpen > 0.001 {
+                    sharpened(&input, i, c.sharpen)
+                } else {
+                    *rgb
+                };
                 let reference = c.transform_rgb(rgb.map(|x| f32::from(x) / 255.), v);
                 for (j, value) in reference.into_iter().enumerate() {
                     max_error =
