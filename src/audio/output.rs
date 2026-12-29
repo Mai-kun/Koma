@@ -431,6 +431,36 @@ mod tests {
     }
 
     #[test]
+    fn first_samples_after_drain_never_exceed_the_new_level() {
+        for (level, muted) in [(0.0, false), (0.5, false), (1.0, false), (1.0, true)] {
+            let (mut tx, mut cb) = setup();
+            cb.gain = 1.0;
+            let clock = AudioClock::new();
+            let volume = VolumeState::default();
+            let generation = clock.invalidate(0);
+            volume.set_volume(level);
+            volume.set_muted(muted);
+            clock.request_drain(generation);
+            let mut data = [1.0; 8];
+            cb.fill(&mut data, &clock, &volume, false);
+            assert_eq!(data, [0.0; 8]);
+            for _ in 0..64 {
+                for _ in 0..4 {
+                    tx.push(OutputFrame {
+                        samples: [1.0, -1.0],
+                        speed: 1.0,
+                    })
+                    .unwrap();
+                }
+                cb.fill(&mut data, &clock, &volume, false);
+                let ceiling = if muted { 0.0 } else { level };
+                assert!(data.iter().all(|sample| sample.abs() <= ceiling));
+                assert_eq!(data[0] > 0.0, ceiling > 0.0);
+            }
+        }
+    }
+
+    #[test]
     fn callback_drains_only_after_writer_stops_even_when_paused() {
         let (mut tx, mut cb) = setup();
         let clock = AudioClock::new();

@@ -528,9 +528,23 @@ impl Player {
             .map_or(0, |u| u.load(Ordering::Relaxed))
     }
 
-    /// Открыть трек и играть с нуля.
-    pub fn play(&mut self, path: &Path, hold_for_resume: bool) -> anyhow::Result<()> {
+    // Invalidate the old queue before changing its gain. Never route this
+    // through the manual volume UI action, which can explicitly unmute.
+    fn begin_session(&mut self, opening_level: Option<f32>) {
         self.stop();
+        if let Some(level) = opening_level {
+            self.set_volume(level);
+        }
+    }
+
+    /// Открыть трек и играть с нуля.
+    pub fn play(
+        &mut self,
+        path: &Path,
+        hold_for_resume: bool,
+        opening_level: Option<f32>,
+    ) -> anyhow::Result<()> {
+        self.begin_session(opening_level);
         self.recovery = Recovery::Ready;
         self.music = Some(path.to_path_buf());
         self.loop_points.set((None, None));
@@ -552,9 +566,10 @@ impl Player {
         &mut self,
         path: &Path,
         opts: crate::media::video_dec::VideoOpenOptions,
+        opening_level: Option<f32>,
         early: Option<JoinHandle<anyhow::Result<VideoSession>>>,
     ) -> anyhow::Result<crate::media::video_dec::VideoInfo> {
-        self.stop();
+        self.begin_session(opening_level);
         let t0 = std::time::Instant::now();
         let rate = if early.is_some() {
             48_000
@@ -1153,7 +1168,7 @@ mod tests {
         let mut player = Player::new();
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cover.flac");
         player.configure_output(None, 0.25);
-        player.play(&path, false).unwrap();
+        player.play(&path, false, None).unwrap();
         player.pause();
         assert_eq!(player.output.as_ref().unwrap().volume().volume(), 0.25);
         player.set_volume(0.35);
@@ -1194,23 +1209,49 @@ mod tests {
         player.resume();
         wait(|| (player.position_us().unwrap() > 25_000).then_some(Ok(())));
         player.set_edit_preview(true, 0., 1., 0., 0.8, -24.);
-        player.play(&path, false).unwrap();
+        player.play(&path, false, Some(0.5)).unwrap();
+        let levels = player.output.as_ref().unwrap().volume();
+        assert_eq!(levels.volume(), 0.5);
+        assert!(levels.muted());
         assert!(!player.dsp_params.is_edit_preview_active());
         assert_eq!(player.speed(), 1.25);
         drop(player);
         let mut restored = Player::new();
         restored.configure_output(Some(selected.id.clone()), 0.45);
-        restored.play(&path, false).unwrap();
+        restored.play(&path, false, None).unwrap();
         assert_eq!(restored.selected_output(), Some(selected.id.as_str()));
         assert_eq!(restored.output.as_ref().unwrap().volume().volume(), 0.45);
         drop(restored);
         let mut missing = Player::new();
         missing.configure_output(Some("invalid-id".into()), 0.3);
-        missing.play(&path, false).unwrap();
+        missing.play(&path, false, None).unwrap();
         assert!(missing.output_available());
         assert_eq!(missing.selected_output(), None);
         assert!(missing.output_name().unwrap().starts_with("Замена"));
         assert_eq!(missing.output.as_ref().unwrap().volume().volume(), 0.3);
+    }
+
+    #[test]
+    fn opening_volume_changes_only_at_session_boundaries() {
+        let mut player = Player::new();
+        player.clock = Some(Arc::new(AudioClock::new()));
+        player.set_muted(true);
+        for level in [0.0, 0.5, 1.0] {
+            player.begin_session(Some(level));
+            assert_eq!(player.volume(), level);
+            assert!(player.muted());
+            player.set_volume(0.23);
+            player.pause();
+            player.seek(25_000).unwrap();
+            player.resume();
+            player.set_loop(Some(10_000), Some(80_000));
+            player.set_speed(1.25);
+            player.restart().unwrap();
+            assert_eq!(player.volume(), 0.23);
+            player.begin_session(None);
+            assert_eq!(player.volume(), 0.23);
+            assert!(player.muted());
+        }
     }
 
     #[test]

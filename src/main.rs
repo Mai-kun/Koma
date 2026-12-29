@@ -2639,7 +2639,12 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         .and_then(|n| n.to_str())
                         .unwrap_or("аудио")
                         .to_string();
-                    let opened = player.borrow_mut().play(&path, profile.may_resume(&path));
+                    let opened = player.borrow_mut().play(
+                        &path,
+                        profile.may_resume(&path),
+                        profile.read().opening_level(),
+                    );
+                    ui.set_volume(player.borrow().volume());
                     match opened {
                         Ok(()) => {
                             ui.set_has_audio(true);
@@ -2781,12 +2786,14 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     let opened = player.borrow_mut().play_video(
                         &path,
                         opts,
+                        profile.read().opening_level(),
                         if first.replace(false) {
                             early_video.take()
                         } else {
                             None
                         },
                     );
+                    ui.set_volume(player.borrow().volume());
                     match opened {
                         Ok(info) => {
                             ui.set_has_audio(info.has_audio);
@@ -7134,10 +7141,25 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     {
         let options = ui.global::<Options>();
         let profile = profile.clone();
+        let player = player.clone();
         let weak = ui.as_weak();
         options.on_preference(move |id, value| {
             let Some(ui) = weak.upgrade() else { return };
             match id.as_str() {
+                "fixed-opening-volume" => {
+                    profile.change(|p| {
+                        p.fixed_opening_volume = value == 1;
+                        if !p.fixed_opening_volume {
+                            p.volume = player.borrow().volume();
+                        }
+                    });
+                    ui.global::<Options>().set_fixed_opening_volume(value == 1);
+                }
+                "opening-volume" => {
+                    let percent = value.clamp(0, 100);
+                    profile.change(|p| p.opening_volume = percent as f32 / 100.0);
+                    ui.global::<Options>().set_opening_volume(percent);
+                }
                 "ui-scale" => {
                     let scale = value.clamp(0, 3);
                     profile.change(|p| p.ui_scale = scale as u8);

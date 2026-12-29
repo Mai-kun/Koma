@@ -37,6 +37,8 @@ pub struct Preferences {
     pub filmstrip: bool,
 
     pub volume: f32,
+    pub fixed_opening_volume: bool,
+    pub opening_volume: f32,
     pub output: Option<String>,
     pub repeat: u8,
     pub shuffle: bool,
@@ -75,6 +77,8 @@ impl Default for Preferences {
             slideshow: 1,
             filmstrip: false,
             volume: 1.0,
+            fixed_opening_volume: false,
+            opening_volume: 0.5,
             output: None,
             repeat: 0,
             shuffle: false,
@@ -125,6 +129,10 @@ fn valid_resource(path: &Path) -> bool {
 }
 
 impl Preferences {
+    pub fn opening_level(&self) -> Option<f32> {
+        self.fixed_opening_volume.then_some(self.opening_volume)
+    }
+
     // Keep the old Preview choice in the profile for rollback, but a regular
     // release must never install a later test build, even after an RC upgrade.
     #[cfg(any(windows, test))]
@@ -170,6 +178,7 @@ impl Preferences {
             self.bg_color.insert(0, '#');
         }
         self.volume = finite(self.volume, 0.0, 1.0, defaults.volume);
+        self.opening_volume = finite(self.opening_volume, 0.0, 1.0, defaults.opening_volume);
         self.speed = finite(self.speed, 0.25, 4.0, defaults.speed);
         validate_eq(&mut self.preamp, &mut self.bands);
         if self.output.as_ref().is_some_and(|id| {
@@ -218,6 +227,26 @@ fn existing_profiles_never_opt_into_installation() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn opening_level_is_opt_in_validated_and_independent_of_manual_volume() {
+        let mut p: Preferences = serde_json::from_str(r#"{"version":1,"volume":0.22}"#).unwrap();
+        p.validate();
+        assert_eq!(
+            (p.opening_level(), p.opening_volume, p.volume),
+            (None, 0.5, 0.22)
+        );
+        p.fixed_opening_volume = true;
+        p.volume = 0.77;
+        for (stored, expected) in [(-0.2, 0.0), (0.5, 0.5), (1.2, 1.0), (f32::NAN, 0.5)] {
+            p.opening_volume = stored;
+            p.validate();
+            let saved: Preferences =
+                serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+            assert_eq!(saved.opening_level(), Some(expected));
+            assert_eq!(saved.volume, 0.77);
+        }
+    }
+
     #[test]
     fn scale_defaults_and_roundtrips_without_resetting_update_policy() {
         for extra in ["", ",\"ui_scale\":99", ",\"ui_scale\":0"] {

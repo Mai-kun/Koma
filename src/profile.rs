@@ -75,6 +75,8 @@ impl Profile {
         ui.global::<super::Design>()
             .set_zoom_index(p.ui_scale.into());
         options.set_remember_window(p.remember_window);
+        options.set_fixed_opening_volume(p.fixed_opening_volume);
+        options.set_opening_volume((p.opening_volume * 100.0).round() as i32);
         options.set_history(p.history);
         options.set_resume(p.history && p.resume);
         let mut rows = Vec::new();

@@ -2,7 +2,7 @@ import { Design, ActionButton } from "controls.slint";
 import { AssociationManager, AssociationRow } from "associations.slint";
 // Temporary panel state stays here. Rust owns and validates durable choices.
 import { Shortcuts } from "shortcuts.slint";
-import { ComboBox, CheckBox, ScrollView, LineEdit } from "std-widgets.slint";
+import { ComboBox, CheckBox, ScrollView, LineEdit, Slider } from "std-widgets.slint";
 
 export global Options {
     in-out property <int> page;
@@ -17,6 +17,8 @@ export global Options {
     in property <int> slideshow;
     in property <int> background;
     in property <string> audio-summary;
+    in property <bool> fixed-opening-volume;
+    in property <int> opening-volume;
     in property <bool> windows;
     in property <string> current-version;
     in property <string> last-check;
@@ -449,6 +451,26 @@ export component SettingsOverlay inherits Rectangle {
             if root.open && Options.page == 3: Page {
                 SectionTitle { text: "Воспроизведение"; }
                 Note { text: Options.audio-summary; }
+                ComboBox {
+                    min-width: 0px;
+                    height: Design.control;
+                    accessible-label: "Громкость при открытии аудио и видео";
+                    model: ["Запоминать последнюю громкость", "Задавать громкость при открытии"];
+                    current-index: Options.fixed-opening-volume ? 1 : 0;
+                    selected(value) => { Options.preference("fixed-opening-volume", self.current-index); }
+                }
+                if Options.fixed-opening-volume: Row {
+                    label: "При открытии · " + Options.opening-volume + "%";
+                    Slider {
+                        width: 100%; height: 100%;
+                        minimum: 0;
+                        maximum: 100;
+                        value: Options.opening-volume;
+                        accessible-label: "Громкость при открытии в процентах";
+                        changed(value) => { Options.preference("opening-volume", Math.round(value)); }
+                    }
+                }
+                Note { text: "Для новых аудио- и видеофайлов. Текущая громкость не изменится."; }
                 if root.music: Row {
                     label: "Устройство вывода";
                     ComboBox {
