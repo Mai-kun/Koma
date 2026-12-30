@@ -4,6 +4,17 @@ use anyhow::{Result, bail, ensure};
 use serde_json::Value;
 use std::process::Command;
 
+/// No SDR capability or stream label establishes HDR10 preservation. Keep
+/// explicit HDR10 requests unavailable until a separate encoder/container
+/// trial proves true Main10 decoded samples, exact static mastering/light
+/// metadata in the output bitstream and reliable input dynamic-metadata
+/// exclusion. Never silently substitute SDR or another encoder.
+pub(super) fn preserve_hdr10_unavailable() -> Result<()> {
+    bail!(
+        "HDR10: сохранение недоступно. Не подтверждены HEVC Main10, сохранение статических метаданных и отсутствие динамических метаданных."
+    )
+}
+
 fn check_side_data(video: &Value) -> Result<()> {
     // Fail closed on mastering, content light, Dolby Vision, ICC and other
     // unhandled side data even when the ordinary color tags look like SDR.
@@ -150,6 +161,13 @@ pub(super) fn verify(video: &Value, output: &Value) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn hdr10_preserve_requires_actual_separate_qualification() {
+        let message = preserve_hdr10_unavailable().unwrap_err().to_string();
+        assert!(message.contains("HDR10"));
+        assert!(message.contains("Main10"));
+    }
 
     #[test]
     fn missing_matrix_uses_source_dimensions_and_srgb_stays_srgb() {

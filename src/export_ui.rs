@@ -1,11 +1,12 @@
 //! The form belongs to one playback session. A submitted job owns its input
 //! stamps and accepted edits and can finish after the user changes media.
 use crate::{
-    ExportPanel, MainWindow, VideoPrefs, dialog, files,
+    ExportPanel, ExportTrackRow, MainWindow, VideoPrefs, dialog, files,
     media::video_dec::{StreamInfo, VideoInfo},
     player::Player,
     video_export::{
-        Audio, Caps, Completion, Container, Control, Encoder, Encoding, Input, Job, Request, Sub,
+        Audio, AudioTrack, Caps, ColorMode, Completion, Container, Control, Encoder, Encoding,
+        Input, Job, MAX_EXPORT_TRACKS, Request, Sub, SubtitleMode, SubtitleTrack,
     },
     video_tools::{VideoEditHistory, VideoTrimSelection},
 };
@@ -51,7 +52,7 @@ fn model(items: impl Iterator<Item = String>) -> ModelRc<SharedString> {
 }
 fn tracks(list: &[StreamInfo], external: &str) -> ModelRc<SharedString> {
     model(
-        std::iter::once("Не включать".to_string())
+        std::iter::once("Выберите дорожку".to_string())
             .chain(list.iter().map(|s| {
                 format!(
                     "#{}  {}  {} {}{}",
@@ -102,6 +103,204 @@ fn track_index(list: &[StreamInfo], index: Option<usize>) -> Result<i32> {
     }
 }
 
+#[derive(Clone)]
+struct TrackDraft {
+    id: i32,
+    source: i32,
+    external: Option<Input>,
+    offset: String,
+    kbps: String,
+    burn: bool,
+}
+impl TrackDraft {
+    fn new(id: i32, source: i32) -> Self {
+        Self {
+            id,
+            source,
+            external: None,
+            offset: "0".into(),
+            kbps: "128".into(),
+            burn: false,
+        }
+    }
+    fn project(&self, external_choice: i32) -> ExportTrackRow {
+        ExportTrackRow {
+            key: self.id,
+            source: self.source,
+            offset: self.offset.clone().into(),
+            kbps: self.kbps.clone().into(),
+            burn: self.burn,
+            external: self.source == external_choice,
+            file: self
+                .external
+                .as_ref()
+                .map(|f| name(&f.path))
+                .unwrap_or_default(),
+        }
+    }
+}
+#[derive(Default)]
+struct TrackRows {
+    next_id: i32,
+    rows: Vec<TrackDraft>,
+}
+impl TrackRows {
+    fn add(&mut self, source: i32) -> Result<()> {
+        ensure!(
+            self.rows.len() < MAX_EXPORT_TRACKS,
+            "Не более восьми дорожек"
+        );
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .context("Слишком много изменений")?;
+        self.rows.push(TrackDraft::new(self.next_id, source));
+        Ok(())
+    }
+    fn mutate(&mut self, id: i32, op: &str, value: &str) -> Result<()> {
+        let pos = self
+            .rows
+            .iter()
+            .position(|r| r.id == id)
+            .context("Дорожка изменилась")?;
+        match op {
+            "remove" => {
+                self.rows.remove(pos);
+            }
+            "up" if pos > 0 => self.rows.swap(pos, pos - 1),
+            "down" if pos + 1 < self.rows.len() => self.rows.swap(pos, pos + 1),
+            "up" | "down" => {}
+            "source" => self.rows[pos].source = value.parse()?,
+            "offset" => self.rows[pos].offset = value.to_owned(),
+            "kbps" => self.rows[pos].kbps = value.to_owned(),
+            "burn" => self.rows[pos].burn = value == "1",
+            _ => anyhow::bail!("Неизвестная команда дорожки"),
+        }
+        Ok(())
+    }
+    fn validate_sources(&self, count: usize) -> Result<()> {
+        let mut selected = std::collections::BTreeSet::new();
+        for row in &self.rows {
+            ensure!(
+                (1..=count as i32 + 1).contains(&row.source),
+                "Выберите дорожку или удалите строку"
+            );
+            if row.source <= count as i32 {
+                ensure!(
+                    selected.insert(row.source),
+                    "Одна встроенная дорожка выбрана несколько раз"
+                );
+            }
+        }
+        Ok(())
+    }
+    fn external_count(&self, external_choice: i32) -> usize {
+        self.rows
+            .iter()
+            .filter(|row| row.source == external_choice)
+            .count()
+    }
+    fn project(&self, external_choice: i32) -> ModelRc<ExportTrackRow> {
+        ModelRc::new(VecModel::from(
+            self.rows
+                .iter()
+                .map(|row| row.project(external_choice))
+                .collect::<Vec<_>>(),
+        ))
+    }
+}
+
+fn active_tracks(
+    audio: &[StreamInfo],
+    subs: &[StreamInfo],
+    active_audio: Option<usize>,
+    active_sub: Option<usize>,
+) -> Result<(Vec<AudioTrack>, Vec<SubtitleTrack>)> {
+    let a = match track_index(audio, active_audio)? {
+        0 => vec![],
+        n => vec![AudioTrack {
+            source: Audio::Embedded(audio[n as usize - 1].index),
+            offset_ms: 0,
+            kbps: 128,
+        }],
+    };
+    let s = match track_index(subs, active_sub)? {
+        0 => vec![],
+        n => vec![SubtitleTrack {
+            source: Sub::Embedded(subs[n as usize - 1].index),
+            offset_ms: 0,
+            mode: SubtitleMode::Soft,
+        }],
+    };
+    Ok((a, s))
+}
+
+/// Manual form preferences are independent of Auto's temporary projection.
+/// Track rows and the explicitly chosen destination remain in the Draft.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ManualOptions {
+    advanced: bool,
+    container: i32,
+    encoder: i32,
+    width: SharedString,
+    height: SharedString,
+    kbps: SharedString,
+    quality: SharedString,
+    preset: i32,
+    speed: i32,
+    chapters: bool,
+    preserve_hdr10: bool,
+}
+impl ManualOptions {
+    fn capture(p: &ExportPanel<'_>) -> Self {
+        Self {
+            advanced: p.get_advanced(),
+            container: p.get_container(),
+            encoder: p.get_encoder(),
+            width: p.get_width_px(),
+            height: p.get_height_px(),
+            kbps: p.get_kbps(),
+            quality: p.get_quality(),
+            preset: p.get_preset(),
+            speed: p.get_speed(),
+            chapters: p.get_chapters(),
+            preserve_hdr10: p.get_preserve_hdr10(),
+        }
+    }
+    fn restore(&self, p: &ExportPanel<'_>) {
+        p.set_advanced(self.advanced);
+        p.set_container(self.container);
+        p.set_encoder(self.encoder);
+        p.set_width_px(self.width.clone());
+        p.set_height_px(self.height.clone());
+        p.set_kbps(self.kbps.clone());
+        p.set_quality(self.quality.clone());
+        p.set_preset(self.preset);
+        p.set_speed(self.speed);
+        p.set_chapters(self.chapters);
+        p.set_preserve_hdr10(self.preserve_hdr10);
+    }
+}
+#[derive(Default)]
+struct ManualMemory {
+    active: bool,
+    saved: Option<ManualOptions>,
+}
+impl ManualMemory {
+    fn switch(&mut self, manual: bool, current: ManualOptions) -> Option<ManualOptions> {
+        if self.active == manual {
+            return None;
+        }
+        self.active = manual;
+        if manual {
+            self.saved.clone()
+        } else {
+            self.saved = Some(current);
+            None
+        }
+    }
+}
+
 struct Draft {
     session: Arc<AtomicU64>,
     source: Input,
@@ -109,8 +308,9 @@ struct Draft {
     duration: i64,
     audio: Vec<StreamInfo>,
     subs: Vec<StreamInfo>,
-    external_audio: Option<Input>,
-    external_sub: Option<Input>,
+    audio_rows: TrackRows,
+    manual_memory: ManualMemory,
+    subtitle_rows: TrackRows,
     container: Option<Container>,
     encoders: Vec<Encoder>,
     destination: PathBuf,
@@ -118,6 +318,107 @@ struct Draft {
 }
 
 impl Draft {
+    fn project_tracks(&self, p: &ExportPanel<'_>) {
+        let audio_external = self.audio.len() as i32 + 1;
+        let subtitle_external = self.subs.len() as i32 + 1;
+        p.set_external_track_count(
+            (self.audio_rows.external_count(audio_external)
+                + self.subtitle_rows.external_count(subtitle_external)) as i32,
+        );
+        p.set_audio_rows(self.audio_rows.project(audio_external));
+        p.set_subtitle_rows(self.subtitle_rows.project(subtitle_external));
+    }
+    fn auto_tracks(&self, info: &VideoInfo) -> Result<(Vec<AudioTrack>, Vec<SubtitleTrack>)> {
+        ensure!(
+            info.external_name.is_none(),
+            "Внешние субтитры требуют явного выбора SRT в Дополнительно."
+        );
+        let (audio, subtitles) =
+            active_tracks(&self.audio, &self.subs, info.audio_index, info.sub_index)?;
+        self.check_track_compatibility(&audio, &subtitles, true)?;
+        Ok((audio, subtitles))
+    }
+    fn manual_tracks(&self, advanced: bool) -> Result<(Vec<AudioTrack>, Vec<SubtitleTrack>)> {
+        self.audio_rows.validate_sources(self.audio.len())?;
+        self.subtitle_rows.validate_sources(self.subs.len())?;
+        ensure!(
+            advanced || (self.audio_rows.rows.len() <= 1 && self.subtitle_rows.rows.len() <= 1),
+            "Для нескольких дорожек выберите перекодирование"
+        );
+        let mut audio = Vec::new();
+        let mut subtitles = Vec::new();
+        for row in &self.audio_rows.rows {
+            let source = if row.source == self.audio.len() as i32 + 1 {
+                Audio::External(row.external.clone().context("Укажите внешний аудиофайл")?)
+            } else {
+                Audio::Embedded(
+                    self.audio
+                        .get(row.source.checked_sub(1).context("Выберите аудиодорожку")? as usize)
+                        .context("Выберите аудиодорожку")?
+                        .index,
+                )
+            };
+            audio.push(AudioTrack {
+                source,
+                offset_ms: row.offset.parse().context("Проверьте сдвиг аудио")?,
+                kbps: row.kbps.parse().context("Проверьте битрейт аудио")?,
+            });
+        }
+        for row in &self.subtitle_rows.rows {
+            let source = if row.source == self.subs.len() as i32 + 1 {
+                Sub::External(row.external.clone().context("Укажите внешний SRT")?)
+            } else {
+                Sub::Embedded(
+                    self.subs
+                        .get(row.source.checked_sub(1).context("Выберите субтитры")? as usize)
+                        .context("Выберите субтитры")?
+                        .index,
+                )
+            };
+            subtitles.push(SubtitleTrack {
+                source,
+                offset_ms: row.offset.parse().context("Проверьте сдвиг субтитров")?,
+                mode: if row.burn {
+                    SubtitleMode::Burn
+                } else {
+                    SubtitleMode::Soft
+                },
+            });
+        }
+        self.check_track_compatibility(&audio, &subtitles, advanced)?;
+        Ok((audio, subtitles))
+    }
+    fn check_track_compatibility(
+        &self,
+        audio: &[AudioTrack],
+        subs: &[SubtitleTrack],
+        advanced: bool,
+    ) -> Result<()> {
+        if advanced {
+            for row in audio {
+                if let Audio::Embedded(index) = &row.source {
+                    ensure!(
+                        self.audio
+                            .iter()
+                            .any(|a| a.index == *index && matches!(a.channels, 1 | 2)),
+                        "Перекодирование поддерживает только моно или стерео. Выберите совместимую аудиодорожку."
+                    );
+                }
+            }
+            for row in subs {
+                if let Sub::Embedded(index) = &row.source {
+                    ensure!(
+                        self.subs
+                            .iter()
+                            .any(|s| s.index == *index && s.codec == "subrip"),
+                        "Для перекодирования доступны только текстовые субтитры SubRip (SRT)."
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn range(&self, panel: &Panel) -> Result<(i64, i64)> {
         let selection = panel.trim.borrow();
         checked_range(self.duration, selection.duration_us(), selection.range())
@@ -135,7 +436,7 @@ impl Draft {
         &mut self,
         p: &ExportPanel<'_>,
         caps: &Caps,
-        range: (i64, i64),
+        _range: (i64, i64),
     ) -> Result<Container> {
         let c = *caps
             .containers
@@ -167,14 +468,6 @@ impl Draft {
         let tunable = profile.is_some_and(|e| !e.bitrate_only());
         p.set_has_quality(tunable);
         p.set_has_preset(tunable);
-        p.set_external_audio(p.get_audio() as usize == self.audio.len() + 1);
-        p.set_external_sub(p.get_sub() as usize == self.subs.len() + 1);
-        if p.get_sub() == 0 || !p.get_advanced() {
-            p.set_burn(false);
-        }
-        if p.get_advanced() || c != Container::Mkv || range != (0, self.duration) {
-            p.set_chapters(false);
-        }
         Ok(c)
     }
     // Auto chooses a route before a job is submitted. Never retry a failed
@@ -195,19 +488,14 @@ impl Draft {
                 session.info.external_name.is_none(),
                 "Выбраны внешние субтитры. Укажите SRT в разделе Дополнительно, либо явно выберите экспорт без субтитров."
             );
-            p.set_audio(track_index(&self.audio, session.info.audio_index)?);
-            p.set_sub(track_index(&self.subs, session.info.sub_index)?);
         }
         p.set_advanced(true);
-        p.set_burn(false);
+        p.set_preserve_hdr10(false);
         p.set_chapters(false);
         p.set_speed(1);
         p.set_preset(1);
         p.set_width_px(Default::default());
         p.set_height_px(Default::default());
-        p.set_audio_delay("0".into());
-        p.set_sub_delay("0".into());
-        p.set_audio_kbps("128".into());
         p.set_quality(Default::default());
         let mut last = anyhow::anyhow!("No compatible verified video encoder");
         let candidates: Vec<usize> = if self.destination_explicit {
@@ -329,48 +617,27 @@ impl Draft {
         } else {
             None
         };
-        let audio = if p.get_audio() == 0 {
-            Audio::None
-        } else if p.get_external_audio() {
-            ensure!(advanced, "Для замены звука выберите расширенный экспорт");
-            Audio::External(
-                self.external_audio
-                    .clone()
-                    .context("Выберите файл замены")?,
-            )
+        let (audio, subtitles) = if p.get_manual() {
+            self.manual_tracks(advanced)?
         } else {
-            Audio::Embedded(
-                self.audio
-                    .get(p.get_audio() as usize - 1)
-                    .context("Выберите дорожку")?
-                    .index,
-            )
+            let session_info = panel
+                .player
+                .borrow()
+                .video_session()
+                .context("Нет видео")?
+                .info
+                .clone();
+            self.auto_tracks(&session_info)?
         };
-        let sub = if p.get_sub() == 0 {
-            Sub::None
-        } else if p.get_external_sub() {
-            ensure!(advanced, "Для внешнего SRT выберите расширенный экспорт");
-            Sub::External(self.external_sub.clone().context("Выберите файл SRT")?)
+        let color_mode = if p.get_manual() && p.get_preserve_hdr10() {
+            ensure!(
+                advanced && caps.preserve_hdr10_available(),
+                "HDR10 ещё не подтверждён для этого кодировщика"
+            );
+            ColorMode::PreserveHdr10
         } else {
-            let s = self
-                .subs
-                .get(p.get_sub() as usize - 1)
-                .context("Выберите субтитры")?;
-            ensure!(
-                !advanced || s.codec == "subrip",
-                "При перекодировании поддерживается только SubRip"
-            );
-            Sub::Embedded(s.index)
+            ColorMode::Sdr
         };
-        let with_audio = advanced && p.get_audio() != 0;
-        if advanced && let Audio::Embedded(index) = &audio {
-            ensure!(
-                self.audio
-                    .iter()
-                    .any(|a| a.index == *index && matches!(a.channels, 1 | 2)),
-                "Перекодирование поддерживает только моно или стерео. Выберите совместимую звуковую дорожку в Дополнительно."
-            );
-        }
         let rate = if advanced {
             *[0.5, 1.0, 1.5, 2.0]
                 .get(p.get_speed() as usize)
@@ -391,33 +658,14 @@ impl Draft {
             encoding,
             rate,
             audio,
-            sub,
-            burn: p.get_burn(),
+            subtitles,
+            color_mode,
             chapters: p.get_chapters(),
             destination: self.destination.clone(),
-            audio_ms: if with_audio {
-                p.get_audio_delay().parse().context("Укажите сдвиг звука")?
-            } else {
-                0
-            },
-            audio_kbps: if with_audio {
-                p.get_audio_kbps()
-                    .parse()
-                    .context("Укажите битрейт звука")?
-            } else {
-                128
-            },
-            sub_ms: if advanced && p.get_sub() != 0 {
-                p.get_sub_delay()
-                    .parse()
-                    .context("Укажите сдвиг субтитров")?
-            } else {
-                0
-            },
         };
         let v = &self.info;
         caps.eligible(&r, v.width, v.height, v.rotation_deg)?;
-        if advanced {
+        if advanced && color_mode == ColorMode::Sdr {
             ensure!(
                 v.bit_depth <= 8
                     && (matches!(v.pix_fmt.as_str(), "yuv420p" | "yuv444p")
@@ -427,26 +675,30 @@ impl Draft {
                     && !matches!(v.transfer.as_str(), "arib-std-b67" | "smpte2084"),
                 "Для этого источника доступно только копирование. Перекодирование требует SDR YUV 8 бит."
             );
-        } else {
+        } else if !advanced {
             ensure!(
                 container.video_copy(&v.vcodec),
                 "Выберите совместимый контейнер или перекодирование"
             );
-            if let Audio::Embedded(i) = r.audio {
-                ensure!(
-                    self.audio
-                        .iter()
-                        .any(|a| a.index == i && container.audio_copy(&a.codec)),
-                    "Аудиодорожка несовместима с контейнером"
-                );
+            for row in &r.audio {
+                if let Audio::Embedded(i) = &row.source {
+                    ensure!(
+                        self.audio
+                            .iter()
+                            .any(|a| a.index == *i && container.audio_copy(&a.codec)),
+                        "Аудиодорожка несовместима с контейнером"
+                    );
+                }
             }
-            if let Sub::Embedded(i) = r.sub {
-                ensure!(
-                    self.subs
-                        .iter()
-                        .any(|a| a.index == i && container.sub_copy(&a.codec)),
-                    "Субтитры несовместимы с контейнером"
-                );
+            for row in &r.subtitles {
+                if let Sub::Embedded(i) = &row.source {
+                    ensure!(
+                        self.subs
+                            .iter()
+                            .any(|a| a.index == *i && container.sub_copy(&a.codec)),
+                        "Субтитры несовместимы с контейнером"
+                    );
+                }
             }
             if !r.whole() {
                 ensure!(
@@ -487,6 +739,7 @@ impl Panel {
                 && s.info.source_version == Some(d.source.version)
         }) {
             d.set_range(&p, self)?;
+            d.project_tracks(&p);
             return Ok(());
         }
         let info = s.info.clone();
@@ -513,18 +766,15 @@ impl Panel {
         let subs = s.streams.subs.clone();
         p.set_audio_tracks(tracks(&audio, "Заменить из файла…"));
         p.set_subtitles(tracks(&subs, "Внешний SRT…"));
-        p.set_audio(
-            audio
-                .iter()
-                .position(|a| Some(a.index) == info.audio_index)
-                .map_or(0, |i| i as i32 + 1),
-        );
-        p.set_sub(
-            subs.iter()
-                .position(|a| Some(a.index) == info.sub_index)
-                .map_or(0, |i| i as i32 + 1),
-        );
-        p.set_burn(false);
+        let mut audio_rows = TrackRows::default();
+        let mut subtitle_rows = TrackRows::default();
+        if let n @ 1..=i32::MAX = track_index(&audio, info.audio_index)? {
+            audio_rows.add(n)?;
+        }
+        if let n @ 1..=i32::MAX = track_index(&subs, info.sub_index)? {
+            subtitle_rows.add(n)?;
+        }
+        p.set_preserve_hdr10(false);
         p.set_chapters(false);
         p.set_container(0);
         p.set_advanced(false);
@@ -532,13 +782,8 @@ impl Panel {
         p.set_speed(1);
         p.set_preset(1);
         p.set_kbps("4000".into());
-        p.set_audio_kbps("128".into());
-        p.set_audio_delay("0".into());
-        p.set_sub_delay("0".into());
         p.set_width_px(Default::default());
         p.set_height_px(Default::default());
-        p.set_audio_file(Default::default());
-        p.set_sub_file(Default::default());
         p.set_quality(Default::default());
         let d = Draft {
             session: s.serial.clone(),
@@ -547,14 +792,16 @@ impl Panel {
             duration,
             audio,
             subs,
-            external_audio: None,
-            external_sub: None,
+            audio_rows,
+            manual_memory: ManualMemory::default(),
+            subtitle_rows,
             container: None,
             encoders: Vec::new(),
             destination,
             destination_explicit: false,
         };
         d.set_range(&p, self)?;
+        d.project_tracks(&p);
         self.draft.replace(Some(d));
         Ok(())
     }
@@ -563,12 +810,22 @@ impl Panel {
         p.set_can_start(false);
         p.set_method_label(Default::default());
         let caps = self.caps.borrow();
-        let caps = caps
-            .as_ref()
-            .context("Закройте панель и повторите проверку FFmpeg")?;
+        let caps = caps.as_ref().context("Дождитесь проверки FFmpeg")?;
+        p.set_hdr10_available(caps.preserve_hdr10_available());
         let mut draft = self.draft.borrow_mut();
-        let d = draft.as_mut().context("Откройте панель заново")?;
+        let d = draft.as_mut().context("Откройте экспорт заново")?;
         d.set_range(&p, self)?;
+        if let Some(saved) = d
+            .manual_memory
+            .switch(p.get_manual(), ManualOptions::capture(&p))
+        {
+            saved.restore(&p);
+            // Container choice can rebuild the encoder model and select index
+            // zero. Restore the exact previous manual encoder after that.
+            let range = d.range(self)?;
+            d.options(&p, caps, range)?;
+            saved.restore(&p);
+        }
         let req = if p.get_manual() {
             d.request(ui, self, caps)?
         } else {
@@ -576,33 +833,33 @@ impl Panel {
         };
         let method = if req.encoding.is_none() {
             "Копирование без перекодирования"
+        } else if req.color_mode == ColorMode::PreserveHdr10 {
+            "HDR10 без тонмаппинга"
         } else {
-            "Точная обрезка с перекодированием"
+            "Точный экспорт с перекодированием"
         };
         p.set_method_label(
             format!(
-                "{method} · {} · {}",
-                if matches!(req.audio, Audio::None) {
-                    "без звука"
-                } else {
-                    "со звуком"
-                },
-                if matches!(req.sub, Sub::None) {
-                    "без субтитров"
-                } else {
-                    "с субтитрами"
-                }
+                "{method} · аудио: {} · субтитры: {}",
+                req.audio.len(),
+                req.subtitles.len()
             )
             .into(),
         );
-        let mut summary = vec![format!("{} с", seconds(req.output_us()))];
-        if let Audio::Embedded(i) = &req.audio
-            && let Some(a) = d.audio.iter().find(|a| a.index == *i)
-        {
-            summary.push(format!("Аудио #{} {}", a.index, a.language));
+        let mut summary = vec![seconds(req.output_us()).to_string()];
+        for row in &req.audio {
+            match &row.source {
+                Audio::Embedded(i) => {
+                    if let Some(a) = d.audio.iter().find(|a| a.index == *i) {
+                        summary.push(format!("Аудио #{} {}", a.index, a.language));
+                    }
+                }
+                Audio::External(input) => summary.push(format!("Аудио {}", name(&input.path))),
+                Audio::None => {}
+            }
         }
-        if d.audio.len() > 1 || d.subs.len() > 1 {
-            summary.push("Дополнительные дорожки не включены.".into());
+        if req.audio.len() < d.audio.len() || req.subtitles.len() < d.subs.len() {
+            summary.push("Невыбранные дорожки не включены.".into());
         }
         if req.encoding.is_none() {
             summary.push(if req.whole() {
@@ -737,13 +994,19 @@ impl Panel {
             Completion::Selected(input) => {
                 let mut draft = self.draft.borrow_mut();
                 let d = draft.as_mut().context("Нет видео")?;
-                if pick == 1 {
-                    p.set_audio_file(name(&input.path));
-                    d.external_audio = Some(input);
+                ensure!(pick >= 2, "Неверная дорожка");
+                let rows = if pick % 2 == 0 {
+                    &mut d.audio_rows
                 } else {
-                    p.set_sub_file(name(&input.path));
-                    d.external_sub = Some(input);
-                }
+                    &mut d.subtitle_rows
+                };
+                let row = rows
+                    .rows
+                    .iter_mut()
+                    .find(|row| row.id == pick / 2)
+                    .context("Дорожка изменилась")?;
+                row.external = Some(input);
+                d.project_tracks(&p);
             }
             Completion::Dismissed => {}
         }
@@ -767,20 +1030,98 @@ impl Panel {
             self.refresh(ui).map(|_| ())
         }
     }
-    fn pick(self: &Rc<Self>, ui: &MainWindow, kind: i32) -> Result<()> {
-        let (suggestion, ext) = {
+    fn toggle_manual(&self, ui: &MainWindow) -> Result<()> {
+        let p = ui.global::<ExportPanel>();
+        ensure!(!p.get_busy(), "Экспорт занят");
+        if p.get_manual()
+            && let Some(d) = self.draft.borrow_mut().as_mut()
+        {
+            let _ = d.manual_memory.switch(false, ManualOptions::capture(&p));
+        }
+        p.set_manual(!p.get_manual());
+        self.refresh(ui).map(|_| ())
+    }
+
+    fn track_action(
+        &self,
+        ui: &MainWindow,
+        kind: i32,
+        id: i32,
+        op: &str,
+        value: &str,
+    ) -> Result<()> {
+        let p = ui.global::<ExportPanel>();
+        ensure!(
+            p.get_manual() && !p.get_busy(),
+            "Дополнительные параметры недоступны"
+        );
+        {
+            let mut draft = self.draft.borrow_mut();
+            let d = draft.as_mut().context("Нет видео")?;
+            let (rows, count) = match kind {
+                0 => (&mut d.audio_rows, d.audio.len()),
+                1 => (&mut d.subtitle_rows, d.subs.len()),
+                _ => anyhow::bail!("Неверная дорожка"),
+            };
+            if op == "add" {
+                let choice = (1..=count as i32)
+                    .find(|n| !rows.rows.iter().any(|r| r.source == *n))
+                    .unwrap_or(0);
+                rows.add(choice)?;
+            } else {
+                if op == "source" {
+                    let source = value.parse::<i32>()?;
+                    ensure!((0..=count as i32 + 1).contains(&source), "Неверная дорожка");
+                }
+                rows.mutate(id, op, value)?;
+            }
+            // Text edits retain focus; only structural and discrete choices
+            // replace the projected model.
+            if !matches!(op, "offset" | "kbps") {
+                d.project_tracks(&p);
+            }
+        }
+        self.refresh(ui).map(|_| ())
+    }
+
+    fn pick(self: &Rc<Self>, ui: &MainWindow, kind: i32, id: i32) -> Result<()> {
+        ensure!((0..=2).contains(&kind), "Неверная дорожка");
+        let (suggestion, ext, pick) = {
             let draft = self.draft.borrow();
             let d = draft.as_ref().context("Нет видео")?;
-            (
-                name(&d.destination).to_string(),
-                d.container.context("Выберите контейнер")?.extension(),
-            )
+            d.project_tracks(&ui.global::<ExportPanel>());
+            if kind == 0 {
+                (
+                    name(&d.destination).to_string(),
+                    d.container.context("Выберите контейнер")?.extension(),
+                    0,
+                )
+            } else {
+                let (rows, count) = if kind == 1 {
+                    (&d.audio_rows, d.audio.len())
+                } else {
+                    (&d.subtitle_rows, d.subs.len())
+                };
+                ensure!(
+                    rows.rows
+                        .iter()
+                        .any(|r| r.id == id && r.source == count as i32 + 1),
+                    "Выберите внешнюю дорожку"
+                );
+                (
+                    String::new(),
+                    "",
+                    id.checked_mul(2)
+                        .and_then(|v| v.checked_add(i32::from(kind == 2)))
+                        .context("Неверная дорожка")?,
+                )
+            }
         };
-        self.start(ui, 0, kind, move |_| {
+        self.start(ui, 0, pick, move |_| {
             let path = match kind {
                 0 => dialog::save_file("Экспорт видео", &[("Видео", &[ext])], &suggestion),
                 1 => dialog::pick_file(
-                    "Заменить звук",
+                    "Выбрать аудио",
                     &[("Аудио", &["wav", "flac", "mp3", "ogg", "m4a", "aac"])],
                 ),
                 _ => dialog::pick_file("Субтитры", &[("SubRip", &["srt"])]),
@@ -792,6 +1133,7 @@ impl Panel {
             }
         })
     }
+
     fn submit(self: &Rc<Self>, ui: &MainWindow) -> Result<()> {
         let req = self.refresh(ui)?;
         let caps = self.caps.borrow().clone().context("FFmpeg недоступен")?;
@@ -864,7 +1206,31 @@ pub fn install(
     let x = this.clone();
     p.on_pick(move |kind| {
         if let Some(ui) = x.ui.upgrade()
-            && let Err(e) = x.pick(&ui, kind)
+            && let Err(e) = x.pick(&ui, kind, 0)
+        {
+            error(&ui, e);
+        }
+    });
+    let x = this.clone();
+    p.on_manual_toggle(move || {
+        if let Some(ui) = x.ui.upgrade()
+            && let Err(e) = x.toggle_manual(&ui)
+        {
+            error(&ui, e);
+        }
+    });
+    let x = this.clone();
+    p.on_track_action(move |kind, id, op, value| {
+        if let Some(ui) = x.ui.upgrade()
+            && let Err(e) = x.track_action(&ui, kind, id, &op, &value)
+        {
+            error(&ui, e);
+        }
+    });
+    let x = this.clone();
+    p.on_track_pick(move |kind, id| {
+        if let Some(ui) = x.ui.upgrade()
+            && let Err(e) = x.pick(&ui, kind + 1, id)
         {
             error(&ui, e);
         }
@@ -914,6 +1280,120 @@ pub fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn stub_track(index: usize) -> StreamInfo {
+        StreamInfo {
+            index,
+            title: String::new(),
+            language: "eng".into(),
+            codec: "aac".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            layout: "stereo".into(),
+            bitrate_bps: None,
+            is_default: false,
+            is_forced: false,
+        }
+    }
+    #[test]
+    fn measured_external_rows_track_selection_not_file_presence_or_order() {
+        let mut rows = TrackRows::default();
+        rows.add(1).unwrap();
+        rows.add(3).unwrap();
+        rows.add(3).unwrap();
+        let id = rows.rows[1].id;
+        assert_eq!(rows.external_count(3), 2);
+        assert!(rows.rows[1].external.is_none());
+        rows.mutate(id, "up", "").unwrap();
+        assert_eq!(rows.external_count(3), 2);
+        rows.mutate(id, "source", "2").unwrap();
+        assert_eq!(rows.external_count(3), 1);
+        rows.mutate(id, "remove", "").unwrap();
+        assert_eq!(rows.external_count(3), 1);
+    }
+
+    #[test]
+    fn manual_snapshot_survives_auto_projection_and_ordered_rows() {
+        let manual = ManualOptions {
+            advanced: false,
+            container: 2,
+            encoder: 3,
+            width: "1280".into(),
+            height: "720".into(),
+            kbps: "12345".into(),
+            quality: "19".into(),
+            preset: 2,
+            speed: 3,
+            chapters: true,
+            preserve_hdr10: true,
+        };
+        let mut rows = TrackRows::default();
+        rows.add(2).unwrap();
+        let id = rows.rows[0].id;
+        rows.mutate(id, "offset", "250").unwrap();
+        rows.mutate(id, "kbps", "192").unwrap();
+        rows.mutate(id, "burn", "1").unwrap();
+        let mut memory = ManualMemory::default();
+        assert!(memory.switch(true, manual.clone()).is_none());
+        assert!(memory.switch(false, manual.clone()).is_none());
+        let ephemeral_auto = ManualOptions {
+            advanced: true,
+            container: 0,
+            encoder: 0,
+            width: Default::default(),
+            height: Default::default(),
+            kbps: "8000".into(),
+            quality: Default::default(),
+            preset: 1,
+            speed: 1,
+            chapters: false,
+            preserve_hdr10: false,
+        };
+        assert_eq!(memory.switch(true, ephemeral_auto.clone()), Some(manual));
+        let list = [stub_track(9), stub_track(12)];
+        let (audio, subtitles) = active_tracks(&list, &list, Some(9), Some(12)).unwrap();
+        assert!(matches!(audio[0].source, Audio::Embedded(9)));
+        assert_eq!(audio[0].kbps, 128);
+        assert!(matches!(subtitles[0].source, Sub::Embedded(12)));
+        assert_eq!(subtitles[0].mode, SubtitleMode::Soft);
+        assert_eq!(rows.rows[0].source, 2);
+        assert_eq!(rows.rows[0].offset, "250");
+        assert_eq!(rows.rows[0].kbps, "192");
+        assert!(rows.rows[0].burn);
+    }
+
+    #[test]
+    fn auto_uses_only_current_active_embedded_tracks_not_manual_rows() {
+        let mut manual = TrackRows::default();
+        manual.add(1).unwrap();
+        manual.add(1).unwrap();
+        assert!(manual.validate_sources(2).is_err());
+        let list = [stub_track(9), stub_track(12)];
+        let (audio, subtitles) = active_tracks(&list, &list, Some(12), Some(9)).unwrap();
+        assert_eq!(audio.len(), 1);
+        assert!(matches!(audio[0].source, Audio::Embedded(12)));
+        assert_eq!(audio[0].offset_ms, 0);
+        assert_eq!(audio[0].kbps, 128);
+        assert!(matches!(subtitles[0].source, Sub::Embedded(9)));
+        assert_eq!(subtitles[0].mode, SubtitleMode::Soft);
+        assert!(active_tracks(&list, &list, Some(1), None).is_err());
+    }
+    #[test]
+    fn manual_rows_preserve_exact_identity_order_and_bounds() {
+        let mut rows = TrackRows::default();
+        for n in 1..=8 {
+            rows.add(n).unwrap();
+        }
+        assert!(rows.add(9).is_err());
+        let id = rows.rows[2].id;
+        rows.mutate(id, "up", "").unwrap();
+        assert_eq!(rows.rows[1].id, id);
+        rows.mutate(id, "offset", "-250").unwrap();
+        assert_eq!(rows.rows[1].offset, "-250");
+        rows.mutate(id, "remove", "").unwrap();
+        assert!(!rows.rows.iter().any(|r| r.id == id));
+        assert!(rows.mutate(id, "source", "1").is_err());
+        assert!(rows.add(9).is_ok());
+    }
     #[test]
     fn default_destination_is_new_and_container_specific() {
         let dir = crate::files::test_dir();

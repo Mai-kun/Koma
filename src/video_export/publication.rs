@@ -67,11 +67,15 @@ fn windows_name(name: &str) -> bool {
 impl Request {
     pub(super) fn verify_inputs(&self) -> Result<()> {
         self.source.verify()?;
-        if let Audio::External(input) = &self.audio {
-            input.verify()?;
+        for row in &self.audio {
+            if let Audio::External(input) = &row.source {
+                input.verify()?;
+            }
         }
-        if let Sub::External(input) = &self.sub {
-            input.verify()?;
+        for row in &self.subtitles {
+            if let Sub::External(input) = &row.source {
+                input.verify()?;
+            }
         }
         Ok(())
     }
@@ -122,7 +126,7 @@ pub(super) fn publish(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Input, test_request};
+    use super::super::{AudioTrack, Input, SubtitleMode, SubtitleTrack, test_request};
     use super::*;
     use std::io::Write;
     use std::sync::atomic::Ordering;
@@ -288,20 +292,42 @@ mod tests {
     #[test]
     fn source_or_sidecar_changed_during_verification_blocks_publication() {
         let (dir, mut req) = fixture();
-        let audio = dir.join("other.wav");
-        let sub = dir.join("other.srt");
-        fs::write(&audio, b"audio").unwrap();
-        fs::write(&sub, b"sub").unwrap();
-        for changed in [&audio, &sub, &req.source.path] {
-            req.audio = Audio::External(Input::read(audio.clone()).unwrap());
-            req.sub = Sub::External(Input::read(sub.clone()).unwrap());
+        let audio = [dir.join("first.wav"), dir.join("second.wav")];
+        let subtitles = [dir.join("first.srt"), dir.join("second.srt")];
+        for path in audio.iter().chain(&subtitles) {
+            fs::write(path, b"fixture").unwrap();
+        }
+        // Every external input, including a non-first row and the burn source,
+        // participates in final file-version verification.
+        for changed in audio.iter().chain(&subtitles).chain([&req.source.path]) {
+            req.audio = audio
+                .iter()
+                .map(|path| AudioTrack {
+                    source: Audio::External(Input::read(path.clone()).unwrap()),
+                    offset_ms: 0,
+                    kbps: 128,
+                })
+                .collect();
+            req.subtitles = subtitles
+                .iter()
+                .enumerate()
+                .map(|(i, path)| SubtitleTrack {
+                    source: Sub::External(Input::read(path.clone()).unwrap()),
+                    offset_ms: 0,
+                    mode: if i == 0 {
+                        SubtitleMode::Soft
+                    } else {
+                        SubtitleMode::Burn
+                    },
+                })
+                .collect();
             let result = publish(&req, &Control::default(), output, |_| {
-                fs::write(changed, b"modified")?;
+                fs::write(changed, b"changed longer").unwrap();
                 Ok(())
             });
             assert!(result.is_err());
-            assert_eq!(fs::read(changed).unwrap(), b"modified");
-            assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+            assert_eq!(fs::read(changed).unwrap(), b"changed longer");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 5);
             assert!(!req.destination.exists());
         }
         fs::remove_dir_all(dir).unwrap();

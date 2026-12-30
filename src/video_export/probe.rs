@@ -80,11 +80,27 @@ pub(super) fn validate(req: &Request, probe: &Value) -> Result<()> {
         origin(video)? == req.origin,
         "Начало видеодорожки изменилось. Откройте файл заново"
     );
-    if let Audio::Embedded(i) = req.audio {
-        stream(probe, i, "audio")?;
+    for row in &req.audio {
+        if let Audio::Embedded(index) = &row.source {
+            let sound = stream(probe, *index, "audio")?;
+            if req.encoding.is_some() {
+                ensure!(
+                    matches!(sound["channels"].as_u64(), Some(1 | 2)),
+                    "Для перекодирования нужны моно или стерео"
+                );
+            }
+        }
     }
-    if let Sub::Embedded(i) = req.sub {
-        stream(probe, i, "subtitle")?;
+    for row in &req.subtitles {
+        if let Sub::Embedded(index) = &row.source {
+            let sub = stream(probe, *index, "subtitle")?;
+            if req.encoding.is_some() {
+                ensure!(
+                    sub["codec_name"] == "subrip",
+                    "Для перекодирования нужны субтитры SubRip"
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -112,6 +128,38 @@ mod tests {
         assert!(stream(&input, 1, "video").is_err());
         assert!(stream(&input, 4, "audio").is_err());
         assert!(stream(&input, 5, "audio").is_err());
+    }
+
+    #[test]
+    fn all_requested_absolute_streams_must_still_exist() {
+        use super::super::{AudioTrack, SubtitleMode, SubtitleTrack, test_request};
+        let mut req = test_request(&std::env::current_exe().unwrap());
+        req.video = 4;
+        req.audio = [8, 2]
+            .into_iter()
+            .map(|index| AudioTrack {
+                source: Audio::Embedded(index),
+                offset_ms: 0,
+                kbps: 128,
+            })
+            .collect();
+        req.subtitles = vec![SubtitleTrack {
+            source: Sub::Embedded(11),
+            offset_ms: 0,
+            mode: SubtitleMode::Soft,
+        }];
+        let mut data = json!({"streams": [
+            {"index":4,"codec_type":"video","codec_name":"h264","disposition":{"attached_pic":0},"time_base":"1/1000","start_pts":0},
+            {"index":8,"codec_type":"audio","codec_name":"aac","channels":2},
+            {"index":2,"codec_type":"audio","codec_name":"aac","channels":1},
+            {"index":11,"codec_type":"subtitle","codec_name":"subrip"},
+        ]});
+        validate(&req, &data).unwrap();
+        data["streams"][2]["codec_type"] = json!("video");
+        assert!(validate(&req, &data).is_err());
+        data["streams"][2]["codec_type"] = json!("audio");
+        data["streams"][3]["index"] = json!(12);
+        assert!(validate(&req, &data).is_err());
     }
 
     #[test]

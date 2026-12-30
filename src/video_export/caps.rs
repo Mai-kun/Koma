@@ -1,7 +1,7 @@
 //! One on-demand discovery per export UI session. Listing an encoder does
 //! not establish that a device can initialize or produce a usable container.
 use super::{
-    Audio, Container, Control, Encoder, Encoding, Request, Sub, Tools, command, probe, process,
+    ColorMode, Container, Control, Encoder, Encoding, Request, Tools, command, probe, process,
 };
 use crate::files::StagedFile;
 use anyhow::{Context, Result, ensure};
@@ -147,13 +147,23 @@ impl Caps {
         })
     }
 
+    /// HDR10 is a separate capability, not inferred from SDR encoder names.
+    /// No controlled, actual HDR10 qualification receipt is available yet.
+    pub fn preserve_hdr10_available(&self) -> bool {
+        false
+    }
+
     pub fn check(&self, req: &Request) -> Result<()> {
+        req.validate()?;
+        if req.color_mode == ColorMode::PreserveHdr10 {
+            super::color::preserve_hdr10_unavailable()?;
+        }
         ensure!(
             self.containers.contains(&req.container),
             "Контейнер недоступен в FFmpeg"
         );
         let Some(settings) = req.encoding else {
-            return Ok(());
+            return super::copy::eligible(req);
         };
         ensure!(
             self.verified.contains(&(req.container, settings.encoder)),
@@ -176,7 +186,7 @@ impl Caps {
         if req.edits.color.has_point_ops() {
             filters(&["lutrgb", "geq"])?;
         }
-        if !matches!(req.audio, Audio::None) {
+        if !req.audio.is_empty() {
             filters(&["atrim", "asetpts", "aresample", "asetrate", "apad"])?;
             encoder(if req.container == Container::Webm {
                 "libopus"
@@ -184,11 +194,12 @@ impl Caps {
                 crate::audio::export::AAC_ENCODER
             })?;
         }
-        if !matches!(req.sub, Sub::None) {
+        if !req.subtitles.is_empty() {
             ensure!(self.srt_muxer, "Нет вывода SRT в FFmpeg");
-            if req.burn {
+            if req.has_burn() {
                 filters(&["subtitles"])?;
-            } else {
+            }
+            if req.soft_count() > 0 {
                 encoder(match req.container {
                     Container::Mp4 => "mov_text",
                     Container::Mkv => "srt",

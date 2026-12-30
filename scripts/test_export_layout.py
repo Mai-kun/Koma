@@ -52,8 +52,9 @@ class ExportLayoutTest(unittest.TestCase):
         self.assertIn("hint-meter.preferred-height", draft)
         self.assertIn("width: root.measure-width;", draft)
         self.assertIn("root.visible-hints", draft)
-        self.assertIn("ExportPanel.external-audio", draft)
-        self.assertIn("ExportPanel.external-sub", draft)
+        self.assertIn("ExportPanel.external-track-count", draft)
+        self.assertIn("self.cards-height", draft)
+        self.assertIn("self.card-count", draft)
         self.assertIn("ExportPanel.has-preset", draft)
         self.assertIn("ExportPanel.has-quality", draft)
         self.assertIn("draft.measured-height + Design.gap", source)
@@ -64,20 +65,66 @@ class ExportLayoutTest(unittest.TestCase):
         rows = Counter(re.findall(r"^        (?:(if .+): )?(?:Action|Row|HorizontalLayout|CheckBox) \{", draft, re.MULTILINE))
         self.assertEqual(rows, Counter({
             "": 1,
-            "if ExportPanel.manual": 4,
-            "if ExportPanel.manual && ExportPanel.advanced": 4,
-            "if ExportPanel.manual && ExportPanel.advanced && (ExportPanel.has-preset)": 1,
-            "if ExportPanel.manual && (ExportPanel.external-audio)": 1,
-            "if ExportPanel.manual && (ExportPanel.advanced && ExportPanel.audio > 0)": 1,
-            "if ExportPanel.manual && (ExportPanel.external-sub)": 1,
-            "if ExportPanel.manual && (ExportPanel.advanced && ExportPanel.sub > 0)": 1,
-            "if ExportPanel.manual && (!ExportPanel.advanced)": 1,
+            "if root.manual": 5,
+            "if root.advanced": 4,
+            "if root.advanced && ExportPanel.has-preset": 1,
+            "if root.advanced && ExportPanel.hdr10-available": 1,
         }))
-        # All six actual helper strings are shared by the same measured text.
-        for name in ("method", "quality", "size", "speed", "shift", "chapters"):
+        self.assertIn("fixed-row-count: 1 + (self.manual ? 5 : 0)", draft)
+        # Every actual wrapping hint participates in one actual-width meter.
+        for name in ("method", "quality", "size", "speed", "hdr", "empty-audio", "empty-subtitles", "tracks"):
             self.assertIn(f"self.{name}-hint", draft)
             self.assertIn(f"text: root.{name}-hint;", draft)
         self.assertIn('self.interval-hint + "\\n"', draft)
+        hints = Counter(re.findall(r"^        (if .+): Hint \{", draft, re.MULTILINE))
+        self.assertEqual(hints, Counter({
+            "if !root.manual": 1,
+            "if root.manual": 2,
+            "if root.advanced": 2,
+            "if root.advanced && ExportPanel.has-quality": 1,
+            "if root.advanced && !ExportPanel.hdr10-available": 1,
+            "if root.audio-empty": 1,
+            "if root.subtitles-empty": 1,
+        }))
+
+    def test_ordered_cards_measure_each_real_row_and_external_chooser(self):
+        root = Path(__file__).resolve().parents[1]
+        source = (root / "ui/video_export.slint").read_text(encoding="utf-8")
+        draft = source.split("component Draft inherits Rectangle", 1)[1].split("export component VideoExportDialog", 1)[0]
+        card = source.split("component TrackCard inherits Rectangle", 1)[1].split("component ProgressBar", 1)[0]
+        # Each audio/subtitle card is header + source + offset + bitrate/mode,
+        # plus optional file chooser and one separator. Every row is fixed.
+        rows = Counter(re.findall(r"^        (?:(if .+): )?(?:Row|HorizontalLayout|ThemedChoice) \{", card, re.MULTILINE))
+        self.assertEqual(rows, Counter({"": 3, "if root.row.external": 1,
+                                       "if root.kind == 0": 1, "if root.kind == 1": 1}))
+        self.assertIn("Rectangle { height: 1px; background: Design.line; }", card)
+        self.assertIn("height: parent.height;", card)
+        self.assertIn("spacing: root.row-gap;", card)
+        self.assertIn("card-extra-height: Design.menu-row + self.card-gap;", draft)
+        self.assertIn("card-base-height: 4 * self.card-extra-height + 1px;", draft)
+        self.assertIn("self.card-count * self.card-base-height", draft)
+        self.assertIn("(self.manual ? ExportPanel.external-track-count : 0) * self.card-extra-height", draft)
+        self.assertEqual(draft.count("height: root.card-base-height + (row.external ? root.card-extra-height : 0px);"), 2)
+        self.assertIn("self.visible-audio-rows.length + self.visible-subtitle-rows.length", draft)
+        self.assertIn("visible-audio-rows: self.manual ? ExportPanel.audio-rows : [];", draft)
+        self.assertIn("visible-subtitle-rows: self.manual ? ExportPanel.subtitle-rows : [];", draft)
+        self.assertIn("for row[idx] in root.visible-audio-rows: TrackCard", draft)
+        self.assertIn("for row[idx] in root.visible-subtitle-rows: TrackCard", draft)
+        self.assertIn("ExportPanel.manual-toggle()", draft)
+        self.assertIn("disclosure: true;", draft)
+        self.assertIn('@image-url("icons/chevron-down.svg")', source)
+        # Rust's authoritative count includes unpicked external rows and only
+        # replaces the projected model on structural/discrete edits.
+        controller = (root / "src/export_ui.rs").read_text(encoding="utf-8")
+        self.assertIn("external: self.source == external_choice", controller)
+        self.assertIn(".filter(|row| row.source == external_choice)", controller)
+        self.assertIn("p.set_external_track_count(", controller)
+        self.assertIn("self.audio_rows.external_count(audio_external)", controller)
+        self.assertIn("self.subtitle_rows.external_count(subtitle_external)", controller)
+        self.assertIn('if !matches!(op, "offset" | "kbps")', controller)
+        # A long ordered list is simply many fixed-height cards; no estimates
+        # based on aggregate implicit layout height, even at 16 external rows.
+        self.assertNotIn("preferred-height", card)
 
     def test_footer_is_anchored_independently_of_wrapped_scrollable_draft(self):
         source = (Path(__file__).resolve().parents[1] / "ui/video_export.slint").read_text(encoding="utf-8")

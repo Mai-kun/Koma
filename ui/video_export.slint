@@ -3,6 +3,15 @@ import { ThemedChoice } from "themed_choice.slint";
 // Values in this global are the draft. Rust owns the submitted request.
 import { CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
 
+export struct ExportTrackRow {
+    key: int,
+    source: int,
+    offset: string,
+    kbps: string,
+    burn: bool,
+    external: bool,
+    file: string,
+}
 export global ExportPanel {
     in-out property <bool> opened;
     in-out property <bool> busy;
@@ -12,15 +21,13 @@ export global ExportPanel {
     in-out property <bool> failed;
     in-out property <bool> close-prompt;
     in-out property <bool> advanced;
-    in-out property <bool> manual;
+    in property <bool> manual;
+    callback manual-toggle();
     in-out property <string> method-label;
-    in-out property <bool> burn;
     in-out property <bool> chapters;
     in-out property <bool> can-start;
     in-out property <bool> has-quality;
     in-out property <bool> has-preset;
-    in-out property <bool> external-audio;
-    in-out property <bool> external-sub;
 
     in-out property <string> start;
     in-out property <string> end;
@@ -33,21 +40,23 @@ export global ExportPanel {
     in-out property <string> quality;
     in-out property <string> width-px;
     in-out property <string> height-px;
-    in-out property <string> audio-kbps;
-    in-out property <string> audio-delay;
-    in-out property <string> sub-delay;
-    in-out property <string> audio-file;
-    in-out property <string> sub-file;
     in-out property <int> container;
     in-out property <int> encoder;
     in-out property <int> preset: 1;
-    in-out property <int> audio;
-    in-out property <int> sub;
     in-out property <int> speed: 1;
     in-out property <[string]> containers;
     in-out property <[string]> encoders;
     in-out property <[string]> audio-tracks;
     in-out property <[string]> subtitles;
+    in property <[ExportTrackRow]> audio-rows;
+    in property <[ExportTrackRow]> subtitle-rows;
+    // Number of extra file-chooser rows in the current projection, including
+    // selected external sources that do not yet have a filename.
+    in property <int> external-track-count;
+    in property <bool> hdr10-available;
+    in-out property <bool> preserve-hdr10;
+    callback track-action(int,int,string,string);
+    callback track-pick(int,int);
     in-out property <float> progress;
 
     callback open-panel();
@@ -77,6 +86,7 @@ component Label inherits Text {
 
 component Action inherits Rectangle {
     in property <string> label;
+    in property <string> description: root.label;
     in property <bool> active;
     in property <bool> disclosure: false;
     in property <bool> enabled: true;
@@ -93,7 +103,7 @@ component Action inherits Rectangle {
         : root.active ? (hit.has-hover ? #395c97 : #284674)
         : hit.has-hover ? #353b4d : #242938;
     accessible-role: button;
-    accessible-label: root.label;
+    accessible-label: root.description;
     accessible-enabled: root.enabled;
     accessible-action-default => { if root.enabled { root.clicked(); } }
     nav := FocusScope {
@@ -178,6 +188,67 @@ component Interval inherits VerticalLayout {
     }
     Hint { text: root.help; }
 }
+component TrackCard inherits Rectangle {
+    in property <ExportTrackRow> row;
+    in property <int> kind;
+    in property <int> position;
+    in property <int> count;
+    in property <length> row-gap;
+    VerticalLayout {
+        width: parent.width;
+        height: parent.height;
+        alignment: start;
+        spacing: root.row-gap;
+        HorizontalLayout {
+            height: Design.menu-row;
+            spacing: 4px;
+            Label { text: (root.kind == 0 ? "Аудио " : "Субтитры ") + (root.position + 1); horizontal-stretch: 1; }
+            Action { label: "↑"; description: "Переместить дорожку выше"; width: Design.menu-row; enabled: root.position > 0; clicked => ExportPanel.track-action(root.kind, root.row.key, "up", ""); }
+            Action { label: "↓"; description: "Переместить дорожку ниже"; width: Design.menu-row; enabled: root.position + 1 < root.count; clicked => ExportPanel.track-action(root.kind, root.row.key, "down", ""); }
+            Action { label: "×"; description: "Удалить дорожку"; width: Design.menu-row; danger: true; clicked => ExportPanel.track-action(root.kind, root.row.key, "remove", ""); }
+        }
+        ThemedChoice {
+            model: root.kind == 0 ? ExportPanel.audio-tracks : ExportPanel.subtitles;
+            current-index: root.row.source;
+            min-width: 0px;
+            horizontal-stretch: 1;
+            height: Design.menu-row;
+            selected => ExportPanel.track-action(root.kind, root.row.key, "source", "" + self.current-index);
+        }
+        if root.row.external: HorizontalLayout {
+            height: Design.menu-row;
+            spacing: 4px;
+            Label { text: root.row.file == "" ? "Файл не выбран" : root.row.file; horizontal-stretch: 1; }
+            Action { label: "Выбрать"; width: 96px * Design.scale; clicked => ExportPanel.track-pick(root.kind, root.row.key); }
+        }
+        Row {
+            label: "Сдвиг, мс";
+            LineEdit {
+                min-width: 0px; horizontal-stretch: 1; height: Design.menu-row;
+                text: root.row.offset;
+                accessible-label: "Сдвиг дорожки, мс";
+                edited => ExportPanel.track-action(root.kind, root.row.key, "offset", self.text);
+            }
+        }
+        if root.kind == 0: Row {
+            label: "Кбит/с";
+            LineEdit {
+                min-width: 0px; horizontal-stretch: 1; height: Design.menu-row;
+                text: root.row.kbps;
+                accessible-label: "Битрейт дорожки, кбит/с";
+                edited => ExportPanel.track-action(root.kind, root.row.key, "kbps", self.text);
+            }
+        }
+        if root.kind == 1: ThemedChoice {
+            model: ["Отдельная дорожка", "Встроить в изображение"];
+            current-index: root.row.burn ? 1 : 0;
+            min-width: 0px; horizontal-stretch: 1; height: Design.menu-row;
+            selected => ExportPanel.track-action(root.kind, root.row.key, "burn", "" + self.current-index);
+        }
+        Rectangle { height: 1px; background: Design.line; }
+    }
+}
+
 component ProgressBar inherits Rectangle {
     height: 6px; border-radius: 3px;
     background: #394157;
@@ -204,12 +275,23 @@ export component ExportBadge inherits Rectangle {
 }
 
 component Draft inherits Rectangle {
-    // Width is supplied by the actual scroll viewport, independent of the
-    // layout's own preferred/minimum width. Measure text outside its layout.
+    // Final4's actual viewport width and measured text determine the scroll
+    // extent. Do not rely on an aggregate nested layout preferred height.
     in property <length> measure-width;
     property <bool> manual: ExportPanel.manual;
     property <bool> advanced: self.manual && ExportPanel.advanced;
-    property <bool> shifted: self.advanced && (ExportPanel.audio > 0 || ExportPanel.sub > 0);
+    property <bool> audio-empty: self.manual && ExportPanel.audio-rows.length == 0;
+    property <bool> subtitles-empty: self.manual && ExportPanel.subtitle-rows.length == 0;
+    property <[ExportTrackRow]> visible-audio-rows: self.manual ? ExportPanel.audio-rows : [];
+    property <[ExportTrackRow]> visible-subtitle-rows: self.manual ? ExportPanel.subtitle-rows : [];
+    property <int> card-count: self.visible-audio-rows.length + self.visible-subtitle-rows.length;
+    property <length> card-gap: 4px * Design.scale;
+    // Four control rows, a divider, four internal gaps; the external file
+    // chooser adds one row and one gap. These exact values also size each card.
+    property <length> card-extra-height: Design.menu-row + self.card-gap;
+    property <length> card-base-height: 4 * self.card-extra-height + 1px;
+    property <length> cards-height: self.card-count * self.card-base-height
+        + (self.manual ? ExportPanel.external-track-count : 0) * self.card-extra-height;
     property <string> interval-hint: "Изменить интервал можно маркерами на шкале времени.";
     property <string> method-hint: ExportPanel.advanced
         ? "Точное вырезание выбранного интервала; выход SDR 8 бит."
@@ -217,32 +299,37 @@ component Draft inherits Rectangle {
     property <string> quality-hint: "Меньше число — выше качество. Очистите поле для выбора битрейта.";
     property <string> size-hint: "Пустые поля сохраняют размер после обрезки и поворота.";
     property <string> speed-hint: "Скорость меняет высоту звука. Цвет — SDR, 8 бит, 4:2:0. Масштаб окна, профиль монитора и шейдеры не применяются.";
-    property <string> shift-hint: "Положительный сдвиг — позже. Короткий звук дополняется тишиной, длинный обрезается.";
-    property <string> chapters-hint: "Главы не включаются.";
-    // Every visible hint is on its own line, using its actual rendered font
-    // and width. A small per-hint pixel allowance covers independent rounding.
+    property <string> hdr-hint: "HDR10: сохранение при перекодировании пока не подтверждено. Тонмаппинг не выполняется.";
+    property <string> empty-audio-hint: "Без аудио. Добавьте нужные дорожки.";
+    property <string> empty-subtitles-hint: "Без субтитров.";
+    property <string> tracks-hint: ExportPanel.advanced
+        ? "Порядок строк — порядок дорожек. Звук: моно/стерео, 64–256 кбит/с; субтитры SRT, не более одного встраивания в кадр. Положительный сдвиг — позже. Короткий звук дополняется тишиной, длинный обрезается."
+        : "Копирование: не более одной встроенной дорожки каждого типа, нулевой сдвиг, без встраивания субтитров. Для фрагмента — только видео.";
+    // Same rendered widths and fonts. The meter includes every visible hint
+    // exactly once (including Interval's child), with independent rounding.
     property <string> visible-hints: self.interval-hint + "\n" + (self.manual ? self.method-hint : ExportPanel.method-label)
         + (self.advanced && ExportPanel.has-quality ? "\n" + self.quality-hint : "")
         + (self.advanced ? "\n" + self.size-hint + "\n" + self.speed-hint : "")
-        + (self.shifted ? "\n" + self.shift-hint : "")
-        + (self.advanced ? "\n" + self.chapters-hint : "");
-    property <int> hint-count: 2 + (self.advanced ? 3 : 0)
-        + (self.advanced && ExportPanel.has-quality ? 1 : 0) + (self.shifted ? 1 : 0);
-    // Disclosure; manual Copy/Transcode, container, audio, subtitles;
-    // transcode encoder/bitrate/size/speed and optional preset; optional tracks,
-    // delay/bitrate/burn controls; Quick's chapters checkbox.
-    property <int> fixed-row-count: 1 + (self.manual ? 4 : 0)
+        + (self.advanced && !ExportPanel.hdr10-available ? "\n" + self.hdr-hint : "")
+        + (self.audio-empty ? "\n" + self.empty-audio-hint : "")
+        + (self.subtitles-empty ? "\n" + self.empty-subtitles-hint : "")
+        + (self.manual ? "\n" + self.tracks-hint : "");
+    property <int> hint-count: 2 + (self.advanced ? 2 : 0)
+        + (self.advanced && ExportPanel.has-quality ? 1 : 0)
+        + (self.advanced && !ExportPanel.hdr10-available ? 1 : 0)
+        + (self.audio-empty ? 1 : 0) + (self.subtitles-empty ? 1 : 0)
+        + (self.manual ? 1 : 0);
+    // Disclosure; manual method row, container, two section headers and
+    // chapters; advanced encoder/bitrate/size/speed and optional preset/HDR.
+    property <int> fixed-row-count: 1 + (self.manual ? 5 : 0)
         + (self.advanced ? 4 : 0) + (self.advanced && ExportPanel.has-preset ? 1 : 0)
-        + (self.manual && ExportPanel.external-audio ? 1 : 0)
-        + (self.advanced && ExportPanel.audio > 0 ? 1 : 0)
-        + (self.manual && ExportPanel.external-sub ? 1 : 0)
-        + (self.advanced && ExportPanel.sub > 0 ? 1 : 0)
-        + (self.manual && !self.advanced ? 1 : 0);
-    // Two menu rows conservatively cover the interval card's two text lines
-    // and padding. The remaining rows, divider and gaps are enumerated above.
+        + (self.advanced && ExportPanel.hdr10-available ? 1 : 0);
+    // Interval card (two menu rows), the individually counted controls/cards,
+    // actual-width wrapped hints, one manual divider and their exact gaps.
     out property <length> measured-height: 2 * Design.menu-row
-        + self.fixed-row-count * Design.menu-row + hint-meter.preferred-height
-        + self.hint-count * 1px + (self.fixed-row-count + self.hint-count + (self.manual ? 1 : 0)) * Design.gap
+        + self.fixed-row-count * Design.menu-row + self.cards-height + hint-meter.preferred-height
+        + self.hint-count * 1px
+        + (self.fixed-row-count + self.hint-count + self.card-count + (self.manual ? 1 : 0)) * Design.gap
         + (self.manual ? 1px : 0px);
     hint-meter := Hint {
         visible: false;
@@ -256,7 +343,7 @@ component Draft inherits Rectangle {
         alignment: start;
         spacing: Design.gap;
         Interval { help: root.interval-hint; }
-        if !ExportPanel.manual: Hint {
+        if !root.manual: Hint {
             text: ExportPanel.method-label;
             color: Design.accent;
         }
@@ -264,9 +351,9 @@ component Draft inherits Rectangle {
             label: "Дополнительно";
             disclosure: true;
             active: ExportPanel.manual;
-            clicked => { ExportPanel.manual = !ExportPanel.manual; ExportPanel.change(); }
+            clicked => ExportPanel.manual-toggle();
         }
-        if ExportPanel.manual: HorizontalLayout {
+        if root.manual: HorizontalLayout {
             height: Design.menu-row;
             spacing: Design.gap;
             Action {
@@ -280,14 +367,12 @@ component Draft inherits Rectangle {
                 clicked => { ExportPanel.advanced = true; ExportPanel.change(); }
             }
         }
-        if ExportPanel.manual: Hint {
-            text: root.method-hint;
-        }
-        if ExportPanel.manual: Row {
+        if root.manual: Hint { text: root.method-hint; }
+        if root.manual: Row {
             label: "Контейнер";
             Choice { model: ExportPanel.containers; current-index <=> ExportPanel.container; }
         }
-        if ExportPanel.manual && ExportPanel.advanced: Row {
+        if root.advanced: Row {
             label: "Кодировщик";
             Choice {
                 enabled: ExportPanel.encoders.length > 0;
@@ -295,14 +380,14 @@ component Draft inherits Rectangle {
                 current-index <=> ExportPanel.encoder;
             }
         }
-        if ExportPanel.manual && ExportPanel.advanced && (ExportPanel.has-preset): Row {
+        if root.advanced && ExportPanel.has-preset: Row {
             label: "Режим";
             Choice {
                 model: ["Быстрее", "Обычный", "Медленнее"];
                 current-index <=> ExportPanel.preset;
             }
         }
-        if ExportPanel.manual && ExportPanel.advanced: Row {
+        if root.advanced: Row {
             label: "Кбит/с";
             Field {
                 enabled: !ExportPanel.has-quality || ExportPanel.quality == "";
@@ -311,73 +396,64 @@ component Draft inherits Rectangle {
             if ExportPanel.has-quality: Label { width: 90px; text: "или качество"; }
             if ExportPanel.has-quality: Field { text <=> ExportPanel.quality; placeholder-text: "1–51"; }
         }
-        if ExportPanel.manual && ExportPanel.advanced && (ExportPanel.has-quality): Hint {
-            text: root.quality-hint;
-        }
-        if ExportPanel.manual && ExportPanel.advanced: Row {
+        if root.advanced && ExportPanel.has-quality: Hint { text: root.quality-hint; }
+        if root.advanced: Row {
             label: "Размер, px";
             Field { text <=> ExportPanel.width-px; placeholder-text: "Ширина"; }
             Label { text: "×"; width: 10px; }
             Field { text <=> ExportPanel.height-px; placeholder-text: "Высота"; }
         }
-        if ExportPanel.manual && ExportPanel.advanced: Hint { text: root.size-hint; }
-        if ExportPanel.manual && ExportPanel.advanced: Row {
+        if root.advanced: Hint { text: root.size-hint; }
+        if root.advanced: Row {
             label: "Скорость";
             Choice {
                 model: ["0,5×", "1×", "1,5×", "2×"];
                 current-index <=> ExportPanel.speed;
             }
         }
-        if ExportPanel.manual && ExportPanel.advanced: Hint { text: root.speed-hint; }
-        if ExportPanel.manual: Rectangle { height: 1px; background: Design.line; }
-        if ExportPanel.manual: Row {
-            label: "Звук";
-            Choice { model: ExportPanel.audio-tracks; current-index <=> ExportPanel.audio; }
-        }
-        if ExportPanel.manual && (ExportPanel.external-audio): Row {
-            label: "Замена";
-            Label { text: ExportPanel.audio-file; horizontal-stretch: 1; }
-            Action { label: "Выбрать…"; width: 88px; clicked => ExportPanel.pick(1); }
-        }
-        if ExportPanel.manual && (ExportPanel.advanced && ExportPanel.audio > 0): Row {
-            label: "Кбит/с";
-            Field { text <=> ExportPanel.audio-kbps; }
-            Label { text: "Сдвиг, мс"; width: 70px; }
-            Field { text <=> ExportPanel.audio-delay; }
-        }
-        if ExportPanel.manual: Row {
-            label: "Субтитры";
-            Choice { model: ExportPanel.subtitles; current-index <=> ExportPanel.sub; }
-        }
-        if ExportPanel.manual && (ExportPanel.external-sub): Row {
-            label: "Файл SRT";
-            Label { text: ExportPanel.sub-file; horizontal-stretch: 1; }
-            Action { label: "Выбрать…"; width: 88px; clicked => ExportPanel.pick(2); }
-        }
-        if ExportPanel.manual && (ExportPanel.advanced && ExportPanel.sub > 0): HorizontalLayout {
+        if root.advanced: Hint { text: root.speed-hint; }
+        if root.advanced && ExportPanel.hdr10-available: CheckBox {
             height: Design.menu-row;
-            spacing: 8px;
-            CheckBox {
-                text: "Наложить на видео";
-                checked <=> ExportPanel.burn;
-                toggled => ExportPanel.change();
-            }
-            Label { text: "Сдвиг, мс"; width: 70px; }
-            Field { text <=> ExportPanel.sub-delay; }
+            text: "Сохранить HDR10";
+            checked <=> ExportPanel.preserve-hdr10;
+            toggled => ExportPanel.change();
         }
-        if ExportPanel.manual && (ExportPanel.advanced && (ExportPanel.audio > 0 || ExportPanel.sub > 0)): Hint {
-            text: root.shift-hint;
-        }
-        if ExportPanel.manual && (!ExportPanel.advanced): CheckBox {
+        if root.advanced && !ExportPanel.hdr10-available: Hint { text: root.hdr-hint; }
+        if root.manual: Rectangle { height: 1px; background: Design.line; }
+        if root.manual: HorizontalLayout {
             height: Design.menu-row;
-            text: "Сохранить главы (весь файл в MKV)";
-            enabled: ExportPanel.container >= 0 && ExportPanel.container < ExportPanel.containers.length
-                && ExportPanel.containers[ExportPanel.container] == "MKV"
-                && ExportPanel.whole-range;
+            spacing: Design.gap;
+            Label { text: "Аудио · " + ExportPanel.audio-rows.length + "/8"; horizontal-stretch: 1; }
+            Action { label: "+ Дорожка"; width: 110px * Design.scale; enabled: ExportPanel.audio-rows.length < 8; clicked => ExportPanel.track-action(0, 0, "add", ""); }
+        }
+        if root.audio-empty: Hint { text: root.empty-audio-hint; }
+        for row[idx] in root.visible-audio-rows: TrackCard {
+            row: row; kind: 0; position: idx; count: ExportPanel.audio-rows.length;
+            row-gap: root.card-gap;
+            height: root.card-base-height + (row.external ? root.card-extra-height : 0px);
+        }
+        if root.manual: HorizontalLayout {
+            height: Design.menu-row;
+            spacing: Design.gap;
+            Label { text: "Субтитры · " + ExportPanel.subtitle-rows.length + "/8"; horizontal-stretch: 1; }
+            Action { label: "+ Дорожка"; width: 110px * Design.scale; enabled: ExportPanel.subtitle-rows.length < 8; clicked => ExportPanel.track-action(1, 0, "add", ""); }
+        }
+        if root.subtitles-empty: Hint { text: root.empty-subtitles-hint; }
+        for row[idx] in root.visible-subtitle-rows: TrackCard {
+            row: row; kind: 1; position: idx; count: ExportPanel.subtitle-rows.length;
+            row-gap: root.card-gap;
+            height: root.card-base-height + (row.external ? root.card-extra-height : 0px);
+        }
+        if root.manual: Hint { text: root.tracks-hint; }
+        if root.manual: CheckBox {
+            height: Design.menu-row;
+            text: "Сохранить главы (только MKV)";
+            enabled: ExportPanel.chapters || (!ExportPanel.advanced && ExportPanel.container >= 0
+                && ExportPanel.container < ExportPanel.containers.length && ExportPanel.containers[ExportPanel.container] == "MKV"
+                && ExportPanel.whole-range);
             checked <=> ExportPanel.chapters;
             toggled => ExportPanel.change();
         }
-        if ExportPanel.manual && (ExportPanel.advanced): Hint { text: root.chapters-hint; }
     }
 }
 export component VideoExportDialog inherits FocusScope {

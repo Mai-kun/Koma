@@ -1,6 +1,8 @@
 //! Quick export never falls back to encoding. Partial copies require proven
 //! AVC random access and no reordered pictures or interleaved track cuts.
-use super::{Audio, Container, Control, Request, Sub, Tools, probe, process};
+use super::{
+    Audio, ColorMode, Container, Control, Request, Sub, SubtitleMode, Tools, probe, process,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::fs::File;
@@ -55,23 +57,36 @@ pub(super) fn eligible(req: &Request) -> Result<()> {
     let mut edits = req.edits.clone();
     edits.view = Default::default();
     ensure!(
-        edits.is_neutral() && req.rate == 1.0 && !req.burn && req.audio_ms == 0 && req.sub_ms == 0,
-        "Для правок, скорости, сдвига или наложения субтитров выберите перекодирование"
+        edits.is_neutral()
+            && req.rate == 1.0
+            && req.color_mode == ColorMode::Sdr
+            && req.audio.iter().all(|row| row.offset_ms == 0)
+            && req
+                .subtitles
+                .iter()
+                .all(|row| row.offset_ms == 0 && row.mode == SubtitleMode::Soft),
+        "Для правок, скорости, сдвига или наложения субтитров нужно перекодирование"
     );
     ensure!(
-        !matches!(req.audio, Audio::External(_)) && !matches!(req.sub, Sub::External(_)),
-        "Внешние дорожки требуют перекодирования"
+        req.audio.len() <= 1
+            && req.subtitles.len() <= 1
+            && req
+                .audio
+                .iter()
+                .all(|row| matches!(row.source, Audio::Embedded(_)))
+            && req
+                .subtitles
+                .iter()
+                .all(|row| matches!(row.source, Sub::Embedded(_))),
+        "Быстрое копирование поддерживает не более одной встроенной дорожки каждого типа. Выберите перекодирование."
     );
     ensure!(
         !req.chapters || (req.whole() && req.origin == 0 && req.container == Container::Mkv),
         "Главы можно копировать только в MKV целиком с началом в нуле"
     );
     ensure!(
-        req.whole()
-            || (req.origin == 0
-                && matches!(req.audio, Audio::None)
-                && matches!(req.sub, Sub::None)),
-        "Для быстрой обрезки нужен только видеопоток с началом в нуле. Для других дорожек выберите перекодирование"
+        req.whole() || (req.origin == 0 && req.audio.is_empty() && req.subtitles.is_empty()),
+        "Для обрезки с аудио или субтитрами нужно перекодирование"
     );
     Ok(())
 }
@@ -151,23 +166,33 @@ pub(super) fn configure(
         output_index += 1;
     };
     map(req.video, video);
-    if let Audio::Embedded(index) = req.audio {
-        let track = probe::stream(source, index, "audio")?;
+    if let Some(super::AudioTrack {
+        source: Audio::Embedded(index),
+        ..
+    }) = req.audio.first()
+    {
+        let track = probe::stream(source, *index, "audio")?;
+        super::normalized_language(track)?;
         let codec = track["codec_name"].as_str().unwrap_or_default();
         ensure!(
             req.container.audio_copy(codec),
             "Нельзя скопировать звук {codec} в выбранный контейнер"
         );
-        map(index, track);
+        map(*index, track);
     }
-    if let Sub::Embedded(index) = req.sub {
-        let track = probe::stream(source, index, "subtitle")?;
+    if let Some(super::SubtitleTrack {
+        source: Sub::Embedded(index),
+        ..
+    }) = req.subtitles.first()
+    {
+        let track = probe::stream(source, *index, "subtitle")?;
+        super::normalized_language(track)?;
         ensure!(
             req.container
                 .sub_copy(track["codec_name"].as_str().unwrap_or_default()),
             "Для копирования подходят SubRip в MKV или MOV text в MP4"
         );
-        map(index, track);
+        map(*index, track);
     }
     // A generic -map_metadata -1 also drops stream languages and chapter titles.
     cmd.args([
@@ -310,13 +335,53 @@ mod tests {
     }
 
     #[test]
+    fn reject_multi_track_and_hdr_copy_without_reducing_selection() {
+        use super::super::{AudioTrack, SubtitleTrack, test_request};
+        let mut r = test_request(&std::env::current_exe().unwrap());
+        r.audio = [2, 1]
+            .into_iter()
+            .map(|i| AudioTrack {
+                source: Audio::Embedded(i),
+                offset_ms: 0,
+                kbps: 128,
+            })
+            .collect();
+        assert!(eligible(&r).is_err());
+        assert_eq!(r.audio.len(), 2);
+        r.audio.truncate(1);
+        r.subtitles = [4, 3]
+            .into_iter()
+            .map(|i| SubtitleTrack {
+                source: Sub::Embedded(i),
+                offset_ms: 0,
+                mode: SubtitleMode::Soft,
+            })
+            .collect();
+        assert!(eligible(&r).is_err());
+        assert_eq!(r.subtitles.len(), 2);
+        r.subtitles.truncate(1);
+        eligible(&r).unwrap();
+        r.subtitles[0].mode = SubtitleMode::Burn;
+        assert!(eligible(&r).is_err());
+        r.subtitles[0].mode = SubtitleMode::Soft;
+        r.audio[0].offset_ms = 1;
+        assert!(eligible(&r).is_err());
+        r.audio[0].offset_ms = 0;
+        r.color_mode = ColorMode::PreserveHdr10;
+        assert!(eligible(&r).is_err());
+    }
+    #[test]
     fn never_drop_an_edit_or_trim_audio_by_packet() {
         let mut r = super::super::test_request(&std::env::current_exe().unwrap());
-        r.audio = Audio::Embedded(2);
+        r.audio = vec![super::super::AudioTrack {
+            source: Audio::Embedded(2),
+            offset_ms: 0,
+            kbps: 128,
+        }];
         eligible(&r).unwrap();
         r.start = 500_000;
         assert!(eligible(&r).is_err());
-        r.audio = Audio::None;
+        r.audio.clear();
         eligible(&r).unwrap();
         r.edits.flip_v = true;
         assert!(eligible(&r).is_err());
