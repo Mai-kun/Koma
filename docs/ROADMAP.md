@@ -1,5 +1,11 @@
 # Koma development roadmap
 
+## 0.1.7 candidate scope (in progress)
+
+Preserve the accepted 0.1.6 desktop design and playback behavior. This increment addresses the owner-reported thin/pixelated toolbar glyphs, small tooltip and menu text, and clipped video-color help. Use the existing Slint Design roles, shared readable tooltips with viewport-aware wrapping, scoped SVG optical corrections, and responsive color controls; no new dependencies or renderer replacement. Verify before/after native screenshots on identical synthetic media at normal and fractional Koma interface scaling. Record Windows DPI separately. Check readable Cyrillic, keyboard navigation, one-click Settings dismissal, narrow windows, tooltip dismissal, and all 12 color controls. Release requires owner acceptance of the actual staged candidate.
+
+Media & Library follow-up: first qualify page-aware, read-only TIFF navigation using the existing Windows WIC path (selected-page identity in cache, worker generation and full-resolution reload; safe file actions, immutable original). Keep ZIP/CBZ, RAW, mixed-media saved lists and broader toolbar customization separate until their dependency, ownership and compatibility contracts are reviewed. Long-session playback, true gapless and HDR transcoding remain open. No item is marked complete without evidence.
+
 ## 0.1.5 maintenance scope
 
 This section supersedes earlier sequencing plans and feature deferrals. The historical sections below retain their original release context. See the [published results](RELEASE-0.1.5.md) and [acceptance procedures](TESTING.md#desktop-maintenance-015).
