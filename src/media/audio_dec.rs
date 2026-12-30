@@ -158,6 +158,11 @@ impl TrackInfo {
 /// Общий интерфейс аудиодекодера. Все реализаторы обязаны быть Send (живут в
 /// выделенном потоке декодирования, инвариант AGENT.md №3).
 pub trait AudioDecoder: Send {
+    /// Only a native, verified, unresampled standard mono/stereo PCM source
+    /// may join an existing output stream without a discontinuity.
+    fn gapless_format(&self) -> Option<(u32, u16)> {
+        None
+    }
     /// Исходная частота потока (до ресемплинга).
     fn sample_rate(&self) -> u32;
     /// Исходное число каналов потока.
@@ -444,6 +449,10 @@ pub struct SymphoniaDecoder {
     /// Достигнут конец потока: isomp4-ридер symphonia 0.6 после этого не
     /// ресинхронизируется — seek выполняется через переоткрытие файла.
     eof: bool,
+    // Eligibility is conservative for this decoder's lifetime. Once a packet
+    // was skipped/reconfigured/resampled, a later matching spec cannot prove
+    // continuous native PCM through this source.
+    gapless_clean: bool,
     resampler: LinearResampler,
     /// Скратч: interleaved f32 всех каналов пакета (до даунмикса).
     inter_buf: Vec<f32>,
@@ -455,17 +464,54 @@ pub struct SymphoniaDecoder {
 }
 
 impl SymphoniaDecoder {
+    /// Speculative local successor: metadata and PCM come from the same
+    /// verified handle; do not re-open the pathname for cover extraction.
+    pub(crate) fn open_gapless(path: &Path, target_rate: u32) -> anyhow::Result<Self> {
+        anyhow::ensure!(target_rate > 0, "invalid audio output rate");
+        anyhow::ensure!(
+            crate::playlists::plain_local(path),
+            "not a plain local audio source"
+        );
+        let version = crate::files::FileVersion::read(path)?;
+        let file = std::fs::File::open(path)?;
+        anyhow::ensure!(
+            crate::files::FileVersion::from_file(&file)? == version,
+            "audio source changed"
+        );
+        let mut decoder = Self::from_file(path, target_rate, file)?;
+        anyhow::ensure!(
+            crate::files::FileVersion::from_file(&decoder.source)? == version,
+            "audio source changed"
+        );
+        version.verify(path)?;
+        decoder.info.source_version = Some(version);
+        // Even if later metadata extraction behavior changes, a speculative
+        // source must not look up cover art through a pathname reopen.
+        decoder.cover_searched = true;
+        Ok(decoder)
+    }
+
+    /// Transfer only the cover already obtained by the native probe.
+    pub(crate) fn take_gapless_cover(&mut self) -> Option<Vec<u8>> {
+        self.cover.take()
+    }
+
     pub fn open(path: &Path, target_rate: u32) -> Result<Self, AudioError> {
         if target_rate == 0 {
             return Err(AudioError::Symphonia("нулевая частота устройства".into()));
         }
         let version = crate::files::FileVersion::read(path).ok();
         let src = std::fs::File::open(path).map_err(SymphError::IoError)?;
+        let opened_version = crate::files::FileVersion::from_file(&src).ok();
         let mut decoder = Self::from_file(path, target_rate, src)?;
         if decoder.cover.is_none() {
             decoder.cover = extract_cover_with_lofty(path);
         }
-        decoder.info.source_version = version.filter(|v| v.verify(path).is_ok());
+        decoder.info.source_version = version.filter(|v| {
+            Some(*v) == opened_version
+                && crate::files::FileVersion::from_file(&decoder.source).ok() == Some(*v)
+                && v.verify(path).is_ok()
+        });
         Ok(decoder)
     }
 
@@ -605,6 +651,7 @@ impl SymphoniaDecoder {
             "декодер symphonia готов"
         );
 
+        let gapless_clean = codec_params.sample_rate == Some(target_rate);
         Ok(Self {
             path: path.to_path_buf(),
             source,
@@ -620,6 +667,7 @@ impl SymphoniaDecoder {
             target_rate,
             info,
             eof: false,
+            gapless_clean,
             resampler: LinearResampler::new(sample_rate, target_rate),
             inter_buf: Vec::new(),
             stereo_buf: Vec::new(),
@@ -728,6 +776,40 @@ fn extract_cover_with_lofty(path: &Path) -> Option<Vec<u8>> {
 }
 
 impl AudioDecoder for SymphoniaDecoder {
+    fn gapless_format(&self) -> Option<(u32, u16)> {
+        use symphonia::core::{
+            audio::layouts::{CHANNEL_LAYOUT_MONO, CHANNEL_LAYOUT_STEREO},
+            codecs::audio::well_known as codec,
+            formats::well_known as format,
+        };
+        let version = self.info.source_version?;
+        if !self.gapless_clean
+            || !crate::playlists::plain_local(&self.path)
+            || crate::files::FileVersion::from_file(&self.source).ok() != Some(version)
+            || version.verify(&self.path).is_err()
+            || self.sample_rate != self.target_rate
+        {
+            return None;
+        }
+        let native = match self.reader.format_info().format {
+            format::FORMAT_ID_FLAC => self.codec_params.codec == codec::CODEC_ID_FLAC,
+            format::FORMAT_ID_WAVE => matches!(
+                self.codec_params.codec,
+                codec::CODEC_ID_PCM_S16LE
+                    | codec::CODEC_ID_PCM_S24LE
+                    | codec::CODEC_ID_PCM_S32LE
+                    | codec::CODEC_ID_PCM_F32LE
+                    | codec::CODEC_ID_PCM_F64LE
+            ),
+            _ => false,
+        };
+        let channels = self.codec_params.channels.as_ref()?;
+        (native
+            && matches!(self.sample_rate, 8_000..=192_000)
+            && ((*channels == CHANNEL_LAYOUT_MONO && self.channels == 1)
+                || (*channels == CHANNEL_LAYOUT_STEREO && self.channels == 2)))
+            .then_some((self.sample_rate, self.channels))
+    }
     fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
@@ -762,11 +844,15 @@ impl AudioDecoder for SymphoniaDecoder {
                     });
                 }
                 Err(SymphError::ResetRequired) => {
+                    self.gapless_clean = false;
                     // Список дорожек мог измениться — пересоздаём декодер.
                     self.recreate_decoder()?;
                     continue;
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => {
+                    self.gapless_clean = false;
+                    return Err(err.into());
+                }
             };
 
             if packet.track_id != self.track_id {
@@ -776,12 +862,19 @@ impl AudioDecoder for SymphoniaDecoder {
             let buf = match self.decoder.decode(&packet) {
                 Ok(buf) => buf,
                 // Повреждённый пакет — пропускаем, продолжаем декодирование.
-                Err(SymphError::DecodeError(_)) => continue,
+                Err(SymphError::DecodeError(_)) => {
+                    self.gapless_clean = false;
+                    continue;
+                }
                 Err(SymphError::ResetRequired) => {
+                    self.gapless_clean = false;
                     self.recreate_decoder()?;
                     continue;
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => {
+                    self.gapless_clean = false;
+                    return Err(err.into());
+                }
             };
 
             // Спецификация потока могла смениться (mid-stream) — синхронизируем
@@ -789,6 +882,12 @@ impl AudioDecoder for SymphoniaDecoder {
             let spec: &AudioSpec = buf.spec();
             let rate = spec.rate();
             let channels = spec.channels().count();
+            if self.codec_params.sample_rate != Some(rate)
+                || rate != self.target_rate
+                || self.codec_params.channels.as_ref() != Some(spec.channels())
+            {
+                self.gapless_clean = false;
+            }
             if rate == 0 || channels == 0 {
                 return Err(AudioError::Symphonia("недопустимый формат PCM".into()));
             }
@@ -855,6 +954,7 @@ impl AudioDecoder for SymphoniaDecoder {
         let mut fresh = Self::from_file(&self.path, self.target_rate, file)?;
         fresh.seek_internal(pos_us)?;
         fresh.info.source_version = self.info.source_version;
+        fresh.gapless_clean &= self.gapless_clean;
         fresh.cover = self.cover.take();
         fresh.cover_searched = self.cover_searched;
         *self = fresh;
@@ -1657,6 +1757,32 @@ mod tests {
         // Обложки нет — None.
         assert_eq!(dec.extract_cover_art(), None);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn gapless_native_eligibility_stays_disabled_after_resampling_or_decoder_reopen() {
+        let dir = crate::files::test_dir();
+        let path = dir.join("song.wav");
+        write_wav(&path, 48_000, 0.1);
+        let mut resampled = SymphoniaDecoder::open(&path, 44_100).unwrap();
+        let mut pcm = Vec::new();
+        assert_eq!(resampled.gapless_format(), None);
+        while resampled.decode_next_packet(&mut pcm).unwrap() == DecodeStatus::Progress {}
+        resampled.seek(0).unwrap();
+        assert_eq!(resampled.gapless_format(), None);
+        drop(resampled);
+
+        let mut native = SymphoniaDecoder::open_gapless(&path, 48_000).unwrap();
+        while native.decode_next_packet(&mut pcm).unwrap() == DecodeStatus::Progress {}
+        assert_eq!(native.gapless_format(), Some((48_000, 2)));
+        // The lifetime latch is deliberately preserved through a fresh
+        // reader after EOF, even if subsequent packets would match.
+        native.gapless_clean = false;
+        native.seek(0).unwrap();
+        assert_eq!(native.gapless_format(), None);
+        drop(native);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     /// Реальные файлы FLAC/MP3/OGG/AAC: генерируются ffmpeg во внешний каталог

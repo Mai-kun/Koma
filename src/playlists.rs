@@ -281,7 +281,7 @@ fn resolve(base: &Path, entry: &str, scope: Scope) -> Option<PathBuf> {
 
 // Check the drive before touching *any* path component, then reject redirects
 // one component at a time. Never follow links when building the play queue.
-fn plain_local(path: &Path) -> bool {
+pub(crate) fn plain_local(path: &Path) -> bool {
     if !local_path(path) {
         return false;
     }

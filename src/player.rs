@@ -11,7 +11,7 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -31,6 +31,11 @@ pub enum AudioCommand {
     /// приходят из единого demux-потока, см. `video_dec::ChannelAudioDecoder`).
     LoadExternal(Box<dyn AudioDecoder>),
     LoadPreparedMusic(Box<dyn AudioDecoder>),
+    InstallSuccessor(PreparedSuccessor),
+    AdoptSuccessor {
+        token: u64,
+        base_us: u64,
+    },
     /// Перемотка, мкс.
     Seek(u64),
     /// Остановить текущий трек (кольцо осушается, пауза).
@@ -51,6 +56,8 @@ impl std::fmt::Debug for AudioCommand {
             Self::Load(p) => return write!(f, "Load({p:?})"),
             Self::LoadExternal(_) => "LoadExternal(<decoder>)",
             Self::LoadPreparedMusic(_) => "LoadPreparedMusic(<decoder>)",
+            Self::InstallSuccessor(_) => "InstallSuccessor(<decoder>)",
+            Self::AdoptSuccessor { .. } => "AdoptSuccessor",
             Self::Seek(us) => return write!(f, "Seek({us})"),
             Self::Stop => "Stop",
             Self::Shutdown => "Shutdown",
@@ -77,6 +84,113 @@ pub enum AudioEvent {
     /// Неисправимая ошибка декодирования.
     OpenFailed(String),
     Error(String),
+}
+
+pub struct PreparedSuccessor {
+    token: u64,
+    decoder: Box<dyn AudioDecoder>,
+    head: Vec<f32>,
+    dsp_version: u64,
+    started: bool,
+}
+
+struct GaplessReady {
+    decoder: PreparedSuccessor,
+    started: AudioEvent,
+}
+
+struct GaplessPending {
+    token: u64,
+    path: PathBuf,
+    cancel: Arc<AtomicBool>,
+    ready: Option<Receiver<anyhow::Result<GaplessReady>>>,
+    started: Option<AudioEvent>,
+}
+
+impl Drop for GaplessPending {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+pub(crate) struct GaplessCommit {
+    pub token: u64,
+    pub path: PathBuf,
+    pub started: AudioEvent,
+}
+
+fn gapless_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav") || ext.eq_ignore_ascii_case("flac"))
+}
+
+fn gapless_neutral(dsp: &DspSharedParams) -> bool {
+    dsp.speed() == 1.0
+        && !dsp.is_edit_preview_active()
+        && !dsp.selection_only()
+        && (!dsp.is_eq_enabled() || (dsp.preamp() == 0.0 && (0..10).all(|i| dsp.band(i) == 0.0)))
+}
+
+fn prepare_successor(
+    path: &Path,
+    rate: u32,
+    token: u64,
+    dsp_version: u64,
+    cancel: &AtomicBool,
+) -> anyhow::Result<GaplessReady> {
+    anyhow::ensure!(!cancel.load(Ordering::Acquire), "cancelled successor");
+    // Explicit native decoder; never fall back to FFmpeg on the speculative path.
+    let mut decoder = Box::new(audio_dec::SymphoniaDecoder::open_gapless(path, rate)?);
+    let format = decoder
+        .gapless_format()
+        .ok_or_else(|| anyhow::anyhow!("incompatible successor"))?;
+    let mut head = Vec::new();
+    let mut packet = Vec::new();
+    let mut eof = false;
+    for _ in 0..64 {
+        anyhow::ensure!(!cancel.load(Ordering::Acquire), "cancelled successor");
+        eof = decoder.decode_next_packet(&mut packet)? == audio_dec::DecodeStatus::Eof;
+        anyhow::ensure!(
+            packet.len().is_multiple_of(2)
+                && head.len().saturating_add(packet.len()) <= rate as usize,
+            "oversized successor head"
+        );
+        head.extend_from_slice(&packet);
+        if eof || head.len() >= rate as usize / 2 {
+            break;
+        }
+    }
+    // Interleaved stereo length equals sample rate for exactly 0.5 seconds.
+    anyhow::ensure!(
+        !head.is_empty()
+            && head.len().is_multiple_of(2)
+            && head.len() <= rate as usize
+            && (eof || head.len() >= rate as usize / 2)
+            && decoder.gapless_format() == Some(format),
+        "incompatible or oversized successor head"
+    );
+    let started = AudioEvent::Started {
+        sample_rate: decoder.sample_rate(),
+        channels: decoder.channels(),
+        duration_us: decoder.duration_us(),
+        cover: decoder.take_gapless_cover(),
+        info: decoder.track_info(),
+    };
+    anyhow::ensure!(
+        !cancel.load(Ordering::Acquire) && decoder.gapless_format() == Some(format),
+        "successor changed during preparation"
+    );
+    Ok(GaplessReady {
+        decoder: PreparedSuccessor {
+            token,
+            decoder,
+            head,
+            dsp_version,
+            started: false,
+        },
+        started,
+    })
 }
 
 // Each output owns its command and event queues. A retiring decoder can
@@ -151,6 +265,22 @@ enum Recovery {
     Offline,
 }
 
+impl Recovery {
+    fn begin_default(&mut self) -> bool {
+        if matches!(self, Self::Ready) {
+            *self = Self::TriedDefault;
+            true
+        } else {
+            *self = Self::Offline;
+            false
+        }
+    }
+
+    fn adopted(&mut self) {
+        *self = Self::Ready;
+    }
+}
+
 fn open_with_fallback<T>(
     id: Option<String>,
     mut open: impl FnMut(Option<String>) -> anyhow::Result<T>,
@@ -222,6 +352,9 @@ pub struct Player {
     scan_slots: Arc<()>,
     switch_slots: Arc<()>,
     recovery: Recovery,
+    gapless: Option<GaplessPending>,
+    gapless_slot: Arc<()>,
+    gapless_base: Option<(u64, u64)>,
     /// Активная видео-сессия (demux + декодеры + очередь кадров).
     video: Option<VideoSession>,
 }
@@ -246,6 +379,9 @@ impl Player {
             scan_slots: Arc::new(()),
             switch_slots: Arc::new(()),
             recovery: Recovery::Ready,
+            gapless: None,
+            gapless_slot: Arc::new(()),
+            gapless_base: None,
             video: None,
         }
     }
@@ -277,6 +413,7 @@ impl Player {
     }
 
     fn reset_track(&mut self, paused: bool) {
+        self.gapless_base = None;
         if let Some(clock) = &self.clock {
             self.track_generation = clock.invalidate(0);
             clock.set_paused(paused);
@@ -291,12 +428,169 @@ impl Player {
 
     /// Слышимая позиция трека, мкс (None — аудио ещё не запускалось).
     pub fn position_us(&self) -> Option<u64> {
-        self.clock.as_ref().map(|c| c.position_us())
+        self.clock.as_ref().map(|c| {
+            let base = self
+                .gapless_base
+                .filter(|(generation, _)| *generation == c.generation())
+                .map_or(0, |(_, base)| base);
+            c.position_us().saturating_sub(base)
+        })
     }
 
     pub fn at_initial_generation(&self) -> bool {
-        self.clock()
-            .is_some_and(|c| c.generation() == self.track_generation)
+        self.gapless_base.is_none()
+            && self
+                .clock()
+                .is_some_and(|c| c.generation() == self.track_generation)
+    }
+
+    /// Begin a single bounded off-thread preload. The UI owns the exact queue
+    /// occurrence/revision mapped to the unique nonzero transition token.
+    pub(crate) fn prepare_gapless(&mut self, path: &Path, token: u64) -> bool {
+        if self.gapless.is_some()
+            || Arc::strong_count(&self.gapless_slot) != 1
+            || self.switch.is_some()
+            || !self.output_available()
+            || self.has_video()
+            || self.music_version.is_none()
+            || self.music.as_ref().is_none_or(|p| !gapless_path(p))
+            || !gapless_path(path)
+            || self.loop_points.get() != (None, None)
+            || !gapless_neutral(&self.dsp_params)
+            || token == 0
+            || token > u64::MAX >> 1
+            || self.clock.as_ref().is_none_or(|clock| clock.audio_ended())
+        {
+            return false;
+        }
+        let Some(clock) = self.clock.as_ref() else {
+            return false;
+        };
+        // Arm before the speculative work starts; a real starvation during
+        // preparation must disqualify this transition too, not only after
+        // installation into the decoder worker.
+        if !clock.arm_transition(token) {
+            return false;
+        }
+        let rate = self.sample_rate();
+        let dsp_version = self.dsp_params.version();
+        let (tx, ready) = crossbeam_channel::bounded(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancellation = cancel.clone();
+        let slot = self.gapless_slot.clone();
+        let source = path.to_path_buf();
+        if thread::Builder::new()
+            .name("audio-successor".into())
+            .spawn(move || {
+                let result = prepare_successor(&source, rate, token, dsp_version, &cancellation);
+                let _ = tx.send(result);
+                drop(slot);
+            })
+            .is_err()
+        {
+            clock.cancel_transition(token);
+            return false;
+        }
+        self.gapless = Some(GaplessPending {
+            token,
+            path: path.to_path_buf(),
+            cancel,
+            ready: Some(ready),
+            started: None,
+        });
+        true
+    }
+
+    /// Controller can distinguish a rejected/cancelled preparation from one
+    /// still pending, without re-attempting the same queue occurrence.
+    pub(crate) fn gapless_pending_token(&self) -> Option<u64> {
+        self.gapless.as_ref().map(|pending| pending.token)
+    }
+
+    /// Poll on the UI timer before ordinary events, switching, or mutations.
+    pub(crate) fn poll_gapless(&mut self) -> Option<GaplessCommit> {
+        if let Some(commit) = self.take_gapless_commit() {
+            return Some(commit);
+        }
+        let token = self.gapless.as_ref()?.token;
+        let clock = self.clock.as_ref()?.clone();
+        if clock.audio_ended()
+            || !gapless_neutral(&self.dsp_params)
+            || self.switch.is_some()
+            || !self.output_available()
+            || self.loop_points.get() != (None, None)
+            || !clock.is_transition_pending(token)
+        {
+            return self.cancel_gapless();
+        }
+        let state = self.gapless.as_mut()?;
+        if let Some(ready) = &state.ready {
+            let result = match ready.try_recv() {
+                Ok(result) => result,
+                Err(crossbeam_channel::TryRecvError::Empty) => return None,
+                Err(_) => Err(anyhow::anyhow!("successor worker disconnected")),
+            };
+            state.ready = None;
+            if let Ok(ready) = result
+                && ready.decoder.dsp_version == self.dsp_params.version()
+                && clock.is_transition_pending(state.token)
+            {
+                state.started = Some(ready.started);
+                if self
+                    .send(
+                        clock.generation(),
+                        AudioCommand::InstallSuccessor(ready.decoder),
+                    )
+                    .is_ok()
+                {
+                    return None;
+                }
+            }
+            return self.cancel_gapless();
+        }
+        None
+    }
+
+    /// Commit already won the race, or revoke it before changing a session.
+    pub(crate) fn cancel_gapless(&mut self) -> Option<GaplessCommit> {
+        let token = self.gapless.as_ref()?.token;
+        if let Some(clock) = &self.clock {
+            clock.cancel_transition(token);
+        }
+        if let Some(commit) = self.take_gapless_commit() {
+            return Some(commit);
+        }
+        self.gapless = None;
+        if let Some(worker) = &self.worker {
+            worker.wake();
+        }
+        None
+    }
+
+    fn take_gapless_commit(&mut self) -> Option<GaplessCommit> {
+        let clock = self.clock.as_ref()?;
+        let (token, base_us) = clock.committed_transition()?;
+        if self.gapless.as_ref()?.token != token {
+            return None;
+        }
+        let mut state = self.gapless.take()?;
+        let started = state.started.take()?;
+        if let AudioEvent::Started { info, .. } = &started {
+            self.music_version = info.source_version;
+        }
+        self.music = Some(state.path.clone());
+        self.gapless_base = Some((clock.generation(), base_us));
+        // A subsequent seek can clear the clock token before the worker gets
+        // scheduled. Send adoption explicitly before any subsequent command.
+        let _ = self.send(
+            clock.generation(),
+            AudioCommand::AdoptSuccessor { token, base_us },
+        );
+        Some(GaplessCommit {
+            token,
+            path: state.path.clone(),
+            started,
+        })
     }
 
     /// Seed the next lazy open without touching CPAL. Live device changes
@@ -434,14 +728,12 @@ impl Player {
             if self.output_available() || matches!(self.recovery, Recovery::Offline) {
                 return None;
             }
-            if matches!(self.recovery, Recovery::TriedDefault) {
+            if !self.recovery.begin_default() {
                 self.pause();
-                self.recovery = Recovery::Offline;
                 return Some(Err(anyhow::anyhow!(
                     "аудиовыход недоступен, выберите устройство"
                 )));
             }
-            self.recovery = Recovery::TriedDefault;
             if let Err(err) = self.start_switch(None) {
                 self.recovery = Recovery::Offline;
                 self.pause();
@@ -512,6 +804,8 @@ impl Player {
         }
         self.track_generation = track_generation;
         self.clock = Some(clock);
+        self.gapless_base = None;
+        self.recovery.adopted();
         let (a, b) = self.loop_points.get();
         self.set_loop(a, b);
         if !paused {
@@ -647,6 +941,9 @@ impl Player {
 
     /// Перемотка, мкс.
     pub fn seek(&mut self, pos_us: u64) -> anyhow::Result<()> {
+        // Controller reconciles any returned commit before invoking seek.
+        let _ = self.cancel_gapless();
+        self.gapless_base = None;
         let Some(clock) = &self.clock else {
             return Ok(());
         };
@@ -692,6 +989,8 @@ impl Player {
     /// Остановить воспроизведение (декодер выгружается, кольцо осушается,
     /// часы замирают на нуле). Видео-сессия останавливается тоже.
     pub fn stop(&mut self) {
+        let _ = self.cancel_gapless();
+        self.gapless_base = None;
         self.music = None;
         self.music_version = None;
         self.switch = None;
@@ -850,9 +1149,17 @@ fn publish(
     pending: &[f32],
     offset: &mut usize,
     speed: f32,
+    transition: u64,
 ) {
     for &samples in pending[*offset..].as_chunks::<2>().0 {
-        if producer.push(OutputFrame { samples, speed }).is_err() {
+        if producer
+            .push(OutputFrame {
+                samples,
+                speed,
+                transition,
+            })
+            .is_err()
+        {
             break;
         }
         *offset += 2;
@@ -878,11 +1185,48 @@ fn decode_worker(
     let mut loop_target = None;
     let capacity = producer.slots();
     let mut generation = 0;
+    let mut successor: Option<PreparedSuccessor> = None;
+    let mut pending_token = 0;
+    let mut track_base_us = 0;
 
     loop {
         while let Ok((id, cmd)) = ctrl.try_recv() {
             match cmd {
                 AudioCommand::Shutdown => return,
+                AudioCommand::InstallSuccessor(next) => {
+                    // A late preparation never turns terminal padding into
+                    // an apparent gapless transition. No new producer exists.
+                    let compatible = id == generation
+                        && id == clock.generation()
+                        && !video
+                        && !eof
+                        && loop_points.is_none()
+                        && successor.is_none()
+                        && gapless_neutral(&dsp_params)
+                        && dsp_params.version() == next.dsp_version
+                        && clock.is_transition_pending(next.token)
+                        && next.decoder.gapless_format().is_some_and(|format| {
+                            current.as_ref().and_then(|dec| dec.gapless_format()) == Some(format)
+                        });
+                    if compatible {
+                        successor = Some(next);
+                        clock.clear_output_terminal(generation);
+                    } else {
+                        clock.cancel_transition(next.token);
+                    }
+                    continue;
+                }
+                AudioCommand::AdoptSuccessor { token, base_us } => {
+                    if successor
+                        .as_ref()
+                        .is_some_and(|next| next.token == token && next.started)
+                    {
+                        current = successor.take().map(|next| next.decoder);
+                        track_base_us = base_us;
+                        eof = false;
+                    }
+                    continue;
+                }
                 AudioCommand::SetLoop { a_us, b_us } => {
                     loop_points = a_us.zip(b_us).filter(|(a, b)| a < b);
                     continue;
@@ -891,6 +1235,11 @@ fn decode_worker(
                 _ => {}
             }
             generation = id;
+            if let Some(next) = successor.take() {
+                clock.cancel_transition(next.token);
+            }
+            pending_token = 0;
+            track_base_us = 0;
             pending.clear();
             pending_off = 0;
             dsp.reset();
@@ -943,6 +1292,48 @@ fn decode_worker(
             }
         }
 
+        // A seek/stop invalidates the generation only after the controller
+        // has queued adoption (if commit won). Process that command before
+        // interpreting a now-cleared clock token as cancellation.
+        if generation != clock.generation() {
+            thread::park_timeout(Duration::from_millis(2));
+            continue;
+        }
+        if let Some(next) = &successor {
+            let token = next.token;
+            if let Some((committed, base_us)) = clock.committed_transition()
+                && committed == token
+                && next.started
+            {
+                current = successor.take().map(|next| next.decoder);
+                track_base_us = base_us;
+                eof = false;
+            } else if !clock.is_transition_pending(token)
+                || !gapless_neutral(&dsp_params)
+                || dsp_params.version() != next.dsp_version
+                || loop_points.is_some()
+            {
+                // A failed CAS means the callback may have just committed.
+                // Do not discard its decoder until the outcome is known.
+                clock.cancel_transition(token);
+                if let Some((committed, base_us)) = clock.committed_transition()
+                    && committed == token
+                    && next.started
+                {
+                    current = successor.take().map(|next| next.decoder);
+                    track_base_us = base_us;
+                    eof = false;
+                } else if generation == clock.generation() {
+                    successor = None;
+                    if pending_token == token {
+                        pending.clear();
+                        pending_off = 0;
+                        pending_token = 0;
+                    }
+                }
+            }
+        }
+
         // All waits are interruptible by Player::send. A missing CPAL
         // callback cannot authorize writing to an uncleared ring.
         let Some(dec) = current.as_mut() else {
@@ -963,10 +1354,13 @@ fn decode_worker(
         let empty = producer.slots() == capacity;
         if let Some((a, b)) = loop_points
             && !clock.is_paused()
-            && (clock.position_us() >= b || (eof && empty && pending_off == pending.len()))
+            && (clock.position_us().saturating_sub(track_base_us) >= b
+                || (eof && empty && pending_off == pending.len()))
         {
             if clock.begin_loop(generation) {
                 generation += 1;
+                track_base_us = 0;
+                pending_token = 0;
                 pending.clear();
                 pending_off = 0;
                 dsp.reset();
@@ -985,10 +1379,54 @@ fn decode_worker(
             continue;
         }
         if pending_off < pending.len() {
-            publish(&mut producer, &pending, &mut pending_off, dsp.speed());
+            publish(
+                &mut producer,
+                &pending,
+                &mut pending_off,
+                dsp.speed(),
+                pending_token,
+            );
+        }
+        // Old PCM was published in order. Only at true decoder EOF may a
+        // validated prepared head enter the existing ring, carrying its token.
+        if eof
+            && pending_off == pending.len()
+            && let Some(next) = successor.as_mut()
+        {
+            if !next.started {
+                if next
+                    .decoder
+                    .gapless_format()
+                    .is_none_or(|format| dec.gapless_format() != Some(format))
+                {
+                    clock.cancel_transition(next.token);
+                    successor = None;
+                } else {
+                    pending.clear();
+                    pending_off = 0;
+                    pending_token = next.token;
+                    dsp.reset_playback_pos(0);
+                    dsp.process_packet(&next.head, &mut pending, &dsp_params);
+                    next.head.clear();
+                    next.started = true;
+                    publish(
+                        &mut producer,
+                        &pending,
+                        &mut pending_off,
+                        1.0,
+                        pending_token,
+                    );
+                }
+            }
+            // Preserve the old decoder while the callback owns commit/cancel.
+            thread::park_timeout(Duration::from_millis(2));
+            continue;
         }
         let full = pending_off < pending.len() || producer.slots() == 0;
         if full || eof {
+            if eof && pending_off == pending.len() && successor.is_none() {
+                clock.mark_output_terminal(generation);
+            }
             if !full && producer.slots() == capacity && !clock.is_paused() {
                 clock.mark_audio_ended(generation);
                 events.send((generation, AudioEvent::Ended)).ok();
@@ -1010,6 +1448,7 @@ fn decode_worker(
         // provide backpressure. Do not sleep per packet at high speeds.
         pending.clear();
         pending_off = 0;
+        pending_token = 0;
         match dec.decode_next_packet(&mut pcm) {
             Ok(audio_dec::DecodeStatus::Progress) => {
                 if pcm.is_empty() {
@@ -1037,6 +1476,218 @@ mod tests {
     use super::*;
     use crate::media::audio_dec::{AudioError, DecodeStatus, TrackInfo};
     use std::sync::Mutex;
+
+    #[test]
+    fn recovery_success_rearms_independent_endpoint_loss() {
+        let mut recovery = Recovery::Ready;
+        for _ in 0..2 {
+            assert!(recovery.begin_default());
+            recovery.adopted();
+        }
+        assert!(recovery.begin_default());
+        assert!(!recovery.begin_default());
+        assert!(!recovery.begin_default());
+    }
+
+    #[test]
+    fn gapless_requires_neutral_dsp_and_local_lossless_extensions() {
+        let shared = DspSharedParams::new();
+        assert!(gapless_neutral(&shared));
+        shared.set_band(1, 2.0);
+        assert!(!gapless_neutral(&shared));
+        shared.set_eq_enabled(false);
+        assert!(gapless_neutral(&shared));
+        shared.set_speed(1.05);
+        assert!(!gapless_neutral(&shared));
+        assert!(gapless_path(Path::new("tone.WAV")));
+        assert!(gapless_path(Path::new("tone.flac")));
+        assert!(!gapless_path(Path::new("tone.mp3")));
+    }
+
+    fn write_wav(path: &Path, frames: &[[i16; 2]], rate: u32) {
+        use std::io::Write;
+        let mut file = std::fs::File::create(path).unwrap();
+        let size = (frames.len() * 4) as u32;
+        file.write_all(b"RIFF").unwrap();
+        file.write_all(&(36 + size).to_le_bytes()).unwrap();
+        file.write_all(b"WAVEfmt ").unwrap();
+        file.write_all(&16u32.to_le_bytes()).unwrap();
+        file.write_all(&1u16.to_le_bytes()).unwrap();
+        file.write_all(&2u16.to_le_bytes()).unwrap();
+        file.write_all(&rate.to_le_bytes()).unwrap();
+        file.write_all(&(rate * 4).to_le_bytes()).unwrap();
+        file.write_all(&4u16.to_le_bytes()).unwrap();
+        file.write_all(&16u16.to_le_bytes()).unwrap();
+        file.write_all(b"data").unwrap();
+        file.write_all(&size.to_le_bytes()).unwrap();
+        for pair in frames {
+            for sample in pair {
+                file.write_all(&sample.to_le_bytes()).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn speculative_preparation_rejects_mismatch_cancel_and_replaced_source() {
+        let dir = crate::files::test_dir();
+        let path = dir.join("next.wav");
+        write_wav(&path, &[[1000, -1000]; 16], 48_000);
+        let cancel = AtomicBool::new(false);
+        let version = DspSharedParams::new().version();
+        assert!(prepare_successor(&path, 44_100, 1, version, &cancel).is_err());
+        cancel.store(true, Ordering::Release);
+        assert!(prepare_successor(&path, 48_000, 1, version, &cancel).is_err());
+        cancel.store(false, Ordering::Release);
+        let ready = prepare_successor(&path, 48_000, 1, version, &cancel).unwrap();
+        assert!(matches!(
+            ready.started,
+            AudioEvent::Started { cover: None, .. }
+        ));
+        assert_eq!(ready.decoder.decoder.gapless_format(), Some((48_000, 2)));
+        write_wav(&path, &[[2000, -2000]; 17], 48_000);
+        assert_eq!(ready.decoder.decoder.gapless_format(), None);
+        drop(ready.decoder);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn cancelled_preparation_clears_player_reservation() {
+        let mut player = Player::new();
+        let clock = Arc::new(AudioClock::new());
+        player.clock = Some(clock.clone());
+        let (tx, ready) = crossbeam_channel::bounded(1);
+        assert!(clock.arm_transition(3));
+        let cancellation = Arc::new(AtomicBool::new(false));
+        player.gapless = Some(GaplessPending {
+            token: 3,
+            path: "test.wav".into(),
+            cancel: cancellation.clone(),
+            ready: Some(ready),
+            started: None,
+        });
+        assert_eq!(player.gapless_pending_token(), Some(3));
+        assert!(clock.cancel_transition(3));
+        assert!(player.poll_gapless().is_none());
+        assert_eq!(player.gapless_pending_token(), None);
+        assert!(cancellation.load(Ordering::Acquire));
+        assert!(tx.send(Err(anyhow::anyhow!("obsolete"))).is_err());
+    }
+
+    fn collect_real_worker(
+        path: &Path,
+        next: Option<&Path>,
+        frames: usize,
+        callback_frames: usize,
+        mut observe: impl FnMut(&[f32]),
+    ) -> (Option<(u64, u64)>, u64) {
+        use crate::audio::output::{TestCallback, VolumeState};
+        assert!(frames.is_multiple_of(callback_frames));
+        let clock = Arc::new(AudioClock::new());
+        let generation = clock.invalidate(0);
+        let dsp = DspSharedParams::new();
+        let (producer, consumer) = rtrb::RingBuffer::new(callback_frames * 2);
+        let worker = DecodeWorker::spawn(producer, clock.clone(), dsp.clone(), 48_000).unwrap();
+        worker
+            .send(generation, AudioCommand::Load(path.to_path_buf()))
+            .unwrap();
+        assert!(matches!(
+            worker
+                .events
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .1,
+            AudioEvent::Started { .. }
+        ));
+        clock.acknowledge_drain(generation);
+        if let Some(next) = next {
+            assert!(clock.arm_transition(1));
+            let ready =
+                prepare_successor(next, 48_000, 1, dsp.version(), &AtomicBool::new(false)).unwrap();
+            worker
+                .send(generation, AudioCommand::InstallSuccessor(ready.decoder))
+                .unwrap();
+        }
+        let volume = VolumeState::default();
+        volume.set_volume(1.0);
+        let mut callback = TestCallback::new(consumer, 48_000);
+        let mut out = vec![0.0; callback_frames * 2];
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        for _ in 0..frames / callback_frames {
+            while callback.available_frames() < callback_frames
+                && std::time::Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                callback.available_frames() >= callback_frames,
+                "worker did not produce enough PCM"
+            );
+            assert!(!callback.fill(&mut out, &clock, &volume));
+            observe(&out);
+        }
+        let transition = clock.committed_transition();
+        assert_eq!(clock.generation(), generation);
+        (transition, clock.position_us())
+    }
+
+    #[test]
+    fn real_gapless_worker_pcm_matches_unsplit_and_commits_at_first_successor_frame() {
+        let dir = crate::files::test_dir();
+        let a = dir.join("a.wav");
+        let b = dir.join("b.wav");
+        let whole = dir.join("whole.wav");
+        // The 61-frame split falls in the middle of an eight-frame callback.
+        let frames: Vec<_> = (0..80).map(|i| [1000 + i * 7, -2000 + i * 9]).collect();
+        write_wav(&a, &frames[..61], 48_000);
+        write_wav(&b, &frames[61..], 48_000);
+        write_wav(&whole, &frames, 48_000);
+        let mut joined = Vec::new();
+        let mut reference = Vec::new();
+        let (token, position) =
+            collect_real_worker(&a, Some(&b), 80, 8, |out| joined.extend_from_slice(out));
+        let (no_token, reference_position) =
+            collect_real_worker(&whole, None, 80, 8, |out| reference.extend_from_slice(out));
+        assert_eq!(joined, reference);
+        assert!(joined.iter().all(|sample| *sample != 0.0));
+        assert_eq!(
+            token,
+            Some((1, (61.0_f64 * 1_000_000.0 / 48_000.0).round() as u64))
+        );
+        assert_eq!(no_token, None);
+        assert_eq!(position, reference_position);
+        for path in [a, b, whole] {
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires existing Wave03 generated synthetic KOMA_TEST_AUDIO_DIR/01.flac"]
+    fn real_gapless_flac_duplicate_occurrence_matches_native_reference() {
+        let dir = std::env::var_os("KOMA_TEST_AUDIO_DIR")
+            .expect("set synthetic Wave03 audio fixture directory");
+        let path = PathBuf::from(dir).join("01.flac");
+        // scripts/wave03_fixtures.py: 16 seconds, 48 kHz, stereo native FLAC.
+        let frames = 16 * 48_000;
+        let mut reference = Vec::with_capacity(frames * 2);
+        let (none, duration) = collect_real_worker(&path, None, frames, 1024, |out| {
+            reference.extend_from_slice(out)
+        });
+        assert_eq!(none, None);
+        assert_eq!(duration, 16_000_000);
+        assert_eq!(reference.len(), frames * 2);
+        assert!(reference.iter().any(|sample| sample.abs() > 0.1));
+        let mut compared = 0;
+        let (commit, duration) = collect_real_worker(&path, Some(&path), frames * 2, 1024, |out| {
+            let offset = compared % reference.len();
+            assert_eq!(out, &reference[offset..offset + out.len()]);
+            compared += out.len();
+        });
+        assert_eq!(compared, reference.len() * 2);
+        assert_eq!(commit, Some((1, 16_000_000)));
+        assert_eq!(duration, 32_000_000);
+    }
 
     struct MockDecoder {
         pos_us: u64,
@@ -1283,7 +1934,7 @@ mod tests {
         let mut offset = 0;
         let stereo = [1.0, -1.0, 0.5, -0.5];
         for pair in [[1.0, -1.0], [0.5, -0.5]] {
-            publish(&mut tx, &stereo, &mut offset, 2.0);
+            publish(&mut tx, &stereo, &mut offset, 2.0, 0);
             let frame = rx.pop().unwrap();
             assert_eq!(frame.samples, pair);
             assert_eq!(frame.speed, 2.0);

@@ -14,6 +14,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+const COMMITTED: u64 = 1 << 63;
+
 #[derive(Debug)]
 pub struct AudioClock {
     // UI invalidates the old audio immediately. The worker requests a drain
@@ -22,6 +24,13 @@ pub struct AudioClock {
     drain_request: AtomicU64,
     drained: AtomicU64,
     ended: AtomicU64,
+    // One callback-committed transition. High bit distinguishes committed
+    // from pending; cancellation and commitment compete on the same CAS.
+    transition: AtomicU64,
+    transition_base: AtomicU64,
+    previous_token: AtomicU64,
+    output_terminal: AtomicU64,
+    output_starved: AtomicU64,
     /// Сырая позиция трека: сумма поданных в устройство кадров, мкс.
     /// RT-колбэк либо таймер видео без звука, при перемотке сбрасывается.
     position_us: AtomicU64,
@@ -45,6 +54,11 @@ impl Default for AudioClock {
             drain_request: AtomicU64::new(0),
             drained: AtomicU64::new(0),
             ended: AtomicU64::new(u64::MAX),
+            transition: AtomicU64::new(0),
+            transition_base: AtomicU64::new(0),
+            previous_token: AtomicU64::new(0),
+            output_terminal: AtomicU64::new(u64::MAX),
+            output_starved: AtomicU64::new(u64::MAX),
             position_us: AtomicU64::new(0),
             latency_us: AtomicU64::new(0),
             displayed_us: AtomicU64::new(0),
@@ -96,8 +110,128 @@ impl AudioClock {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// Nonzero monotonic tokens belong to the controller, not path identity.
+    /// The controller may arm a new token only after reconciling the old commit.
+    pub fn arm_transition(&self, token: u64) -> bool {
+        let generation = self.generation();
+        if token == 0
+            || token & COMMITTED != 0
+            || self.output_starved.load(Ordering::Acquire) == generation
+        {
+            return false;
+        }
+        let state = self.transition.load(Ordering::Acquire);
+        if state != 0 && state & COMMITTED == 0 {
+            return false;
+        }
+        if state & COMMITTED != 0 {
+            self.previous_token
+                .store(state & !COMMITTED, Ordering::Release);
+        }
+        let ok = self
+            .transition
+            .compare_exchange(state, token, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        if ok {
+            // Starvation may race the arm. It owns the failure decision.
+            if self.generation() != generation
+                || self.output_starved.load(Ordering::Acquire) == generation
+            {
+                self.cancel_transition(token);
+                return false;
+            }
+            self.clear_output_terminal(generation);
+        }
+        ok
+    }
+
+    pub fn is_transition_pending(&self, token: u64) -> bool {
+        token != 0 && token & COMMITTED == 0 && self.transition.load(Ordering::Acquire) == token
+    }
+
+    /// False means stale or the real first-frame commit already won the race.
+    pub fn cancel_transition(&self, token: u64) -> bool {
+        token != 0
+            && token & COMMITTED == 0
+            && self
+                .transition
+                .compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
+
+    pub fn committed_transition(&self) -> Option<(u64, u64)> {
+        let state = self.transition.load(Ordering::Acquire);
+        if state & COMMITTED == 0 {
+            return None;
+        }
+        let base = self.transition_base.load(Ordering::Acquire);
+        (self.transition.load(Ordering::Acquire) == state).then_some((state & !COMMITTED, base))
+    }
+
+    pub(super) fn accepted_transition(&self, token: u64) -> bool {
+        token == 0
+            || self.transition.load(Ordering::Acquire) == (token | COMMITTED)
+            || self.previous_token.load(Ordering::Acquire) == token
+    }
+
+    /// Callback only, after old frames' elapsed time was published and just
+    /// before writing the first actual successor sample. Base precedes CAS.
+    pub(super) fn commit_transition(&self, generation: u64, token: u64) -> bool {
+        if self.output_starved.load(Ordering::Acquire) == generation {
+            self.cancel_transition(token);
+            return false;
+        }
+        if self.generation() != generation || !self.is_transition_pending(token) {
+            return false;
+        }
+        self.transition_base
+            .store(self.position_us.load(Ordering::Acquire), Ordering::Release);
+        // All earlier samples precede this frame in the SPSC ring. Clear
+        // their old token before the commit becomes observable to the UI.
+        self.previous_token.store(0, Ordering::Release);
+        self.transition
+            .compare_exchange(
+                token,
+                token | COMMITTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub fn mark_output_terminal(&self, generation: u64) {
+        if self.generation() == generation {
+            self.output_terminal.store(generation, Ordering::Release);
+        }
+    }
+
+    pub fn clear_output_terminal(&self, generation: u64) {
+        let _ = self.output_terminal.compare_exchange(
+            generation,
+            u64::MAX,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Callback-only. A nonterminal underrun invalidates a gapless claim
+    /// for this clock generation, including a concurrent or later arm.
+    pub(super) fn mark_output_starved(&self, generation: u64) {
+        if self.generation() != generation {
+            return;
+        }
+        self.output_starved.store(generation, Ordering::Release);
+        let token = self.transition.load(Ordering::Acquire);
+        self.cancel_transition(token);
+    }
+    pub(super) fn output_terminal(&self, generation: u64) -> bool {
+        self.output_terminal.load(Ordering::Acquire) == generation
+    }
+
     pub fn invalidate(&self, pos_us: u64) -> u64 {
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.transition.store(0, Ordering::Release);
+        self.previous_token.store(0, Ordering::Release);
         self.set_latency_us(0);
         self.set_position_us(pos_us);
         generation
@@ -232,6 +366,38 @@ impl AudioClock {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn transition_cancellation_and_commit_are_exclusive_and_old_head_survives_next_arm() {
+        let clock = AudioClock::new();
+        assert!(!clock.arm_transition(0));
+        assert!(!clock.arm_transition(COMMITTED));
+        assert!(clock.arm_transition(1));
+        assert!(!clock.arm_transition(2));
+        assert!(clock.cancel_transition(1));
+        assert!(!clock.commit_transition(0, 1));
+        assert_eq!(clock.committed_transition(), None);
+        assert!(clock.arm_transition(2));
+        clock.advance_output(0, 100);
+        assert!(clock.commit_transition(0, 2));
+        assert!(!clock.cancel_transition(2));
+        assert_eq!(clock.committed_transition(), Some((2, 100)));
+        assert!(clock.arm_transition(3));
+        assert!(clock.accepted_transition(2));
+        assert_eq!(clock.committed_transition(), None);
+        clock.advance_output(0, 20);
+        assert!(clock.commit_transition(0, 3));
+        assert!(!clock.accepted_transition(2));
+        assert!(clock.accepted_transition(3));
+        assert_eq!(clock.committed_transition(), Some((3, 120)));
+        let generation = clock.invalidate(50);
+        assert!(!clock.commit_transition(0, 3));
+        assert!(!clock.accepted_transition(3));
+        clock.mark_output_terminal(generation);
+        assert!(clock.output_terminal(generation));
+        let next = clock.invalidate(10);
+        assert!(!clock.output_terminal(next));
+    }
 
     #[test]
     fn position_accounts_latency() {

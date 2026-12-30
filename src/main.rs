@@ -84,6 +84,14 @@ type DecodeResult = anyhow::Result<render::image_pass::DecodedImage>;
 /// Позднее связывание замыканий запуска (open_path нужен до определения
 /// audio_poll, а тот - до заполнения слота).
 type LateFnSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+/// Called before controller mutations; the late slot avoids an ownership
+/// cycle with open/close guards defined before the audio poll is installed.
+fn fence_gapless(slot: &LateFnSlot) {
+    let action = slot.borrow().clone();
+    if let Some(action) = action {
+        action();
+    }
+}
 
 /// Слот с аргументом: позднее связывание open_image(PathBuf) для слайдшоу.
 type LatePathFnSlot = Rc<RefCell<Option<Rc<dyn Fn(PathBuf)>>>>;
@@ -1253,6 +1261,63 @@ fn effective_repeat(saved: router::RepeatMode, trim_active: bool) -> router::Rep
     }
 }
 
+fn accept_gapless_route(
+    queue: &mut router::Playlist,
+    snapshot: Option<(u64, router::GaplessNext)>,
+    token: u64,
+    path: &Path,
+) -> bool {
+    snapshot.is_some_and(|(expected, next)| {
+        expected == token && next.file.path == path && queue.commit_gapless(&next).is_some()
+    })
+}
+
+#[test]
+fn gapless_commit_requires_token_path_and_exact_queue_occurrence() {
+    use router::{MediaFile, MediaKind, Playlist};
+    let files = ["a.wav", "a.wav", "b.flac"].map(|p| MediaFile {
+        path: PathBuf::from(p),
+        kind: MediaKind::Audio,
+    });
+    let mut list = Playlist::selected(files.to_vec(), 0);
+    let next = list.peek_gapless_next().unwrap();
+    assert!(!accept_gapless_route(
+        &mut list,
+        Some((1, next.clone())),
+        2,
+        Path::new("a.wav")
+    ));
+    assert!(!accept_gapless_route(
+        &mut list,
+        Some((1, next.clone())),
+        1,
+        Path::new("b.flac")
+    ));
+    assert_eq!(list.position(), 0);
+    assert!(accept_gapless_route(
+        &mut list,
+        Some((1, next.clone())),
+        1,
+        Path::new("a.wav")
+    ));
+    assert_eq!(list.position(), 1);
+    assert!(!accept_gapless_route(
+        &mut list,
+        Some((1, next)),
+        1,
+        Path::new("a.wav")
+    ));
+    let next = list.peek_gapless_next().unwrap();
+    list.set_shuffle(true);
+    assert!(!accept_gapless_route(
+        &mut list,
+        Some((2, next)),
+        2,
+        Path::new("b.flac")
+    ));
+    assert_eq!(list.position(), 1);
+}
+
 fn next_after_eof(playlist: &mut router::Playlist, trim_active: bool) -> Option<router::MediaFile> {
     let saved = playlist.repeat_mode();
     playlist.set_repeat_mode(effective_repeat(saved, trim_active));
@@ -1833,6 +1898,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
 
     // ---- Плеер (объявлен до poll-цикла - там снимок для панели «ⓘ») ----
     let player = Rc::new(RefCell::new(player::Player::new()));
+    let gapless_fence: LateFnSlot = Rc::new(RefCell::new(None));
+    let gapless_session = Rc::new(Cell::new(0_u64));
     restore_audio(&ui, &profile, &player, &playlist);
     // Текущий медиафайл + характеристики аудио: источники панели
     // «Характеристики медиа» (клавиша I / ⓘ).
@@ -2549,6 +2616,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         Rc::new(slint::Timer::default()),
     ];
     let can_leave: Rc<dyn Fn(LeaveImage) -> bool> = {
+        let gapless_fence = gapless_fence.clone();
         let saves = slots.clone();
         #[cfg(windows)]
         let accepted_exit = accepted_exit.clone();
@@ -2559,6 +2627,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let busy = Rc::clone(&fs_busy);
         let weak = ui.as_weak();
         Rc::new(move |action| {
+            fence_gapless(&gapless_fence);
             let Some(ui) = weak.upgrade() else {
                 return false;
             };
@@ -3142,6 +3211,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     let reload_resources = resources::install(&ui, &profile);
     let music_pending = Rc::new(Cell::new(false));
     let open_resolved: router::ResolvedOpen = {
+        let gapless_session = gapless_session.clone();
+        let gapless_fence = gapless_fence.clone();
         let pending = music_pending.clone();
         let queue_rollback = image_queue_rollback.clone();
         let scan_id = playlist_generation.clone();
@@ -3188,6 +3259,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let video_crop_ratio = Rc::clone(&video_crop_ratio);
         let renderer = Rc::clone(&renderer);
         Rc::new(move |path: PathBuf, kind: Option<router::MediaKind>| {
+            fence_gapless(&gapless_fence);
             let Some(ui) = ui.upgrade() else { return };
             if router::is_playlist(&path) {
                 playlists::open(&ui, &path);
@@ -3212,6 +3284,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             {
                 queue_rollback.borrow_mut().take();
             }
+            gapless_session.set(gapless_session.get().wrapping_add(1));
             profile.checkpoint(player.borrow().position_us());
             video_trim.borrow_mut().reset_for_source(None);
             sync_video_trim(&ui, &video_trim.borrow());
@@ -3602,24 +3675,33 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             }
         })
     };
-    collection::install(&ui, playlist.clone(), playlist_pending.clone(), {
-        let weak = ui.as_weak();
-        let queue = playlist.clone();
-        let thumbs = thumbs.clone();
-        let metas = track_metas.clone();
-        Rc::new(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            if ui.get_filmstrip_open() {
-                sync_filmstrip(&ui, &queue, &thumbs);
-            }
-            if ui.get_audio_list_open() {
-                sync_audio_list(&ui, &queue, &metas);
-            }
-            if ui.get_batch_open() {
-                ui.invoke_batch_refresh();
-            }
-        })
-    });
+    collection::install(
+        &ui,
+        playlist.clone(),
+        playlist_pending.clone(),
+        {
+            let weak = ui.as_weak();
+            let queue = playlist.clone();
+            let thumbs = thumbs.clone();
+            let metas = track_metas.clone();
+            Rc::new(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                if ui.get_filmstrip_open() {
+                    sync_filmstrip(&ui, &queue, &thumbs);
+                }
+                if ui.get_audio_list_open() {
+                    sync_audio_list(&ui, &queue, &metas);
+                }
+                if ui.get_batch_open() {
+                    ui.invoke_batch_refresh();
+                }
+            })
+        },
+        {
+            let slot = gapless_fence.clone();
+            Rc::new(move || fence_gapless(&slot))
+        },
+    );
 
     // Смена трека плейлиста (Next/Prev/окончание трека). Изображения -
     // через кэш предзагрузки (мгновенно), аудио/видео - штатное открытие.
@@ -3846,6 +3928,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
 
     // Окончание трека: авто-переключение с учётом RepeatMode и Shuffle.
     let track_ended: Rc<dyn Fn()> = {
+        let gapless_fence = gapless_fence.clone();
         let can_leave = can_leave.clone();
         let profile = profile.clone();
         let start_video_timer = Rc::clone(&start_video_timer);
@@ -3857,6 +3940,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let video_trim = Rc::clone(&video_trim);
         let queue_rollback = image_queue_rollback.clone();
         Rc::new(move || {
+            fence_gapless(&gapless_fence);
             let Some(ui) = ui.upgrade() else { return };
             tracing::debug!(target: "app", items = playlist.borrow().len(), "трек закончился: авто-переключение");
             let trim_active = player.borrow().has_video() && video_trim.borrow().active();
@@ -3942,7 +4026,190 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     // таймлайна обновляются только при видимом HUD (~12 Гц).
     let outputs = Rc::new(RefCell::new(Vec::<audio::output::OutputDevice>::new()));
     let audio_underruns_last = Rc::new(Cell::new(0u64));
+    // One prepared occurrence. The worker/clock own commit atomicity; the
+    // UI owns route identity and adopts exactly the committed session.
+    let gapless_pending = Rc::new(RefCell::new(None::<(u64, router::GaplessNext)>));
+    let gapless_attempted = Rc::new(RefCell::new(None::<(u64, u64, router::GaplessNext)>));
+    let gapless_token = Rc::new(Cell::new(0_u64));
+    let gapless_update: Rc<dyn Fn(bool)> = {
+        let gapless_session = gapless_session.clone();
+        let pending = gapless_pending.clone();
+        let player = player.clone();
+        let playlist = playlist.clone();
+        let profile = profile.clone();
+        let source = current_media.clone();
+        let audio_info = audio_info.clone();
+        let history = audio_edit_history.clone();
+        let music_pending = music_pending.clone();
+        let image_generation = image_generation.clone();
+        let renderer = renderer.clone();
+        let spawn_cover = spawn_cover_decode.clone();
+        let weak = ui.as_weak();
+        Rc::new(move |cancel| {
+            if pending.borrow().is_none() {
+                return;
+            }
+            let commit = if cancel {
+                player.borrow_mut().cancel_gapless()
+            } else {
+                player.borrow_mut().poll_gapless()
+            };
+            if commit.is_none() {
+                let owner_token = player.borrow().gapless_pending_token();
+                if cancel
+                    || pending
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|(token, _)| Some(*token) != owner_token)
+                {
+                    pending.borrow_mut().take();
+                }
+                return;
+            }
+            let Some(commit) = commit else { return };
+            let snapshot = pending.borrow_mut().take();
+            let Some(ui) = weak.upgrade() else { return };
+            let accepted = accept_gapless_route(
+                &mut playlist.borrow_mut(),
+                snapshot,
+                commit.token,
+                &commit.path,
+            );
+            if !accepted {
+                // Inconsistent controller state must not keep playing a
+                // successor under the old file identity.
+                player.borrow_mut().stop();
+                ui.set_playing(false);
+                ui.set_has_audio(false);
+                ui.set_media_mode(0);
+                source.borrow_mut().take();
+                audio_info.borrow_mut().take();
+                ui.set_status_text("Очередь изменилась во время перехода.".into());
+                return;
+            }
+            let player::AudioEvent::Started {
+                duration_us,
+                cover,
+                info,
+                ..
+            } = commit.started
+            else {
+                return;
+            };
+            gapless_session.set(gapless_session.get().wrapping_add(1));
+            profile.checkpoint(None);
+            *history.borrow_mut() = Default::default();
+            let duration = duration_us.unwrap_or(0);
+            music_pending.set(false);
+            *source.borrow_mut() = Some((commit.path.clone(), router::MediaKind::Audio));
+            let title = commit
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Audio");
+            ui.set_file_title(title.into());
+            ui.set_track_title(info.title().unwrap_or(title).into());
+            ui.set_audio_track_title(info.title().unwrap_or_default().into());
+            ui.set_audio_artist(info.artist().unwrap_or_default().into());
+            ui.set_audio_album(info.album().unwrap_or_default().into());
+            ui.set_audio_year(info.year().unwrap_or_default().into());
+            ui.set_audio_format_badge(info.format_badge().into());
+            ui.set_duration_sec(duration as f32 / 1e6);
+            ui.set_duration_text(fmt_time(duration).into());
+            let position = player.borrow().position_us().unwrap_or(0);
+            ui.set_position_sec(position as f32 / 1e6);
+            ui.set_position_text(fmt_time(position).into());
+            ui.set_status_text(Default::default());
+            profile.opened(&ui, &commit.path, info.source_version, duration, false);
+            *audio_info.borrow_mut() = Some(info);
+            image_generation.fetch_add(1, Ordering::SeqCst);
+            ui.set_audio_cover_zoomed(false);
+            ui.set_audio_has_cover(false);
+            ui.set_audio_cover(slint::Image::default());
+            renderer.borrow_mut().clear_image();
+            if let Some(cover) = cover {
+                spawn_cover(cover);
+            }
+            audio::waveform::cancel_waveform();
+            ui.set_audio_has_waveform(false);
+            ui.set_audio_waveform_points(slint::ModelRc::new(slint::VecModel::default()));
+            let target = ui.as_weak();
+            audio::waveform::request_waveform(commit.path, 240, move |peaks, generation| {
+                let target = target.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = target.upgrade()
+                        && audio::waveform::is_current(generation)
+                    {
+                        let pts = peaks
+                            .iter()
+                            .map(|p| WaveformPoint {
+                                min: p.min,
+                                max: p.max,
+                            })
+                            .collect::<Vec<_>>();
+                        ui.set_audio_waveform_points(slint::ModelRc::new(slint::VecModel::from(
+                            pts,
+                        )));
+                        ui.set_audio_has_waveform(true);
+                    }
+                });
+            });
+            ui.global::<Collection>().invoke_project(0, false);
+            ui.window().request_redraw();
+            tracing::info!(target:"audio", token=commit.token, "gapless session adopted");
+        })
+    };
+    {
+        let update = gapless_update.clone();
+        *gapless_fence.borrow_mut() = Some(Rc::new(move || update(true)));
+    }
+    let gapless_allowed: Rc<dyn Fn() -> bool> = {
+        let ui = ui.as_weak();
+        let profile = profile.clone();
+        let pending_scan = playlist_pending.clone();
+        let rollback = image_queue_rollback.clone();
+        let music_pending = music_pending.clone();
+        let file_busy = fs_busy.clone();
+        let history = audio_edit_history.clone();
+        let source = current_media.clone();
+        let queue = playlist.clone();
+        let audio_info = audio_info.clone();
+        let loop_a = loop_a.clone();
+        let loop_b = loop_b.clone();
+        Rc::new(move || {
+            let Some(ui) = ui.upgrade() else { return false };
+            ui.get_media_mode() == 2
+                && ui.get_playing()
+                && !ui.get_transport_blocked()
+                && !ui.get_info_open()
+                && !ui.get_ctx_open()
+                && !ui.get_audio_speed_open()
+                && !ui.get_audio_eq_open()
+                && !ui.get_audio_vol_open()
+                && !ui.get_audio_list_open()
+                && !ui.get_audio_cover_zoomed()
+                && !pending_scan.get()
+                && rollback.borrow().is_none()
+                && !music_pending.get()
+                && !file_busy.get()
+                && !history.borrow().is_dirty()
+                && loop_a.get().is_none()
+                && loop_b.get().is_none()
+                && audio_info.borrow().is_some()
+                && profile.read().opening_level().is_none()
+                && source.borrow().as_ref().is_some_and(|(path, kind)| {
+                    *kind == router::MediaKind::Audio
+                        && queue.borrow().current().is_some_and(|f| f.path == *path)
+                })
+        })
+    };
     let audio_poll = {
+        let gapless_attempted = gapless_attempted.clone();
+        let gapless_session = gapless_session.clone();
+        let gapless_update = gapless_update.clone();
+        let gapless_allowed = gapless_allowed.clone();
+        let gapless_pending = gapless_pending.clone();
+        let gapless_token = gapless_token.clone();
         let profile = profile.clone();
         let file_busy = fs_busy.clone();
         let playlist_generation = playlist_generation.clone();
@@ -3970,6 +4237,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let start_aux = Rc::clone(&start_aux);
         move || {
             let Some(ui) = ui.upgrade() else { return };
+            gapless_update(!gapless_allowed());
 
             if ui.get_media_mode() == 2 {
                 let mut player = player.borrow_mut();
@@ -4029,6 +4297,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 }
                 pl.inherit_playback(&old);
                 drop(old);
+                gapless_update(true);
                 *playlist.borrow_mut() = pl;
                 ui.global::<Collection>().invoke_project(0, false);
                 if ui.get_batch_open() {
@@ -4235,6 +4504,28 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 underruns_last.set(underruns);
             }
 
+            let generation_for_gapless = player.borrow().clock().map(|c| c.generation());
+            if gapless_allowed()
+                && gapless_pending.borrow().is_none()
+                && let Some(next) = playlist.borrow().peek_gapless_next()
+                && !profile.may_resume(&next.file.path)
+                && let Some(generation) = generation_for_gapless
+            {
+                let key = (gapless_session.get(), generation, next.clone());
+                let not_attempted = gapless_attempted.borrow().as_ref() != Some(&key);
+                if not_attempted
+                    && let Some(token) = gapless_token
+                        .get()
+                        .checked_add(1)
+                        .filter(|n| *n <= u64::MAX >> 1)
+                {
+                    gapless_attempted.replace(Some(key));
+                    gapless_token.set(token);
+                    if player.borrow_mut().prepare_gapless(&next.file.path, token) {
+                        gapless_pending.replace(Some((token, next)));
+                    }
+                }
+            }
             ui.invoke_transport_refresh(false);
             if ui.get_playing() {
                 profile.sample(|| player.borrow().position_us());
@@ -5132,7 +5423,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let renderer = Rc::clone(&renderer);
         let weak = ui.as_weak();
         let profile = profile.clone();
+        let gapless_before_toggle_play = gapless_fence.clone();
         ui.on_toggle_play(move || {
+            fence_gapless(&gapless_before_toggle_play);
             let Some(ui) = weak.upgrade() else { return };
             let mut player = player.borrow_mut();
             if !player.has_video() && ui.get_media_mode() != 2 {
@@ -5276,7 +5569,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             move || player.borrow().position_us().unwrap_or(0) as f32 / 1.0e6
         });
         let profile = profile.clone();
+        let gapless_before_seek_to = gapless_fence.clone();
         ui.on_seek_to(move |sec| {
+            fence_gapless(&gapless_before_seek_to);
             let Some(ui) = weak.upgrade() else { return };
             // Не перематывать ЗА конец потока: клик по таймлайну у самой
             // границы (и Right-arrow до упора) давал pos_us > duration_us -
@@ -5318,7 +5613,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 ui.invoke_set_volume(v + delta);
             }
         });
+        let gapless_before_set_volume = gapless_fence.clone();
         ui.on_set_volume(move |v| {
+            fence_gapless(&gapless_before_set_volume);
             let Some(ui) = weak.upgrade() else { return };
             let v = v.clamp(0.0, 1.0);
             player.borrow().set_volume(v);
@@ -5333,7 +5630,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     {
         let player = Rc::clone(&player);
         let weak = ui.as_weak();
+        let gapless_before_toggle_mute = gapless_fence.clone();
         ui.on_toggle_mute(move || {
+            fence_gapless(&gapless_before_toggle_mute);
             let Some(ui) = weak.upgrade() else { return };
             let muted = !player.borrow().muted();
             player.borrow().set_muted(muted);
@@ -5350,7 +5649,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let renderer = Rc::clone(&renderer);
         let player = Rc::clone(&player);
         let start = Rc::clone(&start_video_timer);
+        let gapless_before_audio_toggle_repeat = gapless_fence.clone();
         ui.on_audio_toggle_repeat(move || {
+            fence_gapless(&gapless_before_audio_toggle_repeat);
             let Some(ui) = weak.upgrade() else { return };
             if player.borrow().has_video() && video_trim.borrow().active() {
                 let target = {
@@ -5381,7 +5682,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let playlist = Rc::clone(&playlist);
         let weak = ui.as_weak();
         let profile = profile.clone();
+        let gapless_before_audio_toggle_shuffle = gapless_fence.clone();
         ui.on_audio_toggle_shuffle(move || {
+            fence_gapless(&gapless_before_audio_toggle_shuffle);
             let Some(ui) = weak.upgrade() else { return };
             let cur = playlist.borrow().is_shuffle();
             let next = !cur;
@@ -5395,7 +5698,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let loop_b = Rc::clone(&loop_b);
         let player = Rc::clone(&player);
         let weak = ui.as_weak();
+        let gapless_before_audio_set_point_a = gapless_fence.clone();
         ui.on_audio_set_point_a(move || {
+            fence_gapless(&gapless_before_audio_set_point_a);
             let Some(ui) = weak.upgrade() else { return };
             if player.borrow().dsp_params().selection_only() {
                 return;
@@ -5426,7 +5731,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let loop_b = Rc::clone(&loop_b);
         let player = Rc::clone(&player);
         let weak = ui.as_weak();
+        let gapless_before_audio_set_point_b = gapless_fence.clone();
         ui.on_audio_set_point_b(move || {
+            fence_gapless(&gapless_before_audio_set_point_b);
             let Some(ui) = weak.upgrade() else { return };
             if player.borrow().dsp_params().selection_only() {
                 return;
@@ -5457,7 +5764,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let loop_b = Rc::clone(&loop_b);
         let player = Rc::clone(&player);
         let weak = ui.as_weak();
+        let gapless_before_audio_reset_loop = gapless_fence.clone();
         ui.on_audio_reset_loop(move || {
+            fence_gapless(&gapless_before_audio_reset_loop);
             let Some(ui) = weak.upgrade() else { return };
             loop_a.set(None);
             loop_b.set(None);
@@ -5478,7 +5787,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         // A single DSP and clock survive a mode switch. Both popovers
         // must always reflect the rate the player accepted.
         let profile = profile.clone();
+        let gapless_before_change_speed = gapless_fence.clone();
         let change_speed = move |requested: f32| {
+            fence_gapless(&gapless_before_change_speed);
             let Some(ui) = weak.upgrade() else { return };
             let player = player.borrow();
             set_speed(&ui, &player, requested);
@@ -5490,7 +5801,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     {
         let player = Rc::clone(&player);
         let weak = ui.as_weak();
+        let gapless_before_change_pitch = gapless_fence.clone();
         let change_pitch = move |on| {
+            fence_gapless(&gapless_before_change_pitch);
             let Some(ui) = weak.upgrade() else { return };
             player.borrow().set_preserve_pitch(on);
             ui.set_audio_preserve_pitch(on);
@@ -6250,7 +6563,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let player = Rc::clone(&player);
         let history = Rc::clone(&audio_edit_history);
         let weak = ui.as_weak();
+        let gapless_before_audio_toggle_edit = gapless_fence.clone();
         ui.on_audio_toggle_edit(move || {
+            fence_gapless(&gapless_before_audio_toggle_edit);
             let Some(ui) = weak.upgrade() else { return };
             let next_open = !ui.get_audio_edit_open();
             ui.set_audio_edit_open(next_open);
@@ -6765,7 +7080,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let weak = ui.as_weak();
         let scan = Rc::new(slint::Timer::default());
         let generation = Rc::clone(&playlist_generation);
+        let gapless_before_audio_edit_open_export = gapless_fence.clone();
         ui.on_audio_edit_open_export(move || {
+            fence_gapless(&gapless_before_audio_edit_open_export);
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_audio_export_exporting() {
                 ui.set_audio_export_open(true);
@@ -7007,7 +7324,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let start = Rc::clone(&start_aux);
         let busy = Rc::clone(&fs_busy);
         let weak = ui.as_weak();
+        let gapless_before_audio_toggle_tags = gapless_fence.clone();
         ui.on_audio_toggle_tags(move || {
+            fence_gapless(&gapless_before_audio_toggle_tags);
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_audio_tags_open() {
                 ui.set_audio_tags_open(false);
@@ -7156,7 +7475,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let poll = Rc::clone(&start_audio_poll);
         let profile = profile.clone();
         let renderer = renderer.clone();
+        let gapless_before_settings_toggle = gapless_fence.clone();
         ui.on_settings_toggle(move || {
+            fence_gapless(&gapless_before_settings_toggle);
             let Some(ui) = weak.upgrade() else { return };
             if !ui.get_settings_open() {
                 profile.project(&ui);
@@ -7198,7 +7519,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let player = Rc::clone(&player);
         let poll = Rc::clone(&start_audio_poll);
         let profile = profile.clone();
+        let gapless_before_output_selected = gapless_fence.clone();
         ui.on_output_selected(move |index| {
+            fence_gapless(&gapless_before_output_selected);
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_media_mode() != 2 {
                 return;
@@ -7583,7 +7906,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let track_jobs = track_jobs_tx.clone();
         let start_aux = Rc::clone(&start_aux);
         let weak = ui.as_weak();
+        let gapless_before_audio_list_toggle = gapless_fence.clone();
         ui.on_audio_list_toggle(move || {
+            fence_gapless(&gapless_before_audio_list_toggle);
             let Some(ui) = weak.upgrade() else { return };
             let open = !ui.get_audio_list_open();
             ui.set_audio_list_open(open);
@@ -7607,7 +7932,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let queue = playlist.clone();
         let metas = track_metas.clone();
         let weak = ui.as_weak();
+        let gapless_before_audio_list_remove = gapless_fence.clone();
         ui.on_audio_list_remove(move |index, value| {
+            fence_gapless(&gapless_before_audio_list_remove);
             let index = index as usize;
             let Some(ui) = weak.upgrade() else { return };
             let path = PathBuf::from(value.as_str());
@@ -8200,7 +8527,17 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     let eyedropper_ui = ui.as_weak();
     let eyedropper_editor = Rc::clone(&editor);
     let window_profile = profile.clone();
+    let input_gapless_fence = gapless_fence.clone();
     ui.window().on_winit_window_event(move |slint_window, event| {
+        // Cancel or reconcile before Slint dispatches input to transport,
+        // queue, editor, DSP, device and modal actions.
+        if matches!(event, winit::event::WindowEvent::MouseInput {..}
+                | winit::event::WindowEvent::KeyboardInput {..}
+                | winit::event::WindowEvent::MouseWheel {..}
+                | winit::event::WindowEvent::Touch(_)
+                | winit::event::WindowEvent::DroppedFile(_)
+                | winit::event::WindowEvent::CloseRequested)
+        { fence_gapless(&input_gapless_fence); }
         match event {
             #[cfg(windows)]
             winit::event::WindowEvent::Focused(true) => {

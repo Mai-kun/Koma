@@ -167,6 +167,7 @@ pub fn install(
     queue: Rc<RefCell<Playlist>>,
     pending: Rc<Cell<bool>>,
     refresh: Rc<dyn Fn()>,
+    before_mutation: Rc<dyn Fn()>,
 ) {
     let panel = ui.global::<Collection>();
     let revision = Arc::new(AtomicU64::new(0));
@@ -189,12 +190,14 @@ pub fn install(
         let weak = ui.as_weak();
         let revision = revision.clone();
         let pending = pending.clone();
+        let before_mutation = before_mutation.clone();
         panel.on_project(move |sort, descending| {
             let Some(ui) = weak.upgrade() else { return };
             let panel = ui.global::<Collection>();
             if !panel.get_opened() {
                 return;
             }
+            before_mutation();
             let id = revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
             panel.set_busy(true);
             if pending.get() {
@@ -216,6 +219,7 @@ pub fn install(
         let queue = queue.clone();
         let revision = revision.clone();
         let refresh = refresh.clone();
+        let before_mutation = before_mutation.clone();
         panel.on_ready(move || {
             let Ok((id, sorting, projection)) = rx.try_recv() else {
                 return;
@@ -230,6 +234,14 @@ pub fn install(
                 return;
             }
             if sorting {
+                before_mutation();
+                if id != revision.load(Ordering::Acquire) {
+                    return;
+                }
+                if projection.original != queue.borrow().items() || pending.get() {
+                    panel.invoke_project(0, false);
+                    return;
+                }
                 queue.borrow_mut().reorder(&projection.order);
                 refresh();
             }
@@ -266,6 +278,7 @@ pub fn install(
             if panel.get_busy() {
                 return;
             }
+            before_mutation();
             let paths = crate::pick_files();
             if paths.is_empty() {
                 return;
@@ -282,6 +295,7 @@ pub fn install(
                 panel.set_status("Выберите медиафайлы. Максимум 20 000 в очереди.".into());
                 return;
             }
+            before_mutation();
             queue.borrow_mut().append(items);
             refresh();
             panel.invoke_project(0, false);

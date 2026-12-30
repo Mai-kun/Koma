@@ -442,8 +442,27 @@ impl RepeatMode {
 }
 
 /// Смешанный плейлист с курсором текущего файла, поддержкой повтора и перемешивания.
-#[derive(Debug, Default, Clone)]
+static NEXT_QUEUE_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn next_queue_revision() -> u64 {
+    NEXT_QUEUE_REVISION.fetch_add(1, AtomicOrdering::Relaxed)
+}
+
+/// A pure EOF choice, tied to the exact occurrence and queue revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GaplessNext {
+    pub(crate) revision: u64,
+    pub(crate) current_index: usize,
+    pub(crate) next_index: usize,
+    pub(crate) file: MediaFile,
+    shuffle_pos: usize,
+}
+
+#[derive(Debug)]
 pub struct Playlist {
+    // A replacement or mutation invalidates outstanding worker preparations,
+    // even if two occurrences have identical paths and labels.
+    revision: u64,
     items: Vec<MediaFile>,
     // A user-chosen order must survive opening its next entry. A normal
     // folder queue still discovers new siblings on subsequent scans.
@@ -460,7 +479,45 @@ pub struct Playlist {
     rng_state: u64,
 }
 
+impl Default for Playlist {
+    fn default() -> Self {
+        Self {
+            revision: next_queue_revision(),
+            items: Vec::new(),
+            curated: false,
+            explicit: false,
+            index: 0,
+            repeat_mode: RepeatMode::default(),
+            shuffle: false,
+            shuffle_order: Vec::new(),
+            shuffle_pos: 0,
+            rng_state: 0,
+        }
+    }
+}
+
+impl Clone for Playlist {
+    fn clone(&self) -> Self {
+        Self {
+            revision: next_queue_revision(),
+            items: self.items.clone(),
+            curated: self.curated,
+            explicit: self.explicit,
+            index: self.index,
+            repeat_mode: self.repeat_mode,
+            shuffle: self.shuffle,
+            shuffle_order: self.shuffle_order.clone(),
+            shuffle_pos: self.shuffle_pos,
+            rng_state: self.rng_state,
+        }
+    }
+}
+
 impl Playlist {
+    fn changed(&mut self) {
+        self.revision = next_queue_revision();
+    }
+
     pub fn selected(items: Vec<MediaFile>, index: usize) -> Self {
         Self {
             items,
@@ -484,6 +541,7 @@ impl Playlist {
     }
 
     pub fn append(&mut self, items: Vec<MediaFile>) {
+        self.changed();
         self.curated = true;
         self.explicit = true;
         let old_len = self.items.len();
@@ -496,6 +554,7 @@ impl Playlist {
     /// The permutation is produced from an immutable snapshot. Map the exact
     /// occurrence (including duplicates) and shuffle history to the new order.
     pub fn reorder(&mut self, order: &[usize]) {
+        self.changed();
         debug_assert_eq!(order.len(), self.items.len());
         let mut inverse = vec![0; order.len()];
         let mut items = Vec::with_capacity(order.len());
@@ -534,6 +593,7 @@ impl Playlist {
     /// The opener scans on each track change. Keep the same permutation and
     /// history for surviving paths, appending newly discovered items once.
     pub fn inherit_playback(&mut self, old: &Self) {
+        self.changed();
         self.repeat_mode = old.repeat_mode;
         self.rng_state = old.rng_state;
         self.shuffle = old.shuffle;
@@ -594,6 +654,7 @@ impl Playlist {
 
     /// Пересобрать случайный порядок воспроизведения (текущий трек первым).
     pub fn rebuild_shuffle(&mut self) {
+        self.changed();
         let n = self.items.len();
         if n == 0 {
             self.shuffle_order.clear();
@@ -618,7 +679,10 @@ impl Playlist {
     }
 
     pub fn set_repeat_mode(&mut self, mode: RepeatMode) {
-        self.repeat_mode = mode;
+        if self.repeat_mode != mode {
+            self.repeat_mode = mode;
+            self.changed();
+        }
     }
 
     pub fn repeat_mode(&self) -> RepeatMode {
@@ -627,6 +691,7 @@ impl Playlist {
 
     pub fn set_shuffle(&mut self, shuffle: bool) {
         if self.shuffle != shuffle {
+            self.changed();
             self.shuffle = shuffle;
             if shuffle {
                 self.rebuild_shuffle();
@@ -667,7 +732,7 @@ impl Playlist {
 
     /// Search without moving either cursor until a match is found. Wrapping
     /// the same permutation makes Previous retrace Next across the boundary.
-    fn step(&mut self, dir: isize, audio_only: bool, wrap: bool) -> Option<&MediaFile> {
+    fn step_position(&self, dir: isize, audio_only: bool, wrap: bool) -> Option<(usize, usize)> {
         let n = self.items.len();
         let mut pos = if self.shuffle {
             self.shuffle_pos
@@ -687,17 +752,57 @@ impl Playlist {
                 }
             }
             let idx = if self.shuffle {
-                self.shuffle_order[pos]
+                *self.shuffle_order.get(pos)?
             } else {
                 pos
             };
-            if !audio_only || self.items[idx].kind == MediaKind::Audio {
-                self.index = idx;
-                self.shuffle_pos = pos;
-                return self.current();
+            if !audio_only || self.items.get(idx)?.kind == MediaKind::Audio {
+                return Some((idx, pos));
             }
         }
         None
+    }
+
+    fn step(&mut self, dir: isize, audio_only: bool, wrap: bool) -> Option<&MediaFile> {
+        let (index, pos) = self.step_position(dir, audio_only, wrap)?;
+        self.index = index;
+        self.shuffle_pos = pos;
+        self.changed();
+        self.current()
+    }
+
+    /// The same EOF order used by ordinary advance; this never probes paths
+    /// or moves the cursor. Unsupported, missing or replaced sources are
+    /// rejected by the preparation worker, not by this pure routing model.
+    pub(crate) fn peek_gapless_next(&self) -> Option<GaplessNext> {
+        if self.current()?.kind != MediaKind::Audio || self.repeat_mode == RepeatMode::Track {
+            return None;
+        }
+        let (next_index, shuffle_pos) =
+            self.step_position(1, !self.explicit, self.repeat_mode == RepeatMode::All)?;
+        let file = self.items.get(next_index)?;
+        if next_index == self.index || file.kind != MediaKind::Audio {
+            return None;
+        }
+        Some(GaplessNext {
+            revision: self.revision,
+            current_index: self.index,
+            next_index,
+            shuffle_pos,
+            file: file.clone(),
+        })
+    }
+
+    /// Adopt exactly the prepared successor, with no path search and no
+    /// shuffle jump (which would alter the order/history).
+    pub(crate) fn commit_gapless(&mut self, next: &GaplessNext) -> Option<&MediaFile> {
+        if self.peek_gapless_next().as_ref() != Some(next) {
+            return None;
+        }
+        self.index = next.next_index;
+        self.shuffle_pos = next.shuffle_pos;
+        self.changed();
+        self.current()
     }
 
     pub fn on_track_ended(&mut self) -> Option<&MediaFile> {
@@ -769,7 +874,10 @@ impl Playlist {
             }
             self.shuffle_order.insert(self.shuffle_pos, pos);
         }
-        self.index = pos;
+        if self.index != pos {
+            self.index = pos;
+            self.changed();
+        }
         true
     }
 
@@ -787,6 +895,7 @@ impl Playlist {
             if self.items[idx].kind == kind {
                 self.index = idx;
                 self.sync_shuffle_pos();
+                self.changed();
                 return self.current();
             }
         }
@@ -802,6 +911,7 @@ impl Playlist {
         // A filesystem operation invalidates all occurrences. Removing one
         // entry from the music panel uses remove_at and never unlinks it.
         if self.curated {
+            self.changed();
             let mut offsets = Vec::with_capacity(self.len());
             let mut kept = 0;
             self.items.retain(|file| {
@@ -826,6 +936,7 @@ impl Playlist {
     }
 
     pub fn remove_at(&mut self, pos: usize) {
+        self.changed();
         self.items.remove(pos);
         if pos < self.index || self.index >= self.items.len() {
             self.index = self.index.saturating_sub(1);
@@ -854,6 +965,9 @@ impl Playlist {
                 item.path.clone_from(&new);
                 found = true;
             }
+        }
+        if found {
+            self.changed();
         }
         found
     }
@@ -932,6 +1046,140 @@ mod tests {
         assert_eq!(list.next().unwrap().path, Path::new("a.wav"));
         assert_eq!(list.step_audio(1).unwrap().path, Path::new("c.mp4"));
         assert!(list.on_track_ended().is_none());
+    }
+
+    fn gapless_fixture(items: &[(&str, MediaKind)], index: usize) -> Playlist {
+        Playlist::selected(
+            items
+                .iter()
+                .map(|(name, kind)| MediaFile {
+                    path: (*name).into(),
+                    kind: *kind,
+                })
+                .collect(),
+            index,
+        )
+    }
+
+    #[test]
+    fn gapless_duplicate_path_commits_exact_second_occurrence_and_eof() {
+        let mut list = gapless_fixture(
+            &[("a.wav", MediaKind::Audio), ("a.wav", MediaKind::Audio)],
+            0,
+        );
+        let next = list.peek_gapless_next().unwrap();
+        assert_eq!((next.current_index, next.next_index), (0, 1));
+        assert_eq!(list.position(), 0);
+        assert_eq!(list.commit_gapless(&next).unwrap().path, Path::new("a.wav"));
+        assert_eq!(list.position(), 1);
+        assert!(list.commit_gapless(&next).is_none());
+        assert!(list.peek_gapless_next().is_none());
+        list.set_repeat_mode(RepeatMode::All);
+        let wrapped = list.peek_gapless_next().unwrap();
+        assert_eq!((wrapped.current_index, wrapped.next_index), (1, 0));
+        assert!(list.commit_gapless(&wrapped).is_some());
+        assert_eq!(list.position(), 0);
+        list.set_repeat_mode(RepeatMode::Track);
+        assert!(list.peek_gapless_next().is_none());
+    }
+
+    #[test]
+    fn gapless_shuffle_matches_ordinary_eof_and_revision_rejects_mutations() {
+        let mut list = gapless_fixture(
+            &[
+                ("a.wav", MediaKind::Audio),
+                ("b.flac", MediaKind::Audio),
+                ("a.wav", MediaKind::Audio),
+                ("c.wav", MediaKind::Audio),
+            ],
+            0,
+        );
+        list.set_shuffle(true);
+        let first = list.peek_gapless_next().unwrap();
+        let mut ordinary = list.clone();
+        let expected = ordinary.on_track_ended().unwrap().clone();
+        assert_eq!(first.file, expected);
+        assert_eq!(first.next_index, ordinary.position());
+        assert!(list.commit_gapless(&first).is_some());
+        assert_eq!(list.position(), ordinary.position());
+        let next = list.peek_gapless_next().unwrap();
+        let mut replacement = list.clone();
+        assert!(replacement.commit_gapless(&next).is_none());
+        list.reorder(&[0, 1, 2, 3]);
+        assert!(list.commit_gapless(&next).is_none());
+        let next = list.peek_gapless_next().unwrap();
+        list.set_repeat_mode(RepeatMode::All);
+        assert!(list.commit_gapless(&next).is_none());
+        let next = list.peek_gapless_next().unwrap();
+        list.replace_path(Path::new("a.wav"), PathBuf::from("a2.wav"));
+        assert!(list.commit_gapless(&next).is_none());
+    }
+
+    #[test]
+    fn gapless_rejects_append_remove_jump_and_aba_repeat_changes() {
+        fn fresh() -> Playlist {
+            gapless_fixture(
+                &[
+                    ("a.wav", MediaKind::Audio),
+                    ("b.flac", MediaKind::Audio),
+                    ("c.wav", MediaKind::Audio),
+                ],
+                0,
+            )
+        }
+        let mut list = fresh();
+        let pending = list.peek_gapless_next().unwrap();
+        list.append(vec![MediaFile {
+            path: "d.wav".into(),
+            kind: MediaKind::Audio,
+        }]);
+        assert!(list.commit_gapless(&pending).is_none());
+        let pending = list.peek_gapless_next().unwrap();
+        list.remove_at(3);
+        assert!(list.commit_gapless(&pending).is_none());
+        let pending = list.peek_gapless_next().unwrap();
+        assert!(list.jump_index(1));
+        assert!(list.jump_index(0));
+        assert!(list.commit_gapless(&pending).is_none());
+        let pending = list.peek_gapless_next().unwrap();
+        list.set_repeat_mode(RepeatMode::All);
+        list.set_repeat_mode(RepeatMode::Off);
+        assert!(list.commit_gapless(&pending).is_none());
+        let pending = list.peek_gapless_next().unwrap();
+        list.set_shuffle(true);
+        list.set_shuffle(false);
+        assert!(list.commit_gapless(&pending).is_none());
+    }
+
+    #[test]
+    fn gapless_stop_and_mixed_non_audio_use_ordinary_fallback() {
+        let mut mixed = gapless_fixture(
+            &[
+                ("a.wav", MediaKind::Audio),
+                ("b.mp4", MediaKind::Video),
+                ("c.flac", MediaKind::Audio),
+            ],
+            0,
+        );
+        assert!(mixed.peek_gapless_next().is_none());
+        assert_eq!(mixed.on_track_ended().unwrap().kind, MediaKind::Video);
+        assert!(mixed.peek_gapless_next().is_none());
+        let mut ordinary = gapless_fixture(
+            &[
+                ("a.wav", MediaKind::Audio),
+                ("b.png", MediaKind::Image),
+                ("c.flac", MediaKind::Audio),
+            ],
+            0,
+        );
+        ordinary.explicit = false;
+        let next = ordinary.peek_gapless_next().unwrap();
+        assert_eq!(next.next_index, 2);
+        assert!(ordinary.commit_gapless(&next).is_some());
+        let mut singleton = gapless_fixture(&[("a.wav", MediaKind::Audio)], 0);
+        singleton.set_repeat_mode(RepeatMode::All);
+        assert!(singleton.peek_gapless_next().is_none());
+        assert!(Playlist::default().peek_gapless_next().is_none());
     }
 
     #[test]

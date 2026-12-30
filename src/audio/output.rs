@@ -71,6 +71,8 @@ impl VolumeState {
 pub struct OutputFrame {
     pub samples: [f32; 2],
     pub speed: f32,
+    /// Zero for ordinary PCM; unique nonzero token tags successor PCM.
+    pub transition: u64,
 }
 
 struct Callback {
@@ -83,8 +85,24 @@ struct Callback {
     sample_rate: u32,
 }
 
+fn advance(
+    clock: &AudioClock,
+    generation: u64,
+    media_frames: f64,
+    sample_rate: u32,
+    remainder: &mut f64,
+) -> bool {
+    if media_frames == 0.0 {
+        return clock.generation() == generation;
+    }
+    let elapsed = *remainder + media_frames * 1_000_000.0 / f64::from(sample_rate);
+    let whole = elapsed.round();
+    *remainder = elapsed - whole;
+    clock.advance_output(generation, whole as u64)
+}
+
 impl Callback {
-    /// Returns true for an empty callback after playback has started.
+    /// Returns true for actual partial/empty starvation, excluding known terminal padding.
     fn fill(
         &mut self,
         data: &mut [f32],
@@ -112,46 +130,83 @@ impl Callback {
         if clock.is_paused() || clock.audio_ended() {
             return false;
         }
-        let count = self.audio.slots().min(data.len() / self.channels);
-        if count == 0 {
-            return self.saw_data;
-        }
+        let requested = data.len() / self.channels;
         let target = if volume.muted() { 0.0 } else { volume.volume() };
-        let Ok(chunk) = self.audio.read_chunk(count) else {
-            return false;
-        };
-        let (first, second) = chunk.as_slices();
-        let mut media_frames = 0.0;
-        for (src, dst) in first
-            .iter()
-            .chain(second)
-            .zip(data.chunks_exact_mut(self.channels))
-        {
-            self.gain += (target - self.gain) * GAIN_STEP;
-            let [l, r] = src.samples.map(|sample| sample * self.gain);
-            let mono = (l + r) * 0.5;
-            if visualize {
-                let _ = self.viz.push(mono);
+        // Bounded by the available snapshot: canceled tags cannot consume
+        // destination slots, and producer activity cannot prolong this callback.
+        let mut available = self.audio.slots();
+        let mut written = 0;
+        let mut valid = true;
+        while available > 0 && written < requested && valid {
+            let count = available.min(requested - written);
+            let Ok(chunk) = self.audio.read_chunk(count) else {
+                break;
+            };
+            let (first, second) = chunk.as_slices();
+            let mut media_frames = 0.0;
+            for src in first.iter().chain(second) {
+                if src.transition != 0 && !clock.accepted_transition(src.transition) {
+                    if !clock.is_transition_pending(src.transition) {
+                        continue; // canceled or stale, not part of the output clock
+                    }
+                    // Commit at the precise old/new sample boundary, carrying
+                    // the fractional microseconds instead of resetting them.
+                    valid = advance(
+                        clock,
+                        generation,
+                        media_frames,
+                        self.sample_rate,
+                        &mut self.remainder_us,
+                    );
+                    media_frames = 0.0;
+                    if !valid {
+                        break;
+                    }
+                    if !clock.commit_transition(generation, src.transition) {
+                        continue;
+                    }
+                }
+                self.gain += (target - self.gain) * GAIN_STEP;
+                let [l, r] = src.samples.map(|sample| sample * self.gain);
+                let mono = (l + r) * 0.5;
+                if visualize {
+                    let _ = self.viz.push(mono);
+                }
+                let dst = &mut data[written * self.channels..(written + 1) * self.channels];
+                if self.channels == 1 {
+                    dst[0] = mono;
+                } else {
+                    dst[0] = l;
+                    dst[1] = r;
+                }
+                written += 1;
+                media_frames += f64::from(src.speed);
             }
-            if self.channels == 1 {
-                dst[0] = mono;
-            } else {
-                dst[0] = l;
-                dst[1] = r;
-            }
-            media_frames += f64::from(src.speed);
+            // Publish time before freeing slots, as the worker may mark EOF.
+            valid = valid
+                && advance(
+                    clock,
+                    generation,
+                    media_frames,
+                    self.sample_rate,
+                    &mut self.remainder_us,
+                );
+            chunk.commit_all();
+            available -= count;
         }
-        // Publish time before freeing slots. The worker detects EOF by
-        // observing an empty ring and may hand the clock to the renderer.
-        let elapsed = self.remainder_us + media_frames * 1_000_000.0 / f64::from(self.sample_rate);
-        let whole = elapsed.round();
-        self.remainder_us = elapsed - whole;
-        if !clock.advance_output(generation, whole as u64) {
+        if !valid || clock.generation() != generation {
             data.fill(0.0);
+            return false;
         }
-        chunk.commit_all();
-        self.saw_data = true;
-        false
+        self.saw_data |= written > 0;
+        let starved = self.saw_data
+            && written < requested
+            && !clock.output_terminal(generation)
+            && !clock.audio_ended();
+        if starved {
+            clock.mark_output_starved(generation);
+        }
+        starved
     }
 }
 
@@ -394,6 +449,35 @@ impl AudioOutput {
 }
 
 #[cfg(test)]
+pub(crate) struct TestCallback(Callback);
+#[cfg(test)]
+impl TestCallback {
+    pub(crate) fn new(audio: rtrb::Consumer<OutputFrame>, sample_rate: u32) -> Self {
+        let (viz, _) = rtrb::RingBuffer::new(4);
+        Self(Callback {
+            audio,
+            viz,
+            gain: 1.0,
+            saw_data: false,
+            remainder_us: 0.0,
+            channels: 2,
+            sample_rate,
+        })
+    }
+    pub(crate) fn available_frames(&self) -> usize {
+        self.0.audio.slots()
+    }
+    pub(crate) fn fill(
+        &mut self,
+        data: &mut [f32],
+        clock: &AudioClock,
+        volume: &VolumeState,
+    ) -> bool {
+        self.0.fill(data, clock, volume, false)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -431,6 +515,142 @@ mod tests {
     }
 
     #[test]
+    fn old_tail_starvation_revokes_pending_and_rejects_late_head() {
+        let (mut tx, mut cb) = setup();
+        let clock = AudioClock::new();
+        let volume = VolumeState::default();
+        volume.set_volume(1.0);
+        assert!(clock.arm_transition(3));
+        tx.push(OutputFrame {
+            samples: [1., -1.],
+            speed: 1.,
+            transition: 0,
+        })
+        .unwrap();
+        let mut out = [0.; 4];
+        assert!(cb.fill(&mut out, &clock, &volume, false));
+        assert_eq!(out, [1., -1., 0., 0.]);
+        assert!(!clock.is_transition_pending(3));
+        tx.push(OutputFrame {
+            samples: [0.5, -0.5],
+            speed: 1.,
+            transition: 3,
+        })
+        .unwrap();
+        assert!(cb.fill(&mut out, &clock, &volume, false));
+        assert_eq!(out, [0.; 4]);
+        assert_eq!(clock.committed_transition(), None);
+        assert!(!clock.arm_transition(4));
+        let next = clock.invalidate(0);
+        clock.request_drain(next);
+        cb.fill(&mut out, &clock, &volume, false);
+        assert!(clock.arm_transition(5));
+    }
+
+    #[test]
+    fn successor_is_contiguous_across_wrap_without_gain_or_clock_reset() {
+        let volume = VolumeState::default();
+        volume.set_volume(0.7);
+        let sample = |n: u32, transition| OutputFrame {
+            samples: [n as f32 / 10.0, -(n as f32) / 10.0],
+            speed: 1.0,
+            transition,
+        };
+        let (mut reference_tx, mut reference) = setup();
+        let (mut split_tx, mut split) = setup();
+        reference.sample_rate = 44_100;
+        split.sample_rate = 44_100;
+        let reference_clock = AudioClock::new();
+        let split_clock = AudioClock::new();
+        for n in 1..=3 {
+            reference_tx.push(sample(n, 0)).unwrap();
+            split_tx.push(sample(n, 0)).unwrap();
+        }
+        let mut a = [0.0; 4];
+        let mut b = [0.0; 4];
+        assert!(!reference.fill(&mut a, &reference_clock, &volume, false));
+        assert!(!split.fill(&mut b, &split_clock, &volume, false));
+        assert_eq!(a, b);
+        assert!(split_clock.arm_transition(17));
+        for n in 4..=6 {
+            reference_tx.push(sample(n, 0)).unwrap();
+            split_tx.push(sample(n, 17)).unwrap();
+        }
+        let mut a = [0.0; 8];
+        let mut b = [0.0; 8];
+        assert_eq!(split_clock.committed_transition(), None);
+        assert!(!reference.fill(&mut a, &reference_clock, &volume, false));
+        assert!(!split.fill(&mut b, &split_clock, &volume, false));
+        assert_eq!(a, b);
+        assert_eq!(split_clock.committed_transition(), Some((17, 68)));
+        assert_eq!(reference_clock.position_us(), split_clock.position_us());
+        assert_eq!(split_clock.position_us(), 136);
+    }
+
+    #[test]
+    fn canceled_successor_is_discarded_without_a_phantom_frame_or_commit() {
+        let (mut tx, mut cb) = setup();
+        let clock = AudioClock::new();
+        let volume = VolumeState::default();
+        volume.set_volume(1.0);
+        assert!(clock.arm_transition(1));
+        tx.push(OutputFrame {
+            samples: [9., 9.],
+            speed: 1.,
+            transition: 1,
+        })
+        .unwrap();
+        assert!(clock.cancel_transition(1));
+        assert!(clock.arm_transition(2));
+        tx.push(OutputFrame {
+            samples: [0.5, -0.5],
+            speed: 1.,
+            transition: 2,
+        })
+        .unwrap();
+        let mut out = [0.0; 2];
+        assert!(!cb.fill(&mut out, &clock, &volume, false));
+        assert_eq!(out, [0.5, -0.5]);
+        assert_eq!(clock.committed_transition(), Some((2, 0)));
+        assert!(!clock.cancel_transition(2));
+        let next = clock.invalidate(10_000);
+        assert_eq!(clock.committed_transition(), None);
+        assert!(!clock.is_transition_pending(2));
+        clock.request_drain(next);
+        cb.fill(&mut out, &clock, &volume, false);
+        assert_eq!(clock.position_us(), 10_000);
+    }
+
+    #[test]
+    fn partial_starvation_is_distinct_from_known_terminal_padding() {
+        let (mut tx, mut cb) = setup();
+        let clock = AudioClock::new();
+        let volume = VolumeState::default();
+        volume.set_volume(1.0);
+        let mut data = [1.0; 4];
+        tx.push(OutputFrame {
+            samples: [1., -1.],
+            speed: 1.,
+            transition: 0,
+        })
+        .unwrap();
+        assert!(cb.fill(&mut data, &clock, &volume, false));
+        assert_eq!(data, [1., -1., 0., 0.]);
+        clock.mark_output_terminal(clock.generation());
+        tx.push(OutputFrame {
+            samples: [1., -1.],
+            speed: 1.,
+            transition: 0,
+        })
+        .unwrap();
+        assert!(!cb.fill(&mut data, &clock, &volume, false));
+        assert!(!cb.fill(&mut data, &clock, &volume, false));
+        assert_eq!(data, [0.; 4]);
+        clock.clear_output_terminal(clock.generation());
+        assert!(cb.fill(&mut data, &clock, &volume, false));
+    }
+
+    #[test]
     fn first_samples_after_drain_never_exceed_the_new_level() {
         for (level, muted) in [(0.0, false), (0.5, false), (1.0, false), (1.0, true)] {
             let (mut tx, mut cb) = setup();
@@ -449,6 +669,7 @@ mod tests {
                     tx.push(OutputFrame {
                         samples: [1.0, -1.0],
                         speed: 1.0,
+                        transition: 0,
                     })
                     .unwrap();
                 }
@@ -470,6 +691,7 @@ mod tests {
         tx.push(OutputFrame {
             samples: [1.0, -1.0],
             speed: 1.0,
+            transition: 0,
         })
         .unwrap();
         let old = clock.invalidate(500_000);
@@ -488,6 +710,7 @@ mod tests {
         tx.push(OutputFrame {
             samples: [-0.5, 0.5],
             speed: 1.0,
+            transition: 0,
         })
         .unwrap();
         cb.fill(&mut data, &clock, &volume, false);
@@ -511,10 +734,11 @@ mod tests {
                 tx.push(OutputFrame {
                     samples: [0.5, -0.5],
                     speed,
+                    transition: 0,
                 })
                 .unwrap();
             }
-            assert!(!cb.fill(&mut data, &clock, &volume, false));
+            assert!(cb.fill(&mut data, &clock, &volume, false));
             assert_eq!(data, [0.5, -0.5, 0.5, -0.5, 0.0, 0.0]);
         }
         assert_eq!(clock.position_us(), 15_000);
