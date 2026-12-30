@@ -20,7 +20,7 @@ export { ColorPresets }
 import { ExportPanel, VideoExportDialog, ExportBadge } from "video_export.slint";
 export { ExportPanel }
 import { TitleBar } from "titlebar.slint";
-import { ListView } from "std-widgets.slint";
+import { ListView, Palette } from "std-widgets.slint";
 import { Hud } from "hud.slint";
 import { TimelinePreview } from "preview.slint";
 import { AnimationControls } from "animation.slint";
@@ -83,6 +83,9 @@ component PickerFormatRow inherits Rectangle {
 }
 
 export component MainWindow inherits Window {
+    // Koma's own panels use a fixed dark palette, irrespective of the OS theme.
+    // Keep stock controls legible on those surfaces without replacing their semantics.
+    init => { Palette.color-scheme = ColorScheme.dark; }
     background: transparent;
     pure callback media-basename(string) -> string;
     title: (root.edited ? "* " : "") + (root.file-title == "" ? "Koma"
@@ -2406,6 +2409,9 @@ export component MainWindow inherits Window {
         else if root.settings-open { settings-overlay.focus(); }
     }
     app-keys := FocusScope {
+        // This topmost keyboard router must not consume the first pointer press
+        // after Settings takes focus. Keep the existing behavior outside Settings.
+        focus-on-click: !root.settings-open;
         property <bool> recording: Shortcuts.recording && root.settings-open;
         changed recording => {
             if self.recording { self.focus(); }
