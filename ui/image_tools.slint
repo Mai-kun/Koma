@@ -15,6 +15,42 @@ import { Shortcuts } from "shortcuts.slint";
 
 import { Slider, ComboBox, CheckBox, LineEdit } from "std-widgets.slint";
 
+// Shared non-interactive tooltip for the compact media toolbars. Its width
+// stays inside the viewport and its text uses the same logical scale as settings.
+export component ToolbarTooltip inherits Rectangle {
+    in property <string> text;
+    in property <length> viewport-width;
+    in property <length> anchor-x;
+    in property <length> anchor-y;
+    in property <length> top-limit: 8px;
+    property <length> inset: min(10px * Design.scale, max(0px, (root.viewport-width - 18px) / 2));
+
+    width: min(label.preferred-width + 2 * root.inset, max(1px, root.viewport-width - 16px));
+    height: label.preferred-height + 12px * Design.scale;
+    x: Math.round(Math.clamp(root.anchor-x - self.width / 2, 8px,
+        max(8px, root.viewport-width - self.width - 8px)) / 1px) * 1px;
+    y: Math.round(max(root.top-limit, root.anchor-y - self.height - 8px) / 1px) * 1px;
+    border-radius: 6px;
+    background: #12151ff5;
+    border-width: 1px;
+    border-color: #3a4258;
+    drop-shadow-blur: 8px;
+    drop-shadow-color: #00000088;
+    label := Text {
+        x: root.inset;
+        y: 6px * Design.scale;
+        width: max(1px, parent.width - 2 * root.inset);
+        height: self.preferred-height;
+        text: root.text;
+        font-size: Design.body;
+        font-weight: 500;
+        color: #f3f5fa;
+        wrap: word-wrap;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
 // Прямоугольник стеклянной панели в логических пикселях окна (читает Rust
 // для подложки размытия в BeforeRendering - src/render/gfx.rs).
 export struct GlassRect {
@@ -66,8 +102,8 @@ component ToolButton inherits Rectangle {
     Image {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        width: 18px;
-        height: 18px;
+        width: min(Design.icon, min(parent.width, parent.height) - 8px);
+        height: self.width;
         source: root.icon;
         colorize: !root.enabled ? #6a6a78
             : root.active ? #a8c4ff : btn-ta.pressed ? #ffffff : #d8d8e4;
@@ -99,7 +135,7 @@ component ToolTextButton inherits Rectangle {
         x: 10px;
         width: self.preferred-width;
         text: root.label;
-        font-size: root.menu ? 14px : 12px;
+        font-size: root.menu ? Design.body : Design.note;
         color: root.active ? #a8c4ff : btn-ta.pressed ? #ffffff : #f3f5fa;
         vertical-alignment: center;
         horizontal-alignment: center;
@@ -821,31 +857,14 @@ export component ImageToolbar inherits Rectangle {
     }
 
     // Тултип кнопки тулбара: поверх всех элементов тулбара, не обрезается Flickable
-    if root.active-tooltip != "" && !root.any-popover-open: Rectangle {
+    if root.active-tooltip != "" && !root.any-popover-open: ToolbarTooltip {
         z: 100;
-        x: Math.round(Math.clamp(bar-panel.x + root.active-tooltip-center-x - self.width / 2, 8px, root.width - self.width - 8px) / 1px) * 1px;
-        y: Math.round((bar-panel.y - self.height - 8px) / 1px) * 1px;
-        width: tooltip-label.preferred-width + 20px;
-        height: tooltip-label.preferred-height + 12px;
-        border-radius: 6px;
-        background: #12151ff5;
-        border-width: 1px;
-        border-color: #3a4258;
-        drop-shadow-blur: 8px;
-        drop-shadow-color: #00000088;
-
-        tooltip-label := Text {
-            x: Math.round(((parent.width - self.width) / 2) / 1px) * 1px;
-            y: Math.round(((parent.height - self.height) / 2) / 1px) * 1px;
-            text: root.active-tooltip;
-            font-size: 12px;
-            font-weight: 500;
-            color: #f3f5fa;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
+        text: root.active-tooltip;
+        viewport-width: root.width;
+        anchor-x: bar-panel.x + root.active-tooltip-center-x;
+        anchor-y: bar-panel.y;
+        top-limit: 8px - root.absolute-position.y;
     }
-
     // ---- Фон вокруг изображения (+ пикер «Свой цвет») ----
     bg-panel := Rectangle {
         visible: self.opacity > 0.01;

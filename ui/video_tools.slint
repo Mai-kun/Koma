@@ -57,8 +57,9 @@ component VideoToolButton inherits Rectangle {
     Image {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        width: 18px;
-        height: 18px;
+        width: min(Design.icon, min(parent.width, parent.height) - 8px);
+        height: self.width;
+        image-fit: contain;
         source: root.icon;
         colorize: !root.enabled ? #505565
             : root.active ? #a8c4ff : btn-ta.pressed ? #ffffff : #d8d8e4;
@@ -88,7 +89,7 @@ component VideoPillButton inherits Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         text: root.label;
-        font-size: 13px;
+        font-size: Design.note;
         font-weight: 700;
         color: root.active ? #a8c4ff : btn-ta.pressed ? #ffffff : #d8d8e4;
         horizontal-alignment: center;
@@ -205,8 +206,8 @@ component VideoValueBox inherits Rectangle {
     out property <bool> has-hover: value-ta.has-hover;
     callback committed(string);
 
-    width: 52px;
-    height: 28px;
+    width: 80px * Design.scale;
+    height: max(28px, Design.note + 14px);
     border-radius: 5px;
     background: value-ta.has-hover || root.editing ? #ffffff1c : transparent;
     border-width: root.editing ? 1px : 0px;
@@ -223,14 +224,14 @@ component VideoValueBox inherits Rectangle {
     Text {
         visible: !root.editing;
         text: root.text;
-        font-size: 11px;
+        font-size: Design.note;
         color: #f3f5fa;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
     edit-field := LineEdit {
         visible: root.editing;
-        font-size: 11px;
+        font-size: Design.note;
         text <=> root.edit-text;
         accepted => {
             root.committed(self.text);
@@ -253,15 +254,18 @@ component VideoColorRow inherits HorizontalLayout {
     callback drag-end();
     out property <bool> hovered: sl.has-hover || box.has-hover;
 
+    height: max(Design.menu-row, label-text.preferred-height + 4px);
     spacing: 8px;
-    Text {
-        width: 84px;
+    label-text := Text {
+        width: min(124px * Design.scale, max(64px, root.width * 0.37));
         text: root.label;
-        font-size: 12px;
-        color: #b8bfce;
+        font-size: Design.note;
+        color: Design.text;
         vertical-alignment: center;
+        wrap: word-wrap;
     }
     sl := VideoHSlider {
+        min-width: 72px;
         horizontal-stretch: 1;
         value: root.value;
         center: root.center-x;
@@ -271,6 +275,7 @@ component VideoColorRow inherits HorizontalLayout {
         drag-end => root.drag-end();
     }
     box := VideoValueBox {
+        width: min(80px * Design.scale, max(58px, root.width * 0.26));
         text: root.value-text;
         committed(t) => root.value-committed(t);
     }
@@ -476,7 +481,7 @@ export component VideoToolbar inherits Rectangle {
 
             // Скорость (кнопка открывает поповер 0.25x..4x).
             spd-btn := Rectangle {
-                width: 78px;
+                width: max(78px, speed-content.preferred-width);
                 height: 36px;
                 border-radius: 9px;
                 background: root.speed-open ? #7aa2ff2e : spd-ta.has-hover ? #ffffff1c : transparent;
@@ -488,26 +493,27 @@ export component VideoToolbar inherits Rectangle {
                     clicked => root.toggle-speed();
                 }
 
-                HorizontalLayout {
+                speed-content := HorizontalLayout {
                     spacing: 5px;
                     padding-left: 6px;
                     padding-right: 6px;
                     alignment: center;
                     Rectangle {
-                        width: 18px;
+                        width: min(Design.icon, 28px);
                         height: 36px;
                         Image {
                             x: (parent.width - self.width) / 2;
                             y: (parent.height - self.height) / 2;
-                            width: 18px;
-                            height: 18px;
+                            width: parent.width;
+                            height: self.width;
+                            image-fit: contain;
                             source: @image-url("icons/speed.svg");
                             colorize: root.speed-open || root.speed-not-1 ? #a8c4ff : #d8d8e4;
                         }
                     }
                     Text {
                         text: root.speed-text;
-                        font-size: 13px;
+                        font-size: Design.note;
                         font-weight: 600;
                         color: root.speed-open || root.speed-not-1 ? #a8c4ff : #d8d8e4;
                         vertical-alignment: center;
@@ -810,8 +816,8 @@ export component VideoColorPanel inherits Rectangle {
         radius: 14,
     } : { x: 0, y: 0, w: 0, h: 0, radius: 0 };
 
-    preferred-height: 528px;
-    width: 420px;
+    preferred-height: 560px * Design.scale;
+    width: 480px * Design.scale;
     border-radius: 14px;
     background: #0f1118f5;
     border-width: 1px;
@@ -856,16 +862,19 @@ export component VideoColorPanel inherits Rectangle {
                 text: "Цвет видео";
                 min-width: 0px;
                 overflow: elide;
-                font-size: 14px;
+                font-size: Design.body;
                 font-weight: 700;
-                color: #e8e8f0;
+                color: Design.text;
                 vertical-alignment: center;
             }
             Rectangle { horizontal-stretch: 1; }
-            PresetButton { }
+            PresetButton {
+                width: min(max(88px, self.preferred-width), root.width * 0.36);
+                height: Design.menu-row;
+            }
             Rectangle {
-                width: 56px;
-                height: 26px;
+                width: min(reset-label.preferred-width + 16px, root.width * 0.32);
+                height: Design.menu-row;
                 border-radius: 6px;
                 background: reset-ta.has-hover ? #ffffff1c : transparent;
                 border-width: 1px;
@@ -875,17 +884,18 @@ export component VideoColorPanel inherits Rectangle {
                     enabled: root.edited;
                     clicked => root.reset-all();
                 }
-                Text {
+                reset-label := Text {
                     text: "Сбросить";
-                    font-size: 11px;
-                    color: root.edited ? #d8d8e4 : #6a6a78;
+                    font-size: Design.note;
+                    color: root.edited ? Design.text : #939db3;
+                    overflow: elide;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
             }
             Rectangle {
-                width: 26px;
-                height: 26px;
+                width: Design.menu-row;
+                height: self.width;
                 border-radius: 6px;
                 background: close-ta.has-hover ? #e055554d : transparent;
                 close-ta := TouchArea {
@@ -898,22 +908,24 @@ export component VideoColorPanel inherits Rectangle {
 
         // Строка-подсказка 13px.
         Rectangle {
-            height: 28px;
+            // Reserve room for common two-line hints so hovering a row does
+            // not move the controls. At narrow widths allow another line.
+            height: min(max(36px, root.height / 3), Design.note * (root.width < 400px * Design.scale ? 3.8 : 2.6) + 12px);
             border-radius: 6px;
             background: #ffffff14;
             border-width: 1px;
             border-color: #ffffff18;
-            HorizontalLayout {
-                padding-left: 10px;
-                padding-right: 10px;
-                Text {
-                    text: root.hint;
-                    font-size: 13px;
-                    font-weight: 500;
-                    color: #DCE2EE;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
+            hint-label := Text {
+                x: 10px;
+                width: max(1px, parent.width - 20px);
+                height: parent.height;
+                text: root.hint;
+                font-size: Design.note;
+                font-weight: 500;
+                color: #DCE2EE;
+                vertical-alignment: center;
+                wrap: word-wrap;
+                overflow: elide;
             }
         }
 

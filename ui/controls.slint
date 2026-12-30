@@ -38,7 +38,7 @@ export component MenuRow inherits Rectangle {
     callback clicked();
 
     min-width: 0px;
-    height: max(Design.menu-row, caption.preferred-height + Design.gap);
+    height: max(Design.menu-row, max(caption.preferred-height, shortcut.preferred-height) + Design.gap);
     accessible-role: button;
     accessible-label: root.label;
     accessible-enabled: root.enabled;
@@ -62,8 +62,9 @@ export component MenuRow inherits Rectangle {
         x: parent.width - Design.menu-inset - self.width;
         width: root.hint == "" ? 0px : min(self.preferred-width, parent.width * 0.4);
         text: root.hint;
-        font-size: Design.menu-hint;
+        font-size: Design.note;
         color: root.enabled ? Design.muted : #939db3;
+        horizontal-alignment: right;
         vertical-alignment: center;
         overflow: elide;
     }

@@ -40,8 +40,8 @@ component AudioToolButton inherits Rectangle {
     Image {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        width: 18px;
-        height: 18px;
+        width: min(Design.icon, min(parent.width, parent.height) - 8px);
+        height: self.width;
         source: root.icon;
         colorize: !root.enabled ? #505565
             : root.active ? #a8c4ff : btn-ta.pressed ? #ffffff : #d8d8e4;
@@ -75,7 +75,7 @@ component AudioTextButton inherits Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         text: root.label;
-        font-size: 13px;
+        font-size: Design.note;
         font-weight: 600;
         color: !root.enabled ? #505565
             : root.active ? #a8c4ff : btn-ta.pressed ? #ffffff : #d8d8e4;
@@ -902,7 +902,7 @@ export component AudioToolbar inherits Rectangle {
 
             // Скорость воспроизведения (кнопка открывает поповер)
             spd-btn := Rectangle {
-                width: 78px;
+                width: max(78px, speed-icon.width + speed-label.preferred-width + 17px);
                 height: 36px;
                 border-radius: 9px;
                 background: root.speed-open ? #7aa2ff2e : spd-ta.has-hover ? #ffffff1c : transparent;
@@ -919,21 +919,21 @@ export component AudioToolbar inherits Rectangle {
                     padding-left: 6px;
                     padding-right: 6px;
                     alignment: center;
-                    Rectangle {
-                        width: 18px;
+                    speed-icon := Rectangle {
+                        width: min(Design.icon, 28px);
                         height: 36px;
                         Image {
                             x: (parent.width - self.width) / 2;
                             y: (parent.height - self.height) / 2;
-                            width: 18px;
-                            height: 18px;
+                            width: parent.width;
+                            height: self.width;
                             source: @image-url("icons/speed.svg");
                             colorize: root.speed-open || (root.speed - 1.0).abs() > 0.02 ? #a8c4ff : #d8d8e4;
                         }
                     }
-                    Text {
+                    speed-label := Text {
                         text: root.speed-text;
-                        font-size: 13px;
+                        font-size: Design.note;
                         font-weight: 600;
                         color: root.speed-open || (root.speed - 1.0).abs() > 0.02 ? #a8c4ff : #d8d8e4;
                         vertical-alignment: center;

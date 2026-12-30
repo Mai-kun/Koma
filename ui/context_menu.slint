@@ -108,7 +108,7 @@ export component ContextMenu inherits Rectangle {
         }
     }
 
-    property <length> menu-w: min(328px * Design.scale, root.width - 16px);
+    property <length> menu-w: min(360px * Design.scale, root.width - 16px);
     property <length> menu-h: Math.min(root.height - 16px, menu-col.preferred-height);
 
     menu := Rectangle {

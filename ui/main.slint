@@ -31,7 +31,7 @@ export { AssociationRow } from "associations.slint";
 import { CloseGlyph, Design } from "controls.slint";
 export { Design }
 import { InfoPanel, InfoRow } from "info.slint";
-import { ImageToolbar, CropOverlay, ResizePanel, SavePanel, OverwritePanel, RenamePanel, BatchPanel, GlassRect } from "image_tools.slint";
+import { ImageToolbar, ToolbarTooltip, CropOverlay, ResizePanel, SavePanel, OverwritePanel, RenamePanel, BatchPanel, GlassRect } from "image_tools.slint";
 import { AudioToolbar, SpeedPopover, EqualizerPanel, SpectrumVisualizer, WaveformView, AudioEditPanel, AudioExportModal, AudioTagEditorModal, WaveformPoint, VolumePopover } from "audio_tools.slint";
 import { VideoToolbar, VideoGeoPopover, VideoColorPanel, VideoCropOverlay } from "video_tools.slint";
 import { Filmstrip, FilmstripItem } from "filmstrip.slint";
@@ -1413,31 +1413,13 @@ export component MainWindow inherits Window {
 
     if root.is-audio && root.hud-visible && audio-toolbar.active-tooltip != ""
         && !root.audio-speed-open && !root.audio-eq-open && !root.audio-edit-open
-        && !root.audio-tags-open && !root.audio-export-open && !root.settings-open && !root.info-open: Rectangle {
+        && !root.audio-tags-open && !root.audio-export-open && !root.settings-open && !root.info-open && !root.ctx-open: ToolbarTooltip {
         z: 90;
-        x: Math.round(Math.clamp(audio-toolbar.x + audio-toolbar.active-tooltip-center-x - self.width / 2, 8px, parent.width - self.width - 8px) / 1px) * 1px;
-        y: Math.round((audio-toolbar.y - self.height - 8px) / 1px) * 1px;
-        height: 26px;
-        width: audio-tip-text.preferred-width + 20px;
-        border-radius: 6px;
-        background: #12151ff5;
-        border-width: 1px;
-        border-color: #3a4258;
-        drop-shadow-blur: 8px;
-        drop-shadow-color: #00000088;
-
-        audio-tip-text := Text {
-            x: Math.round(((parent.width - self.width) / 2) / 1px) * 1px;
-            y: Math.round(((parent.height - self.height) / 2) / 1px) * 1px;
-            text: audio-toolbar.active-tooltip;
-            font-size: 12px;
-            font-weight: 500;
-            color: #f3f5fa;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
+        text: audio-toolbar.active-tooltip;
+        viewport-width: parent.width;
+        anchor-x: audio-toolbar.x + audio-toolbar.active-tooltip-center-x;
+        anchor-y: audio-toolbar.y;
     }
-
     audio-speed-pop := SpeedPopover {
         open: root.is-audio && root.audio-speed-open && !root.settings-open && !root.info-open;
         x: Math.clamp(audio-toolbar.speed-btn-abs-x + audio-toolbar.speed-btn-w / 2 - self.width / 2, 12px, Math.max(12px, parent.width - self.width - 12px));
@@ -1676,31 +1658,13 @@ export component MainWindow inherits Window {
     if root.is-video && root.hud-visible && video-toolbar.visible
         && video-toolbar.active-tooltip != ""
         && !root.video-speed-open && !root.video-geo-open
-        && !root.video-color-open && !root.settings-open && !root.info-open: Rectangle {
+        && !root.video-color-open && !root.settings-open && !root.info-open && !root.ctx-open: ToolbarTooltip {
         z: 90;
-        x: Math.round(Math.clamp(video-toolbar.x + video-toolbar.active-tooltip-center-x - self.width / 2, 8px, parent.width - self.width - 8px) / 1px) * 1px;
-        y: Math.round((video-toolbar.y - self.height - 8px) / 1px) * 1px;
-        height: 26px;
-        width: video-tip-text.preferred-width + 20px;
-        border-radius: 6px;
-        background: #12151ff5;
-        border-width: 1px;
-        border-color: #3a4258;
-        drop-shadow-blur: 8px;
-        drop-shadow-color: #00000088;
-
-        video-tip-text := Text {
-            x: Math.round(((parent.width - self.width) / 2) / 1px) * 1px;
-            y: Math.round(((parent.height - self.height) / 2) / 1px) * 1px;
-            text: video-toolbar.active-tooltip;
-            font-size: 12px;
-            font-weight: 500;
-            color: #f3f5fa;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
+        text: video-toolbar.active-tooltip;
+        viewport-width: parent.width;
+        anchor-x: video-toolbar.x + video-toolbar.active-tooltip-center-x;
+        anchor-y: video-toolbar.y;
     }
-
     // Поповер скорости видео (строго над кнопкой скорости).
     video-speed-pop := SpeedPopover {
         video: true;
@@ -1743,10 +1707,23 @@ export component MainWindow inherits Window {
     }
 
     // Панель цвета видео (над тулбаром; поповеры закрываются).
+    // Playback controls are rendered inside a clipped HUD; render their
+    // tooltip here above either tool strip, not inside the fixed-height HUD.
+    if hud.active-tooltip != "" && (root.is-audio || root.is-video)
+        && !root.settings-open && !root.info-open && !root.transport-blocked && !root.ctx-open
+        && !root.video-color-open && !root.video-geo-open && !root.video-speed-open
+        && !root.audio-speed-open && !root.audio-eq-open: ToolbarTooltip {
+        z: 90;
+        text: hud.active-tooltip;
+        viewport-width: parent.width;
+        anchor-x: hud.active-tooltip-center-x;
+        anchor-y: root.is-audio ? audio-toolbar.y : video-toolbar.y;
+    }
+
     video-color-panel := VideoColorPanel {
         open: root.is-video && root.video-color-open && !root.settings-open && !root.info-open;
-        width: Math.min(420px, parent.width - 24px);
-        height: Math.min(528px, Math.max(168px, video-toolbar.y - 20px));
+        width: min(480px * Design.scale, max(1px, parent.width - 24px));
+        height: min(560px * Design.scale, max(1px, video-toolbar.y - 20px));
         x: (parent.width - self.width) / 2;
         y: Math.max(12px, video-toolbar.y - self.height - 8px);
         values: root.video-color-values;

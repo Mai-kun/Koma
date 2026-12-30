@@ -33,8 +33,8 @@ component ControlButton inherits Rectangle {
     Image {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        width: 18px;
-        height: 18px;
+        width: min(Design.icon, min(parent.width, parent.height) - 8px);
+        height: self.width;
         source: root.icon;
         colorize: ta.pressed ? #ffffff : #d8d8e4;
     }
@@ -79,6 +79,9 @@ export component Hud inherits Rectangle {
     out property <length> speaker-abs-y: speaker-btn.absolute-position.y;
     out property <length> speaker-w: speaker-btn.width;
     out property <length> speaker-h: speaker-btn.height;
+    // The tooltip is drawn by MainWindow above both toolbars, outside the clipped HUD.
+    out property <string> active-tooltip: root.actions-enabled && root.hud-visible ? hud-panel.active-tooltip : "";
+    out property <length> active-tooltip-center-x: hud-panel.absolute-position.x + hud-panel.active-tooltip-center-x;
     // Expose the anchor outside the clipped playback bar. Keep rendering
     // decoupled from the seek gesture and its keyboard/pointer ownership.
     out property <length> timeline-x: timeline-ta.absolute-position.x
@@ -502,30 +505,6 @@ export component Hud inherits Rectangle {
             btn-next.has-hover ? (btn-next.absolute-position.x - self.absolute-position.x + btn-next.width / 2) :
             btn-settings.has-hover ? (btn-settings.absolute-position.x - self.absolute-position.x + btn-settings.width / 2) :
             btn-info.has-hover ? (btn-info.absolute-position.x - self.absolute-position.x + btn-info.width / 2) : 0px;
-
-        if root.hud-visible && self.active-tooltip != "": Rectangle {
-            x: Math.round(Math.clamp(hud-panel.active-tooltip-center-x - self.width / 2, 8px, hud-panel.width - self.width - 8px) / 1px) * 1px;
-            y: Math.round((-self.height - 8px) / 1px) * 1px;
-            width: hud-tooltip-lbl.preferred-width + 20px;
-            height: hud-tooltip-lbl.preferred-height + 12px;
-            border-radius: 6px;
-            background: #12151ff5;
-            border-width: 1px;
-            border-color: #3a4258;
-            drop-shadow-blur: 8px;
-            drop-shadow-color: #00000088;
-
-            hud-tooltip-lbl := Text {
-                x: Math.round(((parent.width - self.width) / 2) / 1px) * 1px;
-                y: Math.round(((parent.height - self.height) / 2) / 1px) * 1px;
-                text: hud-panel.active-tooltip;
-                font-size: 12px;
-                font-weight: 500;
-                color: #f3f5fa;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-        }
     }
 
     // Строка статуса/ошибок внизу HUD: плотная почти непрозрачная плашка -
