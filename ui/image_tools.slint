@@ -2176,9 +2176,9 @@ export component SavePanel inherits Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2 + (root.open ? 0px : 10px);
         animate y { duration: 150ms; easing: ease-out; }
-        width: min(380px, parent.width - 48px);
+        width: min(380px * Design.scale, parent.width - 24px);
         // Строка качества + превью разрешения требуют больше места.
-        height: 264px;
+        height: min(264px * Design.scale, parent.height - 24px);
         border-radius: 14px;
         background: #12141cf5;
         border-width: 1px;
@@ -2187,36 +2187,41 @@ export component SavePanel inherits Rectangle {
         TouchArea {}
 
         VerticalLayout {
-            padding: 18px;
-            spacing: 12px;
+            padding: 18px * Design.scale;
+            spacing: 12px * Design.scale;
 
             Text {
                 text: "Сохранить как…";
-                font-size: 16px;
+                font-size: Design.section;
                 font-weight: 700;
-                color: #e8e8f0;
+                color: Design.text;
             }
             HorizontalLayout {
                 spacing: 8px;
                 Text {
                     text: root.file-name;
-                    font-size: 11px;
-                    color: #6a6a78;
+                    font-size: Design.body;
+                    color: Design.text;
+                    font-weight: 600;
+                    min-width: 0px;
+                    vertical-alignment: center;
                     overflow: elide;
                     horizontal-stretch: 1;
                 }
                 if root.size-text != "": Text {
                     text: root.size-text;
-                    font-size: 11px;
-                    color: #8fa4d0;
+                    font-size: Design.note;
+                    color: Design.muted;
                     vertical-alignment: center;
                 }
             }
 
             VerticalLayout {
                 spacing: 4px;
-                Text { text: "Формат"; font-size: 11px; color: #9a9aa8; }
+                Text { text: "Формат"; font-size: Design.body; color: Design.text; }
                 ComboBox {
+                    min-width: 0px;
+                    height: Design.control;
                     model: ["PNG (без потерь)", "JPEG", "WebP", "BMP"];
                     current-index <=> root.format-index;
                     changed current-index => root.format-changed(self.current-index);
@@ -2227,10 +2232,10 @@ export component SavePanel inherits Rectangle {
             if root.quality-active: HorizontalLayout {
                 spacing: 10px;
                 Text {
-                    width: 110px;
+                    width: 122px * Design.scale;
                     text: "Качество: \{root.quality}";
-                    font-size: 12px;
-                    color: #9a9aa8;
+                    font-size: Design.note;
+                    color: Design.muted;
                     vertical-alignment: center;
                 }
                 Slider {
