@@ -9,9 +9,15 @@ import statistics
 import subprocess
 
 
+BACKENDS = {"sw": ("software", "yuv420p"), "hw": ("d3d11va", "nv12"),
+            "mf": ("media-foundation", "nv12")}
+
+
 def validate_backend(text, mode):
     observed = set(re.findall(r'backend="([^"]+)".*output_format=(\w+)', text))
-    expected = ("software", "yuv420p") if mode == "sw" else ("d3d11va", "nv12")
+    if mode not in BACKENDS:
+        raise ValueError(f"Unknown backend mode: {mode}")
+    expected = BACKENDS[mode]
     if " ERROR " in text or "hw open timeout" in text or observed != {expected}:
         raise ValueError(f"Playback failed or unexpected backend. Expected {expected}, saw {observed}")
 
@@ -129,7 +135,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     for path in args.logs:
         text = path.read_text(encoding="utf-8", errors="replace")
-        if path.name.startswith(("sw-", "hw-")):
-            validate_backend(text, path.name[:2])
+        prefix = path.name.split("-", 1)[0]
+        if prefix in BACKENDS:
+            validate_backend(text, prefix)
         result = analyze(text, 2_000_000, (2 + args.seconds) * 1_000_000)
         print(json.dumps({"log": path.name, **result}))

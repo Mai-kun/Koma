@@ -19,6 +19,9 @@ RENDER = ('elapsed_ms=380 phase="render: первый AfterRendering (кадр �
           'elapsed_ms=400 phase="render: first media AfterRendering"\n')
 HW = 'backend="d3d11va" input_format=171 output_format=p010le\n'
 SW = 'backend="software" input_format=62 output_format=yuv420p10le\n'
+MF = 'backend="media-foundation" input_format=158 output_format=p010le\n'
+MF_OPEN = ('elapsed_ms=305 phase="video: system codec open started"\n'
+           'elapsed_ms=310 phase="video: system codec open complete"\n')
 
 
 class BenchTest(unittest.TestCase):
@@ -51,6 +54,26 @@ class BenchTest(unittest.TestCase):
         log.write_text(window + device.replace("305000", "299000") + HW + RENDER, encoding="utf-8")
         with self.assertRaises(RuntimeError):
             bench.startup_marks(log, "hw", {})
+
+    def test_published_system_codec_profile_does_not_double_count_backends(self):
+        cases = bench.media_cases("system-mf", "bars.png", "main10.mkv")
+        self.assertEqual(cases, {"photo": "bars.png", "mf-hevc-main10": "main10.mkv"})
+        self.assertEqual(set(bench.build_summary([], "candidate", cases)["counts"]), set(cases))
+        self.assertEqual(bench.media_cases("legacy", "p", "v"), {"photo": "p", "sw": "v", "hw": "v"})
+
+    def test_media_foundation_requires_actual_p010_and_completed_open(self):
+        log = self.args.output / "mf.log"
+        def verify(body):
+            log.write_text(SLINT + body + RENDER, encoding="utf-8")
+            row = {}
+            bench.startup_marks(log, "mf-hevc-main10", row)
+            return row
+        self.assertEqual(verify(MF_OPEN + MF)["backend"], "media-foundation")
+        for invalid in [MF, MF_OPEN, MF_OPEN + SW, MF_OPEN + HW, MF_OPEN + MF + SW,
+                        MF_OPEN + MF.replace("p010le", "nv12"), MF_OPEN.replace("310", "301") + MF,
+                        MF_OPEN + MF + "hw open timeout\n"]:
+            with self.subTest(body=invalid), self.assertRaises(RuntimeError):
+                verify(invalid)
 
     def test_host_accounting_and_admission(self):
         self.assertEqual(bench.cpu_load((100, 200), (150, 300)), 50)

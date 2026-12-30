@@ -12,6 +12,11 @@ Use --baseline OLD.exe for alternating A/B pairs. A pair is valid only when
 both launches succeed and meet the same pre-launch and background CPU cap.
 All observations remain in samples.jsonl. The CPU cap defaults to 100 for
 compatibility. Choose a quiet-host threshold before starting a comparison.
+
+For a Windows system-codec package, use --profile system-mf: it runs PNG
+and one Media Foundation HEVC Main 10 case, not separate software/hardware
+cases. --video-fixture may select another known Main 10 color-bar fixture
+with the same layout; the compatible Windows decoder must already be present.
 """
 
 import argparse
@@ -66,9 +71,19 @@ def startup_marks(log, mode, row):
         if "ffmpeg:" in text:
             raise RuntimeError(f"Unexpected FFmpeg activity in {log}")
     else:
-        backend, fmt = ("software", "yuv420p10le") if mode == "sw" else ("d3d11va", "p010le")
+        backend, fmt = {
+            "sw": ("software", "yuv420p10le"),
+            "hw": ("d3d11va", "p010le"),
+            "mf-hevc-main10": ("media-foundation", "p010le"),
+        }[mode]
         if not decoded or set(decoded) != {(backend, fmt)} or row["hardware_timeout"]:
             raise RuntimeError(f"Expected {backend} {fmt} in {log}")
+        if mode == "mf-hevc-main10":
+            phases = row["phases_ms"]
+            start = phases.get("video: system codec open started")
+            end = phases.get("video: system codec open complete")
+            if start is None or end is None or end < start:
+                raise RuntimeError(f"Expected completed Media Foundation codec open in {log}")
         if mode == "hw":
             window = text.find('phase="ui: окно Slint создано')
             device = text.find('phase="video: device open started"')
@@ -318,9 +333,9 @@ def run_series(args, desktop, executables, media, file):
     return records
 
 
-def build_summary(records, name):
+def build_summary(records, name, modes=("photo", "sw", "hw")):
     result = dict(timings={}, all_successful={}, counts={})
-    for mode in ("photo", "sw", "hw"):
+    for mode in modes:
         rows = [r for r in records if r["build"] == name and r["mode"] == mode]
         valid = [r for r in rows if r["accepted"]]
         result["counts"][mode] = dict(
@@ -333,12 +348,21 @@ def build_summary(records, name):
     return result
 
 
+def media_cases(profile, photo, movie):
+    if profile == "system-mf":
+        return {"photo": photo, "mf-hevc-main10": movie}
+    return {"photo": photo, "sw": movie, "hw": movie}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="new directory for logs and JSON")
     parser.add_argument("--exe", type=Path, default=Path("target/release/media-player.exe"))
     parser.add_argument("--baseline", type=Path, help="prebuilt release to alternate with --exe")
     parser.add_argument("--fixtures", type=Path, default=Path("target/wave011"))
+    parser.add_argument("--profile", choices=("legacy", "system-mf"), default="legacy",
+                        help="legacy separate SW/D3D11VA, or production system-codec PNG + MF")
+    parser.add_argument("--video-fixture", type=Path, help="known HEVC Main 10 color-bar clip")
     parser.add_argument("--runs", type=int, default=20, help="launches per mode")
     parser.add_argument("--max-background-cpu", type=float, default=100,
                         help="host %% cap before launch and after subtracting app CPU through pixels")
@@ -353,15 +377,15 @@ def main():
         parser.error("CPU must be 0..100 and admission seconds and extra pairs non-negative")
     exe = args.exe.resolve(strict=True)
     photo = (args.fixtures / "images/test0.png").resolve(strict=True)
-    movie = (args.fixtures / "fixture.mkv").resolve(strict=True)
+    movie = (args.video_fixture or args.fixtures / "fixture.mkv").resolve(strict=True)
     desktop = Desktop()
     args.output.mkdir(parents=True)
     executables = {}
     if args.baseline:
         executables["baseline"] = args.baseline.resolve(strict=True)
     executables["candidate"] = exe
-    media = dict(photo=photo, sw=movie, hw=movie)
-    report = dict(exe=str(exe), photo=str(photo), movie=str(movie), runs=args.runs,
+    media = media_cases(args.profile, photo, movie)
+    report = dict(exe=str(exe), photo=str(photo), movie=str(movie), profile=args.profile, runs=args.runs,
                   max_background_cpu=args.max_background_cpu, extra_pairs=args.extra_pairs,
                   admission_seconds=args.admission_seconds, logical_processors=os.cpu_count(),
                   builds={})
@@ -377,7 +401,7 @@ def main():
         with path.open("rb") as file:
             report["fixture_sha256"][path.name] = hashlib.file_digest(file, "sha256").hexdigest()
     for name, build in report["builds"].items():
-        build.update(build_summary(records, name))
+        build.update(build_summary(records, name, media))
     report["timings"] = report["builds"]["candidate"]["timings"]
     with (args.output / "summary.json").open("x", encoding="utf-8") as file:
         json.dump(report, file, indent=2)

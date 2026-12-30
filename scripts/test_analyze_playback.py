@@ -24,6 +24,15 @@ class PlaybackTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_backend(log, "hw")
 
+    def test_packaged_system_mode_is_distinct_and_strict(self):
+        mf = 'backend="media-foundation" input_format=23 output_format=nv12 side_data=0'
+        validate_backend(mf, "mf")
+        for mode, log in (("mf", mf.replace("nv12", "p010le")), ("mf", ""),
+                          ("mf", mf + '\nbackend="d3d11va" output_format=nv12'),
+                          ("mf", " ERROR " + mf), ("hw", mf), ("sw", mf), ("typo", mf)):
+            with self.subTest(mode=mode, log=log), self.assertRaises(ValueError):
+                validate_backend(log, mode)
+
     def test_duplicates_and_late_drops_are_counted_separately(self):
         log = (draw(10, 10, 4) + draw(10, 20, 4)
                + "TRACE koma_frame: late replacement pts_us=20\n"

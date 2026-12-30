@@ -8,7 +8,7 @@ import tempfile
 import time
 
 from bench_startup import Desktop, cpu_load
-from analyze_playback import validate_backend
+from analyze_playback import BACKENDS, validate_backend
 
 
 def measure_cpu(desktop, process, duration):
@@ -71,7 +71,8 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("clips", nargs="+", type=Path)
     parser.add_argument("--exe", type=Path, default=Path("target/release/media-player.exe"))
-    parser.add_argument("--mode", choices=["sw", "hw", "both"], default="both")
+    parser.add_argument("--mode", choices=[*BACKENDS, "both"], default="both",
+                        help="mf: packaged 8-bit H.264 Windows system decoder; both: legacy sw + hw")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     desktop = Desktop()

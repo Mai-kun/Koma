@@ -1,5 +1,18 @@
 # Performance measurements
 
+## 0.1.6 production-profile comparison
+
+Use the preserved, checksum-verified public 0.1.5 portable and the staged 0.1.6 system-codec build. The existing paired startup harness has a distinct production profile: PNG and HEVC Main 10 Media Foundation/P010. It requires the actual backend, format, codec-open marks and matching pixels. Do not count the same Media Foundation route as separate software and D3D11VA observations. The legacy profile remains available for development builds.
+
+```powershell
+python -B scripts/bench_startup.py target/new-startup --baseline $baselineExe --exe $candidateExe --profile system-mf --fixtures target/wave011 --video-fixture target/wave01/koma-709-main10.mkv --runs 20 --max-background-cpu 25 --extra-pairs 5 --admission-seconds 60
+$env:PATH = "$candidateDirectory/tools;$env:PATH"
+python -B -u scripts/bench_sustained.py target/new-mf60 target/new-fixtures --exe $candidateExe --mode mf --fps 60 --size 1920x1080 --require-quiet --preflight-budget-s 90
+python -B -u scripts/bench_sustained.py target/new-mf120 target/new-fixtures --exe $candidateExe --mode mf --fps 120 --size 1920x1080 --require-quiet --preflight-budget-s 90
+```
+
+Use new output directories and repeat sustained runs against the public baseline. `--mode mf` requires the observed Media Foundation/NV12 backend for 8-bit H.264. The 66 s, zero-origin constant-rate Matroska fixtures must have independently decoded source identities in [2,62) s: 3,600 at 60 fps, 7,200 at 120 fps. A 1080p source played in an 800 x 600 window does not qualify full-screen display cadence. Record the actual monitor/refresh and concurrent load separately; none of these logs proves physical scanout or audible sync. Missing quiet-host admission remains a blocked measurement, not a pass. Existing targets are unchanged.
+
 ## 0.1.5 targeted checks
 
 Use the [desktop maintenance fixtures](TESTING.md#desktop-maintenance-015) on the prebuilt release. Keep timing separate from compilation, screen capture and logging. Record per-process memory and child lifetimes, idle redraws, frame drops, device underruns and time to exit. Compare with the same media and host admission on the baseline. Retain rejected samples and identify the active decoder. The following limits describe implementation choices, not measured working sets.

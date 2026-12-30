@@ -1,5 +1,16 @@
 # Testing Koma
 
+## Desktop maintenance 0.1.6
+
+On the exact packaged public 0.1.5 baseline and staged candidate, use separate output directories and a known-good 15 s+ disposable video. This targets only the test process's window, creates a fresh isolated profile, disables updates and clipboard, and does not send global input.
+
+```powershell
+python -B scripts/check_settings_close.py target/check-close-baseline $clip --exe $baselineExe
+python -B scripts/check_settings_close.py target/check-close-candidate $clip --exe $candidateExe
+```
+
+The reported regression is a failed first click followed by a successful second click; the candidate must close on the first click after C during playback, reopen, allow a harmless preference change and save it, and retain the preference across close/exit. The General checkbox raster check is a narrow contrast witness, not qualification of every OS theme, DPI or nested modal. Independently review Settings/shortcut capture, the association modal and unsaved restart veto without changing real defaults. The preview cache tests prove shared allocation identity, FIFO eviction and failure behavior; repeat the existing real preview seek/cancel and source-switch checks. Production-profile benchmark commands are in [Performance](PERFORMANCE.md#016-production-profile-comparison).
+
 ## Desktop maintenance 0.1.5
 
 See the [published Windows results](RELEASE-0.1.5.md) for the exact revision, installation tests, public update observations and remaining limits.

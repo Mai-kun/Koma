@@ -1,4 +1,4 @@
-"""Run the Windows 60 fps acceptance matrix on a prebuilt release.
+"""Run the Windows 60 or 120 fps acceptance matrix on a prebuilt release.
 
 Run in the staged MSVC shell from the repository root. See docs/PERFORMANCE.md.
 Exit 1 indicates failed validation, 2 incomplete admission, 3 an admitted
@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-from analyze_playback import audit_identities, source_pts
+from analyze_playback import BACKENDS, audit_identities, source_pts
 from bench_startup import Desktop, cpu_load
 
 SAMPLE_SECONDS = 5
@@ -24,6 +24,16 @@ BACKGROUND_LIMIT = 25
 def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def validate_fixture_rate(pts, fps):
+    """Verify genuine CFR identities, not just the filename; allow 1 ms MKV rounding."""
+    steady = [p for p in pts if 2_000_000 <= p < 62_000_000]
+    if len(steady) != 60 * fps or any(
+        abs((p - 2_000_000) * fps - i * 1_000_000) > 1000 * fps
+        for i, p in enumerate(steady)
+    ):
+        raise ValueError(f"Expected a zero-origin {fps} fps CFR fixture throughout [2,62)s")
 
 
 def preflight(desktop, key, budget, output):
@@ -78,6 +88,10 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("media", type=Path)
     parser.add_argument("--exe", type=Path, default=Path("target/release/media-player.exe"))
+    parser.add_argument("--mode", choices=[*BACKENDS, "both"], default="both",
+                        help="mf: one packaged system-decoder run per size; both: legacy sw + hw")
+    parser.add_argument("--fps", type=int, choices=[60, 120], default=60)
+    parser.add_argument("--size", choices=["1280x720", "1920x1080", "both"], default="both")
     parser.add_argument("--preflight-budget-s", type=int, default=1200)
     parser.add_argument("--require-quiet", action="store_true",
                         help="Skip a launch if the six-sample preflight fails")
@@ -85,11 +99,13 @@ def main():
     if not 0 <= args.preflight_budget_s <= 1200:
         parser.error("Preflight budget must be 0..1200 seconds")
     out = args.output
-    cases = [(mode, args.media / f"{size}-60.mkv")
-             for size in ("1280x720", "1920x1080") for mode in ("sw", "hw")]
+    sizes = ("1280x720", "1920x1080") if args.size == "both" else (args.size,)
+    modes = ("sw", "hw") if args.mode == "both" else (args.mode,)
+    cases = [(mode, args.media / f"{size}-{args.fps}.mkv") for size in sizes for mode in modes]
     desktop = Desktop()
     files = dict.fromkeys([args.exe, *(clip for _, clip in cases)])
     metadata = dict(sha256={str(path): digest(path) for path in files},
+                    modes=modes, sizes=sizes, fixture_fps=args.fps,
                     preflight_budget_s=args.preflight_budget_s, require_quiet=args.require_quiet, max_host_pct=HOST_LIMIT,
                     required_consecutive_samples=STREAK, sample_s=SAMPLE_SECONDS,
                     max_background_pct=BACKGROUND_LIMIT, media_interval_s=[2, 62],
@@ -101,6 +117,7 @@ def main():
     for _, clip in cases:
         if clip not in sources:
             sources[clip] = source_pts(clip)
+            validate_fixture_rate(sources[clip], args.fps)
             (out / f"{clip.stem}.pts.json").write_text(json.dumps(sources[clip]), encoding="utf-8")
     remaining = metadata["preflight_budget_s"]
     rows = []

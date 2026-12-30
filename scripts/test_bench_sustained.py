@@ -9,6 +9,20 @@ from bench_playback import measure_cpu
 
 
 class SustainedTest(unittest.TestCase):
+    @staticmethod
+    def fixture_pts(fps):
+        return [round(1000 * n / fps) * 1000 for n in range(66 * fps)]
+
+    def test_requested_rate_must_match_source(self):
+        for fps in (60, 120):
+            pts = self.fixture_pts(fps)
+            bench.validate_fixture_rate(pts, fps)
+            with self.assertRaises(ValueError):
+                bench.validate_fixture_rate(pts, 120 if fps == 60 else 60)
+            pts[3 * fps] += 2000
+            with self.assertRaises(ValueError):
+                bench.validate_fixture_rate(pts, fps)
+
     def test_cpu_uses_total_ticks_across_unequal_windows(self):
         samples = iter([(0, 0), (60, 100), (150, 200), (150, 225)])
         ticks = iter([15, 25, 30, 30])
@@ -57,16 +71,23 @@ class SustainedTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             out = root / "results"
-            for name in ("koma", "1280x720-60.mkv", "1920x1080-60.mkv"):
+            for name in ("koma", "1280x720-60.mkv", "1920x1080-60.mkv", "1920x1080-120.mkv"):
                 (root / name).touch()
             args = ["bench", str(out), d, "--exe", str(root / "koma"), "--require-quiet"]
-            with patch("sys.argv", args), patch.object(bench, "Desktop"), \
-                    patch.object(bench, "source_pts", return_value=[0]), \
-                    patch.object(bench, "preflight", return_value=dict(quiet=False, waited_s=30)), \
-                    patch.object(bench, "invoke") as launch:
-                self.assertEqual(bench.main(), 2)
-                launch.assert_not_called()
-            self.assertEqual(len((out / "results.jsonl").read_text().splitlines()), 4)
+            for extra, output, fps, expected in (
+                ([], out, 60, ["sw-1280x720-60", "hw-1280x720-60", "sw-1920x1080-60", "hw-1920x1080-60"]),
+                (["--mode", "mf", "--fps", "120", "--size", "1920x1080"], root / "mf", 120,
+                 ["mf-1920x1080-120"]),
+            ):
+                argv = [args[0], str(output), *args[2:], *extra]
+                with patch("sys.argv", argv), patch.object(bench, "Desktop"), \
+                        patch.object(bench, "source_pts", return_value=self.fixture_pts(fps)), \
+                        patch.object(bench, "preflight", return_value=dict(quiet=False, waited_s=30)), \
+                        patch.object(bench, "invoke") as launch:
+                    self.assertEqual(bench.main(), 2)
+                    launch.assert_not_called()
+                lines = (output / "results.jsonl").read_text().splitlines()
+                self.assertEqual([json.loads(line)["case"] for line in lines], expected)
 
     def test_hot_sample_resets_streak(self):
         guard, records = self.simulate([10, 23] + [22] * 6, 50)
