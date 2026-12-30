@@ -243,6 +243,8 @@ component VideoValueBox inherits Rectangle {
 // Строка панели цвета: подпись + слайдер (зона клика 28px, риска дефолта,
 // двойной клик — сброс одного параметра) + редактируемое число.
 component VideoColorRow inherits HorizontalLayout {
+    // Supplied by the outer panel, independent of ScrollView content sizing.
+    in property <length> available-width;
     in property <string> label;
     in property <float> value;      // позиция слайдера 0..1
     in property <string> value-text;
@@ -257,7 +259,7 @@ component VideoColorRow inherits HorizontalLayout {
     height: max(Design.menu-row, label-text.preferred-height + 4px);
     spacing: 8px;
     label-text := Text {
-        width: min(124px * Design.scale, max(64px, root.width * 0.37));
+        width: min(124px * Design.scale, max(64px, root.available-width * 0.37));
         text: root.label;
         font-size: Design.note;
         color: Design.text;
@@ -275,7 +277,7 @@ component VideoColorRow inherits HorizontalLayout {
         drag-end => root.drag-end();
     }
     box := VideoValueBox {
-        width: min(80px * Design.scale, max(58px, root.width * 0.26));
+        width: min(80px * Design.scale, max(58px, root.available-width * 0.26));
         text: root.value-text;
         committed(t) => root.value-committed(t);
     }
@@ -818,6 +820,9 @@ export component VideoColorPanel inherits Rectangle {
 
     preferred-height: 560px * Design.scale;
     width: 480px * Design.scale;
+    // Outer padding (28), row padding (14), and room for the scrollbar.
+    // Avoid deriving column widths from the ScrollView's own content width.
+    property <length> row-area-width: max(0px, root.width - 60px);
     border-radius: 14px;
     background: #0f1118f5;
     border-width: 1px;
@@ -935,6 +940,7 @@ export component VideoColorPanel inherits Rectangle {
                 spacing: 7px;
                 padding-right: 14px;
                 r0 := VideoColorRow {
+                    available-width: root.row-area-width;
                     label: "Яркость";
                     value: root.values[0];
                     value-text: root.texts[0];
@@ -946,6 +952,7 @@ export component VideoColorPanel inherits Rectangle {
                     drag-end => root.drag-end(0);
                 }
                 r1 := VideoColorRow {
+                    available-width: root.row-area-width;
                     label: "Контраст";
                     value: root.values[1];
                     value-text: root.texts[1];
@@ -957,6 +964,7 @@ export component VideoColorPanel inherits Rectangle {
                     drag-end => root.drag-end(1);
                 }
                 r2 := VideoColorRow {
+                    available-width: root.row-area-width;
                     label: "Насыщенность";
                     value: root.values[2];
                     value-text: root.texts[2];
@@ -968,6 +976,7 @@ export component VideoColorPanel inherits Rectangle {
                     drag-end => root.drag-end(2);
                 }
                 r3 := VideoColorRow {
+                    available-width: root.row-area-width;
                     label: "Гамма";
                     value: root.values[3];
                     value-text: root.texts[3];
@@ -979,6 +988,7 @@ export component VideoColorPanel inherits Rectangle {
                     drag-end => root.drag-end(3);
                 }
                 r4 := VideoColorRow {
+                    available-width: root.row-area-width;
                     label: "Экспозиция";
                     value: root.values[4];
                     value-text: root.texts[4];
@@ -990,6 +1000,7 @@ export component VideoColorPanel inherits Rectangle {
                     drag-end => root.drag-end(4);
                 }
                 r5 := VideoColorRow {
+                    available-width: root.row-area-width;
                     label: "Температура";
                     value: root.values[5];
                     value-text: root.texts[5];
@@ -1001,6 +1012,7 @@ export component VideoColorPanel inherits Rectangle {
                     drag-end => root.drag-end(5);
                 }
                 r6 := VideoColorRow {
+                    available-width: root.row-area-width;
                     label: "Тинт";
                     value: root.values[6];
                     value-text: root.texts[6];
@@ -1012,6 +1024,7 @@ export component VideoColorPanel inherits Rectangle {
                     drag-end => root.drag-end(6);
                 }
                 r7 := VideoColorRow {
+                    available-width: root.row-area-width;
                     label: "Резкость";
                     value: root.values[7];
                     value-text: root.texts[7];
@@ -1023,6 +1036,7 @@ export component VideoColorPanel inherits Rectangle {
                     drag-end => root.drag-end(7);
                 }
                 r8 := VideoColorRow {
+                    available-width: root.row-area-width;
                     label: "Тени";
                     value: root.values[8];
                     value-text: root.texts[8];
@@ -1034,6 +1048,7 @@ export component VideoColorPanel inherits Rectangle {
                     drag-end => root.drag-end(8);
                 }
                 r9 := VideoColorRow {
+                    available-width: root.row-area-width;
                     label: "Света";
                     value: root.values[9];
                     value-text: root.texts[9];
@@ -1045,6 +1060,7 @@ export component VideoColorPanel inherits Rectangle {
                     drag-end => root.drag-end(9);
                 }
                 r10 := VideoColorRow {
+                    available-width: root.row-area-width;
                     label: "Виньетка";
                     value: root.values[10];
                     value-text: root.texts[10];
@@ -1056,6 +1072,7 @@ export component VideoColorPanel inherits Rectangle {
                     drag-end => root.drag-end(10);
                 }
                 r11 := VideoColorRow {
+                    available-width: root.row-area-width;
                     label: "Сепия";
                     value: root.values[11];
                     value-text: root.texts[11];
