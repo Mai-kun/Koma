@@ -1,6 +1,6 @@
 # Koma
 
-[Download Koma 0.1.4 for Windows x64](https://github.com/Mai-kun/Koma/releases/download/v0.1.4/Koma-0.1.4-windows-x64-setup.exe) · [Release notes, checksums and source](https://github.com/Mai-kun/Koma/releases/tag/v0.1.4) · [Installation and system requirements](docs/DISTRIBUTION.md)
+[Download Koma 0.1.5 for Windows x64](https://github.com/Mai-kun/Koma/releases/download/v0.1.5/Koma-0.1.5-windows-x64-setup.exe) · [Release notes, checksums and source](https://github.com/Mai-kun/Koma/releases/tag/v0.1.5) · [Installation and system requirements](docs/DISTRIBUTION.md)
 
 Already using Koma? Keep your current installation. Check [Settings → Updates](docs/UPDATES.md) or wait for the next scheduled check. Starting with 0.1.4, **Update and Restart** becomes available after Koma verifies the download. Ordinary automatic installation on exit leaves Koma closed.
 
@@ -12,7 +12,7 @@ Koma is under active 0.x development. Regular releases use numeric [Semantic Ver
 
 Koma is a Rust desktop media player with a Slint interface. It displays images, plays audio and video, and includes image adjustments, audio tools, subtitles, PNG video snapshots and video trimming and conversion. The Windows application is `Koma.exe`. The Cargo binary is `media-player`.
 
-**0.1.5 source changes** include [additional formats](docs/FORMATS.md), animation playback, saved playlists, color presets, a resume prompt and video timeline previews. The download link above identifies the published build.
+**[Koma 0.1.5](docs/RELEASE-0.1.5.md)** adds [19 file extensions](docs/FORMATS.md), animation playback, saved playlists, color presets, a resume prompt and video timeline previews. In Settings, search by format family or extension. Upgrades keep your choices. Select new extensions individually or by family, then confirm your defaults in Windows.
 
 **Development status** — [Wave 05](docs/WAVE-05.md) covers [video export](docs/VIDEO_EXPORT.md). [Wave 04](docs/WAVE-04.md) adds [persistent preferences, shortcuts and opt-in playback recovery](docs/CONFIGURATION.md). [Wave 03](docs/WAVE-03.md) covers images and music. [Wave 02](docs/WAVE-02.md) covers the video player. The [roadmap](docs/ROADMAP.md) retains open performance and release checks. Use disposable copies for editing, saving, renaming or deleting. Keep backups. Codec availability depends on the native build.
 

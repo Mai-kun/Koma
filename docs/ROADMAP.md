@@ -2,11 +2,11 @@
 
 ## 0.1.5 maintenance scope
 
-This section supersedes earlier sequencing plans and feature deferrals. The historical sections below retain their original release context. [Testing](TESTING.md#desktop-maintenance-015) lists the acceptance checks. Implementation alone does not establish a published result.
+This section supersedes earlier sequencing plans and feature deferrals. The historical sections below retain their original release context. See the [published results](RELEASE-0.1.5.md) and [acceptance procedures](TESTING.md#desktop-maintenance-015).
 
 | Area | Changes in the source | Remaining work |
 |---|---|---|
-| Windows integration | Default Apps protocol activation, file families, partial selection, search and separate counts for registration choices and confirmed defaults | Exercise both buttons and a competing handler on each supported Windows generation. Keep user consent in Windows. |
+| Windows integration | Both Default Apps paths verified in a Windows guest, format families, partial selection and separate registration and default counts | Extend competing-handler coverage across Windows versions. Improve native checkbox contrast in light system themes. |
 | Images | [Additional still formats](FORMATS.md) and bounded GIF, WebP and APNG playback with current-frame editing | Qualify more Windows codec combinations, high-depth HEIF and transparency. Multi-page navigation, OpenEXR and full animation export remain outside scope. |
 | Playback | Additional music and video routes, shared offline music decoding, missing presentation timestamp recovery, observed seek anchors and independent timeline thumbnails | Expand long-GOP, broken-index and device-change fixtures. Require representative streams, distribution review and working seek before adding more containers or decoders. |
 | Collections | Multi-file queues, sorting, search, [authored audio playlists and local M3U interchange](CONFIGURATION.md#saved-playlists-and-color-presets) | Saved mixed-media lists and streaming playlists are outside the local audio policy. |
@@ -22,7 +22,7 @@ This section supersedes earlier sequencing plans and feature deferrals. The hist
 
 ## Public updates
 
-[0.1.4](TESTING.md#published-windows-014) shipped desktop menu changes, individual registrations, opening volume and explicit restart. Its genuine predecessor upgrade used ordinary exit. The separate restart exercise used a laboratory successor. A public 0.1.4 to 0.1.5 restart requires new evidence.
+[0.1.4](TESTING.md#published-windows-014) shipped desktop menu changes, individual registrations, opening volume and explicit restart. Its genuine predecessor upgrade used ordinary exit. The separate restart exercise used a laboratory successor. The [public 0.1.4 to 0.1.5 upgrade](RELEASE-0.1.5.md#public-upgrade) subsequently verified the restart button with a production signature.
 
 [Koma 0.1.1](https://github.com/Mai-kun/Koma/releases/tag/v0.1.1) shipped for Windows x64. Both released RC helpers discovered it. The [installed RC2 upgrade](TESTING.md#published-windows-011) passed in Windows Sandbox, including automatic installation on exit, restart, profile and file registration checks.
 

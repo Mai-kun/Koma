@@ -2,6 +2,8 @@
 
 ## Desktop maintenance 0.1.5
 
+See the [published Windows results](RELEASE-0.1.5.md) for the exact revision, installation tests, public update observations and remaining limits.
+
 These are acceptance procedures. Keep results with the exact revision and binary hashes. Use disposable fixtures, a fresh absolute `KOMA_HOME` inherited by every process and a separate output directory. In the staged [Windows release codec profile](../BUILDING.md#windows-release-codec-profile) run the following from the root, stopping on each nonzero exit. Keep compilation and measurements separate.
 
 ```powershell

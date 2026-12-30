@@ -16,7 +16,7 @@ After a verified download, **Обновить и перезапустить** as
 
 After normal shutdown and successful profile flush, the helper repeats authenticated verification while holding the installer open. Setup waits for both initiating processes and uses its regular transaction. The explicit action shows setup progress. Ordinary automatic installation stays silent. The transaction verifies the installed receipt and exact files against the staged identity before starting the installed Koma.exe once with no user-supplied arguments. A launch failure triggers rollback. A failed operation does not repeatedly launch the predecessor. Read the failure message before reopening Koma.
 
-The published 0.1.3 client uses its existing exit workflow to acquire 0.1.4. The 0.1.4 client can select Update and Restart for 0.1.5. Existing opt-outs remain in force. The restart guard also waits for pending playlist and preset operations and requested PNG captures to finish.
+The public 0.1.3 client installed 0.1.4 on ordinary exit. The [public 0.1.4 client installed 0.1.5](RELEASE-0.1.5.md#public-upgrade) through Update and Restart. Existing opt-outs remain in force. In 0.1.5 the restart guard also waits for pending playlist and preset operations and requested PNG captures to finish.
 
 ## Authenticity and recovery
 
