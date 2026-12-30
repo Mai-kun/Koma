@@ -1,4 +1,4 @@
-import { Design, MenuRow } from "controls.slint";
+import { Design, MenuRow, ActionButton as PageAction } from "controls.slint";
 import { PresetButton } from "presets.slint";
 import { Shortcuts } from "shortcuts.slint";
 
@@ -14,6 +14,59 @@ import { Shortcuts } from "shortcuts.slint";
 // применённый кроп рендерится GPU (image_pass.rs) - пиксели не пересчитываются.
 
 import { Slider, ComboBox, CheckBox, LineEdit } from "std-widgets.slint";
+
+// Compact, independent page navigation for a confirmed multipage TIFF.
+// The outer window owns the page state and accepts requests asynchronously.
+export component TiffPageControls inherits Rectangle {
+    in property <int> page-index: 0;
+    in property <int> page-count: 0;
+    in property <bool> busy: false;
+    in property <length> available-height: 10000px;
+    out property <bool> hover: hit.has-hover;
+    callback step(int);
+
+    height: min(Design.control + 2 * Design.gap, max(36px, root.available-height));
+    border-radius: Design.radius + 3px;
+    border-width: 1px;
+    border-color: Design.line;
+    background: Design.panel;
+    property <length> side: min(Design.control, max(1px, (root.width - 4 * Design.gap) / 3));
+
+    property <length> vertical-inset: min(Design.gap, max(3px, (root.height - 32px) / 2));
+    hit := TouchArea {}
+    HorizontalLayout {
+        padding: Design.gap;
+        padding-top: root.vertical-inset;
+        padding-bottom: root.vertical-inset;
+        spacing: Design.gap;
+        PageAction {
+            label: "‹";
+            description: @tr("Предыдущая страница TIFF");
+            width: root.side;
+            enabled: root.page-count > 1 && root.page-index > 0
+                && root.page-index < root.page-count && !root.busy;
+            clicked => { root.step(-1); }
+        }
+        Text {
+            text: (root.page-index + 1) + "/" + root.page-count;
+            font-size: Design.body;
+            color: Design.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            overflow: elide;
+        }
+        PageAction {
+            label: "›";
+            description: @tr("Следующая страница TIFF");
+            width: root.side;
+            enabled: root.page-count > 1 && root.page-index >= 0
+                && root.page-index < root.page-count - 1 && !root.busy;
+            clicked => { root.step(1); }
+        }
+    }
+}
 
 // Shared non-interactive tooltip for the compact media toolbars. Its width
 // stays inside the viewport and its text uses the same logical scale as settings.
@@ -117,18 +170,20 @@ component ToolTextButton inherits Rectangle {
     in property <string> tooltip;
     in property <bool> menu: false;
     in property <bool> active: false;
+    in property <bool> enabled: true;
     out property <bool> has-hover: btn-ta.has-hover;
     callback clicked();
 
     height: 36px;
     width: label-text.preferred-width + 20px + (root.menu ? 18px : 0px);
     border-radius: 9px;
-    background: root.active ? #7aa2ff2e : btn-ta.has-hover ? #ffffff1c : transparent;
-    border-width: root.active ? 1px : 0px;
+    background: !root.enabled ? transparent : root.active ? #7aa2ff2e : btn-ta.has-hover ? #ffffff1c : transparent;
+    border-width: root.enabled && root.active ? 1px : 0px;
     border-color: #7aa2ff66;
 
     btn-ta := TouchArea {
-        mouse-cursor: pointer;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
         clicked => root.clicked();
     }
     label-text := Text {
@@ -136,7 +191,7 @@ component ToolTextButton inherits Rectangle {
         width: self.preferred-width;
         text: root.label;
         font-size: root.menu ? Design.body : Design.note;
-        color: root.active ? #a8c4ff : btn-ta.pressed ? #ffffff : #f3f5fa;
+        color: !root.enabled ? #6a6a78 : root.active ? #a8c4ff : btn-ta.pressed ? #ffffff : #f3f5fa;
         vertical-alignment: center;
         horizontal-alignment: center;
     }
@@ -426,6 +481,10 @@ component ActionButton inherits Rectangle {
 // разъехаться со своей панелью. В узком окне панель тулбара прокручивается
 // (Flickable) - ни одна кнопка не обрезается.
 export component ImageToolbar inherits Rectangle {
+    // When the page strip is visible above the toolbar, reserve its height
+    // for tooltips too; otherwise keep the original toolbar anchor.
+    in property <length> page-strip-offset: 0px;
+    in property <bool> read-only: false;
     in property <int> fit-state: 0;
     in property <bool> can-undo: false;
     in property <bool> can-redo: false;
@@ -706,6 +765,7 @@ export component ImageToolbar inherits Rectangle {
                     menu: true;
                     tooltip: "Повороты и отражения";
                     active: root.trans-popover-open;
+                    enabled: !root.read-only;
                     clicked => {
                         root.trans-popover-open = !root.trans-popover-open;
                         root.view-popover-open = false;
@@ -736,25 +796,27 @@ export component ImageToolbar inherits Rectangle {
                 crop-btn := ToolButton {
                     icon: @image-url("icons/crop.svg");
                     tooltip: Shortcuts.tip("Кадрирование и рамка", "crop-toggle");
-                    enabled: !root.busy;
+                    enabled: !root.read-only && !root.busy;
                     clicked => root.crop-requested();
                 }
                 resize-btn := ToolButton {
                     icon: @image-url("icons/resize.svg");
                     tooltip: "Изменить размер изображения";
-                    enabled: !root.busy;
+                    enabled: !root.read-only && !root.busy;
                     clicked => root.resize-requested();
                 }
                 color-btn := ToolButton {
                     icon: @image-url("icons/palette.svg");
                     tooltip: "Панель цветокоррекции";
                     active: root.color-open;
+                    enabled: !root.read-only;
                     clicked => root.color-toggle();
                 }
                 pipette-btn := ToolButton {
                     icon: @image-url("icons/eyedropper.svg");
                     tooltip: Shortcuts.tip("Цвет пикселя под курсором", "eyedropper-toggle");
                     active: root.eyedropper-active;
+                    enabled: !root.read-only;
                     clicked => root.eyedropper-toggle();
                 }
                 Sep {}
@@ -763,13 +825,13 @@ export component ImageToolbar inherits Rectangle {
                 undo-btn := ToolButton {
                     icon: @image-url("icons/undo.svg");
                     tooltip: Shortcuts.tip("Отменить действие", "undo-edit");
-                    enabled: root.can-undo && !root.busy;
+                    enabled: !root.read-only && root.can-undo && !root.busy;
                     clicked => root.undo-requested();
                 }
                 redo-btn := ToolButton {
                     icon: @image-url("icons/redo.svg");
                     tooltip: Shortcuts.tip("Повторить действие", "redo-edit");
-                    enabled: root.can-redo && !root.busy;
+                    enabled: !root.read-only && root.can-redo && !root.busy;
                     clicked => root.redo-requested();
                 }
                 // До/После: удержание (или клавиша \).
@@ -777,13 +839,14 @@ export component ImageToolbar inherits Rectangle {
                     icon: @image-url("icons/compare.svg");
                     tooltip: "Сравнить с оригиналом (\\)";
                     active: root.compare-active;
+                    enabled: !root.read-only;
                     holdable: true;
                     hold-changed(on) => root.compare-hold(on);
                 }
                 reset-btn := ToolButton {
                     icon: @image-url("icons/reset.svg");
                     tooltip: "Сбросить все правки к оригиналу";
-                    enabled: root.edited && !root.busy;
+                    enabled: !root.read-only && root.edited && !root.busy;
                     clicked => root.reset-requested();
                 }
                 Sep {}
@@ -862,7 +925,7 @@ export component ImageToolbar inherits Rectangle {
         text: root.active-tooltip;
         viewport-width: root.width;
         anchor-x: bar-panel.x + root.active-tooltip-center-x;
-        anchor-y: bar-panel.y;
+        anchor-y: root.page-strip-offset > 0px ? -root.page-strip-offset : bar-panel.y;
         top-limit: 8px - root.absolute-position.y;
     }
     // ---- Фон вокруг изображения (+ пикер «Свой цвет») ----
@@ -1086,7 +1149,7 @@ export component ImageToolbar inherits Rectangle {
     // параметры + полоса «гистограмма + пресеты» (узкое окно) ----
     color-panel := Rectangle {
         visible: self.opacity > 0.01;
-        opacity: root.color-open ? 1.0 : 0.0;
+        opacity: root.color-open && !root.read-only ? 1.0 : 0.0;
         animate opacity { duration: 150ms; easing: ease-out; }
         x: (root.width - self.width) / 2;
         y: (root.slideshow-running ? slide-panel.y
@@ -1609,7 +1672,7 @@ export component ImageToolbar inherits Rectangle {
 
     // ---- Поповер «Трансформация» (над своей кнопкой) ----
     trans-pop := ImageMenu {
-        open: root.trans-popover-open;
+        open: root.trans-popover-open && !root.read-only;
         available-height: bar-panel.absolute-position.y - 16px;
         width: min(304px * Design.scale, root.width - 24px);
         x: root.pop-x(trans-btn.absolute-position.x, trans-btn.width, self.width);
@@ -1715,7 +1778,7 @@ export component ImageToolbar inherits Rectangle {
         f1 := MenuRow {
             label: "Сохранить";
             hint: Shortcuts.hint("save-direct");
-            enabled: !root.busy;
+            enabled: !root.read-only && !root.busy;
             clicked => { root.save-direct-requested(); root.file-popover-open = false; }
         }
         f2 := MenuRow {
@@ -1726,17 +1789,19 @@ export component ImageToolbar inherits Rectangle {
         }
         f3 := MenuRow {
             label: "Пакетная обработка";
-            enabled: !root.busy;
+            enabled: !root.read-only && !root.busy;
             clicked => { root.batch-requested(); root.file-popover-open = false; }
         }
         f4 := MenuRow {
             label: "Переименовать";
             hint: Shortcuts.hint("rename");
+            enabled: !root.read-only;
             clicked => { root.rename-requested(); root.file-popover-open = false; }
         }
         f5 := MenuRow {
             label: "Корзина";
             hint: Shortcuts.hint("delete-file");
+            enabled: !root.read-only;
             clicked => { root.delete-file(); root.file-popover-open = false; }
         }
         f6 := MenuRow {

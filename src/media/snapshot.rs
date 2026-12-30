@@ -17,7 +17,7 @@ use ffmpeg_sys_next as av;
 use crate::files::{StagedFile, valid_file_name};
 use crate::media::ffmpeg_lazy::ffi;
 use crate::render::image_edit::ColorAdjustment;
-use crate::render::video_pass::{full_range, pixfmt_from_int, source_matrix};
+use crate::render::video_pass::{MinimapCapture, full_range, pixfmt_from_int, source_matrix};
 use crate::video_tools::FrameRect;
 
 // libswscale/swscale.h: макрос в FFmpeg 7, вариант SwsFlags в FFmpeg 8.
@@ -52,10 +52,7 @@ pub struct SnapshotJob {
 
 /// # Safety
 /// Планы кадра валидны и остаются неизменными во время конверсии.
-unsafe fn snapshot_rgba(
-    frame: &ffi::AvFrame,
-    crop: Option<FrameRect>,
-) -> anyhow::Result<(Vec<u8>, u32, u32)> {
+unsafe fn scale_rgba(frame: &ffi::AvFrame, w: usize, h: usize) -> anyhow::Result<(Vec<u8>, usize)> {
     use av::AVColorSpace as S;
 
     // SAFETY: кадр жив на протяжении sws_scale, буфер RGBA выделен под все строки.
@@ -80,23 +77,16 @@ unsafe fn snapshot_rgba(
             );
         }
 
-        let (w, h) = (f.width as usize, f.height as usize);
-        let (x0, y0, x1, y1) = crop.map_or((0, 0, w, h), |c| {
-            (
-                (c.x0 as usize).min(w),
-                (c.y0 as usize).min(h),
-                (c.x1 as usize).min(w),
-                (c.y1 as usize).min(h),
-            )
-        });
-        anyhow::ensure!(x1 > x0 && y1 > y0, "пустой кроп снимка");
+        anyhow::ensure!(w > 0 && h > 0, "пустой размер снимка");
+        let dst_w = i32::try_from(w)?;
+        let dst_h = i32::try_from(h)?;
 
         let sws = Scaler(av::sws_getContext(
             f.width,
             f.height,
             pixfmt,
-            f.width,
-            f.height,
+            dst_w,
+            dst_h,
             av::AVPixelFormat::AV_PIX_FMT_RGBA,
             SWS_BILINEAR,
             core::ptr::null_mut(),
@@ -155,23 +145,80 @@ unsafe fn snapshot_rgba(
             dst_data.as_ptr(),
             dst_stride.as_ptr(),
         );
-        anyhow::ensure!(
-            out_h == f.height,
-            "sws_scale отработал {out_h} из {h} строк"
-        );
+        anyhow::ensure!(out_h == dst_h, "sws_scale отработал {out_h} из {h} строк");
 
-        // Кроп после конверсии сохраняет фазу хромы при нечётном начале
-        // и одинаково работает для упакованных, планарных и 16-битных данных.
-        let row_bytes = (x1 - x0) * 4;
-        if row_bytes != stride || y0 != 0 {
-            for y in 0..y1 - y0 {
-                let src = (y0 + y) * stride + x0 * 4;
-                rgba.copy_within(src..src + row_bytes, y * row_bytes);
-            }
-        }
-        rgba.truncate(row_bytes * (y1 - y0));
-        Ok((rgba, (x1 - x0) as u32, (y1 - y0) as u32))
+        Ok((rgba, stride))
     }
+}
+
+// Crop after conversion to preserve chroma phase at odd offsets. The same
+// in-place row packing also removes alignment padding from a miniature.
+fn pack_rgba(rgba: &mut Vec<u8>, stride: usize, x0: usize, y0: usize, w: usize, h: usize) {
+    let row_bytes = w * 4;
+    if row_bytes != stride || y0 != 0 {
+        for y in 0..h {
+            let src = (y0 + y) * stride + x0 * 4;
+            rgba.copy_within(src..src + row_bytes, y * row_bytes);
+        }
+    }
+    rgba.truncate(row_bytes * h);
+}
+
+unsafe fn snapshot_rgba(
+    frame: &ffi::AvFrame,
+    crop: Option<FrameRect>,
+) -> anyhow::Result<(Vec<u8>, u32, u32)> {
+    // SAFETY: the capture owns a valid frame header and referenced planes.
+    let f = unsafe { &*frame.as_ptr() };
+    anyhow::ensure!(f.width > 0 && f.height > 0, "кадр нулевого размера");
+    let (w, h) = (f.width as usize, f.height as usize);
+    let (x0, y0, x1, y1) = crop.map_or((0, 0, w, h), |c| {
+        (
+            (c.x0 as usize).min(w),
+            (c.y0 as usize).min(h),
+            (c.x1 as usize).min(w),
+            (c.y1 as usize).min(h),
+        )
+    });
+    anyhow::ensure!(x1 > x0 && y1 > y0, "пустой кроп снимка");
+    // SAFETY: unchanged native-size conversion for existing snapshots.
+    let (mut rgba, stride) = unsafe { scale_rgba(frame, w, h) }?;
+    pack_rgba(&mut rgba, stride, x0, y0, x1 - x0, y1 - y0);
+    Ok((rgba, (x1 - x0) as u32, (y1 - y0) as u32))
+}
+
+fn minimap_dimensions(width: u32, height: u32, sar: f32, quarters: u8) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 || !sar.is_finite() || sar <= 0.0 {
+        return None;
+    }
+    let (mut w, mut h) = (f64::from(width) * f64::from(sar), f64::from(height));
+    if quarters % 2 == 1 {
+        core::mem::swap(&mut w, &mut h);
+    }
+    let fit = (256.0 / w).min(144.0 / h).min(1.0);
+    Some((
+        (w * fit).round().clamp(1.0, 256.0) as u32,
+        (h * fit).round().clamp(1.0, 144.0) as u32,
+    ))
+}
+
+/// Bounded, approximate SDR miniature of the *whole* current source frame.
+/// Scale directly from its retained planes, then apply orientation/flip. No
+/// crop, viewport zoom, display post-processing, file, or GPU readback.
+pub(crate) fn render_minimap_rgba(capture: &MinimapCapture) -> anyhow::Result<(Vec<u8>, u32, u32)> {
+    let key = &capture.key;
+    let (width, height) = minimap_dimensions(key.width, key.height, key.sar, key.quarters)
+        .ok_or_else(|| anyhow::anyhow!("Недоступен предпросмотр кадра"))?;
+    let (w, h) = if key.quarters % 2 == 1 {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    // SAFETY: the job retains the AVFrame reference through this conversion.
+    let (mut rgba, stride) = unsafe { scale_rgba(&capture.frame, w as usize, h as usize) }?;
+    pack_rgba(&mut rgba, stride, 0, 0, w as usize, h as usize);
+    let rgba = apply_orientation(rgba, w, h, key.quarters, key.flip_h, key.flip_v);
+    Ok((rgba, width, height))
 }
 
 /// Конверсия кадра в RGBA8 с правками. Возвращает готовый PNG.
@@ -435,6 +482,77 @@ pub fn write_png(png: &[u8], file_name: &str, dirs: &[PathBuf]) -> anyhow::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimap_dimensions_are_bounded_and_display_oriented() {
+        assert_eq!(minimap_dimensions(1920, 1080, 1.0, 0), Some((256, 144)));
+        assert_eq!(minimap_dimensions(1920, 1080, 1.0, 1), Some((81, 144)));
+        assert_eq!(
+            minimap_dimensions(720, 576, 16.0 / 15.0, 1),
+            Some((108, 144))
+        );
+        assert_eq!(minimap_dimensions(0, 1080, 1.0, 0), None);
+        assert_eq!(minimap_dimensions(1920, 1080, f32::NAN, 0), None);
+    }
+
+    #[test]
+    fn reduced_scaler_keeps_both_halves_of_full_frame() {
+        use av::{AVColorRange as R, AVColorSpace as S};
+        // NV12 is the packaged 8-bit Media Foundation decoder's output and
+        // one of the CPU-backed layouts actually accepted by the video pass.
+        // Rec.709 limited-range red and blue occupy the whole two halves.
+        let mut frame = sized_test_frame(av::AVPixelFormat::AV_PIX_FMT_NV12, 512, 288);
+        // SAFETY: FFmpeg allocated one full luma and one half-height
+        // interleaved chroma plane for this writable NV12 frame.
+        unsafe {
+            let f = &mut *frame.as_mut_ptr();
+            f.colorspace = S::AVCOL_SPC_BT709;
+            f.color_range = R::AVCOL_RANGE_MPEG;
+            for y in 0..288usize {
+                for x in 0..512usize {
+                    f.data[0]
+                        .add(y * f.linesize[0] as usize + x)
+                        .write(if x < 256 { 63 } else { 32 });
+                }
+            }
+            for y in 0..144usize {
+                for x in 0..256usize {
+                    let uv = if x < 128 { [102, 240] } else { [240, 118] };
+                    f.data[1]
+                        .add(y * f.linesize[1] as usize + x * 2)
+                        .cast::<[u8; 2]>()
+                        .write(uv);
+                }
+            }
+            let (mut pixels, stride) = scale_rgba(&frame, 256, 144).unwrap();
+            assert!(pixels.len() <= 256 * 144 * 4 + 31 * 144);
+            // Away from the color boundary, the Rec.709 oracle matches
+            // pure RGB red/blue to within swscale's integer rounding.
+            for y in [12, 72, 131] {
+                for (x, expected) in [(32, [255u8, 0, 0]), (224, [0, 0, 255])] {
+                    let pixel = &pixels[y * stride + x * 4..y * stride + x * 4 + 4];
+                    for (&got, want) in pixel[..3].iter().zip(expected) {
+                        assert!(
+                            got.abs_diff(want) <= 3,
+                            "unexpected Rec.709 pixel {pixel:?}"
+                        );
+                    }
+                    assert_eq!(pixel[3], 255);
+                }
+            }
+            pack_rgba(&mut pixels, stride, 0, 0, 256, 144);
+            assert_eq!(pixels.len(), 256 * 144 * 4);
+        }
+    }
+
+    #[test]
+    fn reduced_scaler_still_rejects_non_renderable_layout() {
+        // RGBA is valid to libavutil but absent from Koma's renderable
+        // source-format whitelist (the output format is separately RGBA).
+        // SAFETY: FFmpeg owns the valid allocated frame throughout the call.
+        let frame = sized_test_frame(av::AVPixelFormat::AV_PIX_FMT_RGBA, 32, 32);
+        assert!(unsafe { scale_rgba(&frame, 16, 16) }.is_err());
+    }
 
     fn test_frame(format: av::AVPixelFormat) -> ffi::AvFrame {
         sized_test_frame(format, 16, 8)

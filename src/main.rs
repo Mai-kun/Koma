@@ -429,6 +429,106 @@ fn video_color_models(edits: &VideoEdits) -> (Vec<f32>, Vec<SharedString>) {
 /// Синхронизация стека правок видео: VideoPass (GPU-предпросмотр) + свойства
 /// UI. При открытом кропе рендер идёт БЕЗ кропа (рамка оверлея показывает
 /// регион; применённый кроп виден после «Применить» — без скачка размера).
+fn minimap_result_current(
+    answer_epoch: u64,
+    epoch: u64,
+    playing: bool,
+    same_context: bool,
+    same_frame: bool,
+) -> bool {
+    answer_epoch == epoch && if playing { same_context } else { same_frame }
+}
+
+#[test]
+fn minimap_rejects_reopened_popup_seek_or_paused_other_frame() {
+    assert!(!minimap_result_current(5, 6, true, true, true));
+    assert!(!minimap_result_current(6, 6, true, false, false));
+    assert!(!minimap_result_current(6, 6, false, true, false));
+    assert!(minimap_result_current(6, 6, true, true, false));
+    assert!(minimap_result_current(6, 6, false, true, true));
+}
+
+fn clear_video_minimap(ui: &MainWindow) {
+    ui.set_video_minimap_valid(false);
+    ui.set_video_minimap_image(slint::Image::default());
+}
+
+fn sync_video_view(ui: &MainWindow, renderer: &Rc<RefCell<render::Renderer>>) {
+    let (percent, geometry) = {
+        let render = renderer.borrow();
+        let pass = render.video_pass();
+        (pass.viewport_percent(), pass.viewport_geometry())
+    };
+    ui.set_video_zoom_percent(percent);
+    if let Some(geometry) = geometry {
+        let rect = geometry.visible;
+        ui.set_video_minimap_x(rect.x0);
+        ui.set_video_minimap_y(rect.y0);
+        ui.set_video_minimap_w(rect.x1 - rect.x0);
+        ui.set_video_minimap_h(rect.y1 - rect.y0);
+    }
+}
+
+fn sync_video_trim(ui: &MainWindow, trim: &video_tools::VideoTrimSelection) {
+    let duration = trim.duration_us().unwrap_or(0);
+    let (a, b) = trim.range().unwrap_or((0, 0));
+    tracing::debug!(target: "video", "video trim state start_us={a} end_us={b} duration_us={duration} grips={} repeat={}", trim.grips_visible(), trim.loop_enabled());
+    let ratio = |us: u64| {
+        if duration == 0 {
+            0.0
+        } else {
+            (us as f64 / duration as f64) as f32
+        }
+    };
+    let time = |us: u64| format!("{}.{:03}", fmt_time(us), (us / 1000) % 1000);
+    ui.set_video_trim_available(duration > 0);
+    ui.set_video_trim_visible(trim.grips_visible());
+    ui.set_video_trim_active(trim.active());
+    ui.set_video_trim_non_full(trim.is_non_full());
+    ui.set_video_trim_start(ratio(a));
+    ui.set_video_trim_end(ratio(b));
+    ui.set_video_trim_start_text(time(a).into());
+    ui.set_video_trim_end_text(time(b).into());
+    ui.set_video_trim_length_text(time(b.saturating_sub(a)).into());
+    ui.set_video_trim_loop(trim.loop_enabled());
+    ui.set_video_export_highlight(
+        ui.get_has_video() && duration > 0 && (trim.is_non_full() || ui.get_video_edited()),
+    );
+}
+
+fn seek_video_trim(
+    ui: &MainWindow,
+    trim: &Rc<RefCell<video_tools::VideoTrimSelection>>,
+    renderer: &Rc<RefCell<render::Renderer>>,
+    player: &Rc<RefCell<player::Player>>,
+    target: u64,
+) {
+    let result = player.borrow_mut().seek(target);
+    if let Err(error) = result {
+        trim.borrow_mut().set_loop_enabled(false);
+        sync_video_trim(ui, &trim.borrow());
+        ui.set_status_text(format!("A/B: {error}").into());
+        return;
+    }
+    {
+        let mut render = renderer.borrow_mut();
+        render.video_pass_mut().on_seek();
+        render.video_pass_mut().on_sub_seek();
+    }
+    tracing::debug!(target: "video", "video trim seek target_us={target}");
+    clear_video_minimap(ui);
+    ui.set_subtitle_text(Default::default());
+    ui.set_position_sec(target as f32 / 1e6);
+    ui.set_position_text(fmt_time(target).into());
+    ui.window().request_redraw();
+}
+
+fn video_has_export_edits(edits: &VideoEdits) -> bool {
+    let mut export_edits = edits.clone();
+    export_edits.view = Default::default();
+    !export_edits.is_neutral()
+}
+
 fn sync_video_edits(
     ui: &MainWindow,
     renderer: &Rc<RefCell<render::Renderer>>,
@@ -445,18 +545,34 @@ fn sync_video_edits(
     } else {
         edits.clone()
     };
-    renderer
-        .borrow_mut()
-        .video_pass_mut()
-        .set_edits(render_edits);
-    ui.set_video_edited(!edits.is_neutral());
+    let changed_context = {
+        let mut render = renderer.borrow_mut();
+        let pass = render.video_pass_mut();
+        let before = pass.minimap_key();
+        pass.set_viewport_suspended(ui.get_video_crop_open());
+        pass.set_edits(render_edits);
+        match (before, pass.minimap_key()) {
+            (Some(old), Some(new)) => !old.same_context(&new),
+            (None, None) => false,
+            _ => true,
+        }
+    };
+    if changed_context {
+        clear_video_minimap(ui);
+    }
+    let edited = video_has_export_edits(&edits);
+    ui.set_video_edited(edited);
+    ui.set_video_export_highlight(
+        ui.get_has_video()
+            && ui.get_video_trim_available()
+            && (ui.get_video_trim_non_full() || edited),
+    );
     ui.set_video_geo_active(
         edits.quarter_turns != 0
             || edits.flip_h
             || edits.flip_v
             || edits.crop.is_some()
-            || edits.aspect != video_tools::AspectMode::Auto
-            || edits.view != Default::default(),
+            || edits.aspect != video_tools::AspectMode::Auto,
     );
     let h = history.borrow();
     ui.set_video_can_undo(h.can_undo());
@@ -465,7 +581,7 @@ fn sync_video_edits(
     ui.set_video_flip_h(edits.flip_h);
     ui.set_video_flip_v(edits.flip_v);
     ui.set_video_aspect(edits.aspect.index());
-    ui.set_video_zoom_percent(edits.view.percent());
+    sync_video_view(ui, renderer);
     let (vals, texts) = video_color_models(&edits);
     ui.set_video_color_values(slint::ModelRc::new(slint::VecModel::from(vals)));
     ui.set_video_color_texts(slint::ModelRc::new(slint::VecModel::from(texts)));
@@ -1060,6 +1176,7 @@ fn fail_video(
         .set_media_mode(render::ActiveMediaMode::Empty);
     ui.set_media_mode(0);
     ui.set_has_video(false);
+    sync_video_trim(ui, &video_tools::VideoTrimSelection::default());
     ui.set_has_audio(false);
     ui.set_playing(false);
     ui.set_subtitle_text(Default::default());
@@ -1069,6 +1186,7 @@ fn fail_video(
     ui.set_position_text("0:00".into());
     ui.set_duration_sec(0.0);
     ui.set_duration_text("0:00".into());
+    ui.set_video_zoom_open(false);
     ui.set_video_crop_open(false);
     ui.set_video_speed_open(false);
     ui.set_video_geo_open(false);
@@ -1096,27 +1214,25 @@ fn report_video_error(
     }
 }
 
-// Incomplete pairs are inert. Reject sub-tick loops that would repeatedly
-// invalidate queued audio and video before the decoder can make progress.
-fn video_loop_target(a: Option<u64>, b: Option<u64>, position: u64) -> Option<u64> {
-    let (a, b) = (a?, b?);
-    (b.saturating_sub(a) >= 100_000 && position >= b).then_some(a)
-}
-
 #[test]
-fn segment_restarts_at_exact_media_time_only_after_valid_b() {
-    let a = Some(8_000_000_001);
-    let b = Some(8_000_100_001);
-    assert_eq!(video_loop_target(a, None, u64::MAX), None);
-    assert_eq!(video_loop_target(None, b, u64::MAX), None);
-    assert_eq!(video_loop_target(b, a, u64::MAX), None);
-    assert_eq!(video_loop_target(a, a, u64::MAX), None);
-    assert_eq!(video_loop_target(a, Some(8_000_100_000), u64::MAX), None);
-    assert_eq!(video_loop_target(a, b, 8_000_100_000), None);
-    assert_eq!(video_loop_target(a, b, 8_000_100_001), a);
-    assert_eq!(video_loop_target(a, b, u64::MAX), a);
+fn timeline_selection_hides_without_erasing_and_resets_only_at_source_boundary() {
+    let mut trim = video_tools::VideoTrimSelection::default();
+    trim.reset_for_source(Some(1_000_001));
+    trim.reveal_grips();
+    trim.set_start_us(200_001);
+    trim.set_end_us(900_001);
+    trim.set_loop_enabled(true);
+    trim.toggle_grips();
+    assert_eq!(trim.range(), Some((200_001, 900_001)));
+    assert!(trim.active());
+    assert!(trim.loop_enabled());
+    assert_eq!(trim.loop_target(900_000), None);
+    assert_eq!(trim.loop_target(900_001), Some(200_001));
+    trim.reset_for_source(Some(2_000_000));
+    assert_eq!(trim.range(), Some((0, 2_000_000)));
+    assert!(!trim.active());
+    assert!(!trim.loop_enabled());
 }
-
 /// Один тик таймера видео (Repeating, 8 мс): субтитры, петля A <-> B,
 /// HUD-таймлайн (~30 Гц) и запрос перерисовки, когда кадр «на время»
 /// ([`render::video_pass::VideoPass::redraw_delay`]).
@@ -1125,17 +1241,62 @@ fn segment_restarts_at_exact_media_time_only_after_valid_b() {
 /// SingleShot-цепочки давала дыры в BeforeRendering до 0.5-0.7 с. На
 /// паузе/конце `redraw_delay` возвращает `None` - redraw не запрашивается,
 /// а таймер останавливается (энергосбережение; шаг видео держит его сам).
+fn effective_repeat(saved: router::RepeatMode, trim_active: bool) -> router::RepeatMode {
+    if trim_active {
+        router::RepeatMode::Off
+    } else {
+        saved
+    }
+}
+
+fn next_after_eof(playlist: &mut router::Playlist, trim_active: bool) -> Option<router::MediaFile> {
+    let saved = playlist.repeat_mode();
+    playlist.set_repeat_mode(effective_repeat(saved, trim_active));
+    let next = playlist.on_track_ended().cloned();
+    // Only the single synchronous EOF decision uses the effective setting:
+    // keep the preference and navigation state for subsequent ordinary playback.
+    playlist.set_repeat_mode(saved);
+    next
+}
+
+#[test]
+fn trim_repeat_off_never_wraps_or_restarts_but_preserves_saved_mode() {
+    use router::{MediaFile, MediaKind, Playlist, RepeatMode};
+    let files = vec![
+        MediaFile {
+            path: PathBuf::from("a.mp4"),
+            kind: MediaKind::Video,
+        },
+        MediaFile {
+            path: PathBuf::from("b.mp4"),
+            kind: MediaKind::Video,
+        },
+    ];
+    for saved in [RepeatMode::Track, RepeatMode::All] {
+        let mut list = Playlist::selected(files.clone(), 0);
+        list.set_repeat_mode(saved);
+        assert_eq!(
+            next_after_eof(&mut list, true).unwrap().path,
+            Path::new("b.mp4")
+        );
+        assert!(next_after_eof(&mut list, true).is_none());
+        assert_eq!(list.repeat_mode(), saved);
+        assert_eq!(effective_repeat(saved, false), saved);
+    }
+}
+
 fn video_tick(
     renderer: &Rc<RefCell<render::Renderer>>,
     player: &Rc<RefCell<player::Player>>,
     weak: &slint::Weak<MainWindow>,
     hud_last: &Rc<Cell<Option<Instant>>>,
-    vloop_a: &Rc<Cell<Option<u64>>>,
-    vloop_b: &Rc<Cell<Option<u64>>>,
+    trim: &Rc<RefCell<video_tools::VideoTrimSelection>>,
     timer: &Rc<slint::Timer>,
 ) {
     let Some(ui) = weak.upgrade() else { return };
     if report_video_error(player, renderer, &ui) {
+        trim.borrow_mut().reset_for_source(None);
+        sync_video_trim(&ui, &trim.borrow());
         timer.stop();
         return;
     }
@@ -1168,27 +1329,13 @@ fn video_tick(
     // Петля A <-> B на видео: достижение B -> перемотка на A (сброс
     // Instant-часов и трека субтитров — как обычный seek). Аудио следует
     // за тем же seek'ом (единый demux-поток), кольцо осушается.
+    let pos = player.borrow().position_us().unwrap_or_default();
+    let target = trim.borrow().loop_target(pos);
     if ui.get_has_video()
         && ui.get_playing()
-        && vloop_a.get().is_some()
-        && vloop_b.get().is_some()
-        && let Some(a_us) = video_loop_target(vloop_a.get(), vloop_b.get(), {
-            let pos = player.borrow().position_us();
-            pos.unwrap_or_default()
-        })
+        && let Some(target) = target
     {
-        tracing::debug!(target: "video", a_us, "A/B loop");
-        let a_sec = a_us as f32 / 1.0e6;
-        if let Err(error) = player.borrow_mut().seek(a_us) {
-            ui.set_status_text(format!("A/B: {error}").into());
-            ui.invoke_video_reset_loop();
-            return;
-        }
-        renderer.borrow_mut().video_pass_mut().on_seek();
-        renderer.borrow_mut().video_pass_mut().on_sub_seek();
-        ui.set_position_sec(a_sec);
-        ui.set_position_text(fmt_time(a_us).into());
-        ui.window().request_redraw();
+        seek_video_trim(&ui, trim, renderer, player, target);
     }
     // HUD-таймлайн при активном видео: ~30 Гц (аудио-poll даёт лишь ~12 Гц -
     // бегунок прогресса прыгал рывками).
@@ -1241,6 +1388,7 @@ fn video_tick(
 enum LeaveImage {
     Open(PathBuf, router::MediaKind),
     Step(isize),
+    TiffPage(i32),
     Track(isize),
     Pick(usize, PathBuf),
     Queue(Rc<router::Playlist>),
@@ -1265,6 +1413,41 @@ impl LeaveImage {
             _ => false,
         }
     }
+}
+
+fn decode_poll_needed(current: u64, pending: Option<u64>, tiff_pending: bool) -> bool {
+    pending == Some(current) || tiff_pending
+}
+
+fn upgrade_is_current(request: u64, current: u64, tiff_pending: bool) -> bool {
+    request == current && !tiff_pending
+}
+
+#[test]
+fn explicit_page_outlives_empty_generic_decode_slot_and_blocks_stale_upgrades() {
+    assert!(decode_poll_needed(7, None, true));
+    assert!(!decode_poll_needed(7, Some(6), false));
+    assert!(decode_poll_needed(7, Some(7), false));
+    assert!(!upgrade_is_current(6, 7, false));
+    assert!(!upgrade_is_current(7, 7, true));
+    assert!(upgrade_is_current(7, 7, false));
+}
+
+fn tiff_step(index: u32, count: u32, step: i32) -> Option<u32> {
+    if count <= 1 || !matches!(step, -1 | 1) {
+        return None;
+    }
+    index.checked_add_signed(step).filter(|&next| next < count)
+}
+
+#[test]
+fn tiff_navigation_cannot_wrap_or_skip() {
+    assert_eq!(tiff_step(0, 3, -1), None);
+    assert_eq!(tiff_step(0, 3, 1), Some(1));
+    assert_eq!(tiff_step(2, 3, -1), Some(1));
+    assert_eq!(tiff_step(2, 3, 1), None);
+    assert_eq!(tiff_step(0, 3, 2), None);
+    assert_eq!(tiff_step(0, 1, 1), None);
 }
 
 #[test]
@@ -1672,15 +1855,26 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     // Таймер и воркер бесшовного апгрейда экранного прокси (≤2560px) до полного разрешения.
     // Если пользователь задержался на фото ≥150 мс (или приблизил зумом / включил инструмент),
     // в фоне декодируется оригинал и подменяет текстуры без сброса зума/пана/кропа.
+    let tiff_pending = Rc::new(RefCell::new(
+        None::<(u64, PathBuf, u32, files::FileVersion)>,
+    ));
     let (upgrade_tx, upgrade_rx) = crossbeam_channel::bounded(2);
-    let (upgrade_jobs, requests) = crossbeam_channel::bounded::<(u64, PathBuf)>(1);
+    let (upgrade_jobs, requests) =
+        crossbeam_channel::bounded::<(u64, PathBuf, u32, Option<files::FileVersion>)>(1);
     let cancel_upgrade = requests.clone();
     std::thread::spawn(move || {
-        while let Ok((id, path)) = requests.recv() {
-            if upgrade_tx
-                .send((id, render::image_pass::decode_image_file(&path)))
-                .is_err()
-            {
+        while let Ok((id, path, page, version)) = requests.recv() {
+            let result = (|| {
+                if let Some(version) = version {
+                    version.verify(&path)?;
+                }
+                let image = render::image_pass::decode_image_file_page(&path, page)?;
+                if let Some(version) = version {
+                    version.verify(&path)?;
+                }
+                Ok::<_, anyhow::Error>(image)
+            })();
+            if upgrade_tx.send((id, result)).is_err() {
                 break;
             }
         }
@@ -1692,18 +1886,33 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let renderer = Rc::clone(&renderer);
         let start_poll_slot = Rc::clone(&start_poll_slot);
         let generation = Arc::clone(&image_generation);
+        let tiff_pending = Rc::clone(&tiff_pending);
         Rc::new(move |delay_ms: u64| {
-            let path = match renderer.borrow().image_pass().active_image() {
-                Some(img) if img.is_proxy && img.format != "PREVIEW" => PathBuf::from(&img.path),
+            if tiff_pending.borrow().is_some() {
+                return;
+            }
+            let (path, page, version) = match renderer.borrow().image_pass().active_image() {
+                Some(img) if img.is_proxy && img.format != "PREVIEW" => {
+                    (PathBuf::from(&img.path), img.page_index(), img.file_version)
+                }
                 _ => return,
             };
             let id = generation.load(Ordering::Acquire);
             let tx = upgrade_jobs.clone();
             let cancel = cancel_upgrade.clone();
             let start_poll_slot = Rc::clone(&start_poll_slot);
+            let generation = Arc::clone(&generation);
+            let tiff_pending = Rc::clone(&tiff_pending);
             let do_upgrade = move || {
+                if !upgrade_is_current(
+                    id,
+                    generation.load(Ordering::Acquire),
+                    tiff_pending.borrow().is_some(),
+                ) {
+                    return;
+                }
                 let _ = cancel.try_recv();
-                if tx.try_send((id, path.clone())).is_ok()
+                if tx.try_send((id, path.clone(), page, version)).is_ok()
                     && let Some(sp) = start_poll_slot.borrow().as_ref()
                 {
                     sp();
@@ -1745,73 +1954,87 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let nav_prof = Rc::clone(&nav_profile);
         let schedule_upgrade = Rc::clone(&schedule_upgrade);
         let upgrade_timer = Rc::clone(&upgrade_timer);
-        Rc::new(move |gen_id: u64, img: render::image_pass::DecodedImage| {
-            if gen_id > 0 {
-                last_shown_gen.store(gen_id, Ordering::SeqCst);
-            }
-            if let Some(prof) = nav_prof.borrow_mut().as_mut()
-                && prof.path.file_name() == Path::new(&img.path).file_name()
-            {
-                prof.decode_ms = img.decode_duration.map(|d| d.as_secs_f64() * 1000.0);
-                prof.bg_thumb_ms = img.bg_thumb_duration.map(|d| d.as_secs_f64() * 1000.0);
-            }
-            let Some(ui) = ui.upgrade() else { return };
-            previous.borrow_mut().take();
-            let is_cover = img.path == "cover-art";
-            let animated = !is_cover && img.meta.animation_delay.is_some();
-            let is_proxy = img.is_proxy;
-            if is_cover {
-                let rgba = match img.pixels.as_ref() {
-                    render::image_edit::Pixels::U8(v) => std::borrow::Cow::Borrowed(v.as_slice()),
-                    other => std::borrow::Cow::Owned(other.to_rgba8()),
-                };
-                let pixel_buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-                    &rgba, img.width, img.height,
-                );
-                ui.set_audio_cover(slint::Image::from_rgba8(pixel_buf));
-                ui.set_audio_has_cover(true);
-            } else {
-                ui.set_media_mode(1);
-                ui.set_has_image(true);
-                ui.set_has_audio(false);
-                ui.set_has_video(false);
-                *current_media.borrow_mut() =
-                    Some((PathBuf::from(&img.path), router::MediaKind::Image));
-                profile.opened(&ui, Path::new(&img.path), None, 0, false);
-                ui.set_file_title(img.path.clone().into());
-            }
-            ui.set_status_text(String::new().into());
-            renderer.borrow_mut().image_pass_mut().set_decoded(img);
-            if animated {
-                ui.invoke_animation_source(true);
-            }
-            if !is_cover {
-                editor.borrow_mut().on_image_loaded();
-                spawn_prefetch(&prefetch_cache, &playlist, &current_media, &first_frame);
-                log_vm_rss("кадр загружен");
-                if is_proxy {
-                    schedule_upgrade(150);
-                } else {
-                    upgrade_timer.stop();
+        Rc::new(
+            move |gen_id: u64, img: render::image_pass::DecodedImage, page_navigation: bool| {
+                if gen_id > 0 {
+                    last_shown_gen.store(gen_id, Ordering::SeqCst);
                 }
-            }
-            if !is_cover && let Some(spec) = diag_edit_spec.as_deref() {
-                editor.borrow_mut().apply_diag_edits(spec);
-            }
-            if diag.get() && !is_cover {
-                diag.set(false);
-                refresh_info_panel(
-                    &ui,
-                    &renderer,
-                    &player,
-                    &current_media,
-                    &audio_info,
-                    &gps_slot,
-                );
-                ui.set_info_open(true);
-            }
-            ui.window().request_redraw();
-        })
+                if let Some(prof) = nav_prof.borrow_mut().as_mut()
+                    && prof.path.file_name() == Path::new(&img.path).file_name()
+                {
+                    prof.decode_ms = img.decode_duration.map(|d| d.as_secs_f64() * 1000.0);
+                    prof.bg_thumb_ms = img.bg_thumb_duration.map(|d| d.as_secs_f64() * 1000.0);
+                }
+                let Some(ui) = ui.upgrade() else { return };
+                previous.borrow_mut().take();
+                let is_cover = img.path == "cover-art";
+                let animated = !is_cover && img.meta.animation_delay.is_some();
+                let is_proxy = img.is_proxy;
+
+                if !is_cover {
+                    let tiff = img.meta.tiff_page.filter(|p| p.count > 1);
+                    ui.set_tiff_page_index(tiff.map_or(0, |p| p.index as i32));
+                    ui.set_tiff_page_count(tiff.map_or(0, |p| p.count as i32));
+                }
+                if is_cover {
+                    let rgba = match img.pixels.as_ref() {
+                        render::image_edit::Pixels::U8(v) => {
+                            std::borrow::Cow::Borrowed(v.as_slice())
+                        }
+                        other => std::borrow::Cow::Owned(other.to_rgba8()),
+                    };
+                    let pixel_buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                        &rgba, img.width, img.height,
+                    );
+                    ui.set_audio_cover(slint::Image::from_rgba8(pixel_buf));
+                    ui.set_audio_has_cover(true);
+                } else {
+                    ui.set_media_mode(1);
+                    ui.set_has_image(true);
+                    ui.set_has_audio(false);
+                    ui.set_has_video(false);
+                    *current_media.borrow_mut() =
+                        Some((PathBuf::from(&img.path), router::MediaKind::Image));
+                    if !page_navigation {
+                        profile.opened(&ui, Path::new(&img.path), None, 0, false);
+                    }
+                    ui.set_file_title(img.path.clone().into());
+                }
+                ui.set_status_text(String::new().into());
+                renderer.borrow_mut().image_pass_mut().set_decoded(img);
+                if animated {
+                    ui.invoke_animation_source(true);
+                }
+                if !is_cover {
+                    editor.borrow_mut().on_image_loaded();
+                    if !page_navigation {
+                        spawn_prefetch(&prefetch_cache, &playlist, &current_media, &first_frame);
+                    }
+                    log_vm_rss("кадр загружен");
+                    if is_proxy {
+                        schedule_upgrade(150);
+                    } else {
+                        upgrade_timer.stop();
+                    }
+                }
+                if !is_cover && let Some(spec) = diag_edit_spec.as_deref() {
+                    editor.borrow_mut().apply_diag_edits(spec);
+                }
+                if diag.get() && !is_cover {
+                    diag.set(false);
+                    refresh_info_panel(
+                        &ui,
+                        &renderer,
+                        &player,
+                        &current_media,
+                        &audio_info,
+                        &gps_slot,
+                    );
+                    ui.set_info_open(true);
+                }
+                ui.window().request_redraw();
+            },
+        )
     };
 
     let poll = {
@@ -1823,6 +2046,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let previous = previous_image.clone();
         let scan = spawn_playlist_scan.clone();
         let editor = Rc::clone(&editor);
+        let tiff_pending = Rc::clone(&tiff_pending);
         let upgrade_rx = upgrade_rx.clone();
         move || {
             let Some(ui) = poll_ui.upgrade() else { return };
@@ -1867,19 +2091,46 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 );
             }
 
+            if tiff_pending
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| p.0 != poll_generation.load(Ordering::Acquire))
+            {
+                tiff_pending.borrow_mut().take();
+                ui.set_tiff_page_busy(false);
+            }
             while let Ok((gen_id, result)) = decode_rx.try_recv() {
                 if gen_id != poll_generation.load(Ordering::Acquire) {
                     continue;
                 }
                 pending.set(None);
+                let page = tiff_pending.borrow_mut().take();
+                if let Some((_, path, index, version)) = page {
+                    match result {
+                        Ok(img)
+                            if Path::new(&img.path) == path
+                                && img.page_index() == index
+                                && img.file_version == Some(version) =>
+                        {
+                            apply(gen_id, img, true);
+                        }
+                        Ok(_) => ui.set_status_text("TIFF page source changed".into()),
+                        Err(err) => ui.set_status_text(format!("TIFF: {err}").into()),
+                    }
+                    ui.set_tiff_page_busy(false);
+                    continue;
+                }
                 match result {
                     Ok(img) => {
-                        apply(gen_id, img);
+                        apply(gen_id, img, false);
                     }
                     Err(err) => {
                         ui.set_rename_open(false);
                         ui.set_overwrite_open(false);
                         if let Some(snapshot) = previous.borrow_mut().take() {
+                            let tiff = snapshot.img.meta.tiff_page.filter(|p| p.count > 1);
+                            ui.set_tiff_page_index(tiff.map_or(0, |p| p.index as i32));
+                            ui.set_tiff_page_count(tiff.map_or(0, |p| p.count as i32));
                             let path = PathBuf::from(&snapshot.img.path);
                             ui.set_file_title(snapshot.img.path.as_str().into());
                             *poll_current_media.borrow_mut() =
@@ -1893,6 +2144,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                             scan(path);
                             ui.window().request_redraw();
                         } else if ui.get_media_mode() == 1 {
+                            ui.set_tiff_page_index(0);
+                            ui.set_tiff_page_count(0);
                             poll_renderer.borrow_mut().clear_image();
                             *poll_current_media.borrow_mut() = None;
                             ui.set_media_mode(0);
@@ -1908,10 +2161,17 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 if id != poll_generation.load(Ordering::Acquire) {
                     continue;
                 }
+                if tiff_pending.borrow().is_some() {
+                    continue;
+                }
                 pending.set(None);
                 let Ok(full_img) = result else { continue };
                 let pass = poll_renderer.borrow();
-                let is_current = pass.image_pass().active_path() == Some(&full_img.path);
+                let is_current = pass.image_pass().active_image().is_some_and(|img| {
+                    img.path == full_img.path
+                        && img.page_index() == full_img.page_index()
+                        && img.file_version == full_img.file_version
+                });
                 let is_proxy = pass.image_pass().is_proxy();
                 drop(pass);
                 if is_current && is_proxy {
@@ -1942,8 +2202,11 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             }
 
             // Статика: задач нет и результаты забраны - таймер не нужен.
-            if pending.get() != Some(poll_generation.load(Ordering::Acquire))
-                && decode_rx.is_empty()
+            if !decode_poll_needed(
+                poll_generation.load(Ordering::Acquire),
+                pending.get(),
+                tiff_pending.borrow().is_some(),
+            ) && decode_rx.is_empty()
                 && upgrade_rx.is_empty()
                 && (!playlist_pending.get() || ui.get_media_mode() == 2)
             {
@@ -2029,13 +2292,18 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let apply_image = Rc::clone(&apply_image);
         let image_generation = Arc::clone(&image_generation);
         let spawn_decode = Rc::clone(&spawn_decode);
+        let tiff_pending = Rc::clone(&tiff_pending);
         let repeat_timer = Rc::clone(&repeat_timer);
         let ui = ui.as_weak();
         Rc::new(move |path: PathBuf, is_rapid: bool| {
             let t0 = Instant::now();
             let t_ui0 = Instant::now();
             image_generation.fetch_add(1, Ordering::SeqCst);
+            tiff_pending.borrow_mut().take();
             if let Some(ui) = ui.upgrade() {
+                ui.set_tiff_page_busy(false);
+                ui.set_tiff_page_count(0);
+                ui.set_tiff_page_index(0);
                 ui.invoke_animation_source(false);
             }
             upgrade.stop();
@@ -2088,7 +2356,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             if let Some(img) = cached_img {
                 repeat_timer.stop();
                 let gen_id = image_generation.fetch_add(1, Ordering::SeqCst) + 1;
-                apply_image(gen_id, img);
+                apply_image(gen_id, img, false);
                 return;
             }
 
@@ -2201,6 +2469,42 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             true
         })
     };
+    ui.on_tiff_page_step({
+        let renderer = Rc::clone(&renderer);
+        let pending = Rc::clone(&tiff_pending);
+        let can_leave = Rc::clone(&can_leave);
+        let start_poll = start_poll.clone();
+        let mailbox = Arc::clone(&image_mailbox);
+        let weak = ui.as_weak();
+        move |step| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_media_mode() != 1
+                || ui.get_tiff_page_busy()
+                || !matches!(step, -1 | 1)
+                || !can_leave(LeaveImage::TiffPage(step))
+            {
+                return;
+            }
+            let render = renderer.borrow();
+            let Some(img) = render.image_pass().active_image() else {
+                return;
+            };
+            let Some(page) = img.meta.tiff_page else {
+                return;
+            };
+            let Some(index) = tiff_step(page.index, page.count, step) else {
+                return;
+            };
+            let Some(version) = img.file_version else {
+                return;
+            };
+            let path = PathBuf::from(&img.path);
+            let generation = mailbox.submit_page(path.clone(), index, version);
+            *pending.borrow_mut() = Some((generation, path, index, version));
+            ui.set_tiff_page_busy(true);
+            start_poll();
+        }
+    });
     let nav_image: Rc<dyn Fn(isize)> = {
         let can_leave = Rc::clone(&can_leave);
         let playlist = Rc::clone(&playlist);
@@ -2264,6 +2568,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     let export_cancel_flag = Rc::new(RefCell::new(None::<Arc<AtomicBool>>));
     let loop_a: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
     let loop_b: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
+    let video_trim = Rc::new(RefCell::new(video_tools::VideoTrimSelection::default()));
     let hud_hide_timer = Rc::new(slint::Timer::default());
     // Таймер перерисовки видео: живёт только пока видео играет (энергия -
     // AGENT.md, инвариант про постоянные таймеры). Стабильный Repeating-тик
@@ -2290,6 +2595,116 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     let video_crop_drag: Rc<RefCell<Option<VideoCropDrag>>> = Rc::new(RefCell::new(None));
     // Пресет пропорций кропа (0 — свободно).
     let video_crop_ratio: Rc<Cell<i32>> = Rc::new(Cell::new(0));
+
+    // Only one retained frame may be outstanding. UI polling is scoped to the open popup.
+    {
+        use render::video_pass::{MinimapCapture, MinimapKey};
+        let (jobs, requests) = crossbeam_channel::bounded::<(u64, MinimapCapture)>(1);
+        let (results, done) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            while let Ok((epoch, capture)) = requests.recv() {
+                let pixels = media::snapshot::render_minimap_rgba(&capture);
+                if results.send((epoch, capture.key, pixels)).is_err() {
+                    break;
+                }
+            }
+        });
+        let epoch = Rc::new(Cell::new(0u64));
+        let inflight = Rc::new(Cell::new(false));
+        let last_attempt = Rc::new(RefCell::new(None::<MinimapKey>));
+        let displayed = Rc::new(RefCell::new(None::<MinimapKey>));
+        let timer = Rc::new(slint::Timer::default());
+        let tick = {
+            let weak = ui.as_weak();
+            let renderer = Rc::clone(&renderer);
+            let epoch = Rc::clone(&epoch);
+            let inflight = Rc::clone(&inflight);
+            let last_attempt = Rc::clone(&last_attempt);
+            let displayed = Rc::clone(&displayed);
+            Rc::new(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                if !ui.get_video_zoom_open() || ui.get_media_mode() != 3 || ui.get_video_crop_open()
+                {
+                    return;
+                }
+                let (key, geometry) = {
+                    let render = renderer.borrow();
+                    let pass = render.video_pass();
+                    (pass.minimap_key(), pass.viewport_geometry())
+                };
+                if displayed.borrow().is_some() && ui.get_video_minimap_image().size().width == 0 {
+                    displayed.borrow_mut().take();
+                    last_attempt.borrow_mut().take();
+                    epoch.set(epoch.get().wrapping_add(1));
+                }
+                if displayed.borrow().as_ref().is_some_and(|old| {
+                    !key.as_ref().is_some_and(|current| {
+                        if ui.get_playing() {
+                            current.same_context(old)
+                        } else {
+                            current == old
+                        }
+                    })
+                }) {
+                    displayed.borrow_mut().take();
+                    clear_video_minimap(&ui);
+                }
+                if let Ok((answer_epoch, answer_key, pixels)) = done.try_recv() {
+                    inflight.set(false);
+                    if key.as_ref().is_some_and(|current| {
+                        minimap_result_current(
+                            answer_epoch,
+                            epoch.get(),
+                            ui.get_playing(),
+                            current.same_context(&answer_key),
+                            current == &answer_key,
+                        )
+                    }) {
+                        if let Ok((rgba, width, height)) = pixels {
+                            let buffer =
+                                slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                                    &rgba, width, height,
+                                );
+                            ui.set_video_minimap_image(slint::Image::from_rgba8(buffer));
+                            *displayed.borrow_mut() = Some(answer_key);
+                        } else {
+                            displayed.borrow_mut().take();
+                            clear_video_minimap(&ui);
+                        }
+                    }
+                }
+                sync_video_view(&ui, &renderer);
+                ui.set_video_minimap_valid(geometry.is_some() && displayed.borrow().is_some());
+                let fresh_key = key.filter(|key| last_attempt.borrow().as_ref() != Some(key));
+                if !inflight.get()
+                    && let Some(key) = fresh_key
+                    && let Some(capture) = renderer.borrow().video_pass().minimap_capture()
+                    && jobs.try_send((epoch.get(), capture)).is_ok()
+                {
+                    inflight.set(true);
+                    *last_attempt.borrow_mut() = Some(key);
+                }
+            })
+        };
+        let weak = ui.as_weak();
+        ui.on_video_zoom_open_changed(move |open| {
+            let Some(ui) = weak.upgrade() else { return };
+            epoch.set(epoch.get().wrapping_add(1));
+            last_attempt.borrow_mut().take();
+            displayed.borrow_mut().take();
+            clear_video_minimap(&ui);
+            timer.stop();
+            if open {
+                let tick = Rc::clone(&tick);
+                tick();
+                timer.start(
+                    slint::TimerMode::Repeated,
+                    Duration::from_millis(300),
+                    move || tick(),
+                );
+            }
+        });
+    }
 
     // ---- Этап 3: контроллеры просмотра ----
     // Примитивы (кэши, каналы, aux-таймер) объявлены выше - до poll-цикла.
@@ -2495,15 +2910,13 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let player = Rc::clone(&player);
         let weak = ui.as_weak();
         let hud_last = Rc::new(Cell::new(None::<Instant>));
-        let vloop_a = Rc::clone(&loop_a);
-        let vloop_b = Rc::clone(&loop_b);
+        let video_trim = Rc::clone(&video_trim);
         Rc::new(move || {
             let renderer = Rc::clone(&renderer);
             let player = Rc::clone(&player);
             let weak = weak.clone();
             let hud_last = Rc::clone(&hud_last);
-            let vloop_a = Rc::clone(&vloop_a);
-            let vloop_b = Rc::clone(&vloop_b);
+            let video_trim = Rc::clone(&video_trim);
             let tick_timer = Rc::clone(&timer);
             let tick = move || {
                 video_tick(
@@ -2511,8 +2924,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     &player,
                     &weak,
                     &hud_last,
-                    &vloop_a,
-                    &vloop_b,
+                    &video_trim,
                     &tick_timer,
                 )
             };
@@ -2587,6 +2999,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let can_leave = Rc::clone(&can_leave);
         let history = Rc::clone(&audio_edit_history);
         let generation = Arc::clone(&image_generation);
+        let tiff_pending = Rc::clone(&tiff_pending);
         let repeat = Rc::clone(&repeat_timer);
         let upgrade = Rc::clone(&upgrade_timer);
         let editor = Rc::clone(&editor);
@@ -2613,6 +3026,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let track_meta_pending = Rc::clone(&track_meta_pending);
         let track_jobs = track_jobs_tx.clone();
         let start_aux = Rc::clone(&start_aux);
+        let video_trim = Rc::clone(&video_trim);
         let video_history = Rc::clone(&video_history);
         let video_crop_editing = Rc::clone(&video_crop_editing);
         let video_crop_drag = Rc::clone(&video_crop_drag);
@@ -2635,11 +3049,19 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 return;
             }
             profile.checkpoint(player.borrow().position_us());
+            video_trim.borrow_mut().reset_for_source(None);
+            sync_video_trim(&ui, &video_trim.borrow());
             pending.set(kind == Some(router::MediaKind::Audio));
             generation.fetch_add(1, Ordering::SeqCst);
+            tiff_pending.borrow_mut().take();
+            ui.set_tiff_page_busy(false);
+            ui.set_tiff_page_count(0);
+            ui.set_tiff_page_index(0);
             ui.invoke_animation_source(false);
             audio::waveform::cancel_waveform();
             *history.borrow_mut() = Default::default();
+            ui.set_video_zoom_open(false);
+            ui.set_video_zoom_percent(100);
             ui.set_settings_open(false);
             ui.set_audio_eq_open(false);
             ui.set_audio_speed_open(false);
@@ -2887,6 +3309,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         Ok(info) => {
                             ui.set_has_audio(info.has_audio);
                             ui.set_has_video(true);
+                            video_trim.borrow_mut().reset_for_source(info.duration_us);
+                            sync_video_trim(&ui, &video_trim.borrow());
                             attach_video(
                                 &ui,
                                 &player.borrow(),
@@ -3053,6 +3477,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         video_prefs.clone(),
         video_history.clone(),
         switching.clone(),
+        video_trim.clone(),
     );
     let reopen_video: Rc<dyn Fn()> = {
         let toast = show_toast.clone();
@@ -3060,6 +3485,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let renderer = Rc::clone(&renderer);
         let prefs = Rc::clone(&video_prefs);
         let history = Rc::clone(&video_history);
+        let video_trim = Rc::clone(&video_trim);
         let start = Rc::clone(&start_video_timer);
         let weak = ui.as_weak();
         let timer = switching;
@@ -3081,6 +3507,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let renderer = renderer.clone();
             let prefs = prefs.clone();
             let history = history.clone();
+            let video_trim = video_trim.clone();
             let start = start.clone();
             let weak = weak.clone();
             let next = next.clone();
@@ -3143,6 +3570,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                                         return;
                                     }
                                 };
+                                video_trim.borrow_mut().reset_for_source(info.duration_us);
+                                sync_video_trim(&ui, &video_trim.borrow());
                                 let seek = player.borrow_mut().seek(pos);
                                 if let Err(err) = seek {
                                     fail_video(&player, &renderer, &ui, err);
@@ -3166,6 +3595,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                                     pass.on_pause_changed(paused);
                                     pass.on_seek();
                                 }
+                                clear_video_minimap(&ui);
                                 sync_video_edits(&ui, &renderer, &history);
                                 tracing::info!(target: "video", pos, paused, audio = info.has_audio, stream = ?info.audio_index, sub = ?info.sub_index, "track switch");
                                 ui.set_status_text(Default::default());
@@ -3225,10 +3655,14 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let renderer = Rc::clone(&renderer);
         let ui = ui.as_weak();
         let open = Rc::clone(&open_resolved);
+        let video_trim = Rc::clone(&video_trim);
         Rc::new(move || {
             let Some(ui) = ui.upgrade() else { return };
             tracing::debug!(target: "app", items = playlist.borrow().len(), "трек закончился: авто-переключение");
-            if playlist.borrow().repeat_mode() == router::RepeatMode::Track {
+            let trim_active = player.borrow().has_video() && video_trim.borrow().active();
+            if effective_repeat(playlist.borrow().repeat_mode(), trim_active)
+                == router::RepeatMode::Track
+            {
                 ui.set_position_sec(0.0);
                 ui.set_position_text("0:00".into());
                 ui.set_playing(true);
@@ -3237,6 +3671,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     let mut renderer = renderer.borrow_mut();
                     renderer.video_pass_mut().on_seek();
                     renderer.video_pass_mut().on_sub_seek();
+                    clear_video_minimap(&ui);
                     ui.window().request_redraw();
                 }
                 return;
@@ -3246,7 +3681,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             // An automatic transition must not dismiss a form or change the
             // source behind a dialog. Explicit Play/Activate still works.
             let next_target = if !ui.get_source_dialog_open() && can_leave(LeaveImage::Track(1)) {
-                playlist.borrow_mut().on_track_ended().cloned()
+                next_after_eof(&mut playlist.borrow_mut(), trim_active)
             } else {
                 None
             };
@@ -3272,6 +3707,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         pass.on_pause_changed(true);
                         pass.on_seek();
                         pass.on_sub_seek();
+                        clear_video_minimap(&ui);
                     }
                     ui.set_subtitle_text(Default::default());
                     ui.set_position_sec(0.0);
@@ -3307,8 +3743,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let source = Rc::clone(&current_media);
         let removed = Rc::clone(&removed_tracks);
         let outputs = Rc::clone(&outputs);
-        let loop_a = Rc::clone(&loop_a);
-        let loop_b = Rc::clone(&loop_b);
+        let video_trim = Rc::clone(&video_trim);
         let ui = ui.as_weak();
         let player = Rc::clone(&player);
         let timer = Rc::clone(&audio_timer);
@@ -3408,6 +3843,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 }
             }
             if report_video_error(&player, &renderer, &ui) {
+                video_trim.borrow_mut().reset_for_source(None);
+                sync_video_trim(&ui, &video_trim.borrow());
                 timer.stop();
                 return;
             }
@@ -3424,7 +3861,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     let pos_us = p.position_us().unwrap_or(0);
                     if duration.is_none_or(|d| pos_us >= d)
                         && renderer.borrow().video_pass().playback_drained()
-                        && video_loop_target(loop_a.get(), loop_b.get(), pos_us).is_none()
+                        && video_trim.borrow().loop_target(pos_us).is_none()
                     {
                         drop(p);
                         ui.set_playing(false);
@@ -4072,6 +4509,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                             .invoke_activate(i as i32, p.to_string_lossy().as_ref().into()),
                         LeaveImage::Queue(list) => adopt_queue(list),
                         LeaveImage::Delete => ui.invoke_delete_file(),
+                        LeaveImage::TiffPage(step) => ui.invoke_tiff_page_step(step),
                         LeaveImage::Close => ui.invoke_close_requested(),
                         #[cfg(windows)]
                         LeaveImage::Restart => ui.global::<Options>().invoke_restart_verified(),
@@ -4524,6 +4962,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     let mut renderer = renderer.borrow_mut();
                     renderer.video_pass_mut().on_seek();
                     renderer.video_pass_mut().on_sub_seek();
+                    clear_video_minimap(&ui);
                 } else if !player.has_video()
                     && dur_us > 0
                     && pos >= dur_us
@@ -4638,6 +5077,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             // пересборка трека субтитров (дубли перемотанного диапазона).
             renderer.borrow_mut().video_pass_mut().on_seek();
             renderer.borrow_mut().video_pass_mut().on_sub_seek();
+            clear_video_minimap(&ui);
             if player.borrow().has_video() {
                 start_video_timer();
             }
@@ -4686,8 +5126,26 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let playlist = Rc::clone(&playlist);
         let weak = ui.as_weak();
         let profile = profile.clone();
+        let video_trim = Rc::clone(&video_trim);
+        let renderer = Rc::clone(&renderer);
+        let player = Rc::clone(&player);
+        let start = Rc::clone(&start_video_timer);
         ui.on_audio_toggle_repeat(move || {
             let Some(ui) = weak.upgrade() else { return };
+            if player.borrow().has_video() && video_trim.borrow().active() {
+                let target = {
+                    let mut trim = video_trim.borrow_mut();
+                    let enable = !trim.loop_enabled();
+                    trim.set_loop_enabled(enable);
+                    trim.outside_loop_target(player.borrow().position_us().unwrap_or(0))
+                };
+                sync_video_trim(&ui, &video_trim.borrow());
+                if let Some(target) = target {
+                    seek_video_trim(&ui, &video_trim, &renderer, &player, target);
+                    start();
+                }
+                return;
+            }
             let next_mode = playlist.borrow().repeat_mode().next();
             playlist.borrow_mut().set_repeat_mode(next_mode);
             let mode_int = match next_mode {
@@ -4824,12 +5282,53 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
 
     // ---- Видео-режим: скорость, петля, шаг, геометрия, кроп, цвет ----
     {
-        // Петля A <-> B: точки в общих ячейках (маркеры на таймлайне HUD);
-        // зацикливание обслуживает video_tick (единый seek видео+аудио).
-        // SetLoop аудио-воркеру НЕ отправляется — иначе звук зациклился бы
-        // отдельно от видео.
-        let loop_a = Rc::clone(&loop_a);
-        let loop_b = Rc::clone(&loop_b);
+        let trim = Rc::clone(&video_trim);
+        let weak = ui.as_weak();
+        let player = Rc::clone(&player);
+        let renderer = Rc::clone(&renderer);
+        let start = Rc::clone(&start_video_timer);
+        ui.on_video_trim_toggle(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let target = {
+                let mut selection = trim.borrow_mut();
+                let was_looping = selection.loop_enabled();
+                selection.toggle_grips();
+                if !was_looping && selection.loop_enabled() {
+                    selection.outside_loop_target(player.borrow().position_us().unwrap_or(0))
+                } else {
+                    None
+                }
+            };
+            sync_video_trim(&ui, &trim.borrow());
+            if let Some(target) = target {
+                seek_video_trim(&ui, &trim, &renderer, &player, target);
+                start();
+            }
+        });
+    }
+    {
+        let trim = Rc::clone(&video_trim);
+        let weak = ui.as_weak();
+        ui.on_video_trim_reset(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            trim.borrow_mut().reset();
+            sync_video_trim(&ui, &trim.borrow());
+        });
+    }
+    {
+        let trim = Rc::clone(&video_trim);
+        let weak = ui.as_weak();
+        ui.on_video_trim_edge(move |is_start, ratio| {
+            let Some(ui) = weak.upgrade() else { return };
+            if !ui.get_has_video() {
+                return;
+            }
+            trim.borrow_mut().set_edge_ratio(is_start, ratio);
+            sync_video_trim(&ui, &trim.borrow());
+        });
+    }
+    {
+        let trim = Rc::clone(&video_trim);
         let player = Rc::clone(&player);
         let weak = ui.as_weak();
         ui.on_video_set_point_a(move || {
@@ -4837,38 +5336,17 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             if !player.borrow().has_video() {
                 return;
             }
-            if loop_a.get().is_some() {
-                loop_a.set(None);
-                ui.set_audio_has_loop_a(false);
-                ui.set_audio_loop_a_sec(0.0);
-                ui.set_audio_loop_a_text("".into());
-            } else {
-                let p = player.borrow();
-                let Some(us) = p.position_us() else { return };
-                let us = us.min(
-                    p.video_session()
-                        .and_then(|s| s.info.duration_us)
-                        .unwrap_or(u64::MAX),
-                );
-                if loop_b.get().is_some()
-                    && video_loop_target(Some(us), loop_b.get(), u64::MAX).is_none()
-                {
-                    ui.set_status_text("Петля A–B должна длиться не менее 100 мс".into());
-                    return;
-                }
-                let pos_sec = us as f32 / 1.0e6;
-                loop_a.set(Some(us));
-                ui.set_audio_has_loop_a(true);
-                ui.set_audio_loop_a_sec(pos_sec);
-                ui.set_audio_loop_a_text(
-                    format!("{}.{:03}", fmt_time(us), (us / 1000) % 1000).into(),
-                );
-            }
+            let Some(us) = player.borrow().position_us() else {
+                return;
+            };
+            let mut trim = trim.borrow_mut();
+            trim.reveal_grips();
+            trim.set_start_us(us);
+            sync_video_trim(&ui, &trim);
         });
     }
     {
-        let loop_a = Rc::clone(&loop_a);
-        let loop_b = Rc::clone(&loop_b);
+        let trim = Rc::clone(&video_trim);
         let player = Rc::clone(&player);
         let weak = ui.as_weak();
         ui.on_video_set_point_b(move || {
@@ -4876,49 +5354,21 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             if !player.borrow().has_video() {
                 return;
             }
-            if loop_b.get().is_some() {
-                loop_b.set(None);
-                ui.set_audio_has_loop_b(false);
-                ui.set_audio_loop_b_sec(0.0);
-                ui.set_audio_loop_b_text("".into());
-            } else {
-                let p = player.borrow();
-                let Some(us) = p.position_us() else { return };
-                let us = us.min(
-                    p.video_session()
-                        .and_then(|s| s.info.duration_us)
-                        .unwrap_or(u64::MAX),
-                );
-                if loop_a.get().is_some()
-                    && video_loop_target(loop_a.get(), Some(us), u64::MAX).is_none()
-                {
-                    ui.set_status_text("Петля A–B должна длиться не менее 100 мс".into());
-                    return;
-                }
-                let pos_sec = us as f32 / 1.0e6;
-                loop_b.set(Some(us));
-                ui.set_audio_has_loop_b(true);
-                ui.set_audio_loop_b_sec(pos_sec);
-                ui.set_audio_loop_b_text(
-                    format!("{}.{:03}", fmt_time(us), (us / 1000) % 1000).into(),
-                );
-            }
+            let Some(us) = player.borrow().position_us() else {
+                return;
+            };
+            let mut trim = trim.borrow_mut();
+            trim.reveal_grips();
+            trim.set_end_us(us);
+            sync_video_trim(&ui, &trim);
         });
     }
     {
-        let loop_a = Rc::clone(&loop_a);
-        let loop_b = Rc::clone(&loop_b);
         let weak = ui.as_weak();
         ui.on_video_reset_loop(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            loop_a.set(None);
-            loop_b.set(None);
-            ui.set_audio_has_loop_a(false);
-            ui.set_audio_has_loop_b(false);
-            ui.set_audio_loop_a_sec(0.0);
-            ui.set_audio_loop_b_sec(0.0);
-            ui.set_audio_loop_a_text("".into());
-            ui.set_audio_loop_b_text("".into());
+            if let Some(ui) = weak.upgrade() {
+                ui.invoke_video_trim_reset();
+            }
         });
     }
     {
@@ -5011,15 +5461,49 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         });
     }
     {
-        let history = Rc::clone(&video_history);
         let renderer = Rc::clone(&renderer);
         let weak = ui.as_weak();
         ui.on_video_view(move |zoom, x, y| {
             let Some(ui) = weak.upgrade() else { return };
-            let mut cur = history.borrow().current().clone();
-            cur.view.adjust(zoom, x, y);
-            history.borrow_mut().push_state(cur);
-            sync_video_edits(&ui, &renderer, &history);
+            if ui.get_media_mode() != 3 || ui.get_video_crop_open() {
+                return;
+            }
+            renderer
+                .borrow_mut()
+                .video_pass_mut()
+                .adjust_viewport(zoom, x, y);
+            sync_video_view(&ui, &renderer);
+            ui.window().request_redraw();
+        });
+    }
+    {
+        let renderer = Rc::clone(&renderer);
+        let weak = ui.as_weak();
+        ui.on_video_view_set_percent(move |percent| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_media_mode() != 3 || ui.get_video_crop_open() {
+                return;
+            }
+            renderer
+                .borrow_mut()
+                .video_pass_mut()
+                .set_viewport_percent(percent);
+            sync_video_view(&ui, &renderer);
+            ui.window().request_redraw();
+        });
+    }
+    {
+        let renderer = Rc::clone(&renderer);
+        let weak = ui.as_weak();
+        ui.on_video_view_pan(move |x, y| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_media_mode() != 3 || ui.get_video_crop_open() || !ui.get_video_minimap_valid()
+            {
+                return;
+            }
+            renderer.borrow_mut().video_pass_mut().pan_viewport_to(x, y);
+            sync_video_view(&ui, &renderer);
+            ui.window().request_redraw();
         });
     }
     {
@@ -5092,12 +5576,13 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let weak = ui.as_weak();
         ui.on_video_compare_hold(move |on| {
             let Some(ui) = weak.upgrade() else { return };
-            let has_edits = !history.borrow().current().is_neutral();
-            renderer
-                .borrow_mut()
-                .video_pass_mut()
-                .set_compare(on && has_edits);
-            ui.set_video_compare_active(on && has_edits);
+            let active = on && !history.borrow().current().is_neutral();
+            if ui.get_video_compare_active() != active {
+                renderer.borrow_mut().video_pass_mut().set_compare(active);
+                ui.set_video_compare_active(active);
+                clear_video_minimap(&ui);
+                sync_video_view(&ui, &renderer);
+            }
             ui.window().request_redraw();
         });
     }
@@ -5121,6 +5606,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 ui.set_video_speed_open(false);
                 ui.set_video_geo_open(false);
                 ui.set_video_color_open(false);
+                ui.set_video_zoom_open(false);
                 ui.set_video_crop_open(true);
                 ui.set_video_crop_ratio_index(ratio.get());
                 // Начальная рамка — текущий кроп (или весь кадр).
@@ -5141,10 +5627,36 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let player = Rc::clone(&player);
         let history = Rc::clone(&video_history);
         let editing = Rc::clone(&video_crop_editing);
+        let weak = ui.as_weak();
+        let renderer = Rc::clone(&renderer);
+        ui.on_video_crop_hit(move |x, y| {
+            let Some(ui) = weak.upgrade() else { return 0 };
+            if !ui.get_video_crop_open() || renderer.borrow().video_pass().shown_pix_fmt().is_none()
+            {
+                return 0;
+            }
+            let Some(disp) = video_display_rect(&ui, &player, &history) else {
+                return 0;
+            };
+            let draft = editing
+                .borrow()
+                .map_or(disp, |c| video_tools::crop_to_rect(c, disp));
+            video_tools::crop_cursor_code(x, y, disp, draft)
+        });
+    }
+    {
+        let player = Rc::clone(&player);
+        let history = Rc::clone(&video_history);
+        let editing = Rc::clone(&video_crop_editing);
         let drag = Rc::clone(&video_crop_drag);
         let weak = ui.as_weak();
+        let renderer = Rc::clone(&renderer);
         ui.on_video_crop_drag_start(move |x, y| {
             let Some(ui) = weak.upgrade() else { return };
+            if !ui.get_video_crop_open() || renderer.borrow().video_pass().shown_pix_fmt().is_none()
+            {
+                return;
+            }
             let Some(disp) = video_display_rect(&ui, &player, &history) else {
                 return;
             };
@@ -5307,6 +5819,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let history = Rc::clone(&video_history);
         let renderer = Rc::clone(&renderer);
         let weak = ui.as_weak();
+        let video_trim = Rc::clone(&video_trim);
         ui.on_video_color_changed(move |field, v| {
             let Some(ui) = weak.upgrade() else { return };
             let field = field.clamp(0, video_tools::COLOR_FIELDS as i32 - 1) as usize;
@@ -5327,7 +5840,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let (vals, texts) = video_color_models(&cur);
             ui.set_video_color_values(slint::ModelRc::new(slint::VecModel::from(vals)));
             ui.set_video_color_texts(slint::ModelRc::new(slint::VecModel::from(texts)));
-            ui.set_video_edited(!cur.is_neutral());
+            ui.set_video_edited(video_has_export_edits(&cur));
+            ui.set_video_export_highlight(
+                ui.get_has_video() && video_trim.borrow().export_highlight(&cur),
+            );
             ui.window().request_redraw();
         });
     }
@@ -6583,6 +7099,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 let pass = renderer.video_pass_mut();
                 pass.on_seek();
                 pass.on_sub_seek();
+                clear_video_minimap(&ui);
                 ui.set_subtitle_text(Default::default());
                 start();
             } else if !audio && !ui.get_playing() {
@@ -6907,6 +7424,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             if kind != router::MediaKind::Image || fs_busy.get() {
                 return;
             }
+            if editor.borrow().is_multipage_tiff() {
+                return;
+            }
             let Some(version) = editor.borrow().file_version() else {
                 return;
             };
@@ -6936,7 +7456,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let Some((path, kind)) = current_media.borrow().clone() else {
                 return;
             };
-            if kind != router::MediaKind::Image {
+            if kind != router::MediaKind::Image || ui.get_tiff_page_count() > 1 {
                 return;
             }
             let base = path
@@ -7000,6 +7520,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             if editor.borrow().is_busy() {
                 return;
             }
+            if editor.borrow().is_multipage_tiff() {
+                return;
+            }
             let Some(version) = editor.borrow().file_version() else {
                 return;
             };
@@ -7056,7 +7579,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let weak = ui.as_weak();
         let busy = Rc::clone(&fs_busy);
         ui.on_save_direct_requested(move || {
-            if busy.get() || editor.borrow().is_busy() {
+            if busy.get() || editor.borrow().is_busy() || editor.borrow().is_multipage_tiff() {
                 return;
             }
             let Some(ui) = weak.upgrade() else { return };
@@ -7096,6 +7619,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         ui.on_overwrite_confirm(move |dont_ask| {
             let Some(ui) = weak.upgrade() else { return };
             ui.set_overwrite_open(false);
+            if editor.borrow().is_multipage_tiff() {
+                return;
+            }
             if dont_ask {
                 ui.set_overwrite_dont_ask(true);
             }
@@ -7222,7 +7748,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let update = Rc::clone(&update);
             move || {
                 let Some(ui) = weak.upgrade() else { return };
-                if batch_busy.get() {
+                if batch_busy.get() || editor.borrow().is_multipage_tiff() {
                     return;
                 }
                 let source = ui.get_batch_source_index();
@@ -7768,6 +8294,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 ui.set_video_speed_open(false);
                 ui.set_video_geo_open(false);
                 ui.set_video_color_open(false);
+                ui.set_video_zoom_open(false);
                 ui.set_video_crop_open(true);
                 *video_crop_editing.borrow_mut() = None;
                 video_crop_ratio.set(0);

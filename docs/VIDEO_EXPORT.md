@@ -2,17 +2,25 @@
 
 Use [Ctrl+E](CONFIGURATION.md#keyboard-controls), **Экспорт** on the video toolbar or **Обрезка и экспорт** in the context menu. Koma needs a local video with a known duration, a verified source identity and a [compatible FFmpeg CLI](../BUILDING.md#video-export-tools). Wait for track changes to finish. Apply or discard a crop in the player first.
 
-## Choose a range and destination
+## Select a range on the playback timeline
 
-1. Set **От** and **До** in seconds with up to six decimal places, using a point or comma. **Здесь** samples the current playback position for that marker. The ruler shows the selection. The end is exclusive.
-2. **Применить** remembers the range when you close and reopen the panel for this session. **Сброс** selects the entire file. Submitting uses the displayed range. These markers leave A/B playback loops and source media untouched.
-3. Choose Quick (**Быстрый**) or Advanced (**Расширенный**), the container and tracks. Scroll for further settings in a small window. Koma uses the active video stream and initially selects the resolved audio track. Subtitles and chapters start off. Choose at most one audio and one subtitle track. Track numbers identify streams in the input container.
-4. Choose a **new filename** with **Обзор** or use the suggested sibling ending in `-export` with the selected extension. Submit with **Скопировать** or **Экспортировать**. Some checks require reopening the input on the worker. An eligible form can still fail those checks.
-5. Hide the panel to continue viewing or switch media. Click the status badge to return. Use **Отменить экспорт** to stop. A native file chooser must be dismissed separately. After success, **Показать в папке** reveals the published file. When closing Koma during a job, continue in the open application or cancel and exit.
+- Use the single **Trim** button on the video toolbar to show or hide the two timeline grips. Drag either grip to select an interval. The existing rebindable `[` and `]` shortcuts set the start or end to the current media position and reveal the grips; they do not enable repeat. Ordinary timeline scrubbing outside the grips still seeks.
+- The video session owns one exact integer-microsecond range. Its end is exclusive. A new source or replacement video session resets it to the full duration. Seeking, pausing, hiding the grips, edits and closing the export panel do not erase it. No independent export markers or editable time fields remain.
+- While trim is active, the ordinary video repeat button toggles selected-range repeat without changing the selection. Enabling repeat outside the range seeks to its start; playback loops at the selected end. Ordinary repeat settings are retained for use outside trim mode. Reset restores the full interval and switches range repeat off. Range repeat requires at least 100 ms; very short videos can retain their full interval without range repeat. Audio A/B controls are separate.
+- A non-full selection or actual exportable video edits highlight Export. Viewport zoom, pan, comparison, repeat alone and a full unedited interval do not. Export uses the selected interval whether or not its grips are visible.
+
+## Export the selection
+
+1. Open Export. The read-only start, end and selected duration reflect the current timeline. Time labels are shown to milliseconds for readability; the submitted interval retains the exact microseconds. Change the range on the player timeline, then reopen Export.
+2. The simple default **Auto** form chooses a conservative, verified transcode profile up front. It prefers MP4 and H.264 where a supported encoder passes runtime capability checks, otherwise another eligible verified container/encoder. This build encodes even full-length selections because static metadata cannot prove packet-copy eligibility. Auto never attempts an unsafe copy and then silently retries as an encode.
+3. Auto uses the actual selected video and active embedded audio/subtitle tracks, with original edited geometry, normal speed, zero extra shifts, no burn-in and reasonable quality defaults. Returning from manual settings does not inherit manual resize, speed, mute, delay or other export overrides. One audio and one subtitle track are supported; additional tracks are excluded. Explicit external subtitles require manual selection. Unsupported inputs or missing compatible capabilities fail with guidance rather than silently resizing, downmixing or dropping selected tracks.
+4. Expand **Дополнительно** (Advanced options) to explicitly choose Copy or Transcode, container, available encoder, tracks, quality/bitrate, resize, speed, track shifts and other applicable options. Existing Quick packet-copy restrictions are unchanged. Some checks require reopening the input on the worker, so a form eligible at submission can still fail those checks.
+5. The suggested destination is an unused sibling name ending in `-export` (or `-export-2`, etc.) with the selected extension. Use the file picker to select a different path. Auto suggestions are refreshed for the current container and subsequent submissions; an explicitly chosen path is not silently renamed or overwritten. Submit with the single **Экспорт** action.
+6. Hide the panel to continue viewing or switch media. Click the status badge to return. Use the cancel action to stop. A native file chooser must be dismissed separately. After success, reveal the published file in its folder. When closing Koma during a job, continue in the open application or cancel and exit.
 
 ## Quick packet copy
 
-Quick remuxes selected streams from the MOV/MP4 or Matroska/WebM families. It preserves encoded samples without decoding them for processing. The container, packet framing and timestamp representation can change. Accepted crop, rotation, reflection, aspect and color edits require Advanced. View zoom and pan have no export effect. There is no automatic conversion after an incompatible selection.
+Manual Copy remuxes selected streams from the MOV/MP4 or Matroska/WebM families. It preserves encoded samples without decoding them for processing. The container, packet framing and timestamp representation can change. Accepted crop, rotation, reflection, aspect and color edits require Transcode. View zoom and pan have no export effect. There is no automatic conversion after an incompatible selection.
 
 | Output | Video | Optional audio | Optional soft subtitles |
 | --- | --- | --- | --- |
@@ -22,7 +30,7 @@ Quick remuxes selected streams from the MOV/MP4 or Matroska/WebM families. It pr
 
 These are compatibility checks. The local muxer and final metadata checks can restrict them further. A display matrix requires MP4 output. Whole-file copies can retain chapters in MKV when both the container and video start at zero. Global metadata, attachments and additional tracks are excluded. Koma requests the selected streams' default and forced flags. Containers can impose defaults.
 
-**Partial copies are video only.** Choose H.264 in the MP4 family with `avc1`, four-byte NAL lengths, no B-frames and a zero start for both video and container. Disable audio, subtitles and chapters. The worker checks exact presentation and decode timestamps, packet flags and IDR slices at both boundaries. The exact stream end also qualifies as the out point. A keyframe flag alone can describe a recovery point with earlier dependencies. Unproven cuts fail without rounding to another frame. Output must start at zero and the declared duration must be within 1 ms of the selected interval. For other boundaries, select Advanced.
+**Partial copies are video only.** Choose H.264 in the MP4 family with `avc1`, four-byte NAL lengths, no B-frames and a zero start for both video and container. Disable audio, subtitles and chapters. The worker checks exact presentation and decode timestamps, packet flags and IDR slices at both boundaries. The exact stream end also qualifies as the out point. A keyframe flag alone can describe a recovery point with earlier dependencies. Unproven cuts fail without rounding to another frame. Output must start at zero and the declared duration must be within 1 ms of the selected interval. For other boundaries, select Transcode.
 
 ## Advanced transcoding
 
@@ -61,7 +69,7 @@ Separate SRT cues with blank lines. Koma rejects malformed timing blocks and mer
 
 See [Wave 06](WAVE-06.md) for updated grading costs, cancellation checks and Linux limitations. A destination must support exclusive publication. A toolchain reporting a negative origin can make a packet copy ineligible even if another version accepts the same file.
 
-The worker reopens local inputs and checks the selected stream kinds and video origin. It excludes cover art and timed thumbnails. Only the submitted paths, versions, tracks and edits participate. Later viewing or editing cannot redirect the job.
+The worker reopens local inputs and checks the selected stream kinds and video origin. It excludes cover art and timed thumbnails. Only the submitted paths, versions, exact range, tracks, encoding settings and edits participate. Later viewing or editing cannot redirect the job.
 
 The encoder writes to an exclusively created, seekable sibling. After successful exit and sync, Koma probes the container, selected stream layout and video properties and decodes the first video frame. [Fixture checks](TESTING.md#wave-05-video-export) cover whole-file decoding separately. Koma rechecks every input version and cancellation before publishing to a new name. An existing or racing destination prevents publication. Cleanup checks stage ownership. A successful rename wins over late cancellation.
 

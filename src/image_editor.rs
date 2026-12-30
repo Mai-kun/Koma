@@ -275,8 +275,15 @@ impl ImageEditor {
 
     // Rotation and color may coalesce during a bake. Never accept them while
     // showing the original or waiting for the file to move or disappear.
+    pub(crate) fn is_multipage_tiff(&self) -> bool {
+        self.pass_ref().is_some_and(|pass| {
+            pass.active_image()
+                .is_some_and(|img| img.is_multipage_tiff())
+        })
+    }
+
     fn edits_frozen(&self) -> bool {
-        self.fs_busy.get() || self.compare_saved.is_some()
+        self.fs_busy.get() || self.compare_saved.is_some() || self.is_multipage_tiff()
     }
 
     fn push_undo(&mut self) {
@@ -294,6 +301,9 @@ impl ImageEditor {
     /// Undo последней операции (буферы - Arc: без копирования пикселей).
     /// Текущее состояние уходит в redo-стек.
     pub fn undo(&mut self) {
+        if self.is_multipage_tiff() {
+            return;
+        }
         if self.is_busy() || self.compare_saved.is_some() {
             return;
         }
@@ -318,6 +328,9 @@ impl ImageEditor {
 
     /// Redo (Ctrl+Y / Ctrl+Shift+Z): повтор последней отменённой операции.
     pub fn redo(&mut self) {
+        if self.is_multipage_tiff() {
+            return;
+        }
         if self.is_busy() || self.compare_saved.is_some() {
             return;
         }
@@ -395,6 +408,9 @@ impl ImageEditor {
     /// Полный сброс к исходному изображению (кроп + поворот + ресайз + цвет).
     /// Текущее состояние уходит в redo - сброс сам обратим через Ctrl+Y.
     pub fn reset_all(&mut self) {
+        if self.is_multipage_tiff() {
+            return;
+        }
         if self.is_busy() || self.compare_saved.is_some() {
             return;
         }
@@ -640,6 +656,9 @@ impl ImageEditor {
     /// Начало жеста слайдера: undo-шаг = состояние ДО движения (один жест -
     /// один шаг; нажатие, клик и драг обрабатываются одинаково).
     pub fn begin_color_edit(&mut self) {
+        if self.is_multipage_tiff() {
+            return;
+        }
         self.push_undo();
     }
 
@@ -823,6 +842,9 @@ impl ImageEditor {
     /// «Вставить коррекцию» (Ctrl+Shift+V): применить к текущему фото
     /// (один шаг в undo-стеке).
     pub fn paste_correction(&mut self) {
+        if self.is_multipage_tiff() {
+            return;
+        }
         if self.edits_frozen() {
             return;
         }
@@ -891,6 +913,9 @@ impl ImageEditor {
     /// (HEX / RGB / RGBA / HSL / GLSL). Копирование - `eyedropper_format_copy`
     /// (main.rs: буфер обмена + тост).
     pub fn eyedropper_pick(&mut self) {
+        if self.is_multipage_tiff() {
+            return;
+        }
         let Some(ui) = self.ui() else { return };
         let mut hex = ui.get_eyedropper_hex().to_string();
         if hex.is_empty() {
@@ -1076,6 +1101,9 @@ impl ImageEditor {
     /// трогается) - рамка и затемнение рисуются оверлеем; обрезка происходит
     /// только по «Применить» / Enter.
     pub fn crop_begin(&mut self) {
+        if self.is_multipage_tiff() {
+            return;
+        }
         let Some(ui) = self.ui() else { return };
         if ui.get_crop_open() || self.is_busy() || self.compare_saved.is_some() {
             return;
@@ -1156,6 +1184,9 @@ impl ImageEditor {
     }
 
     pub fn crop_apply(&mut self) {
+        if self.is_multipage_tiff() {
+            return;
+        }
         if self.is_busy() {
             return;
         }
@@ -1490,6 +1521,9 @@ impl ImageEditor {
 
     /// Открыть панель ресайза: поля предзаполнены текущими размерами.
     pub fn resize_begin(&mut self) {
+        if self.is_multipage_tiff() {
+            return;
+        }
         let Some(ui) = self.ui() else { return };
         if ui.get_resize_open() {
             return;
@@ -1564,6 +1598,9 @@ impl ImageEditor {
     /// Применить ресайз: кроп выпекается в буфер, пиксели масштабируются
     /// выбранным методом в рабочем потоке.
     pub fn resize_apply(&mut self) {
+        if self.is_multipage_tiff() {
+            return;
+        }
         if self.is_busy() || self.compare_saved.is_some() {
             return;
         }
@@ -1666,6 +1703,13 @@ impl ImageEditor {
                     .and_then(|n| n.to_str().map(str::to_string))
             })
             .unwrap_or_else(|| "image".into());
+        if let Some(page) = self
+            .pass_ref()
+            .and_then(|pass| pass.active_image().and_then(|img| img.meta.tiff_page))
+            .filter(|p| p.count > 1)
+        {
+            return format!("{base}_page-{}.{}", page.index + 1, format.extension());
+        }
         format!("{base}_edited.{}", format.extension())
     }
 
@@ -1676,6 +1720,9 @@ impl ImageEditor {
         let Some(snap) = self.pass().edit_snapshot() else {
             return;
         };
+        if snap.img.is_multipage_tiff() {
+            return;
+        }
         let path = std::path::PathBuf::from(&snap.img.path);
         let Some(format) = direct_format(&path, &snap.img.meta.signature) else {
             self.report_error(
@@ -1878,6 +1925,9 @@ impl ImageEditor {
             return;
         };
         snap.buffer_orient = self.buffer_orient;
+        if replace && snap.img.is_multipage_tiff() {
+            return;
+        }
         self.saving = replace.then(|| snap.clone());
         // Before replacing a source that backs proxy history, pin its real
         // samples. Later undo must never decode the edited file as the original.

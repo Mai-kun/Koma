@@ -40,7 +40,8 @@ use crate::media::video_dec::{ExternalSub, FrameMsg, SubEvent, VideoFrame, Video
 use crate::render::image_edit::ColorAdjustment;
 use crate::settings::{self, Quality, SubMode};
 use crate::video_tools::{
-    FrameRect, VideoEdits, combined_quarters, dest_rect_edits, wall_delay_us,
+    AspectMode, CropRect, FrameRect, VideoEdits, VideoView, ViewportGeometry, combined_quarters,
+    dest_rect_edits, wall_delay_us,
 };
 
 /// `GL_RGBA8` — внутренний формат target-обёртки (см. `pl_opengl_wrap_params`).
@@ -1018,6 +1019,52 @@ pub struct SnapshotCapture {
     pub color: ColorAdjustment,
 }
 
+/// Identity of the currently displayed full-frame miniature. The Arc is
+/// unique to a media session. A result may lag PTS while playing, but must
+/// not cross a seek/source/orientation/geometry boundary.
+#[derive(Clone, Debug)]
+pub(crate) struct MinimapKey {
+    session: Arc<AtomicU64>,
+    serial: u64,
+    pts_us: u64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) sar: f32,
+    pub(crate) quarters: u8,
+    pub(crate) flip_h: bool,
+    pub(crate) flip_v: bool,
+    crop: Option<CropRect>,
+    aspect: AspectMode,
+}
+
+impl MinimapKey {
+    pub(crate) fn same_context(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.session, &other.session)
+            && self.serial == other.serial
+            && self.width == other.width
+            && self.height == other.height
+            && self.sar.to_bits() == other.sar.to_bits()
+            && self.quarters == other.quarters
+            && self.flip_h == other.flip_h
+            && self.flip_v == other.flip_v
+            && self.crop == other.crop
+            && self.aspect == other.aspect
+    }
+}
+
+impl PartialEq for MinimapKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_context(other) && self.pts_us == other.pts_us
+    }
+}
+
+/// One reference-counted CPU-backed frame, processed by the caller's worker.
+/// No file open, seek, GPU readback or full-size raster allocation.
+pub(crate) struct MinimapCapture {
+    pub(crate) key: MinimapKey,
+    pub(crate) frame: ffi::AvFrame,
+}
+
 /// OpenGL выдаёт RGBA снизу вверх, PPM хранит RGB сверху вниз.
 fn write_ppm(out: &mut impl Write, w: u32, h: u32, rgba: &[u8]) -> io::Result<()> {
     write!(out, "P6\n{w} {h}\n255\n")?;
@@ -1121,6 +1168,9 @@ pub struct VideoPass {
     shown_pix_fmt: Option<String>,
     /// Неразрушающие правки (геометрия + цвет). «До/После» игнорирует их.
     edits: VideoEdits,
+    viewport_view: VideoView,
+    viewport_suspended: bool,
+    last_viewport: Option<(f32, f32)>,
     /// Удержание «До/После» (`\`): рисуем кадр БЕЗ правок пользователя.
     compare: bool,
     /// Активный покадровый шаг (ожидание кадров нового поколения).
@@ -1167,6 +1217,9 @@ impl VideoPass {
             last_render_us: 0,
             shown_pix_fmt: None,
             edits: VideoEdits::default(),
+            viewport_view: VideoView::default(),
+            viewport_suspended: false,
+            last_viewport: None,
             compare: false,
             pending_step: None,
             caption_limit: 1.0,
@@ -1179,6 +1232,137 @@ impl VideoPass {
     /// отрисовке без пересоздания VideoSession (GPU-only).
     pub fn set_edits(&mut self, edits: VideoEdits) {
         self.edits = edits;
+    }
+
+    pub(crate) fn viewport_percent(&self) -> i32 {
+        self.viewport_view.percent()
+    }
+
+    pub(crate) fn adjust_viewport(&mut self, zoom: i32, x: i32, y: i32) {
+        if !self.viewport_suspended {
+            self.viewport_view.adjust(zoom, x, y);
+        }
+    }
+
+    pub(crate) fn set_viewport_percent(&mut self, percent: i32) {
+        if !self.viewport_suspended {
+            self.viewport_view.set_percent(percent);
+        }
+    }
+
+    pub(crate) fn set_viewport_suspended(&mut self, suspended: bool) {
+        self.viewport_suspended = suspended;
+    }
+
+    fn viewport_dest(
+        &self,
+        frame: (f32, f32),
+        crop: Option<FrameRect>,
+        sar: f32,
+        q: u8,
+        aspect: AspectMode,
+        viewport: (f32, f32),
+    ) -> (f32, f32, f32, f32) {
+        let (w, h) = crop.map_or(frame, |rect| (rect.width(), rect.height()));
+        let base = dest_rect_edits(w, h, sar, q, aspect, viewport.0, viewport.1);
+        if self.viewport_suspended {
+            base
+        } else {
+            self.viewport_view.apply(base, viewport.0, viewport.1)
+        }
+    }
+
+    pub(crate) fn minimap_key(&self) -> Option<MinimapKey> {
+        if self.viewport_suspended || !self.first_displayed {
+            return None;
+        }
+        let source = self.source.as_ref()?;
+        let current = self.current.as_ref()?;
+        let serial = source.serial.load(Ordering::Acquire);
+        if current.frame.serial != serial {
+            return None;
+        }
+        // SAFETY: this live retained frame owns the AVFrame header. Only
+        // dimensions are read, and a worker gets its own AVFrame reference.
+        let frame = unsafe { &*current.frame.frame.as_ptr() };
+        let (width, height) = (
+            u32::try_from(frame.width).ok()?,
+            u32::try_from(frame.height).ok()?,
+        );
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let neutral = VideoEdits::default();
+        let edits = if self.compare { &neutral } else { &self.edits };
+        let sar = source.info.sar;
+        Some(MinimapKey {
+            session: source.serial.clone(),
+            serial,
+            pts_us: current.frame.pts_us,
+            width,
+            height,
+            sar: if sar.is_finite() && sar > 0.0 {
+                sar
+            } else {
+                1.0
+            },
+            quarters: combined_quarters(source.info.rotation_deg, edits.quarter_turns),
+            flip_h: edits.flip_h,
+            flip_v: edits.flip_v,
+            crop: edits.crop,
+            aspect: edits.aspect,
+        })
+    }
+
+    pub(crate) fn minimap_capture(&self) -> Option<MinimapCapture> {
+        let key = self.minimap_key()?;
+        let mut frame = ffi::AvFrame::new();
+        // SAFETY: the decoder's current CPU-backed frame remains owned by
+        // VideoPass, av_frame_ref creates an independently-owned reference.
+        if unsafe {
+            av::av_frame_ref(
+                frame.as_mut_ptr(),
+                self.current.as_ref()?.frame.frame.as_ptr(),
+            )
+        } < 0
+        {
+            return None;
+        }
+        Some(MinimapCapture { key, frame })
+    }
+
+    pub(crate) fn viewport_geometry(&self) -> Option<ViewportGeometry> {
+        let key = self.minimap_key()?;
+        let viewport = self.last_viewport?;
+        let source = self.source.as_ref()?;
+        let neutral = VideoEdits::default();
+        let edits = if self.compare { &neutral } else { &self.edits };
+        let dest = self.viewport_dest(
+            (key.width as f32, key.height as f32),
+            edits.frame_crop(key.width, key.height),
+            key.sar,
+            key.quarters,
+            key.aspect,
+            viewport,
+        );
+        let crop = edits
+            .crop_draft(source.info.rotation_deg)
+            .unwrap_or(CropRect::new(0.0, 0.0, 1.0, 1.0));
+        ViewportGeometry::new(dest, viewport.0, viewport.1, crop)
+    }
+
+    pub(crate) fn pan_viewport_to(&mut self, x: f32, y: f32) -> bool {
+        if self.viewport_suspended || self.viewport_percent() == 100 {
+            return false;
+        }
+        let Some((x, y)) = self
+            .viewport_geometry()
+            .and_then(|g| g.pan_for_center(x, y))
+        else {
+            return false;
+        };
+        self.viewport_view.set_pan_normalized(x, y);
+        true
     }
 
     /// Удержание «До/После»: отображать кадр без правок пользователя
@@ -1565,6 +1749,9 @@ impl VideoPass {
         // Правки и шаг — состояние конкретного файла: сбрасываются вместе с
         // сессией (новое видео открывается с нейтральным стеком).
         self.edits = VideoEdits::default();
+        self.viewport_view = VideoView::default();
+        self.viewport_suspended = false;
+        self.last_viewport = None;
         self.compare = false;
         self.pending_step = None;
         self.step_resume = None;
@@ -2023,13 +2210,13 @@ impl VideoPass {
             (f.width.max(0) as f32, f.height.max(0) as f32)
         };
         let frame_crop = edits.frame_crop(frame_w as u32, frame_h as u32);
-        let (fw, fh) = frame_crop
-            .as_ref()
-            .map_or((frame_w, frame_h), |c| (c.width(), c.height()));
-        let dest = edits.view.apply(
-            dest_rect_edits(fw, fh, sar, q, edits.aspect, vp_w as f32, vp_h as f32),
-            vp_w as f32,
-            vp_h as f32,
+        let dest = self.viewport_dest(
+            (frame_w, frame_h),
+            frame_crop,
+            sar,
+            q,
+            edits.aspect,
+            (vp_w as f32, vp_h as f32),
         );
         let color_active = !self.compare && edits.color != ColorAdjustment::default();
 
@@ -2097,6 +2284,7 @@ impl VideoPass {
         };
 
         result?;
+        self.last_viewport = Some((vp_w as f32, vp_h as f32));
         // Both rendering paths have finished (including libass), Slint has
         // not drawn its captions, controls, dialogs or other overlays yet.
         if let Some(shot) = shot
@@ -3116,6 +3304,62 @@ impl Drop for VideoPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presentation_view_is_independent_and_suspends_without_losing_zoom() {
+        let mut pass = VideoPass::new();
+        let base = (160.0, 90.0);
+        let dims = (320.0, 180.0);
+        let dest = |p: &VideoPass| p.viewport_dest(base, None, 1.0, 0, AspectMode::Auto, dims);
+        let original = dest(&pass);
+        pass.set_viewport_percent(200);
+        assert_eq!(pass.viewport_percent(), 200);
+        assert_ne!(dest(&pass), original);
+        assert!(pass.edits.is_neutral());
+        pass.set_viewport_suspended(true);
+        assert_eq!(dest(&pass), original);
+        pass.adjust_viewport(2, 0, 0);
+        assert_eq!(pass.viewport_percent(), 200);
+        pass.set_viewport_suspended(false);
+        assert_ne!(dest(&pass), original);
+        pass.set_compare(true);
+        assert_eq!(pass.viewport_percent(), 200);
+        pass.clear();
+        assert_eq!(pass.viewport_percent(), 100);
+        assert_eq!(dest(&pass), original);
+    }
+
+    #[test]
+    fn minimap_key_accepts_only_same_session_seek_and_geometry() {
+        let key = MinimapKey {
+            session: Arc::new(AtomicU64::new(1)),
+            serial: 1,
+            pts_us: 0,
+            width: 640,
+            height: 480,
+            sar: 1.0,
+            quarters: 0,
+            flip_h: false,
+            flip_v: false,
+            crop: None,
+            aspect: AspectMode::Auto,
+        };
+        let mut newer = key.clone();
+        newer.pts_us = 100;
+        assert_ne!(key, newer);
+        assert!(key.same_context(&newer));
+        newer.serial = 2;
+        assert!(!key.same_context(&newer));
+        newer = key.clone();
+        newer.session = Arc::new(AtomicU64::new(1));
+        assert!(!key.same_context(&newer));
+        newer = key.clone();
+        newer.flip_h = true;
+        assert!(!key.same_context(&newer));
+        newer = key.clone();
+        newer.crop = Some(CropRect::new(0.1, 0.1, 0.9, 0.9));
+        assert!(!key.same_context(&newer));
+    }
 
     #[test]
     fn high_rate_playing_media_gets_polling_headroom() {

@@ -51,6 +51,50 @@ pub(crate) fn orientation(bytes: &[u8]) -> Option<u16> {
     (1..=8).contains(&value).then_some(value)
 }
 
+#[cfg(any(windows, test))]
+pub(crate) const MAX_TIFF_PAGES: u32 = 4096;
+
+/// Read only classic TIFF top-level directory headers (not raster data or
+/// nested EXIF/SubIFDs). Bound the chain and reject cycles/truncation before
+/// invoking WIC. The decoder's count must match this chain so page orientation
+/// cannot silently come from a different IFD.
+#[cfg(any(windows, test))]
+pub(crate) fn tiff_page_info(tiff: &[u8], index: u32) -> Option<(u32, Option<u16>)> {
+    if !is_tiff(tiff) || index >= MAX_TIFF_PAGES {
+        return None;
+    }
+    let little = tiff.starts_with(b"II");
+    let mut off = u32_at(tiff, 4, little)? as usize;
+    let mut visited = std::collections::HashSet::new();
+    let mut count = 0;
+    let mut orientation = None;
+    while off != 0 {
+        if off < 8 || count >= MAX_TIFF_PAGES || !visited.insert(off) {
+            return None;
+        }
+        let n = usize::from(u16_at(tiff, off, little)?);
+        let start = off.checked_add(2)?;
+        let end = start.checked_add(n.checked_mul(12)?)?;
+        let entries = tiff.get(start..end)?;
+        if count == index {
+            orientation = entries.as_chunks::<12>().0.iter().find_map(|rec| {
+                if u16_from([rec[0], rec[1]], little) == 0x0112
+                    && u16_from([rec[2], rec[3]], little) == 3
+                    && u32_from([rec[4], rec[5], rec[6], rec[7]], little) == 1
+                {
+                    let value = u16_from([rec[8], rec[9]], little);
+                    (1..=8).contains(&value).then_some(value)
+                } else {
+                    None
+                }
+            });
+        }
+        off = u32_at(tiff, end, little)? as usize;
+        count += 1;
+    }
+    (index < count).then_some((count, orientation))
+}
+
 /// Десятичные GPS-координаты из разобранных тегов (значение тега
 /// «Координаты» — «55.755800, 37.617300, 150 м»; парсится обратно,
 /// чтобы UI не носил параллельную структуру).
@@ -687,6 +731,40 @@ pub fn icc_profile_name(icc: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_tiff_ifd_orientation_and_count_are_bounded() {
+        // Header, orientation 1 in IFD0, orientation 8 in IFD1 (big endian).
+        let mut bytes = b"MM\0*\0\0\0\x08".to_vec();
+        for (next, orient) in [(26u32, 1u16), (0, 8)] {
+            bytes.extend_from_slice(&1u16.to_be_bytes());
+            bytes.extend_from_slice(&0x0112u16.to_be_bytes());
+            bytes.extend_from_slice(&3u16.to_be_bytes());
+            bytes.extend_from_slice(&1u32.to_be_bytes());
+            bytes.extend_from_slice(&orient.to_be_bytes());
+            bytes.extend_from_slice(&[0, 0]);
+            bytes.extend_from_slice(&next.to_be_bytes());
+        }
+        assert_eq!(tiff_page_info(&bytes, 0), Some((2, Some(1))));
+        assert_eq!(tiff_page_info(&bytes, 1), Some((2, Some(8))));
+        assert_eq!(tiff_page_info(&bytes, 2), None);
+        assert_eq!(tiff_page_info(&bytes[..bytes.len() - 1], 0), None);
+
+        fn empty_ifds(count: u32) -> Vec<u8> {
+            let mut data = b"II*\0\x08\0\0\0".to_vec();
+            for i in 0..count {
+                data.extend_from_slice(&[0, 0]); // structural IFD header
+                let next = if i + 1 == count { 0 } else { 8 + (i + 1) * 6 };
+                data.extend_from_slice(&next.to_le_bytes());
+            }
+            data
+        }
+        assert_eq!(tiff_page_info(&empty_ifds(4096), 4095), Some((4096, None)));
+        assert_eq!(tiff_page_info(&empty_ifds(4097), 0), None);
+        let mut cyclic = empty_ifds(2);
+        cyclic[16..20].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(tiff_page_info(&cyclic, 0), None);
+    }
 
     /// Собрать little-endian TIFF-блоб с IFD0 (Make) и Exif SubIFD
     /// (выдержка, диафрагма, ISO) — синтетический, но структурно валидный.

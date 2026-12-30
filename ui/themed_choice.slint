@@ -1,0 +1,156 @@
+import { Design } from "controls.slint";
+import { Palette, ScrollView } from "std-widgets.slint";
+
+// The export form owns the index. The popup only commits an explicit choice.
+export component ThemedChoice inherits Rectangle {
+    in property <[string]> model;
+    in property <bool> enabled: true;
+    in-out property <int> current-index;
+    callback selected();
+    property <int> cursor: 0;
+    property <bool> light: Palette.color-scheme == ColorScheme.light;
+    property <color> ink: light ? #202b40 : Design.text;
+    property <color> surface: light ? #f8faff : Design.surface;
+    property <color> line: light ? #abb7cc : Design.line;
+    property <color> selected-bg: light ? #dce8ff : #25395c;
+    property <color> hover-bg: light ? #e9eef8 : #2b3348;
+    property <length> row-height: Design.menu-row;
+    property <int> visible-rows: min(5, model.length);
+    property <bool> available: enabled && model.length > 0;
+    forward-focus: control-focus;
+    border-radius: Design.radius;
+    border-width: 1px;
+    border-color: control-focus.has-focus || popup.is-open ? Design.focus : root.line;
+    background: control-hit.has-hover && available ? root.hover-bg : root.surface;
+    accessible-role: combobox;
+    accessible-enabled: available;
+    accessible-expandable: true;
+    accessible-expanded: popup.is-open;
+    accessible-value: model[current-index];
+    accessible-action-expand => { root.open-menu(); }
+
+    function choose(index: int) {
+        if root.available && index >= 0 && index < root.model.length {
+            root.current-index = index;
+            root.selected();
+        }
+    }
+    function open-menu() {
+        if root.available {
+            root.cursor = Math.clamp(root.current-index, 0, root.model.length - 1);
+            popup.show();
+        }
+    }
+
+    control-focus := FocusScope {
+        enabled: root.available;
+        key-pressed(ev) => {
+            if ev.text == Key.Space || ev.text == Key.Return {
+                if !ev.repeat { root.open-menu(); }
+                return accept;
+            }
+            if ev.text == Key.UpArrow || ev.text == Key.DownArrow {
+                root.choose(Math.clamp(root.current-index + (ev.text == Key.UpArrow ? -1 : 1), 0, root.model.length - 1));
+                return accept;
+            }
+            return reject;
+        }
+    }
+    HorizontalLayout {
+        padding-left: Design.gap;
+        padding-right: Design.gap;
+        spacing: Design.gap;
+        Text {
+            text: root.model[root.current-index];
+            horizontal-stretch: 1;
+            color: root.available ? root.ink : Design.muted;
+            font-size: Design.body;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            text: "⌄";
+            color: root.ink;
+            font-size: Design.body;
+            vertical-alignment: center;
+        }
+    }
+    control-hit := TouchArea {
+        enabled: root.available;
+        mouse-cursor: pointer;
+        clicked => { control-focus.focus(); root.open-menu(); }
+    }
+
+    popup := PopupWindow {
+        x: 0;
+        y: root.height;
+        width: root.width;
+        height: root.visible-rows * root.row-height + 2 * Design.gap;
+        close-policy: close-on-click-outside;
+        forward-focus: popup-focus;
+        popup-focus := FocusScope {
+            key-pressed(ev) => {
+                if ev.text == Key.Escape {
+                    popup.close();
+                    return accept;
+                }
+                if ev.text == Key.Return || ev.text == Key.Space {
+                    root.choose(root.cursor);
+                    popup.close();
+                    return accept;
+                }
+                if ev.text == Key.UpArrow || ev.text == Key.DownArrow {
+                    root.cursor = Math.clamp(root.cursor + (ev.text == Key.UpArrow ? -1 : 1), 0, root.model.length - 1);
+                    return accept;
+                }
+                return reject;
+            }
+            Rectangle {
+                border-width: 1px;
+                border-radius: Design.radius;
+                border-color: root.line;
+                background: root.surface;
+                ScrollView {
+                    content-y: -max(0, root.cursor - root.visible-rows + 1) * root.row-height;
+                    VerticalLayout {
+                        padding: Design.gap;
+                        alignment: start;
+                        for value[index] in root.model: Rectangle {
+                            height: root.row-height;
+                            border-radius: Design.radius;
+                            border-width: root.cursor == index ? 1px : 0px;
+                            border-color: Design.focus;
+                            background: root.current-index == index ? root.selected-bg : row-hit.has-hover ? root.hover-bg : transparent;
+                            accessible-role: button;
+                            accessible-label: value;
+                            accessible-action-default => { root.choose(index); popup.close(); }
+                            HorizontalLayout {
+                                padding-left: Design.gap;
+                                padding-right: Design.gap;
+                                spacing: Design.gap;
+                                Text {
+                                    text: value;
+                                    color: root.ink;
+                                    font-size: Design.body;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: root.current-index == index ? "✓" : "";
+                                    color: root.ink;
+                                    font-size: Design.body;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            row-hit := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.choose(index); popup.close(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

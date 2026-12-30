@@ -126,11 +126,25 @@ pub enum CropHandle {
     Move,
 }
 
+impl CropHandle {
+    /// Shared hover/drag cursor codes projected by the UI.
+    pub fn cursor_code(self) -> i32 {
+        match self {
+            Self::Move => 2,
+            Self::Left | Self::Right => 3,
+            Self::Top | Self::Bottom => 4,
+            Self::TopLeft | Self::BottomRight => 5,
+            Self::TopRight | Self::BottomLeft => 6,
+        }
+    }
+}
+
 /// Минимальный размер кропа (пикселей окна/кадра): рамка не может сжаться
 /// в точку — ограничение схемы `start_rect + delta`.
 pub const CROP_MIN_PX: f32 = 16.0;
-/// Полухит-зона ручек (пикселей окна): клик в ±8px от угла/стороны.
-pub const CROP_HIT_PX: f32 = 8.0;
+/// Maximum logical-pixel hit band. Small crops use at most a quarter of
+/// each axis so opposite handles cannot overlap.
+pub const CROP_HIT_PX: f32 = 18.0;
 
 /// Пресеты пропорций кропа (0 — свободный). Возвращают целевое w/h.
 pub fn crop_ratio_preset(index: i32) -> Option<(f32, f32)> {
@@ -147,39 +161,49 @@ pub fn crop_ratio_preset(index: i32) -> Option<(f32, f32)> {
 /// перенос (внутри рамки) → создание новой рамки (вне рамки — `None`,
 /// вызывающий начинает выделение с точки).
 pub fn crop_hit_test(px: f32, py: f32, rect: Rect) -> Option<CropHandle> {
-    const H: f32 = CROP_HIT_PX;
-    let near = |a: f32, b: f32| (a - b).abs() <= H;
+    let hx = (rect.w * 0.25).clamp(0.0, CROP_HIT_PX);
+    let hy = (rect.h * 0.25).clamp(0.0, CROP_HIT_PX);
+    let near_x = |a: f32, b: f32| (a - b).abs() <= hx;
+    let near_y = |a: f32, b: f32| (a - b).abs() <= hy;
     // Углы проверяются первыми: они перекрывают зоны сторон.
-    if near(px, rect.x) && near(py, rect.y) {
+    if near_x(px, rect.x) && near_y(py, rect.y) {
         return Some(CropHandle::TopLeft);
     }
-    if near(px, rect.right()) && near(py, rect.y) {
+    if near_x(px, rect.right()) && near_y(py, rect.y) {
         return Some(CropHandle::TopRight);
     }
-    if near(px, rect.x) && near(py, rect.bottom()) {
+    if near_x(px, rect.x) && near_y(py, rect.bottom()) {
         return Some(CropHandle::BottomLeft);
     }
-    if near(px, rect.right()) && near(py, rect.bottom()) {
+    if near_x(px, rect.right()) && near_y(py, rect.bottom()) {
         return Some(CropHandle::BottomRight);
     }
     let inside_x = px >= rect.x && px <= rect.right();
     let inside_y = py >= rect.y && py <= rect.bottom();
-    if near(py, rect.y) && inside_x {
+    if near_y(py, rect.y) && inside_x {
         return Some(CropHandle::Top);
     }
-    if near(py, rect.bottom()) && inside_x {
+    if near_y(py, rect.bottom()) && inside_x {
         return Some(CropHandle::Bottom);
     }
-    if near(px, rect.x) && inside_y {
+    if near_x(px, rect.x) && inside_y {
         return Some(CropHandle::Left);
     }
-    if near(px, rect.right()) && inside_y {
+    if near_x(px, rect.right()) && inside_y {
         return Some(CropHandle::Right);
     }
     if rect.contains(px, py) {
         return Some(CropHandle::Move);
     }
     None
+}
+
+pub fn crop_cursor_code(px: f32, py: f32, display: Rect, draft: Rect) -> i32 {
+    if !display.contains(px, py) {
+        0
+    } else {
+        crop_hit_test(px, py, draft).map_or(1, CropHandle::cursor_code)
+    }
 }
 
 /// Применить дельту драга к стартовой рамке (схема `start_rect + delta`).
@@ -645,8 +669,8 @@ pub fn reset_color_field(color: &mut ColorAdjustment, field: usize) {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct VideoView {
     quarters: u8,
-    pan_x: i8,
-    pan_y: i8,
+    pan_x: f32,
+    pan_y: f32,
 }
 
 impl VideoView {
@@ -660,8 +684,25 @@ impl VideoView {
             return;
         }
         self.quarters = i32::from(self.quarters).saturating_add(zoom).clamp(0, 12) as u8;
-        self.pan_x = i32::from(self.pan_x).saturating_add(x).clamp(-4, 4) as i8;
-        self.pan_y = i32::from(self.pan_y).saturating_add(y).clamp(-4, 4) as i8;
+        self.set_pan_normalized(self.pan_x + x as f32 * 0.25, self.pan_y + y as f32 * 0.25);
+    }
+
+    pub fn set_percent(&mut self, percent: i32) {
+        self.quarters = ((percent.clamp(100, 400) - 100 + 12) / 25) as u8;
+        if self.quarters == 0 {
+            self.pan_x = 0.0;
+            self.pan_y = 0.0;
+        }
+    }
+
+    pub fn set_pan_normalized(&mut self, x: f32, y: f32) {
+        if self.quarters == 0 {
+            self.pan_x = 0.0;
+            self.pan_y = 0.0;
+        } else if x.is_finite() && y.is_finite() {
+            self.pan_x = x.clamp(-1.0, 1.0);
+            self.pan_y = y.clamp(-1.0, 1.0);
+        }
     }
 
     /// Positive pan reveals the right/bottom. Center a letterboxed axis
@@ -677,13 +718,86 @@ impl VideoView {
         }
         let scale = self.percent() as f32 / 100.0;
         let (w, h) = (base.2 * scale, base.3 * scale);
-        let offset = |space: f32, pan: i8| (space + space.min(0.0) * f32::from(pan) / 4.0) * 0.5;
+        let offset = |space: f32, pan: f32| (space + space.min(0.0) * pan) * 0.5;
         (
             offset(width - w, self.pan_x),
             offset(height - h, self.pan_y),
             w,
             h,
         )
+    }
+}
+
+/// Visible viewport rectangle in the full rotated/flipped frame's normalized
+/// axes, before any crop/aspect/zoom display transformation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ViewportGeometry {
+    pub visible: CropRect,
+    crop: CropRect,
+    dest: (f32, f32, f32, f32),
+    viewport: (f32, f32),
+}
+
+impl ViewportGeometry {
+    pub(crate) fn new(
+        dest: (f32, f32, f32, f32),
+        width: f32,
+        height: f32,
+        crop: CropRect,
+    ) -> Option<Self> {
+        let (dx, dy, dw, dh) = dest;
+        if ![
+            dx, dy, dw, dh, width, height, crop.x0, crop.y0, crop.x1, crop.y1,
+        ]
+        .into_iter()
+        .all(f32::is_finite)
+            || dw <= 0.0
+            || dh <= 0.0
+            || width <= 0.0
+            || height <= 0.0
+            || crop.x0 < 0.0
+            || crop.y0 < 0.0
+            || crop.x1 > 1.0
+            || crop.y1 > 1.0
+            || crop.x1 <= crop.x0
+            || crop.y1 <= crop.y0
+        {
+            return None;
+        }
+        let mx = |u: f32| crop.x0 + u.clamp(0.0, 1.0) * (crop.x1 - crop.x0);
+        let my = |v: f32| crop.y0 + v.clamp(0.0, 1.0) * (crop.y1 - crop.y0);
+        Some(Self {
+            visible: CropRect::new(
+                mx(-dx / dw),
+                my(-dy / dh),
+                mx((width - dx) / dw),
+                my((height - dy) / dh),
+            ),
+            crop,
+            dest,
+            viewport: (width, height),
+        })
+    }
+
+    /// Inverse of VideoView::apply's overflow mapping. Target is the center
+    /// of the viewport rectangle in whole-frame thumbnail coordinates.
+    pub(crate) fn pan_for_center(self, x: f32, y: f32) -> Option<(f32, f32)> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let axis = |c: f32, start: f32, end: f32, disp: f32, viewport: f32| {
+            let overflow = 1.0 - viewport / disp;
+            if overflow > 0.0 {
+                let center = ((c - start) / (end - start)).clamp(0.0, 1.0);
+                ((2.0 * center - 1.0) / overflow).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        Some((
+            axis(x, self.crop.x0, self.crop.x1, self.dest.2, self.viewport.0),
+            axis(y, self.crop.y0, self.crop.y1, self.dest.3, self.viewport.1),
+        ))
     }
 }
 
@@ -741,6 +855,137 @@ impl VideoEdits {
     /// Все правки нейтральны (GPU-пасс не нужен, сравнение «До/После» пусто).
     pub fn is_neutral(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+/// One video-session interval in exact source microseconds, end-exclusive.
+/// Visibility and range-repeat are presentation/playback state, never edits.
+#[derive(Debug, Clone, Default)]
+pub struct VideoTrimSelection {
+    duration_us: Option<u64>,
+    start_us: u64,
+    end_us: u64,
+    grips_visible: bool,
+    repeat_requested: bool,
+}
+
+impl VideoTrimSelection {
+    const MIN_RANGE_US: u64 = 100_000;
+
+    pub fn reset_for_source(&mut self, duration_us: Option<u64>) {
+        self.duration_us = duration_us.filter(|&duration| duration > 0);
+        self.reset();
+    }
+
+    pub fn duration_us(&self) -> Option<u64> {
+        self.duration_us
+    }
+
+    pub fn range(&self) -> Option<(u64, u64)> {
+        self.duration_us.map(|_| (self.start_us, self.end_us))
+    }
+
+    pub fn grips_visible(&self) -> bool {
+        self.grips_visible
+    }
+
+    pub fn active(&self) -> bool {
+        self.duration_us.is_some() && (self.grips_visible || self.is_non_full())
+    }
+
+    pub fn is_non_full(&self) -> bool {
+        self.duration_us
+            .is_some_and(|duration| (self.start_us, self.end_us) != (0, duration))
+    }
+
+    fn repeat_available(&self) -> bool {
+        self.active() && self.end_us - self.start_us >= Self::MIN_RANGE_US
+    }
+
+    /// Actual loop state. Hiding a full selection temporarily returns to
+    /// ordinary repeat, but showing it again retains the user's range choice.
+    pub fn loop_enabled(&self) -> bool {
+        self.repeat_requested && self.repeat_available()
+    }
+
+    pub fn toggle_grips(&mut self) {
+        if self.duration_us.is_some() {
+            self.grips_visible = !self.grips_visible;
+        }
+    }
+
+    pub fn reveal_grips(&mut self) {
+        if self.duration_us.is_some() {
+            self.grips_visible = true;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.start_us = 0;
+        self.end_us = self.duration_us.unwrap_or(0);
+        self.grips_visible = false;
+        self.repeat_requested = false;
+    }
+
+    pub fn set_start_us(&mut self, start_us: u64) {
+        if let Some(duration) = self.duration_us {
+            // A short positive source retains its whole range. Setting an
+            // edge never crosses the opposite edge or moves it implicitly.
+            let minimum = duration.min(Self::MIN_RANGE_US);
+            self.start_us = start_us.min(self.end_us - minimum);
+        }
+    }
+
+    pub fn set_end_us(&mut self, end_us: u64) {
+        if let Some(duration) = self.duration_us {
+            let minimum = duration.min(Self::MIN_RANGE_US);
+            self.end_us = end_us.clamp(self.start_us + minimum, duration);
+        }
+    }
+
+    pub fn set_edge_ratio(&mut self, is_start: bool, ratio: f32) {
+        let Some(duration) = self.duration_us else {
+            return;
+        };
+        if !ratio.is_finite() {
+            return;
+        }
+        // Endpoints are exact even for a duration too large for f64 to
+        // represent exactly. Interior UI positions round just once.
+        let time_us = if ratio <= 0.0 {
+            0
+        } else if ratio >= 1.0 {
+            duration
+        } else {
+            (f64::from(ratio) * duration as f64).round() as u64
+        };
+        if is_start {
+            self.set_start_us(time_us);
+        } else {
+            self.set_end_us(time_us);
+        }
+    }
+
+    pub fn set_loop_enabled(&mut self, enabled: bool) {
+        self.repeat_requested = enabled && self.repeat_available();
+    }
+
+    pub fn loop_target(&self, position_us: u64) -> Option<u64> {
+        (self.loop_enabled() && position_us >= self.end_us).then_some(self.start_us)
+    }
+
+    pub fn outside_loop_target(&self, position_us: u64) -> Option<u64> {
+        (self.loop_enabled() && (position_us < self.start_us || position_us >= self.end_us))
+            .then_some(self.start_us)
+    }
+
+    pub fn export_highlight(&self, edits: &VideoEdits) -> bool {
+        if self.duration_us.is_none() {
+            return false;
+        }
+        let mut export_edits = edits.clone();
+        export_edits.view = VideoView::default();
+        self.is_non_full() || !export_edits.is_neutral()
     }
 }
 
@@ -845,6 +1090,206 @@ impl VideoEditHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trim_unknown_zero_short_and_source_reset() {
+        let mut trim = VideoTrimSelection::default();
+        for duration in [None, Some(0)] {
+            trim.reset_for_source(duration);
+            trim.toggle_grips();
+            trim.set_start_us(27);
+            trim.set_end_us(42);
+            trim.set_loop_enabled(true);
+            assert_eq!(trim.duration_us(), None);
+            assert_eq!(trim.range(), None);
+            assert!(!trim.grips_visible() && !trim.active() && !trim.loop_enabled());
+            assert_eq!(trim.loop_target(u64::MAX), None);
+        }
+        trim.reset_for_source(Some(99_999));
+        trim.reveal_grips();
+        trim.set_start_us(45_000);
+        trim.set_end_us(45_000);
+        trim.set_loop_enabled(true);
+        assert_eq!(trim.range(), Some((0, 99_999)));
+        assert!(!trim.is_non_full() && !trim.loop_enabled());
+        trim.reset_for_source(Some(100_000));
+        assert_eq!(trim.range(), Some((0, 100_000)));
+        assert!(!trim.grips_visible() && !trim.active());
+        trim.reveal_grips();
+        trim.set_loop_enabled(true);
+        assert!(trim.loop_enabled());
+        assert_eq!(trim.loop_target(100_000), Some(0));
+        trim.reset_for_source(Some(1_234_567));
+        assert_eq!(trim.range(), Some((0, 1_234_567)));
+        assert!(!trim.active() && !trim.loop_enabled());
+    }
+
+    #[test]
+    fn trim_exact_edges_clamp_and_ratio_do_not_cross() {
+        let mut trim = VideoTrimSelection::default();
+        trim.reset_for_source(Some(1_234_567));
+        trim.set_start_us(123_456);
+        trim.set_end_us(987_654);
+        assert_eq!(trim.range(), Some((123_456, 987_654)));
+        trim.set_start_us(u64::MAX);
+        assert_eq!(trim.range(), Some((887_654, 987_654)));
+        trim.set_end_us(0);
+        assert_eq!(trim.range(), Some((887_654, 987_654)));
+        trim.set_edge_ratio(true, -10.0);
+        trim.set_edge_ratio(false, 10.0);
+        assert_eq!(trim.range(), Some((0, 1_234_567)));
+        trim.set_edge_ratio(true, 0.5);
+        assert_eq!(trim.range(), Some((617_284, 1_234_567)));
+        trim.set_edge_ratio(true, f32::NAN);
+        trim.set_edge_ratio(false, f32::INFINITY);
+        assert_eq!(trim.range(), Some((617_284, 1_234_567)));
+        trim.reset_for_source(Some(u64::MAX));
+        trim.set_start_us(u64::MAX - 100_000);
+        trim.set_end_us(u64::MAX);
+        assert_eq!(trim.range(), Some((u64::MAX - 100_000, u64::MAX)));
+        trim.set_edge_ratio(true, 0.0);
+        trim.set_edge_ratio(false, 1.0);
+        assert_eq!(trim.range(), Some((0, u64::MAX)));
+    }
+
+    #[test]
+    fn trim_visibility_loop_boundary_and_reset_are_independent() {
+        let mut trim = VideoTrimSelection::default();
+        trim.reset_for_source(Some(2_000_000));
+        trim.set_loop_enabled(true);
+        assert!(!trim.loop_enabled());
+        trim.toggle_grips();
+        assert!(trim.active() && trim.grips_visible());
+        trim.set_loop_enabled(true);
+        assert!(trim.loop_enabled());
+        assert_eq!(trim.loop_target(1_999_999), None);
+        assert_eq!(trim.loop_target(2_000_000), Some(0));
+        trim.toggle_grips(); // full range, restore ordinary repeat while hidden
+        assert!(!trim.active() && !trim.loop_enabled());
+        trim.reveal_grips();
+        assert!(trim.loop_enabled());
+        trim.set_start_us(600_001);
+        trim.set_end_us(800_002);
+        trim.toggle_grips();
+        assert!(!trim.grips_visible() && trim.active() && trim.is_non_full());
+        assert!(trim.loop_enabled());
+        assert_eq!(trim.outside_loop_target(600_000), Some(600_001));
+        assert_eq!(trim.outside_loop_target(600_001), None);
+        assert_eq!(trim.outside_loop_target(800_001), None);
+        assert_eq!(trim.outside_loop_target(800_002), Some(600_001));
+        assert_eq!(trim.loop_target(600_000), None);
+        assert_eq!(trim.loop_target(800_001), None);
+        assert_eq!(trim.loop_target(800_002), Some(600_001));
+        trim.set_loop_enabled(false);
+        assert_eq!(trim.loop_target(2_000_000), None);
+        assert_eq!(trim.outside_loop_target(0), None);
+        assert_eq!(trim.range(), Some((600_001, 800_002)));
+        trim.reset();
+        assert_eq!(trim.range(), Some((0, 2_000_000)));
+        assert!(!trim.active() && !trim.loop_enabled() && !trim.grips_visible());
+    }
+
+    #[test]
+    fn trim_export_highlight_only_source_range_or_exportable_edits() {
+        let mut trim = VideoTrimSelection::default();
+        let mut edits = VideoEdits {
+            flip_h: true,
+            ..Default::default()
+        };
+        assert!(!trim.export_highlight(&edits));
+        trim.reset_for_source(Some(2_000_000));
+        assert!(trim.export_highlight(&edits));
+        edits = VideoEdits::default();
+        edits.view.adjust(4, 1, -1);
+        assert!(!trim.export_highlight(&edits));
+        trim.reveal_grips();
+        trim.set_loop_enabled(true);
+        assert!(!trim.export_highlight(&edits));
+        edits.aspect = AspectMode::W4H3;
+        assert!(trim.export_highlight(&edits));
+        edits.aspect = AspectMode::Auto;
+        edits.color.exposure = 0.2;
+        assert!(trim.export_highlight(&edits));
+        edits.color = ColorAdjustment::default();
+        edits.crop = Some(CropRect::new(0.1, 0.2, 0.9, 0.8));
+        assert!(trim.export_highlight(&edits));
+        edits.crop = None;
+        trim.set_end_us(1_000_000);
+        trim.toggle_grips();
+        trim.set_loop_enabled(false);
+        assert!(trim.export_highlight(&edits));
+        trim.reset();
+        assert!(!trim.export_highlight(&edits));
+    }
+
+    #[test]
+    fn crop_cursor_bands_are_shared_and_bounded() {
+        let display = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let draft = Rect::new(40.0, 40.0, 320.0, 220.0);
+        for (x, y, code) in [
+            (51.0, 51.0, 5),
+            (349.0, 51.0, 6),
+            (51.0, 249.0, 6),
+            (349.0, 249.0, 5),
+            (200.0, 51.0, 4),
+            (200.0, 249.0, 4),
+            (51.0, 150.0, 3),
+            (349.0, 150.0, 3),
+            (200.0, 150.0, 2),
+            (5.0, 5.0, 1),
+            (-1.0, 150.0, 0),
+        ] {
+            assert_eq!(crop_cursor_code(x, y, display, draft), code);
+            if code >= 2 {
+                assert_eq!(crop_hit_test(x, y, draft).unwrap().cursor_code(), code);
+            }
+        }
+        let tiny = Rect::new(40.0, 40.0, 16.0, 16.0);
+        assert_eq!(crop_hit_test(48.0, 48.0, tiny), Some(CropHandle::Move));
+        assert_eq!(crop_hit_test(43.0, 43.0, tiny), Some(CropHandle::TopLeft));
+        assert_eq!(crop_hit_test(53.0, 43.0, tiny), Some(CropHandle::TopRight));
+    }
+
+    #[test]
+    fn viewport_visible_crop_and_continuous_pan_round_trip() {
+        let full = CropRect::new(0.0, 0.0, 1.0, 1.0);
+        let crop = CropRect::new(0.2, 0.1, 0.8, 0.9);
+        let base = (0.0, 10.0, 200.0, 100.0);
+        let mut view = VideoView::default();
+        assert_eq!(view.apply(base, 200.0, 120.0), base);
+        let whole = ViewportGeometry::new(base, 200.0, 120.0, full).unwrap();
+        assert_eq!(whole.visible, full);
+        view.set_percent(200);
+        let g = ViewportGeometry::new(view.apply(base, 200.0, 120.0), 200.0, 120.0, crop).unwrap();
+        assert!((g.visible.x0 - 0.35).abs() < 1e-6);
+        assert!((g.visible.x1 - 0.65).abs() < 1e-6);
+        assert!((g.visible.y0 - 0.26).abs() < 1e-6);
+        assert!((g.visible.y1 - 0.74).abs() < 1e-6);
+        let (x, y) = g.pan_for_center(0.57, 0.58).unwrap();
+        view.set_pan_normalized(x, y);
+        let moved =
+            ViewportGeometry::new(view.apply(base, 200.0, 120.0), 200.0, 120.0, crop).unwrap();
+        assert!(((moved.visible.x0 + moved.visible.x1) * 0.5 - 0.57).abs() < 1e-6);
+        assert!(((moved.visible.y0 + moved.visible.y1) * 0.5 - 0.58).abs() < 1e-6);
+        let (x, y) = moved.pan_for_center(1.0, 1.0).unwrap();
+        view.set_pan_normalized(x, y);
+        let clamped =
+            ViewportGeometry::new(view.apply(base, 200.0, 120.0), 200.0, 120.0, crop).unwrap();
+        assert!((clamped.visible.x1 - crop.x1).abs() < 1e-6);
+        assert!((clamped.visible.y1 - crop.y1).abs() < 1e-6);
+        assert!(moved.pan_for_center(f32::NAN, 1.0).is_none());
+        view.set_percent(4000);
+        assert_eq!(view.percent(), 400);
+        view.set_percent(-100);
+        assert_eq!(view, VideoView::default());
+        view.adjust(0, 3, 3);
+        assert_eq!(view, VideoView::default());
+        view.set_percent(199);
+        assert_eq!(view.percent(), 200);
+        let before = view;
+        view.set_pan_normalized(f32::NAN, f32::INFINITY);
+        assert_eq!(view, before);
+    }
 
     // ---- Скорость и шаг ----
 

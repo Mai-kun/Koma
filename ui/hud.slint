@@ -54,9 +54,33 @@ export component Hud inherits Rectangle {
     in property <string> duration-text: "";
     in property <string> track-title: "";
     property <bool> scrubbing: false;
-    changed track-title => { root.scrubbing = false; }
-    changed duration-sec => { root.scrubbing = false; }
-    changed has-playback => { root.scrubbing = false; }
+    in property <bool> trim-available: false;
+    in property <bool> trim-visible: false;
+    in property <bool> trim-active: false;
+    in property <float> trim-start: 0;
+    in property <float> trim-end: 1;
+    in property <string> trim-start-text;
+    in property <string> trim-end-text;
+    in property <string> trim-length-text;
+    in property <bool> trim-loop: false;
+    property <bool> show-trim-summary: root.has-video && root.actions-enabled && root.trim-available && root.trim-active;
+    property <bool> show-trim-grips: root.show-trim-summary && root.trim-visible;
+    property <int> trim-drag: 0; // 1=start, 2=end; pointer ownership only
+    out property <bool> trim-dragging: root.trim-drag != 0;
+    property <length> grip-band: root.show-trim-grips ? 22px : 0px;
+    property <length> timeline-height: root.show-trim-grips ? 48px : 36px;
+    property <length> playback-row-height: root.timeline-height + 16px;
+    property <length> trim-summary-height: root.show-trim-summary ? Design.menu-row + Design.gap : 0px;
+    out property <length> playback-panel-height: root.playback-row-height + root.trim-summary-height;
+    callback trim-edge(bool,float);
+    callback trim-reset();
+
+    changed track-title => { root.scrubbing = false; root.trim-drag = 0; }
+    changed duration-sec => { root.scrubbing = false; root.trim-drag = 0; }
+    changed has-playback => { root.scrubbing = false; root.trim-drag = 0; }
+    changed show-trim-grips => { if !root.show-trim-grips { root.trim-drag = 0; } }
+    changed hud-visible => { if !root.hud-visible { root.trim-drag = 0; } }
+    changed actions-enabled => { if !root.actions-enabled { root.trim-drag = 0; } }
     in property <float> volume: 1.0;
     in property <bool> muted: false;
     in property <bool> hud-visible: true;
@@ -86,7 +110,7 @@ export component Hud inherits Rectangle {
     // decoupled from the seek gesture and its keyboard/pointer ownership.
     out property <length> timeline-x: timeline-ta.absolute-position.x
         + timeline.pointer-ratio * timeline-ta.width;
-    out property <float> timeline-seconds: root.hud-visible && root.duration-sec > 0
+    out property <float> timeline-seconds: root.hud-visible && root.duration-sec > 0 && !root.trim-dragging
         && (timeline-ta.has-hover || root.scrubbing) ? root.duration-sec * timeline.pointer-ratio : -1;
 
     callback open-requested();
@@ -237,7 +261,7 @@ export component Hud inherits Rectangle {
         x: 12px;
         y: parent.height - self.height - 12px;
         width: parent.width - 24px;
-        height: 52px;
+        height: root.playback-panel-height;
         border-radius: 12px;
         background: #141722e0;
         border-width: 1px;
@@ -254,7 +278,36 @@ export component Hud inherits Rectangle {
             }
         }
 
+        if root.show-trim-summary: HorizontalLayout {
+            y: 4px;
+            width: parent.width;
+            height: Design.menu-row;
+            padding-left: hud-panel.is-narrow ? 8px : 16px;
+            padding-right: hud-panel.is-narrow ? 8px : 16px;
+            spacing: Design.gap;
+            Text {
+                text: root.trim-start-text + " — " + root.trim-end-text + "  ·  " + root.trim-length-text;
+                font-size: Design.note;
+                color: root.trim-loop ? #ffd166 : Design.text;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                wrap: word-wrap;
+                overflow: elide;
+            }
+            ActionButton {
+                label: "Сброс";
+                description: "Сбросить выбранный отрезок";
+                width: min(96px * Design.scale, parent.width * 0.28);
+                enabled: root.actions-enabled;
+                clicked => root.trim-reset();
+            }
+        }
+
         HorizontalLayout {
+            y: root.trim-summary-height;
+            width: parent.width;
+            height: root.playback-row-height;
             padding-top: 8px;
             padding-bottom: 8px;
             padding-left: hud-panel.is-narrow ? 8px : 16px;
@@ -300,18 +353,27 @@ export component Hud inherits Rectangle {
 
                 // Таймлайн / Прогресс-бар
                 timeline := Rectangle {
-                    height: 36px;
+                    height: root.timeline-height;
                     horizontal-stretch: 1;
                     min-width: 48px;
                     property <float> pointer-ratio: Math.clamp(timeline-ta.mouse-x / Math.max(timeline-ta.width, 1px), 0, 1);
                     property <float> progress: root.scrubbing ? self.pointer-ratio :
                         (root.duration-sec > 0.0 ? Math.clamp(root.position-sec / root.duration-sec, 0, 1) : 0.0);
 
+                    property <length> grip-width: min(max(22px, min(28px, Design.icon + 4px)), self.width);
+                    property <length> start-grip-x: Math.clamp(self.width * root.trim-start - self.grip-width / 2,
+                        0px, max(0px, self.width - self.grip-width));
+                    property <length> end-grip-x: Math.clamp(self.width * root.trim-end - self.grip-width / 2,
+                        0px, max(0px, self.width - self.grip-width));
+                    property <bool> grips-overlap: self.start-grip-x + self.grip-width > self.end-grip-x;
+                    // If the endpoints are close, split the combined target
+                    // into two visible halves so both remain draggable.
+                    property <length> grip-split: (self.start-grip-x + self.end-grip-x + self.grip-width) / 2;
                     timeline-track := Rectangle {
                         x: 0px;
-                        y: 0px;
+                        y: root.grip-band;
                         width: 100%;
-                        height: 100%;
+                        height: parent.height - root.grip-band;
 
                         // Фоновая подложка дорожки (6px)
                         Rectangle {
@@ -341,7 +403,7 @@ export component Hud inherits Rectangle {
                         }
 
                         // Выделенный диапазон петли A <-> B
-                        if root.has-loop && root.duration-sec > 0.0: Rectangle {
+                        if root.has-audio && root.has-loop && root.duration-sec > 0.0: Rectangle {
                             x: parent.width * Math.clamp(root.loop-a-sec / root.duration-sec, 0, 1);
                             y: (parent.height - 6px) / 2;
                             width: parent.width * Math.clamp((root.loop-b-sec - root.loop-a-sec) / root.duration-sec, 0, 1);
@@ -358,6 +420,17 @@ export component Hud inherits Rectangle {
                             height: 6px;
                             border-radius: 3px;
                             background: timeline-ta.has-hover ? #9cbcff : #7aa2ff;
+                        }
+
+                        // The persistent selected video range remains visible even
+                        // if its grips are hidden or repeat is turned off.
+                        if root.show-trim-summary: Rectangle {
+                            x: parent.width * root.trim-start;
+                            y: (parent.height - 6px) / 2;
+                            width: parent.width * max(0, root.trim-end - root.trim-start);
+                            height: 6px;
+                            border-radius: 3px;
+                            background: root.trim-loop ? #ffd166aa : #9dbfff99;
                         }
 
                         // Ползунок текущей позиции (thumb)
@@ -384,7 +457,7 @@ export component Hud inherits Rectangle {
                         }
 
                         // Маркер точки A
-                        if root.has-loop-a && root.duration-sec > 0.0: Rectangle {
+                        if root.has-audio && root.has-loop-a && root.duration-sec > 0.0: Rectangle {
                             x: parent.width * Math.clamp(root.loop-a-sec / root.duration-sec, 0, 1) - 1.5px;
                             y: (parent.height - 14px) / 2;
                             width: 3px;
@@ -394,7 +467,7 @@ export component Hud inherits Rectangle {
                         }
 
                         // Маркер точки B
-                        if root.has-loop-b && root.duration-sec > 0.0: Rectangle {
+                        if root.has-audio && root.has-loop-b && root.duration-sec > 0.0: Rectangle {
                             x: parent.width * Math.clamp(root.loop-b-sec / root.duration-sec, 0, 1) - 1.5px;
                             y: (parent.height - 14px) / 2;
                             width: 3px;
@@ -404,9 +477,78 @@ export component Hud inherits Rectangle {
                         }
                     }
 
-                    timeline-ta := TouchArea {
+                    // Independent upper grip band; the lower playback rail keeps
+                    // its normal seek gesture, even directly below either edge.
+                    trim-band := Rectangle {
+                        visible: root.show-trim-grips;
                         width: 100%;
-                        height: 100%;
+                        height: root.grip-band;
+                        for grip in [
+                            {index: 1, x: timeline.start-grip-x,
+                                w: timeline.grips-overlap ? timeline.grip-split - timeline.start-grip-x : timeline.grip-width, glyph: "›"},
+                            {index: 2, x: timeline.grips-overlap ? timeline.grip-split : timeline.end-grip-x,
+                                w: timeline.grips-overlap ? timeline.end-grip-x + timeline.grip-width - timeline.grip-split : timeline.grip-width, glyph: "‹"},
+                        ]: Rectangle {
+                            x: grip.x;
+                            y: 1px;
+                            width: grip.w;
+                            height: parent.height - 2px;
+                            border-radius: Design.radius / 2;
+                            border-width: 1px;
+                            border-color: root.trim-drag == grip.index ? Design.focus : Design.accent;
+                            background: root.trim-loop ? #ffd166 : Design.blue;
+                            Text {
+                                text: grip.glyph;
+                                font-size: Design.body;
+                                color: #10192b;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        trim-ta := TouchArea {
+                            enabled: root.show-trim-grips && root.actions-enabled && root.hud-visible;
+                            property <length> grab-offset: 0px;
+                            pure function pick-grip(at: length) -> int {
+                                let in-start = at >= timeline.start-grip-x
+                                    && at <= timeline.start-grip-x + timeline.grip-width;
+                                let in-end = at >= timeline.end-grip-x
+                                    && at <= timeline.end-grip-x + timeline.grip-width;
+                                if in-start && in-end {
+                                    return at <= timeline.grip-split ? 1 : 2;
+                                }
+                                return in-start ? 1 : in-end ? 2 : 0;
+                            }
+                            property <int> candidate: self.pick-grip(self.mouse-x);
+                            mouse-cursor: root.trim-dragging || self.candidate != 0 ? ew-resize : default;
+                            function update-edge() {
+                                if root.trim-dragging {
+                                    root.trim-edge(root.trim-drag == 1, Math.clamp(
+                                        (self.mouse-x - self.grab-offset) / max(1px, self.width), 0, 1));
+                                }
+                            }
+                            pointer-event(ev) => {
+                                if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                                    root.scrubbing = false;
+                                    root.trim-drag = self.pick-grip(self.mouse-x);
+                                    self.grab-offset = self.mouse-x - self.width *
+                                        (root.trim-drag == 1 ? root.trim-start : root.trim-end);
+                                } else if ev.kind == PointerEventKind.cancel {
+                                    root.trim-drag = 0;
+                                } else if ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left {
+                                    self.update-edge();
+                                    root.trim-drag = 0;
+                                }
+                            }
+                            moved => { self.update-edge(); }
+                            scroll-event(ev) => { accept }
+                        }
+                    }
+
+                    timeline-ta := TouchArea {
+                        y: root.grip-band;
+                        width: 100%;
+                        height: parent.height - root.grip-band;
                         mouse-cursor: pointer;
 
                         // Предпросмотр без перемотки декодера на каждое движение.
@@ -511,7 +653,7 @@ export component Hud inherits Rectangle {
     // текст читаем поверх любого кадра (трава/небо/снег).
     if root.status-text != "": Rectangle {
         x: 12px;
-        y: parent.height - self.height - (root.has-playback && root.hud-visible ? 84px : 10px);
+        y: parent.height - self.height - (root.has-playback && root.hud-visible ? root.playback-panel-height + 32px : 10px);
         width: status-text.preferred-width + 20px;
         height: status-text.preferred-height + 12px;
         border-radius: 7px;

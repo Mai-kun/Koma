@@ -186,12 +186,21 @@ pub fn run(
 
 /// Обработать один файл: декод → ресайз → экспорт с коррекцией → запись.
 /// Отмена до публикации не учитывается как успех или ошибка.
+fn reject_multipage_input(img: &crate::render::image_pass::DecodedImage) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !img.is_multipage_tiff(),
+        "Multipage TIFF must be exported one page at a time"
+    );
+    Ok(())
+}
+
 fn process_one(
     options: &BatchOptions,
     path: &Path,
     progress: &BatchProgress,
 ) -> anyhow::Result<Option<PathBuf>> {
     let img = crate::render::image_pass::decode_image_file(path)?;
+    reject_multipage_input(&img)?;
     anyhow::ensure!(
         img.meta.animation_delay.is_none(),
         "Для анимации выберите «Сохранить кадр» в окне просмотра"
@@ -306,6 +315,17 @@ fn publish_unique(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_rejects_multipage_but_allows_single_page() {
+        use crate::render::image_pass::{DecodedImage, TiffPage};
+        let mut img = DecodedImage::default();
+        assert!(reject_multipage_input(&img).is_ok());
+        img.meta.tiff_page = Some(TiffPage { index: 0, count: 1 });
+        assert!(reject_multipage_input(&img).is_ok());
+        img.meta.tiff_page = Some(TiffPage { index: 0, count: 2 });
+        assert!(reject_multipage_input(&img).is_err());
+    }
 
     fn opts(files: Vec<PathBuf>, out: PathBuf) -> BatchOptions {
         BatchOptions {

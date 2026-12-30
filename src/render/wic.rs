@@ -1,7 +1,7 @@
 //! Worker-only Windows still decoding. Open a specific installed decoder
 //! over the already bounded file snapshot, never by reopening its path.
 
-use super::image_pass::{DecodedImage, Pixels, apply_exif_orientation, from_pixels};
+use super::image_pass::{DecodedImage, Pixels, TiffPage, apply_exif_orientation, from_pixels};
 use crate::media::exif;
 use anyhow::{Context, Result, ensure};
 use std::ptr::null;
@@ -138,10 +138,24 @@ fn profile_name(factory: &IWICImagingFactory, frame: &IWICBitmapFrameDecode) -> 
 }
 
 pub(super) fn decode(bytes: &[u8], label: &str) -> Result<Option<DecodedImage>> {
+    decode_page(bytes, label, 0)
+}
+
+pub(super) fn decode_page(bytes: &[u8], label: &str, index: u32) -> Result<Option<DecodedImage>> {
     let Some(format) = detect(bytes) else {
+        ensure!(index == 0, "Выбор страницы поддерживается только для TIFF");
         return Ok(None);
     };
     ensure!(bytes.len() <= 1 << 30, "Файл изображения превышает 1 ГиБ");
+    let tiff = if format == "TIFF" {
+        Some(
+            exif::tiff_page_info(bytes, index)
+                .context("TIFF: неверный индекс, повреждённый каталог или более 4096 страниц")?,
+        )
+    } else {
+        ensure!(index == 0, "Выбор страницы поддерживается только для TIFF");
+        None
+    };
     let (class, hint) = match format {
         "TIFF" => (CLSID_WICTiffDecoder, "Проверьте файл TIFF и тип сжатия"),
         "AVIF" => (
@@ -174,15 +188,18 @@ pub(super) fn decode(bytes: &[u8], label: &str) -> Result<Option<DecodedImage>> 
         decoder
             .Initialize(&stream, WICDecodeMetadataCacheOnDemand)
             .context(hint)?;
-        // First TIFF page only. Avoid ambiguous image collections and
-        // sequences where frame zero may not be the requested primary item.
-        if format != "TIFF" {
+        // Validate the native frame count against the bounded top-level TIFF
+        // chain. Other WIC formats remain single-primary-image only.
+        let count = decoder.GetFrameCount().context(hint)?;
+        if let Some((expected, _)) = tiff {
             ensure!(
-                decoder.GetFrameCount().context(hint)? == 1,
-                "Поддерживается только один снимок {format}"
+                count == expected,
+                "TIFF: число кадров Windows не совпадает с каталогом страниц"
             );
+        } else {
+            ensure!(count == 1, "Поддерживается только один снимок {format}");
         }
-        let frame = decoder.GetFrame(0).context(hint)?;
+        let frame = decoder.GetFrame(index).context(hint)?;
         (factory, frame)
     };
     let (mut width, mut height) = (0, 0);
@@ -279,11 +296,12 @@ pub(super) fn decode(bytes: &[u8], label: &str) -> Result<Option<DecodedImage>> 
     let mut image = from_pixels(label, width, height, pixels, format, alpha)?;
     image.meta.icc_name = profile_name(&factory, &frame);
     // HEIF item transforms are the decoder's responsibility. TIFF orientation
-    // belongs to the primary IFD, before proxy, histogram and thumbnail creation.
-    if format == "TIFF"
-        && let Some(value) = exif::orientation(bytes)
-    {
-        apply_exif_orientation(&mut image, value);
+    // belongs to the selected IFD, before proxy, histogram and thumbnail creation.
+    if let Some((count, orientation)) = tiff {
+        image.meta.tiff_page = Some(TiffPage { index, count });
+        if let Some(value) = orientation {
+            apply_exif_orientation(&mut image, value);
+        }
     }
     tracing::info!(target:"render", format, width, height, ?src, wide, alpha, "WIC image decoded");
     Ok(Some(image))
@@ -291,7 +309,132 @@ pub(super) fn decode(bytes: &[u8], label: &str) -> Result<Option<DecodedImage>> 
 
 #[cfg(test)]
 mod tests {
+    use super::super::image_pass::{decode_image_file, decode_image_file_page};
     use super::*;
+
+    fn three_page_gray16() -> Vec<u8> {
+        // Three classic TIFF IFDs. Two identical dimensions, distinct exact
+        // low-bit values; third page is rotated from 3x1 to 1x3.
+        let pages: [(&[u16], u32, [u8; 4]); 3] = [
+            (&[689, 65534], 1, *b"one\0"),
+            (&[1, 257], 1, *b"two\0"),
+            (&[123, 456, 789], 6, *b"end\0"),
+        ];
+        let ifd_size = 2 + 11 * 12 + 4;
+        let mut pixels_offset = 8 + ifd_size * pages.len() as u32;
+        let mut file = b"II*\0\x08\0\0\0".to_vec();
+        for (i, (samples, orientation, make)) in pages.iter().enumerate() {
+            let entries = [
+                (256u16, 4u16, 1u32, samples.len() as u32),
+                (257, 4, 1, 1),
+                (258, 3, 1, 16),
+                (259, 3, 1, 1),
+                (262, 3, 1, 1),
+                (271, 2, 4, u32::from_le_bytes(*make)),
+                (273, 4, 1, pixels_offset),
+                (274, 3, 1, *orientation),
+                (277, 3, 1, 1),
+                (278, 4, 1, 1),
+                (279, 4, 1, samples.len() as u32 * 2),
+            ];
+            file.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for (tag, kind, count, value) in entries {
+                file.extend_from_slice(&tag.to_le_bytes());
+                file.extend_from_slice(&kind.to_le_bytes());
+                file.extend_from_slice(&count.to_le_bytes());
+                file.extend_from_slice(&value.to_le_bytes());
+            }
+            let next = if i + 1 == pages.len() {
+                0
+            } else {
+                8 + ifd_size * (i as u32 + 1)
+            };
+            file.extend_from_slice(&next.to_le_bytes());
+            pixels_offset += samples.len() as u32 * 2;
+        }
+        for (samples, _, _) in pages {
+            for sample in samples {
+                file.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        file
+    }
+
+    #[test]
+    fn tiff_indexed_gray16_and_metadata() {
+        let data = three_page_gray16();
+        let dir = std::env::temp_dir().join(format!(
+            "koma-tiff-pages-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("pages.tiff");
+        std::fs::write(&path, &data).unwrap();
+        let first = decode_image_file(&path).unwrap();
+        let middle = decode_image_file_page(&path, 1).unwrap();
+        let last = decode_image_file_page(&path, 2).unwrap();
+        for (index, image, size, expected) in [
+            (0, &first, (2, 1), &[689u16, 65534][..]),
+            (1, &middle, (2, 1), &[1, 257][..]),
+            (2, &last, (1, 3), &[123, 456, 789][..]),
+        ] {
+            assert_eq!(image.meta.tiff_page, Some(TiffPage { index, count: 3 }));
+            assert_eq!(image.page_index(), index);
+            assert!(image.is_multipage_tiff());
+            assert_eq!((image.width, image.height), size);
+            assert_eq!(image.bit_depth, 16);
+            let Pixels::U16(pixels) = image.pixels.as_ref() else {
+                panic!("expected Gray16");
+            };
+            assert_eq!(
+                pixels.as_slice(),
+                expected
+                    .iter()
+                    .flat_map(|&v| [v, v, v, 65535])
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert!(first.exif.iter().any(|(_, v)| v == "one"));
+        assert!(middle.exif.is_empty() && last.exif.is_empty());
+        assert!(!first.same_pixels(&middle));
+        assert!(!middle.same_pixels(&last));
+        assert!(decode_image_file_page(&path, 3).is_err());
+        assert!(decode_image_file_page(&path, u32::MAX).is_err());
+        let mut proxy = middle.clone();
+        proxy.is_proxy = true;
+        let full = proxy.ensure_full_resolution().unwrap();
+        let (Pixels::U16(actual), Pixels::U16(expected)) = (full.as_ref(), middle.pixels.as_ref())
+        else {
+            panic!("full-resolution page lost native depth");
+        };
+        assert_eq!(actual, expected);
+        assert_eq!(proxy.page_index(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        // FileVersion must reject a replacement even if the page still decodes
+        // to the same size and samples.
+        let mut replacement = data.clone();
+        replacement.push(0);
+        std::fs::write(&path, replacement).unwrap();
+        proxy.is_proxy = true;
+        assert!(proxy.ensure_full_resolution().is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn tiff_malformed_page_chain_rejected_before_decoder() {
+        let mut data = three_page_gray16();
+        // First IFD points to itself, making the declared sequence cyclic.
+        let next = 8 + 2 + 11 * 12;
+        data[next..next + 4].copy_from_slice(&8u32.to_le_bytes());
+        assert!(decode_page(&data, "cyclic", 0).is_err());
+        assert!(decode_page(&data[..next], "truncated", 0).is_err());
+        assert!(decode_page(b"\0\0\0\x10ftypavif", "avif", 1).is_err());
+    }
 
     #[test]
     fn no_generic_mp4_or_multi_image_route() {
@@ -352,6 +495,8 @@ mod tests {
         file.extend_from_slice(&[0, 0, 0, 0, 0xb1, 2, 0xfe, 0xff]);
         let image = decode(&file, "fixture").unwrap().unwrap();
         assert_eq!((image.width, image.height, image.bit_depth), (1, 2, 16));
+        assert_eq!(image.meta.tiff_page, Some(TiffPage { index: 0, count: 1 }));
+        assert!(!image.is_multipage_tiff());
         let Pixels::U16(data) = image.pixels.as_ref() else {
             panic!("truncated gray TIFF")
         };

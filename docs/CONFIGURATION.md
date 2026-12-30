@@ -125,7 +125,7 @@ Built-in defaults precede stored values. Explicit diagnostic overrides then affe
 
 | Lifetime | Examples excluded from both files |
 | --- | --- |
-| Per file | Edit history, dirty checkpoints, crop, rotation, correction sliders, zoom, selected streams, A/B points, delays, export job options |
+| Per file | Edit history, dirty checkpoints, crop, rotation, correction sliders, zoom, selected streams, audio A/B points, video trim range, delays, export job options |
 | Running instance | Mute, pitch preservation toggle, active device and decoder handles, visualization and panel state except filmstrip, diagnostics, current queue order and removals |
 | Derived cache | Directory scans, thumbnails, waveform, decoded pixels, frame queues, textures, shader bytes and native ICC objects |
 | Temporary collections | Folder scans, multi-file selections, queue sorting, search filters and the in-window color copy |

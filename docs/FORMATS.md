@@ -8,7 +8,7 @@ The three extension slices in src/router.rs drive the open dialog, folder discov
 | png bmp webp qoi | Still rasters via zune-image | RGBA16 PNG and 8-bit BMP, WebP and QOI samples. Animated WebP uses the animation path. |
 | gif apng | GIF and animated PNG via image | Playback with frame composition. Editing and exports target a still frame. |
 | pbm pnm tga ico | Netpbm, Truevision and Windows icons via image | Single raster. ICO selects by depth then area. |
-| tif tiff avif heic heif | Windows Imaging Component | First TIFF page or primary still. AVIF and HEIF require compatible installed codecs. |
+| tif tiff avif heic heif | Windows Imaging Component | Classic TIFF page selection (Windows only), or primary HEIF/AVIF still. AVIF and HEIF require compatible installed codecs. |
 | pgm ppm pam pfm | Portable graymap, pixmap, arbitrary map and float map | Binary P5/P6, RGBA8 PAM and floating RGB PFM samples. |
 | jxl hdr ff farbfeld | JPEG XL via jxl-oxide, Radiance HDR, Farbfeld | Floating JPEG XL and HDR, 16-bit RGBA Farbfeld. No animated or multipage guarantee. |
 | flac mp3 ogg oga wav wave | FLAC, Layer III, Ogg audio and WAVE | Symphonia first for supported streams. PCM, FLAC and Vorbis depend on the stream. |
@@ -35,6 +35,6 @@ On explicit open, a probe of up to 512 bytes can recognize some extensionless or
 
 Animated GIF, PNG and WebP have separate 64 MiB input, 8192 pixel side and 32 MiB RGBA canvas limits. The recent frame cache holds two to eight frames according to canvas size. A zero delay gets a 10 ms hold. Still editing pauses animation. Full animation re-encoding is unavailable.
 
-The five Windows Imaging Component suffixes use the installed TIFF or HEIF decoder. AVIF may require the Windows AV1 and HEIF extensions. HEIC can require HEVC. The HEIF route accepts a single frame and checks declared depth and alpha against decoder output. A decoder that drops requested alpha or precision can cause the file to be rejected. HDR mastering and full ICC reproduction are outside this route's guarantees.
+The five Windows Imaging Component suffixes use the installed TIFF or HEIF decoder. Multipage classic TIFF navigation is limited to 4096 top-level pages, decodes only one requested page, and rejects malformed or ambiguous directory chains. Multipage TIFF originals are read-only; copy or save a selected page as a new raster, not an overwrite. File navigation and thumbnails remain file-based. Later pages omit EXIF fields that are only available from the first directory. Native Linux does not have this WIC route. AVIF may require the Windows AV1 and HEIF extensions. HEIC can require HEVC. The HEIF route accepts a single frame and checks declared depth and alpha against decoder output. A decoder that drops requested alpha or precision can cause the file to be rejected. HDR mastering and full ICC reproduction are outside this route's guarantees.
 
 Fallback music export requires a single unambiguous mono or stereo stream. Multichannel playback and waveform support do not guarantee export. Fallback edits may decode sequentially to the selected interval. The playback worker continues to use its own device-rate conversion.

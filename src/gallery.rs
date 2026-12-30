@@ -111,7 +111,7 @@ impl PrefetchCache {
     pub fn put(&self, img: DecodedImage, stamp: u64) {
         let path = PathBuf::from(&img.path);
         let mut inner = self.inner.lock().expect("prefetch lock");
-        if self.generation.load(Ordering::Acquire) != stamp {
+        if img.page_index() != 0 || self.generation.load(Ordering::Acquire) != stamp {
             inner.in_flight.remove(&path);
             return;
         }
@@ -325,6 +325,29 @@ mod tests {
             bg_thumb_duration: None,
             ..DecodedImage::default()
         }
+    }
+
+    #[test]
+    fn path_cache_drops_nonzero_pages_without_charging_or_evicting() {
+        use crate::render::image_pass::TiffPage;
+
+        let mut first = img("scan.tiff");
+        first.meta.tiff_page = Some(TiffPage { index: 0, count: 2 });
+        let mut second = first.clone();
+        second.meta.tiff_page = Some(TiffPage { index: 1, count: 2 });
+
+        let cache = PrefetchCache::new(1);
+        assert!(cache.mark_in_flight(Path::new("scan.tiff")));
+        cache.put(second.clone(), 0);
+        assert!(!cache.contains(Path::new("scan.tiff")));
+        assert!(cache.mark_in_flight(Path::new("scan.tiff")));
+        cache.put(first, 0);
+        cache.put(second, 0);
+
+        assert_eq!(cache.get(Path::new("scan.tiff")).unwrap().page_index(), 0);
+        let inner = cache.inner.lock().unwrap();
+        assert_eq!(inner.total_bytes, 4);
+        assert_eq!(inner.map.len(), 1);
     }
 
     /// LRU: ёмкость вытесняет самую старую запись; касание обновляет порядок.

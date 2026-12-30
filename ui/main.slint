@@ -31,9 +31,9 @@ export { AssociationRow } from "associations.slint";
 import { CloseGlyph, Design } from "controls.slint";
 export { Design }
 import { InfoPanel, InfoRow } from "info.slint";
-import { ImageToolbar, ToolbarTooltip, CropOverlay, ResizePanel, SavePanel, OverwritePanel, RenamePanel, BatchPanel, GlassRect } from "image_tools.slint";
+import { ImageToolbar, ToolbarTooltip, CropOverlay, ResizePanel, SavePanel, OverwritePanel, RenamePanel, BatchPanel, GlassRect, TiffPageControls } from "image_tools.slint";
 import { AudioToolbar, SpeedPopover, EqualizerPanel, SpectrumVisualizer, WaveformView, AudioEditPanel, AudioExportModal, AudioTagEditorModal, WaveformPoint, VolumePopover } from "audio_tools.slint";
-import { VideoToolbar, VideoGeoPopover, VideoColorPanel, VideoCropOverlay } from "video_tools.slint";
+import { VideoToolbar, VideoGeoPopover, VideoColorPanel, VideoCropOverlay, VideoZoomPopover } from "video_tools.slint";
 import { Filmstrip, FilmstripItem } from "filmstrip.slint";
 import { AudioPlaylistPanel, TrackRow } from "audio_playlist.slint";
 import { PlaylistPanel, SavedLists } from "playlists.slint";
@@ -113,6 +113,22 @@ export component MainWindow inherits Window {
     property <bool> is-audio: root.media-mode == 2;
     property <bool> is-video: root.media-mode == 3;
     in property <bool> has-image: root.is-image;
+    // Confirmed TIFF page state is exclusively supplied by the Rust session.
+    in property <int> tiff-page-index: 0;
+    in property <int> tiff-page-count: 0;
+    in property <bool> tiff-page-busy: false;
+    callback tiff-page-step(int);
+    private property <bool> tiff-read-only: root.is-image && root.tiff-page-count > 1;
+    changed tiff-read-only => {
+        if root.tiff-read-only {
+            root.trans-popover-open = false;
+            root.color-open = false;
+            root.crop-open = false;
+            root.resize-open = false;
+            root.rename-open = false;
+            root.overwrite-open = false;
+        }
+    }
     in property <bool> animation-active;
     in property <bool> animation-playing;
     in property <bool> animation-previous;
@@ -155,13 +171,14 @@ export component MainWindow inherits Window {
     in-out property <bool> hud-visible: true;
     // Курсор над панелью управления, тулбаром/панелями редактора, лентой
     // миниатюр, панелью «Треки», аудио- или видео-панелями (не скрывать HUD).
-    in property <bool> hud-hover: hud.hud-hover || toolbar.ui-hover || filmstrip.strip-hover
+    in property <bool> hud-hover: hud.hud-hover || hud.trim-dragging || toolbar.ui-hover || filmstrip.strip-hover
         || (animation-bar.visible && animation-bar.hover)
+        || (tiff-pager.visible && tiff-pager.hover)
         || audio-toolbar.ui-hover || audio-speed-pop.ui-hover || audio-eq-panel.ui-hover
         || audio-edit-panel.ui-hover || audio-export-modal.ui-hover || audio-tag-modal.ui-hover
         || audio-list-panel.ui-hover
         || video-toolbar.ui-hover || video-speed-pop.ui-hover || video-geo-pop.ui-hover
-        || video-color-panel.ui-hover
+        || video-color-panel.ui-hover || video-zoom-pop.ui-hover || root.video-zoom-open
         || vol-popover.has-hover || root.audio-vol-open
         || root.audio-speed-open || root.audio-eq-open || root.audio-edit-open || root.audio-export-open || root.audio-tags-open
         || root.video-speed-open || root.video-geo-open || root.video-color-open || root.video-crop-open;
@@ -270,7 +287,18 @@ export component MainWindow inherits Window {
     in-out property <bool> video-color-open: false;
     in-out property <bool> video-crop-open: false;
     in property <bool> video-geo-active: false;  // есть геометрические правки
-    in property <bool> video-edited: false;      // есть любые правки
+    in property <bool> video-edited: false;
+    in property <bool> video-trim-available: false;
+    in property <bool> video-trim-visible: false;
+    in property <bool> video-trim-active: false;
+    in property <bool> video-trim-non-full: false;
+    in property <float> video-trim-start: 0;
+    in property <float> video-trim-end: 1;
+    in property <string> video-trim-start-text;
+    in property <string> video-trim-end-text;
+    in property <string> video-trim-length-text;
+    in property <bool> video-trim-loop: false;
+    in property <bool> video-export-highlight: false;      // есть любые правки
     in property <bool> video-can-undo: false;
     in property <bool> video-can-redo: false;
     in-out property <bool> video-compare-active: false;
@@ -279,7 +307,21 @@ export component MainWindow inherits Window {
     in property <bool> video-flip-v: false;
     in property <int> video-aspect: 0;
     in property <int> video-zoom-percent: 100;
+    in-out property <bool> video-zoom-open: false;
+    in property <image> video-minimap-image;
+    in property <bool> video-minimap-valid: false;
+    in property <float> video-minimap-x: 0;
+    in property <float> video-minimap-y: 0;
+    in property <float> video-minimap-w: 1;
+    in property <float> video-minimap-h: 1;
     callback video-view(int,int,int);
+    callback video-view-set-percent(int);
+    callback video-view-pan(float,float);
+    callback video-zoom-open-changed(bool);
+    changed video-zoom-open => { root.video-zoom-open-changed(root.video-zoom-open); }
+    private property <bool> video-zoom-suppressed: !root.is-video || root.transport-blocked || root.info-open
+        || root.ctx-open || root.video-speed-open || root.video-geo-open || root.video-color-open || root.chapters-open;
+    changed video-zoom-suppressed => { if root.video-zoom-suppressed { root.video-zoom-open = false; } }
     // Панель цвета: позиции слайдеров 0..1 + тексты значений (8 полей).
     in property <[float]> video-color-values: [0.5, 0.75, 0.333333, 0.2, 0.5, 0.5, 0.5, 0.0];
     in property <[string]> video-color-texts: ["+0.00", "1.00", "1.00", "1.00", "+0.00", "+0.00", "+0.00", "0.00"];
@@ -669,6 +711,9 @@ export component MainWindow inherits Window {
     callback video-set-point-a();
     callback video-set-point-b();
     callback video-reset-loop();
+    callback video-trim-toggle();
+    callback video-trim-reset();
+    callback video-trim-edge(bool,float);
     callback video-set-speed(float);
     callback video-toggle-preserve-pitch(bool);
     callback video-toggle-speed();
@@ -686,6 +731,7 @@ export component MainWindow inherits Window {
     callback video-crop-apply();
     callback video-crop-cancel();
     callback video-crop-preset(int);
+    callback video-crop-hit(float,float) -> int;
     callback video-crop-drag-start(float, float);
     callback video-crop-drag-move(float, float);
     callback video-crop-drag-end();
@@ -735,6 +781,7 @@ export component MainWindow inherits Window {
                 self.last-y = self.mouse-y;
                 root.last-mouse-x = self.mouse-x / 1px;
                 root.last-mouse-y = self.mouse-y / 1px;
+                if root.is-video && root.video-zoom-open { root.video-zoom-open = false; }
                 // ПКМ в режиме просмотра: контекстное меню у курсора
                 // (не в кропе, пипетке и открытых модальных панелях).
                 if ev.button == PointerEventButton.right && (root.has-image || root.has-video)
@@ -788,6 +835,17 @@ export component MainWindow inherits Window {
                 // Плавный зум: линейный отклик на дельту колеса/тачпада
                 // (delta - length, приводим к безразмерной через 1px).
                 root.zoom-at(1.0 + (ev.delta-y / 1px) * 0.0015, self.mouse-x, self.mouse-y);
+                accept
+            } else if root.is-video && !root.video-zoom-suppressed
+                && !hud.hud-hover && !video-toolbar.ui-hover && !video-zoom-pop.ui-hover
+                && !vol-popover.has-hover && !root.audio-vol-open
+                && !(video-zoom-pop.visible && self.mouse-x >= video-zoom-pop.x
+                    && self.mouse-x <= video-zoom-pop.x + video-zoom-pop.width
+                    && self.mouse-y >= video-zoom-pop.y && self.mouse-y <= video-zoom-pop.y + video-zoom-pop.height)
+                && ev.delta-y != 0px {
+                root.hud-visible = true;
+                root.video-zoom-open = true;
+                root.video-view(ev.delta-y > 0px ? 1 : -1, 0, 0);
                 accept
             } else {
                 reject
@@ -1037,7 +1095,18 @@ export component MainWindow inherits Window {
             loop-a-sec: root.audio-loop-a-sec;
             has-loop-b: root.audio-has-loop-b;
             loop-b-sec: root.audio-loop-b-sec;
+            trim-available: root.video-trim-available;
+            trim-visible: root.video-trim-visible;
+            trim-active: root.video-trim-active;
+            trim-start: root.video-trim-start;
+            trim-end: root.video-trim-end;
+            trim-start-text: root.video-trim-start-text;
+            trim-end-text: root.video-trim-end-text;
+            trim-length-text: root.video-trim-length-text;
+            trim-loop: root.video-trim-loop;
 
+            trim-edge(start,ratio) => { root.video-trim-edge(start,ratio); }
+            trim-reset => { root.video-trim-reset(); }
             open-requested => { if !root.transport-blocked { root.open-file(); } }
             toggle-play => root.toggle-play();
             next-track => root.next-track();
@@ -1258,6 +1327,22 @@ export component MainWindow inherits Window {
         export-frame => { root.save-requested(); }
     }
 
+    tiff-pager := TiffPageControls {
+        visible: root.is-image && root.tiff-page-count > 1 && toolbar.visible
+            && !root.animation-active && !root.color-open && !root.trans-popover-open
+            && !root.view-popover-open && !root.file-popover-open && !root.bg-open
+            && !root.ctx-open && !root.eyedropper-active
+            && toolbar.y >= 36px + Design.gap;
+        available-height: max(36px, toolbar.y - Design.gap);
+        width: min(220px * Design.scale, max(1px, parent.width - 24px));
+        x: (parent.width - self.width) / 2;
+        y: max(0px, toolbar.y - self.height - Design.gap);
+        page-index: root.tiff-page-index;
+        page-count: root.tiff-page-count;
+        busy: root.tiff-page-busy;
+        step(delta) => { root.tiff-page-step(delta); }
+    }
+
     toolbar := ImageToolbar {
         visible: root.is-image && !root.crop-open && !root.resize-open && !root.save-open
             && !root.rename-open && !root.overwrite-open && !root.batch-open
@@ -1265,12 +1350,14 @@ export component MainWindow inherits Window {
         x: 0;
         y: parent.height - self.height - 12px - root.strip-offset;
         width: 100%;
+        page-strip-offset: tiff-pager.visible ? tiff-pager.height + Design.gap : 0px;
+        read-only: root.tiff-read-only;
 
         fit-state: root.fit-state;
         can-undo: root.can-undo;
         can-redo: root.can-redo;
         edited: root.edited;
-        busy: root.edit-busy;
+        busy: root.edit-busy || root.tiff-page-busy;
         color-open: root.color-open;
         force-narrow: root.diag-narrow;
         compare-active: root.compare-active;
@@ -1364,7 +1451,7 @@ export component MainWindow inherits Window {
         slideshow-toggle => root.slideshow-toggle();
         slideshow-interval-changed(i) => { root.slideshow-interval = i; root.slideshow-interval-changed(i); }
         filmstrip-toggle => root.filmstrip-toggle();
-        batch-requested => { root.batch-open = true; }
+        batch-requested => { if !root.tiff-read-only { root.batch-open = true; } }
         popover-hover-changed(h) => root.popover-hover-changed(h);
     }
 
@@ -1593,19 +1680,21 @@ export component MainWindow inherits Window {
     // с HUD, панелями настроек/характеристик и кроп-оверлеем.
     property <bool> video-toolbar-shown: root.is-video && root.hud-visible
         && !root.settings-open && !root.info-open && !root.video-crop-open
-        && !root.video-color-open && !root.video-geo-open && !root.video-speed-open;
+        && !root.video-color-open && !root.video-geo-open && !root.video-speed-open && !root.video-zoom-open;
 
     video-toolbar := VideoToolbar {
         visible: root.is-video && root.hud-visible
             && !root.settings-open && !root.info-open && !root.video-crop-open;
         bar-max-width: Math.max(0px, parent.width - 24px);
         x: Math.round(((parent.width - self.width) / 2) / 1px) * 1px;
-        y: Math.round((parent.height - 64px - 8px - self.height) / 1px) * 1px;
+        y: Math.round((parent.height - hud.playback-panel-height - 12px - 8px - self.height) / 1px) * 1px;
 
         speed: root.video-speed;
         speed-text: root.video-speed-text;
         speed-open: root.video-speed-open;
         geo-open: root.video-geo-open;
+        zoom-open: root.video-zoom-open;
+        zoom-percent: root.video-zoom-percent;
         color-open: root.video-color-open;
         crop-open: root.video-crop-open;
         geo-active: root.video-geo-active;
@@ -1613,18 +1702,18 @@ export component MainWindow inherits Window {
         can-undo: root.video-can-undo;
         can-redo: root.video-can-redo;
         compare-active: root.video-compare-active;
-        has-a: root.audio-has-loop-a;
-        loop-a-text: root.audio-loop-a-text;
-        has-b: root.audio-has-loop-b;
-        loop-b-text: root.audio-loop-b-text;
+        trim-available: root.video-trim-available;
+        trim-visible: root.video-trim-visible;
+        trim-active: root.video-trim-active;
+        trim-loop: root.video-trim-loop;
+        trim-repeat-available: root.video-trim-available && root.duration-sec >= 0.1;
+        export-highlight: root.video-export-highlight;
 
         step-back => { root.video-step(-1); }
         step-fwd => { root.video-step(1); }
         repeat-mode: root.audio-repeat-mode;
         toggle-repeat => root.audio-toggle-repeat();
-        set-point-a => root.video-set-point-a();
-        set-point-b => root.video-set-point-b();
-        reset-loop => root.video-reset-loop();
+        toggle-trim => root.video-trim-toggle();
         toggle-speed => {
             root.video-speed-open = !root.video-speed-open;
             if root.video-speed-open { root.video-geo-open = false; }
@@ -1634,6 +1723,13 @@ export component MainWindow inherits Window {
             if root.video-geo-open { root.video-speed-open = false; }
         }
         toggle-color => { root.video-color-open = !root.video-color-open; }
+        toggle-zoom => {
+            let next = !root.video-zoom-open;
+            root.video-speed-open = false;
+            root.video-geo-open = false;
+            root.video-color-open = false;
+            root.video-zoom-open = next;
+        }
         crop-toggle => { root.video-crop-toggle(); }
         undo => root.video-undo();
         redo => root.video-redo();
@@ -1658,7 +1754,7 @@ export component MainWindow inherits Window {
     if root.is-video && root.hud-visible && video-toolbar.visible
         && video-toolbar.active-tooltip != ""
         && !root.video-speed-open && !root.video-geo-open
-        && !root.video-color-open && !root.settings-open && !root.info-open && !root.ctx-open: ToolbarTooltip {
+        && !root.video-color-open && !root.video-zoom-open && !root.settings-open && !root.info-open && !root.ctx-open: ToolbarTooltip {
         z: 90;
         text: video-toolbar.active-tooltip;
         viewport-width: parent.width;
@@ -1695,7 +1791,6 @@ export component MainWindow inherits Window {
         flip-h: root.video-flip-h;
         flip-v: root.video-flip-v;
         aspect: root.video-aspect;
-        zoom-percent: root.video-zoom-percent;
         adjust-view(z,x,y) => { root.video-view(z,x,y); }
 
         close => { root.video-geo-open = false; }
@@ -1711,13 +1806,34 @@ export component MainWindow inherits Window {
     // tooltip here above either tool strip, not inside the fixed-height HUD.
     if hud.active-tooltip != "" && (root.is-audio || root.is-video)
         && !root.settings-open && !root.info-open && !root.transport-blocked && !root.ctx-open
-        && !root.video-color-open && !root.video-geo-open && !root.video-speed-open
+        && !root.video-color-open && !root.video-geo-open && !root.video-speed-open && !root.video-zoom-open
         && !root.audio-speed-open && !root.audio-eq-open: ToolbarTooltip {
         z: 90;
         text: hud.active-tooltip;
         viewport-width: parent.width;
         anchor-x: hud.active-tooltip-center-x;
         anchor-y: root.is-audio ? audio-toolbar.y : video-toolbar.y;
+    }
+
+    video-zoom-pop := VideoZoomPopover {
+        open: root.video-zoom-open && !root.video-zoom-suppressed;
+        width: min(320px * Design.scale, max(1px, parent.width - 24px));
+        height: min(self.content-size, max(1px, video-toolbar.y - 20px));
+        x: Math.clamp(video-toolbar.zoom-btn-abs-x + video-toolbar.zoom-btn-w / 2 - self.width / 2,
+            12px, max(12px, parent.width - self.width - 12px));
+        y: max(12px, video-toolbar.y - self.height - 8px);
+        frame: root.video-minimap-image;
+        valid: root.video-minimap-valid;
+        map-x: root.video-minimap-x;
+        map-y: root.video-minimap-y;
+        map-w: root.video-minimap-w;
+        map-h: root.video-minimap-h;
+        percent: root.video-zoom-percent;
+        close => { root.video-zoom-open = false; }
+        step(delta) => { root.video-view(delta,0,0); }
+        reset => { root.video-view(0,0,0); }
+        set-percent(value) => { root.video-view-set-percent(value); }
+        pan(x,y) => { root.video-view-pan(x,y); }
     }
 
     video-color-panel := VideoColorPanel {
@@ -1757,6 +1873,7 @@ export component MainWindow inherits Window {
         ratio-index: root.video-crop-ratio-index;
         busy: root.video-crop-busy;
 
+        hit-test(x,y) => { root.video-crop-hit(x,y) }
         drag-start(x, y) => root.video-crop-drag-start(x, y);
         drag-move(x, y) => root.video-crop-drag-move(x, y);
         drag-end => root.video-crop-drag-end();
@@ -2246,6 +2363,7 @@ export component MainWindow inherits Window {
 
     // Контекстное меню ПКМ (просмотр, аудио и видео): у курсора.
     if root.ctx-open: ContextMenu {
+        read-only: root.tiff-read-only;
         width: 100%;
         height: 100%;
         cursor-x: root.ctx-x;
@@ -2313,19 +2431,19 @@ export component MainWindow inherits Window {
         video-diagnostics => { root.video-stats-open = !root.video-stats-open; }
 
         copy-image => root.copy-image();
-        rotate-cw => root.rotate-image(true);
-        rotate-ccw => root.rotate-image(false);
+        rotate-cw => { if !root.tiff-read-only { root.rotate-image(true); } }
+        rotate-ccw => { if !root.tiff-read-only { root.rotate-image(false); } }
         fit => root.fit-selected(0);
         zoom-100 => root.fit-selected(2);
-        crop => root.crop-toggle();
-        resize => root.resize-requested();
-        color-requested => root.color-toggle();
-        eyedropper => root.eyedropper-toggle();
+        crop => { if !root.tiff-read-only { root.crop-toggle(); } }
+        resize => { if !root.tiff-read-only { root.resize-requested(); } }
+        color-requested => { if !root.tiff-read-only { root.color-toggle(); } }
+        eyedropper => { if !root.tiff-read-only { root.eyedropper-toggle(); } }
         filmstrip => root.filmstrip-toggle();
         slideshow => root.slideshow-toggle();
-        rename => root.rename-requested();
+        rename => { if !root.tiff-read-only { root.rename-requested(); } }
         show-folder => root.show-in-folder();
-        delete-file => root.delete-file();
+        delete-file => { if !root.tiff-read-only { root.delete-file(); } }
         collection => { Collection.show(); }
         info => root.info-toggle();
         settings => { root.ctx-open = false; root.settings-toggle(); }
@@ -2387,8 +2505,8 @@ export component MainWindow inherits Window {
     }
     app-keys := FocusScope {
         // This topmost keyboard router must not consume the first pointer press
-        // after Settings takes focus. Keep the existing behavior outside Settings.
-        focus-on-click: !root.settings-open;
+        // after Settings or VideoExportDialog takes focus.
+        focus-on-click: !root.settings-open && !root.export-modal;
         property <bool> recording: Shortcuts.recording && root.settings-open;
         changed recording => {
             if self.recording { self.focus(); }
@@ -2476,6 +2594,8 @@ export component MainWindow inherits Window {
                     root.audio-cover-zoomed = false;
                 } else if root.video-crop-open {
                     root.video-crop-cancel();
+                } else if root.video-zoom-open {
+                    root.video-zoom-open = false;
                 } else if root.video-color-open {
                     root.video-color-open = false;
                 } else if root.video-geo-open {
@@ -2545,7 +2665,7 @@ export component MainWindow inherits Window {
             if (root.has-image || root.has-video) && e.text == "\\" {
                 if root.has-video {
                     if !root.video-compare-active { root.video-compare-hold(true); }
-                } else if !root.compare-active {
+                } else if !root.tiff-read-only && !root.compare-active {
                     root.compare-hold(true);
                 }
                 return accept;
@@ -2588,6 +2708,13 @@ export component MainWindow inherits Window {
             if root.has-image {
                 if action == "prev-image" || action == "next-image" {
                     root.nav-image(action == "prev-image" ? -1 : 1);
+                    return accept;
+                }
+                if root.tiff-read-only && (action == "copy-correction" || action == "paste-correction"
+                    || action == "save-direct" || action == "undo-edit" || action == "redo-edit"
+                    || action == "rotate-cw" || action == "rotate-ccw"
+                    || action == "flip-h" || action == "flip-v" || action == "crop-toggle"
+                    || action == "eyedropper-toggle" || action == "rename" || action == "delete-file") {
                     return accept;
                 }
                 if action == "copy-correction" { root.copy-correction(); return accept; }

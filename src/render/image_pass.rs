@@ -139,8 +139,16 @@ fn interleave_rgba<T: Copy + Default + 'static>(
 /// Метаданные изображения для панели «ⓘ» (заполняет декодер-воркер, правки
 /// не меняют). Всё, что требует чтения диска/байт - только здесь: UI-поток
 /// диска не касается.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TiffPage {
+    pub index: u32,
+    pub count: u32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ImageMeta {
+    /// Identity of a WIC TIFF page; absent for all other stills/animations.
+    pub tiff_page: Option<TiffPage>,
     /// Duration of the first frame if this source supports animated playback.
     pub(crate) animation_delay: Option<Duration>,
     /// Цветовая модель источника: «RGB», «RGBA», «Grayscale», …
@@ -271,13 +279,22 @@ impl DecodedImage {
         }
     }
 
+    pub fn page_index(&self) -> u32 {
+        self.meta.tiff_page.map_or(0, |page| page.index)
+    }
+
+    pub fn is_multipage_tiff(&self) -> bool {
+        self.meta.tiff_page.is_some_and(|page| page.count > 1)
+    }
+
     pub fn same_pixels(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.pixels, &other.pixels)
-            || (!self.baked
-                && !other.baked
-                && self.path == other.path
-                && self.file_version.is_some()
-                && self.file_version == other.file_version)
+        self.meta.tiff_page == other.meta.tiff_page
+            && (Arc::ptr_eq(&self.pixels, &other.pixels)
+                || (!self.baked
+                    && !other.baked
+                    && self.path == other.path
+                    && self.file_version.is_some()
+                    && self.file_version == other.file_version))
     }
 
     /// Проверить, есть ли CPU-пиксели в памяти.
@@ -294,11 +311,19 @@ impl DecodedImage {
         if self.path.is_empty() || self.path == "cover-art" {
             anyhow::bail!("нет пути к файлу для повторного декодирования");
         }
-        let redecoded = decode_image_file(std::path::Path::new(&self.path))?;
+        let path = Path::new(&self.path);
+        if self.is_multipage_tiff() {
+            let version = self
+                .file_version
+                .ok_or_else(|| anyhow::anyhow!("TIFF: невозможно проверить исходный файл"))?;
+            version.verify(path)?;
+        }
+        let redecoded = decode_image_file_page(path, self.page_index())?;
         anyhow::ensure!(
             !self.baked
                 && self.width == redecoded.width
                 && self.height == redecoded.height
+                && self.meta.tiff_page == redecoded.meta.tiff_page
                 && self.file_version == redecoded.file_version,
             "Исходное изображение изменилось"
         );
@@ -340,12 +365,27 @@ pub struct EditSnapshot {
 /// Вызывается ТОЛЬКО из рабочего потока (инвариант №3: UI/рендер-поток
 /// не читает диск и не декодирует).
 pub fn decode_image_file(path: &Path) -> anyhow::Result<DecodedImage> {
+    decode_image_file_page(path, 0)
+}
+
+pub fn decode_image_file_page(path: &Path, index: u32) -> anyhow::Result<DecodedImage> {
+    #[cfg(not(windows))]
+    anyhow::ensure!(index == 0, "Страницы TIFF доступны только в Windows");
+    #[cfg(windows)]
+    anyhow::ensure!(
+        index < crate::media::exif::MAX_TIFF_PAGES,
+        "TIFF: индекс страницы превышает допустимый предел"
+    );
     let label = crate::router::media_path_text(path)?;
     let t_dec = Instant::now();
     // Файл читается целиком в рабочем потоке: размер и EXIF снимаются из
     // уже прочитанных байт (без повторных обращений к диску), декод - из
     // памяти. Исходная глубина фиксируется ДО конверсии (панель «ⓘ»).
     let version = crate::files::FileVersion::read(path).ok();
+    anyhow::ensure!(
+        index == 0 || version.is_some(),
+        "TIFF: невозможно проверить исходный файл"
+    );
     use std::io::Read;
     let file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
@@ -370,7 +410,13 @@ pub fn decode_image_file(path: &Path) -> anyhow::Result<DecodedImage> {
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_string();
-    let exif = crate::media::exif::parse(&bytes, &ext);
+    // The existing EXIF parser describes IFD0 only. Later pages must not
+    // claim the first page's camera, location or other metadata.
+    let exif = if index == 0 {
+        crate::media::exif::parse(&bytes, &ext)
+    } else {
+        Vec::new()
+    };
     // Метаданные панели «ⓘ»: сигнатура (magic bytes) и дата изменения - из
     // уже прочитанных байт/метаданных (UI-поток диск не трогает).
     let signature = sniff_signature(&bytes).to_string();
@@ -378,7 +424,7 @@ pub fn decode_image_file(path: &Path) -> anyhow::Result<DecodedImage> {
         .and_then(|m| m.modified())
         .map(format_mtime)
         .unwrap_or_default();
-    let mut decoded = decode_raster(&bytes, label)?;
+    let mut decoded = decode_raster_page(&bytes, label, index)?;
     drop(bytes);
     decoded.file_version = version;
     decoded.file_size = file_size;
@@ -406,6 +452,11 @@ pub fn decode_image_file(path: &Path) -> anyhow::Result<DecodedImage> {
 
     decoded.decode_duration = Some(dec_dur);
     decoded.bg_thumb_duration = Some(bg_dur);
+    if decoded.meta.tiff_page.is_some()
+        && let Some(v) = version
+    {
+        v.verify(path)?;
+    }
     Ok(decoded)
 }
 
@@ -543,6 +594,10 @@ pub(crate) fn from_pixels(
 }
 
 fn decode_raster(bytes: &[u8], label: &str) -> anyhow::Result<DecodedImage> {
+    decode_raster_page(bytes, label, 0)
+}
+
+fn decode_raster_page(bytes: &[u8], label: &str, index: u32) -> anyhow::Result<DecodedImage> {
     use zune_core::bytestream::ZCursor;
     use zune_image::codecs::ImageFormat;
 
@@ -550,6 +605,13 @@ fn decode_raster(bytes: &[u8], label: &str) -> anyhow::Result<DecodedImage> {
         bytes.len() <= MAX_IMAGE_BYTES,
         "Файл изображения превышает 1 ГиБ"
     );
+    if index != 0 {
+        #[cfg(windows)]
+        return super::wic::decode_page(bytes, label, index)?
+            .ok_or_else(|| anyhow::anyhow!("Выбор страницы поддерживается только для TIFF"));
+        #[cfg(not(windows))]
+        anyhow::bail!("Страницы TIFF доступны только в Windows");
+    }
     if let Some(decoded) = crate::animation::first_frame(bytes, label)? {
         return Ok(decoded);
     }
@@ -706,6 +768,7 @@ fn image_to_decoded(
             mtime: String::new(),
             signature: String::new(),
             animation_delay: None,
+            tiff_page: None,
         },
         bg_thumb: None,
         hist_thumb: None,
@@ -954,6 +1017,31 @@ impl View {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ImageUploadKey {
+    path: String,
+    page: Option<TiffPage>,
+    file_version: Option<crate::files::FileVersion>,
+    width: u32,
+    height: u32,
+    bit_depth: u32,
+    is_proxy: bool,
+}
+
+impl From<&DecodedImage> for ImageUploadKey {
+    fn from(image: &DecodedImage) -> Self {
+        Self {
+            path: image.path.clone(),
+            page: image.meta.tiff_page,
+            file_version: image.file_version,
+            width: image.width,
+            height: image.height,
+            bit_depth: image.bit_depth,
+            is_proxy: image.is_proxy,
+        }
+    }
+}
+
 pub struct ImagePass {
     /// Декодировано рабочим потоком, ждёт следующего `BeforeRendering`.
     pending: Option<DecodedImage>,
@@ -962,7 +1050,7 @@ pub struct ImagePass {
     /// Тайлы активного изображения (один элемент, если лимит не превышен).
     tiles: Vec<Tile>,
     /// Ключ кэша загруженных тайлов: путь + размеры + байт на пиксель + флаг прокси.
-    uploaded_key: Option<(String, u32, u32, u32, bool)>,
+    uploaded_key: Option<ImageUploadKey>,
     /// pl_gpu, сохранённый при первой загрузке - для уничтожения в Drop.
     gpu: Option<placebo::pl_gpu>,
     /// `GL_MAX_TEXTURE_SIZE`, запрошенный в RenderingSetup (0 = неизвестен).
@@ -1130,7 +1218,14 @@ impl ImagePass {
     /// буфера (пиксели не трогаются - Arc, рендер не прерывается).
     pub fn update_file_version(&mut self, version: crate::files::FileVersion) {
         if let Some(img) = self.active_or_pending_mut() {
+            let previous = ImageUploadKey::from(&*img);
             img.file_version = Some(version);
+            let updated = ImageUploadKey::from(&*img);
+            // Publication changes the version of the already-displayed
+            // pixels; do not relabel an unrelated pending/old texture.
+            if self.uploaded_key.as_ref() == Some(&previous) {
+                self.uploaded_key = Some(updated);
+            }
         }
     }
 
@@ -1142,7 +1237,7 @@ impl ImagePass {
             p.path = path.to_string();
         }
         if let Some(key) = self.uploaded_key.as_mut() {
-            key.0 = path.to_string();
+            key.path = path.to_string();
         }
     }
 
@@ -1150,14 +1245,6 @@ impl ImagePass {
     pub fn is_proxy(&self) -> bool {
         self.active.as_ref().map(|a| a.is_proxy).unwrap_or(false)
             || self.pending.as_ref().map(|p| p.is_proxy).unwrap_or(false)
-    }
-
-    /// Путь к текущему активному или ожидающему файлу.
-    pub fn active_path(&self) -> Option<&str> {
-        self.pending
-            .as_ref()
-            .map(|p| p.path.as_str())
-            .or_else(|| self.active.as_ref().map(|a| a.path.as_str()))
     }
 
     /// Ссылка на текущее активное или ожидающее изображение.
@@ -2222,14 +2309,15 @@ impl ImagePass {
     /// Гарантирует, что `self.tiles` содержит актуальные текстуры кадра.
     /// Одно изображение <= лимита - одна текстура; больше - сетка тайлов.
     fn ensure_uploaded(&mut self, gpu: placebo::pl_gpu) -> anyhow::Result<()> {
-        // Ключ кэша: путь + размеры + bit_depth + is_proxy (стабилен даже после release_cpu_pixels).
+        // Include source revision and page; equal-sized TIFF pages are not
+        // interchangeable, even after CPU pixels have been released.
         let (key, is_proxy, proxy_w, proxy_h, native_w, native_h) = {
             let a = self
                 .active
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("ensure_uploaded без активного изображения"))?;
             (
-                (a.path.clone(), a.width, a.height, a.bit_depth, a.is_proxy),
+                ImageUploadKey::from(a),
                 a.is_proxy,
                 a.proxy_width,
                 a.proxy_height,
@@ -2276,7 +2364,7 @@ impl ImagePass {
                     rect: logical_rect,
                 });
             } else {
-                let rects = tile_rects(key.1, key.2, max_tex)?;
+                let rects = tile_rects(key.width, key.height, max_tex)?;
                 for rect in &rects {
                     // Заимствование active - только внутри блока: результат
                     // пушится в self.tiles после его завершения.
@@ -2439,6 +2527,32 @@ impl Drop for ImagePass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiff_pages_are_distinct_upload_and_pixel_identities() {
+        let first = DecodedImage {
+            path: "pages.tiff".into(),
+            width: 2,
+            height: 1,
+            bit_depth: 16,
+            pixels: Arc::new(Pixels::U16(vec![1; 8])),
+            meta: ImageMeta {
+                tiff_page: Some(TiffPage { index: 0, count: 2 }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut second = first.clone();
+        second.meta.tiff_page = Some(TiffPage { index: 1, count: 2 });
+        assert!(first.same_pixels(&first.clone()));
+        // Even aliased storage must not authorize crossing a page boundary.
+        assert!(!first.same_pixels(&second));
+        assert_ne!(ImageUploadKey::from(&first), ImageUploadKey::from(&second));
+        assert_eq!(second.clone().page_index(), 1);
+        assert!(second.is_multipage_tiff());
+        assert_eq!(DecodedImage::default().page_index(), 0);
+        assert!(!DecodedImage::default().is_multipage_tiff());
+    }
 
     #[test]
     fn split_tile_retains_complete_typed_rows() {

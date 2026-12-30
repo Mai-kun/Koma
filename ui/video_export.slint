@@ -1,6 +1,7 @@
 import { Design } from "controls.slint";
+import { ThemedChoice } from "themed_choice.slint";
 // Values in this global are the draft. Rust owns the submitted request.
-import { ComboBox, CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
 
 export global ExportPanel {
     in-out property <bool> opened;
@@ -11,6 +12,8 @@ export global ExportPanel {
     in-out property <bool> failed;
     in-out property <bool> close-prompt;
     in-out property <bool> advanced;
+    in-out property <bool> manual;
+    in-out property <string> method-label;
     in-out property <bool> burn;
     in-out property <bool> chapters;
     in-out property <bool> can-start;
@@ -46,12 +49,10 @@ export global ExportPanel {
     in-out property <[string]> audio-tracks;
     in-out property <[string]> subtitles;
     in-out property <float> progress;
-    in-out property <float> mark-in;
-    in-out property <float> mark-out;
 
     callback open-panel();
     callback change();
-    callback marker(int);
+    in-out property <bool> whole-range;
     callback pick(int);
     callback submit();
     callback cancel();
@@ -62,14 +63,14 @@ export global ExportPanel {
 
 component Hint inherits Text {
     color: Design.muted;
-    font-size: min(Design.note, 15px);
+    font-size: Design.note;
     wrap: word-wrap;
     vertical-alignment: center;
 }
 
 component Label inherits Text {
     color: Design.text;
-    font-size: min(Design.note, 15px);
+    font-size: Design.note;
     vertical-alignment: center;
     overflow: elide;
 }
@@ -82,7 +83,7 @@ component Action inherits Rectangle {
     callback clicked();
     min-width: 0px;
     horizontal-stretch: 1;
-    height: min(Design.menu-row, 40px);
+    height: Design.menu-row;
     border-radius: 7px;
     border-width: 1px;
     border-color: !root.enabled ? #343643 : root.active ? #82abff
@@ -123,74 +124,46 @@ component Action inherits Rectangle {
 
 component Row inherits HorizontalLayout {
     in property <string> label;
-    height: min(Design.menu-row, 40px);
+    height: Design.menu-row;
     spacing: 8px;
-    Label { text: root.label; width: 92px; }
+    Label { text: root.label; width: 96px * Design.scale; }
     @children
 }
 
 component Field inherits LineEdit {
     min-width: 0px;
     horizontal-stretch: 1;
-    height: min(Design.menu-row, 40px);
+    height: Design.menu-row;
     edited => ExportPanel.change();
 }
 
-component Choice inherits ComboBox {
+component Choice inherits ThemedChoice {
     min-width: 0px;
-    height: min(Design.menu-row, 40px);
+    height: Design.menu-row;
     horizontal-stretch: 1;
-    selected(value) => ExportPanel.change();
+    selected => ExportPanel.change();
 }
 
 component Interval inherits VerticalLayout {
-    spacing: 8px;
-    HorizontalLayout {
-        height: 20px;
-        Label { text: "Длина  " + ExportPanel.duration-label; horizontal-stretch: 1; }
-        Label {
-            text: "Выбрано  " + ExportPanel.selected-label;
-            horizontal-alignment: right;
-            color: #a9c7ff;
-            horizontal-stretch: 1;
-        }
-    }
-    marks := Rectangle {
-        height: 16px;
-        property <float> a: Math.clamp(ExportPanel.mark-in, 0, 1);
-        property <float> b: Math.clamp(ExportPanel.mark-out, 0, 1);
-        ruler := Rectangle {
-            x: 3px; y: 5px; width: parent.width - 6px; height: 6px;
-            border-radius: 3px;
-            background: #394157;
-            Rectangle {
-                x: parent.width * marks.a;
-                width: parent.width * max(0, marks.b - marks.a);
-                background: #7aa2ff;
+    spacing: Design.gap;
+    Rectangle {
+        background: Design.surface;
+        border-radius: Design.radius;
+        border-width: 1px;
+        border-color: Design.line;
+        VerticalLayout {
+            padding: Design.gap;
+            spacing: 4px;
+            HorizontalLayout {
+                spacing: Design.gap;
+                Label { text: "Начало  " + ExportPanel.start; horizontal-stretch: 1; }
+                Label { text: "Конец  " + ExportPanel.end; horizontal-stretch: 1; horizontal-alignment: right; }
             }
-        }
-        for mark in [marks.a, marks.b]: Rectangle {
-            x: ruler.width * mark;
-            width: 6px; height: 16px; border-radius: 3px; background: #acc9ff;
+            Label { text: "Выбрано  " + ExportPanel.selected-label + " / " + ExportPanel.duration-label; color: Design.accent; }
         }
     }
-    HorizontalLayout {
-        spacing: 6px;
-        Label { text: "От, с"; width: 36px; }
-        Field { text <=> ExportPanel.start; accepted => ExportPanel.marker(3); }
-        Action { label: "Здесь"; width: 54px; clicked => ExportPanel.marker(0); }
-        Label { text: "До, с"; width: 36px; horizontal-alignment: right; }
-        Field { text <=> ExportPanel.end; accepted => ExportPanel.marker(3); }
-        Action { label: "Здесь"; width: 54px; clicked => ExportPanel.marker(1); }
-    }
-    HorizontalLayout {
-        spacing: 6px;
-        Label { text: "Конец не входит в отрезок"; horizontal-stretch: 1; color: #a3acc3; }
-        Action { label: "Сброс"; width: 64px; clicked => ExportPanel.marker(2); }
-        Action { label: "Применить"; width: 94px; clicked => ExportPanel.marker(3); }
-    }
+    Hint { text: "Изменить интервал можно маркерами на шкале времени."; }
 }
-
 component EncodeSettings inherits VerticalLayout {
     spacing: 8px;
     Row {
@@ -280,7 +253,7 @@ component Tracks inherits VerticalLayout {
         text: "Сохранить главы (весь файл в MKV)";
         enabled: ExportPanel.container >= 0 && ExportPanel.container < ExportPanel.containers.length
             && ExportPanel.containers[ExportPanel.container] == "MKV"
-            && ExportPanel.mark-in == 0 && ExportPanel.mark-out == 1;
+            && ExportPanel.whole-range;
         checked <=> ExportPanel.chapters;
         toggled => ExportPanel.change();
     }
@@ -313,45 +286,51 @@ export component ExportBadge inherits Rectangle {
 }
 
 component Draft inherits VerticalLayout {
-    spacing: 10px;
-    HorizontalLayout {
-        spacing: 6px;
-        Action {
-            label: "Быстрый";
-            active: !ExportPanel.advanced;
-            clicked => { ExportPanel.advanced = false; ExportPanel.change(); }
-        }
-        Action {
-            label: "Расширенный";
-            active: ExportPanel.advanced;
-            clicked => { ExportPanel.advanced = true; ExportPanel.change(); }
-        }
+    spacing: Design.gap;
+    Interval {}
+    if !ExportPanel.manual: Hint {
+        text: ExportPanel.method-label;
+        color: Design.accent;
     }
-
-    ScrollView {
+    Action {
+        label: ExportPanel.manual ? "Дополнительно  ▴" : "Дополнительно  ▾";
+        active: ExportPanel.manual;
+        clicked => { ExportPanel.manual = !ExportPanel.manual; ExportPanel.change(); }
+    }
+    if ExportPanel.manual: ScrollView {
         vertical-stretch: 1;
         VerticalLayout {
             alignment: start;
-            spacing: 10px;
-            padding-right: 10px;
-            Interval {}
+            spacing: Design.gap;
+            padding-right: Design.gap;
+            HorizontalLayout {
+                spacing: Design.gap;
+                Action {
+                    label: "Копирование";
+                    active: !ExportPanel.advanced;
+                    clicked => { ExportPanel.advanced = false; ExportPanel.change(); }
+                }
+                Action {
+                    label: "Перекодирование";
+                    active: ExportPanel.advanced;
+                    clicked => { ExportPanel.advanced = true; ExportPanel.change(); }
+                }
+            }
             Hint {
                 text: ExportPanel.advanced
-                    ? "Обрезка по времени кадров с перекодированием. HDR не поддерживается. Резкость применяется при итоговом размере кадра."
-                    : "Копирование без правок. Обрезка только по границам IDR в MP4 H.264 без B-кадров, звука и субтитров.";
+                    ? "Точное вырезание выбранного интервала; выход SDR 8 бит."
+                    : "Копирование без потерь. Для фрагмента нужны допустимые границы IDR; звук и субтитры ограничены.";
             }
-            Rectangle { height: 1px; background: #394157; }
             Row {
                 label: "Контейнер";
                 Choice { model: ExportPanel.containers; current-index <=> ExportPanel.container; }
             }
             if ExportPanel.advanced: EncodeSettings {}
-            Rectangle { height: 1px; background: #394157; }
+            Rectangle { height: 1px; background: Design.line; }
             Tracks {}
         }
     }
 }
-
 export component VideoExportDialog inherits FocusScope {
     init => self.focus();
     key-pressed(ev) => {
@@ -372,8 +351,8 @@ export component VideoExportDialog inherits FocusScope {
     Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        width: min(590px, parent.width - 20px);
-        height: min(parent.height - 20px, ExportPanel.close-prompt ? 180px : root.editing ? 800px : 364px);
+        width: min(590px * Design.scale, parent.width - 20px);
+        height: min(parent.height - 20px, ExportPanel.close-prompt ? 180px * Design.scale : root.editing ? (ExportPanel.manual ? 680px : 430px) * Design.scale : 364px * Design.scale);
         border-radius: 14px;
         border-width: 1px;
         border-color: #444e65;
@@ -397,7 +376,7 @@ export component VideoExportDialog inherits FocusScope {
             padding: 16px;
             spacing: 10px;
             HorizontalLayout {
-                height: min(Design.menu-row, 40px);
+                height: Design.menu-row;
                 Text {
                     text: ExportPanel.published ? "Файл сохранён" : ExportPanel.busy ? "Экспорт видео" : "Обрезка и экспорт";
                     horizontal-stretch: 1;
@@ -427,7 +406,7 @@ export component VideoExportDialog inherits FocusScope {
             }
             Rectangle { height: 1px; background: #394157; }
             HorizontalLayout {
-                height: min(Design.menu-row, 40px);
+                height: Design.menu-row;
                 spacing: 8px;
                 Label {
                     text: ExportPanel.destination == "" ? "Выберите новый файл" : ExportPanel.destination;
@@ -453,7 +432,7 @@ export component VideoExportDialog inherits FocusScope {
             HorizontalLayout {
                 spacing: 8px;
                 if root.editing: Action {
-                    label: ExportPanel.advanced ? "Экспортировать" : "Скопировать";
+                    label: "Экспорт";
                     active: true;
                     enabled: ExportPanel.can-start;
                     clicked => ExportPanel.submit();

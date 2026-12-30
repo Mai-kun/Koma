@@ -13,6 +13,7 @@ export component ContextMenu inherits Rectangle {
     in property <float> cursor-y: 0.0;
     in property <bool> is-audio: false;
     in property <bool> is-video: false;
+    in property <bool> read-only: false;
 
     // Режим изображений
     in property <bool> filmstrip-open: false;
@@ -228,21 +229,21 @@ export component ContextMenu inherits Rectangle {
                 CtxItem { label: "Открыть файл…"; hint: Shortcuts.hint("open-file"); clicked => { root.open-file(); root.close-requested(); } }
                 CtxItem { label: "Копировать изображение"; hint: Shortcuts.hint("copy-image"); clicked => { root.copy-image(); root.close-requested(); } }
                 Rectangle { height: 1px; background: #ffffff24; }
-                CtxItem { label: "Поворот +90°"; hint: Shortcuts.hint("rotate-cw"); clicked => { root.rotate-cw(); root.close-requested(); } }
-                CtxItem { label: "Поворот -90°"; hint: Shortcuts.hint("rotate-ccw"); clicked => { root.rotate-ccw(); root.close-requested(); } }
+                CtxItem { enabled: !root.read-only; label: "Поворот +90°"; hint: Shortcuts.hint("rotate-cw"); clicked => { root.rotate-cw(); root.close-requested(); } }
+                CtxItem { enabled: !root.read-only; label: "Поворот -90°"; hint: Shortcuts.hint("rotate-ccw"); clicked => { root.rotate-ccw(); root.close-requested(); } }
                 CtxItem { label: "Вписать"; hint: "двойной клик"; clicked => { root.fit(); root.close-requested(); } }
                 CtxItem { label: "Масштаб 1:1"; hint: Shortcuts.hint("zoom-100"); clicked => { root.zoom-100(); root.close-requested(); } }
                 Rectangle { height: 1px; background: #ffffff24; }
-                CtxItem { label: "Кроп"; hint: Shortcuts.hint("crop-toggle"); clicked => { root.crop(); root.close-requested(); } }
-                CtxItem { label: "Ресайз"; clicked => { root.resize(); root.close-requested(); } }
-                CtxItem { label: "Цветокоррекция"; clicked => { root.color-requested(); root.close-requested(); } }
-                CtxItem { label: "Пипетка"; hint: Shortcuts.hint("eyedropper-toggle"); clicked => { root.eyedropper(); root.close-requested(); } }
+                CtxItem { enabled: !root.read-only; label: "Кроп"; hint: Shortcuts.hint("crop-toggle"); clicked => { root.crop(); root.close-requested(); } }
+                CtxItem { enabled: !root.read-only; label: "Ресайз"; clicked => { root.resize(); root.close-requested(); } }
+                CtxItem { enabled: !root.read-only; label: "Цветокоррекция"; clicked => { root.color-requested(); root.close-requested(); } }
+                CtxItem { enabled: !root.read-only; label: "Пипетка"; hint: Shortcuts.hint("eyedropper-toggle"); clicked => { root.eyedropper(); root.close-requested(); } }
                 CtxItem { label: "Лента миниатюр"; hint: Shortcuts.hint("toggle-list"); active: root.filmstrip-open; clicked => { root.filmstrip(); root.close-requested(); } }
                 CtxItem { label: "Слайдшоу"; active: root.slideshow-running; clicked => { root.slideshow(); root.close-requested(); } }
                 Rectangle { height: 1px; background: #ffffff24; }
-                CtxItem { label: "Переименовать"; hint: Shortcuts.hint("rename"); clicked => { root.rename(); root.close-requested(); } }
+                CtxItem { enabled: !root.read-only; label: "Переименовать"; hint: Shortcuts.hint("rename"); clicked => { root.rename(); root.close-requested(); } }
                 CtxItem { label: "Показать в папке"; clicked => { root.show-folder(); root.close-requested(); } }
-                CtxItem { label: "Удалить в корзину"; hint: Shortcuts.hint("delete-file"); clicked => { root.delete-file(); root.close-requested(); } }
+                CtxItem { enabled: !root.read-only; label: "Удалить в корзину"; hint: Shortcuts.hint("delete-file"); clicked => { root.delete-file(); root.close-requested(); } }
                 Rectangle { height: 1px; background: #ffffff24; }
                 CtxItem { label: "Очередь файлов"; hint: Shortcuts.hint("show-queue"); clicked => { root.close-requested(); root.collection(); } }
                 CtxItem { label: "Характеристики"; hint: Shortcuts.hint("info-toggle"); clicked => { root.info(); root.close-requested(); } }
