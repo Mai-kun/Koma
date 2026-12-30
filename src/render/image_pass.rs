@@ -145,10 +145,18 @@ pub struct TiffPage {
     pub count: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DocumentPage {
+    pub index: u32,
+    pub count: u32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ImageMeta {
     /// Identity of a WIC TIFF page; absent for all other stills/animations.
     pub tiff_page: Option<TiffPage>,
+    /// Archive identity, including exact member ordinal, name and CRC.
+    pub(crate) archive_page: Option<crate::archive::ArchivePage>,
     /// Duration of the first frame if this source supports animated playback.
     pub(crate) animation_delay: Option<Duration>,
     /// Цветовая модель источника: «RGB», «RGBA», «Grayscale», …
@@ -280,7 +288,31 @@ impl DecodedImage {
     }
 
     pub fn page_index(&self) -> u32 {
-        self.meta.tiff_page.map_or(0, |page| page.index)
+        self.document_page().map_or(0, |page| page.index)
+    }
+
+    pub(crate) fn document_page(&self) -> Option<DocumentPage> {
+        self.meta
+            .archive_page
+            .as_ref()
+            .map(|p| DocumentPage {
+                index: p.index,
+                count: p.count,
+            })
+            .or_else(|| {
+                self.meta.tiff_page.map(|p| DocumentPage {
+                    index: p.index,
+                    count: p.count,
+                })
+            })
+    }
+
+    pub(crate) fn is_archive(&self) -> bool {
+        self.meta.archive_page.is_some()
+    }
+
+    pub(crate) fn is_readonly_document(&self) -> bool {
+        self.is_archive() || self.is_multipage_tiff()
     }
 
     pub fn is_multipage_tiff(&self) -> bool {
@@ -288,7 +320,16 @@ impl DecodedImage {
     }
 
     pub fn same_pixels(&self, other: &Self) -> bool {
-        self.meta.tiff_page == other.meta.tiff_page
+        let archive_source_matches = if self.is_archive() || other.is_archive() {
+            self.path == other.path
+                && self.file_version.is_some()
+                && self.file_version == other.file_version
+        } else {
+            true
+        };
+        archive_source_matches
+            && self.meta.tiff_page == other.meta.tiff_page
+            && self.meta.archive_page == other.meta.archive_page
             && (Arc::ptr_eq(&self.pixels, &other.pixels)
                 || (!self.baked
                     && !other.baked
@@ -312,10 +353,10 @@ impl DecodedImage {
             anyhow::bail!("нет пути к файлу для повторного декодирования");
         }
         let path = Path::new(&self.path);
-        if self.is_multipage_tiff() {
+        if self.is_readonly_document() {
             let version = self
                 .file_version
-                .ok_or_else(|| anyhow::anyhow!("TIFF: невозможно проверить исходный файл"))?;
+                .ok_or_else(|| anyhow::anyhow!("Невозможно проверить исходный документ"))?;
             version.verify(path)?;
         }
         let redecoded = decode_image_file_page(path, self.page_index())?;
@@ -324,6 +365,7 @@ impl DecodedImage {
                 && self.width == redecoded.width
                 && self.height == redecoded.height
                 && self.meta.tiff_page == redecoded.meta.tiff_page
+                && self.meta.archive_page == redecoded.meta.archive_page
                 && self.file_version == redecoded.file_version,
             "Исходное изображение изменилось"
         );
@@ -369,6 +411,9 @@ pub fn decode_image_file(path: &Path) -> anyhow::Result<DecodedImage> {
 }
 
 pub fn decode_image_file_page(path: &Path, index: u32) -> anyhow::Result<DecodedImage> {
+    if crate::archive::is_archive_path(path) {
+        return decode_archive_page(path, index);
+    }
     #[cfg(not(windows))]
     anyhow::ensure!(index == 0, "Страницы TIFF доступны только в Windows");
     #[cfg(windows)]
@@ -458,6 +503,38 @@ pub fn decode_image_file_page(path: &Path, index: u32) -> anyhow::Result<Decoded
         v.verify(path)?;
     }
     Ok(decoded)
+}
+
+fn decode_archive_page(path: &Path, index: u32) -> anyhow::Result<DecodedImage> {
+    let label = crate::router::media_path_text(path)?;
+    let version = crate::files::FileVersion::read(path)?;
+    let start = Instant::now();
+    let (page, bytes) = crate::archive::read_page(path, index, version)?;
+    let mut image = decode_zune_raster(&bytes, label, Some(&page.name))?;
+    image.exif = crate::media::exif::parse(&bytes, &page.name);
+    image.format = if page.name.to_ascii_lowercase().ends_with(".png") {
+        "PNG"
+    } else {
+        "JPEG"
+    }
+    .into();
+    image.file_version = Some(version);
+    image.file_size = std::fs::metadata(path)?.len();
+    image.meta.mtime = std::fs::metadata(path)?
+        .modified()
+        .map(format_mtime)
+        .unwrap_or_default();
+    // The path is the physical archive, not a directly writable PNG/JPEG.
+    image.meta.signature = "ZIP/CBZ".into();
+    image.meta.archive_page = Some(page);
+    drop(bytes);
+    image.decode_duration = Some(start.elapsed());
+    let bg = Instant::now();
+    image.bg_thumb = make_bg_thumb(image.pixels.as_ref(), image.width, image.height);
+    image.hist_thumb = make_hist_thumb(image.pixels.as_ref(), image.width, image.height);
+    image.bg_thumb_duration = Some(bg.elapsed());
+    version.verify(path)?;
+    Ok(image)
 }
 
 /// Декод изображения из памяти (обложка аудиофайла из метаданных).
@@ -598,9 +675,6 @@ fn decode_raster(bytes: &[u8], label: &str) -> anyhow::Result<DecodedImage> {
 }
 
 fn decode_raster_page(bytes: &[u8], label: &str, index: u32) -> anyhow::Result<DecodedImage> {
-    use zune_core::bytestream::ZCursor;
-    use zune_image::codecs::ImageFormat;
-
     anyhow::ensure!(
         bytes.len() <= MAX_IMAGE_BYTES,
         "Файл изображения превышает 1 ГиБ"
@@ -622,19 +696,82 @@ fn decode_raster_page(bytes: &[u8], label: &str, index: u32) -> anyhow::Result<D
     if let Some(decoded) = super::wic::decode(bytes, label)? {
         return Ok(decoded);
     }
+    decode_zune_raster(bytes, label, None)
+}
+
+fn archive_static_png(bytes: &[u8]) -> bool {
+    // The zune decoder is still-only, but reject APNG explicitly rather
+    // than quietly treating an animation as a document page.
+    let Some(mut chunks) = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n") else {
+        return false;
+    };
+    for _ in 0..65_536 {
+        let Some(header) = chunks.get(..8) else {
+            return false;
+        };
+        let length = u32::from_be_bytes(header[..4].try_into().expect("chunk header")) as usize;
+        if &header[4..8] == b"acTL" {
+            return false;
+        }
+        let Some(next) = length.checked_add(12).and_then(|n| chunks.get(n..)) else {
+            return false;
+        };
+        if &header[4..8] == b"IEND" {
+            return length == 0 && next.is_empty();
+        }
+        chunks = next;
+    }
+    false
+}
+
+fn decode_zune_raster(
+    bytes: &[u8],
+    label: &str,
+    archive_name: Option<&str>,
+) -> anyhow::Result<DecodedImage> {
+    use zune_core::bytestream::ZCursor;
+    use zune_image::codecs::ImageFormat;
+
+    let max_side = if archive_name.is_some() {
+        16_384
+    } else {
+        1 << 24
+    };
     let options = zune_core::options::DecoderOptions::default()
-        .set_max_width(1 << 24)
-        .set_max_height(1 << 24)
+        .set_max_width(max_side)
+        .set_max_height(max_side)
         .png_set_decode_animated(false)
         .jxl_set_decode_animated(false);
     let (format, source) = ImageFormat::guess_format(ZCursor::new(bytes))
         .ok_or_else(|| anyhow::anyhow!("{label}: неизвестный формат изображения"))?;
+    if let Some(name) = archive_name {
+        let expect_png = name.to_ascii_lowercase().ends_with(".png");
+        anyhow::ensure!(
+            if expect_png {
+                format == ImageFormat::PNG && archive_static_png(bytes)
+            } else {
+                format == ImageFormat::JPEG
+            },
+            "ZIP: only matching static JPEG/PNG pages are supported"
+        );
+    }
     let mut decoder = format.decoder_with_options(source, options)?;
     let header = decoder
         .read_headers()?
         .ok_or_else(|| anyhow::anyhow!("{label}: нет заголовка изображения"))?;
     let (width, height) = header.dimensions();
     check_frame_size(width, height, header.depth())?;
+    if archive_name.is_some() {
+        anyhow::ensure!(
+            width <= 16_384
+                && height <= 16_384
+                && width
+                    .checked_mul(height)
+                    .and_then(|n| n.checked_mul(source_depth_bits(header.depth()) as usize / 8 * 4))
+                    .is_some_and(|bytes| bytes <= 128 << 20),
+            "ZIP: page exceeds the 128 MiB raster limit"
+        );
+    }
     // Both decoders allocate the declared raster before detecting EOF.
     // Reject impossible payloads first. This is only a lower bound, so the
     // decoder still validates the header, opcodes and actual sample count.
@@ -769,6 +906,7 @@ fn image_to_decoded(
             signature: String::new(),
             animation_delay: None,
             tiff_page: None,
+            archive_page: None,
         },
         bg_thumb: None,
         hist_thumb: None,
@@ -1021,6 +1159,7 @@ impl View {
 struct ImageUploadKey {
     path: String,
     page: Option<TiffPage>,
+    archive_page: Option<crate::archive::ArchivePage>,
     file_version: Option<crate::files::FileVersion>,
     width: u32,
     height: u32,
@@ -1033,6 +1172,7 @@ impl From<&DecodedImage> for ImageUploadKey {
         Self {
             path: image.path.clone(),
             page: image.meta.tiff_page,
+            archive_page: image.meta.archive_page.clone(),
             file_version: image.file_version,
             width: image.width,
             height: image.height,
@@ -2527,6 +2667,129 @@ impl Drop for ImagePass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_same_size_pages_are_read_only_distinct_and_reload_exactly() {
+        use image::ImageEncoder;
+        use std::io::Write;
+        let dir = crate::files::test_dir();
+        let path = dir.join("pages.cbz");
+        let original = {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for (name, color) in [
+                ("folder/10.png", [0u8, 0, 255, 255]),
+                ("folder/2.png", [255u8, 0, 0, 255]),
+            ] {
+                let mut png = Vec::new();
+                image::codecs::png::PngEncoder::new(&mut png)
+                    .write_image(&color.repeat(2), 2, 1, image::ExtendedColorType::Rgba8)
+                    .unwrap();
+                writer.start_file(name, options).unwrap();
+                writer.write_all(&png).unwrap();
+            }
+            writer.finish().unwrap().into_inner()
+        };
+        std::fs::write(&path, &original).unwrap();
+        let first = decode_image_file(&path).unwrap();
+        let second = decode_image_file_page(&path, 1).unwrap();
+        assert!(first.is_archive() && first.is_readonly_document());
+        assert_eq!(
+            first.document_page(),
+            Some(DocumentPage { index: 0, count: 2 })
+        );
+        assert_eq!(
+            second.document_page(),
+            Some(DocumentPage { index: 1, count: 2 })
+        );
+        assert_eq!(
+            first.meta.archive_page.as_ref().unwrap().name,
+            "folder/2.png"
+        );
+        assert_eq!(
+            second.meta.archive_page.as_ref().unwrap().name,
+            "folder/10.png"
+        );
+        assert_eq!(first.path, crate::router::media_path_text(&path).unwrap());
+        assert_eq!((first.width, first.height), (second.width, second.height));
+        assert!(!first.same_pixels(&second));
+        assert_ne!(ImageUploadKey::from(&first), ImageUploadKey::from(&second));
+        let Pixels::U8(first_rgba) = first.pixels.as_ref() else {
+            panic!("expected RGBA8")
+        };
+        let Pixels::U8(second_rgba) = second.pixels.as_ref() else {
+            panic!("expected RGBA8")
+        };
+        assert_eq!(first_rgba, &[255, 0, 0, 255].repeat(2));
+        assert_eq!(second_rgba, &[0, 0, 255, 255].repeat(2));
+        let mut proxy = second.clone();
+        proxy.is_proxy = true;
+        let full = proxy.ensure_full_resolution().unwrap();
+        let Pixels::U8(full_rgba) = full.as_ref() else {
+            panic!("expected RGBA8")
+        };
+        assert_eq!(full_rgba, second_rgba);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let mut changed = original;
+        changed.push(0);
+        std::fs::write(&path, changed).unwrap();
+        proxy.is_proxy = true;
+        assert!(proxy.ensure_full_resolution().is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn archive_decode_rejects_mismatched_nonstatic_or_oversized_header() {
+        let mut pixels = Vec::new();
+        use image::ImageEncoder;
+        image::codecs::png::PngEncoder::new(&mut pixels)
+            .write_image(&[255, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        assert!(decode_zune_raster(&pixels, "archive", Some("mismatch.jpg")).is_err());
+        let mut animated = pixels.clone();
+        // An APNG control chunk is rejected before the still decoder, even
+        // when corrupt (the CRC is irrelevant to animation classification).
+        animated.splice(
+            33..33,
+            b"\0\0\0\x08acTL\0\0\0\x01\0\0\0\0\0\0\0\0".iter().copied(),
+        );
+        assert!(!archive_static_png(&animated));
+        assert!(decode_zune_raster(&animated, "archive", Some("animated.png")).is_err());
+        // Forge an oversize IHDR with a valid CRC so the header limit, not a
+        // deliberately corrupt checksum, rejects it before raster decoding.
+        pixels[16..20].copy_from_slice(&16_385u32.to_be_bytes());
+        let mut crc = !0u32;
+        for &byte in &pixels[12..29] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+            }
+        }
+        pixels[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        assert!(decode_zune_raster(&pixels, "archive", Some("large.png")).is_err());
+    }
+
+    #[test]
+    fn archive_single_entry_is_readonly_even_without_navigation() {
+        let mut image = DecodedImage::default();
+        image.meta.archive_page = Some(crate::archive::ArchivePage {
+            index: 0,
+            count: 1,
+            ordinal: 1,
+            name: "one.jpg".into(),
+            crc32: 0,
+            compressed_size: 10,
+            uncompressed_size: 10,
+        });
+        assert!(image.is_archive());
+        assert!(image.is_readonly_document());
+        assert_eq!(
+            image.document_page(),
+            Some(DocumentPage { index: 0, count: 1 })
+        );
+    }
 
     #[test]
     fn tiff_pages_are_distinct_upload_and_pixel_identities() {

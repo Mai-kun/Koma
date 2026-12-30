@@ -48,6 +48,16 @@ export global Options {
     callback recent(int, int);
     callback preset(string, int);
     callback preference(string, int);
+    in property <bool> toolbar-image-edit-tools: true;
+    in property <bool> toolbar-image-filmstrip: true;
+    in property <bool> toolbar-video-steps: true;
+    in property <bool> toolbar-video-picture-tools: true;
+    in property <bool> toolbar-video-snapshot: true;
+    in property <bool> toolbar-audio-sound-tools: true;
+    in property <bool> toolbar-audio-metadata-tools: true;
+    in property <bool> toolbar-audio-list: true;
+    callback toolbar-group(string, bool);
+    callback toolbar-reset(string);
     callback save();
     callback reset();
 }
@@ -113,6 +123,70 @@ component Page inherits ScrollView {
     }
 }
 
+component ToolbarGroup inherits VerticalLayout {
+    in property <string> label;
+    in property <string> detail;
+    in property <string> group;
+    in property <bool> checked: true;
+    spacing: 3px * Design.scale;
+    CheckBox {
+        text: root.label;
+        checked: root.checked;
+        toggled => Options.toolbar-group(root.group, self.checked);
+    }
+    Note { text: root.detail; }
+}
+
+component ToolbarCustomization inherits VerticalLayout {
+    property <int> mode: 0;
+    spacing: Design.gap;
+    min-width: 0px;
+    SectionTitle { text: "Настройка панелей"; }
+    Note { text: "Выберите группы кнопок для каждого режима. Основные команды остаются на панели; скрытые доступны из контекстного меню."; }
+    HorizontalLayout {
+        spacing: 3px;
+        ActionButton { label: "Фото"; navigation: true; active: root.mode == 0; clicked => { root.mode = 0; } }
+        ActionButton { label: "Аудио"; navigation: true; active: root.mode == 1; clicked => { root.mode = 1; } }
+        ActionButton { label: "Видео"; navigation: true; active: root.mode == 2; clicked => { root.mode = 2; } }
+    }
+    if root.mode == 0: ToolbarGroup {
+        label: "Редактирование"; detail: "Кадрирование, размер, цвет и пипетка";
+        group: "image-edit-tools"; checked: Options.toolbar-image-edit-tools;
+    }
+    if root.mode == 0: ToolbarGroup {
+        label: "Лента"; detail: "Кнопка ленты кадров; доступна также из меню";
+        group: "image-filmstrip"; checked: Options.toolbar-image-filmstrip;
+    }
+    if root.mode == 1: ToolbarGroup {
+        label: "Звук"; detail: "Эквалайзер и визуализация";
+        group: "audio-sound-tools"; checked: Options.toolbar-audio-sound-tools;
+    }
+    if root.mode == 1: ToolbarGroup {
+        label: "Редактирование"; detail: "Обрезка, затухание, усиление и теги";
+        group: "audio-metadata-tools"; checked: Options.toolbar-audio-metadata-tools;
+    }
+    if root.mode == 1: ToolbarGroup {
+        label: "Список"; detail: "Открытие списка треков";
+        group: "audio-list"; checked: Options.toolbar-audio-list;
+    }
+    if root.mode == 2: ToolbarGroup {
+        label: "Шаг по кадрам"; detail: "Назад и вперёд на один кадр";
+        group: "video-steps"; checked: Options.toolbar-video-steps;
+    }
+    if root.mode == 2: ToolbarGroup {
+        label: "Кадр и цвет"; detail: "Кадрирование и цветокоррекция";
+        group: "video-picture-tools"; checked: Options.toolbar-video-picture-tools;
+    }
+    if root.mode == 2: ToolbarGroup {
+        label: "Снимки"; detail: "Сохранение кадра";
+        group: "video-snapshot"; checked: Options.toolbar-video-snapshot;
+    }
+    ActionButton {
+        label: "Сбросить группы";
+        description: "Вернуть все группы выбранного режима";
+        clicked => Options.toolbar-reset(root.mode == 0 ? "image" : root.mode == 1 ? "audio" : "video");
+    }
+}
 component DelayControl inherits HorizontalLayout {
     in property <string> channel;
     in property <int> value;
@@ -386,6 +460,7 @@ export component SettingsOverlay inherits Rectangle {
             }
 
             if root.open && Options.page == 1: Page {
+                ToolbarCustomization {}
                 SectionTitle { text: "Интерфейс"; }
                 Row {
                     label: "Масштаб";

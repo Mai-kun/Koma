@@ -31,7 +31,7 @@ export { AssociationRow } from "associations.slint";
 import { CloseGlyph, Design } from "controls.slint";
 export { Design }
 import { InfoPanel, InfoRow } from "info.slint";
-import { ImageToolbar, ToolbarTooltip, CropOverlay, ResizePanel, SavePanel, OverwritePanel, RenamePanel, BatchPanel, GlassRect, TiffPageControls } from "image_tools.slint";
+import { ImageToolbar, ToolbarTooltip, CropOverlay, ResizePanel, SavePanel, OverwritePanel, RenamePanel, BatchPanel, GlassRect, DocumentPageControls } from "image_tools.slint";
 import { AudioToolbar, SpeedPopover, EqualizerPanel, SpectrumVisualizer, WaveformView, AudioEditPanel, AudioExportModal, AudioTagEditorModal, WaveformPoint, VolumePopover } from "audio_tools.slint";
 import { VideoToolbar, VideoGeoPopover, VideoColorPanel, VideoCropOverlay, VideoZoomPopover } from "video_tools.slint";
 import { Filmstrip, FilmstripItem } from "filmstrip.slint";
@@ -117,8 +117,10 @@ export component MainWindow inherits Window {
     in property <int> tiff-page-index: 0;
     in property <int> tiff-page-count: 0;
     in property <bool> tiff-page-busy: false;
+    in property <bool> archive-page: false;
+    in property <string> archive-page-name: "";
     callback tiff-page-step(int);
-    private property <bool> tiff-read-only: root.is-image && root.tiff-page-count > 1;
+    private property <bool> tiff-read-only: root.is-image && (root.archive-page || root.tiff-page-count > 1);
     changed tiff-read-only => {
         if root.tiff-read-only {
             root.trans-popover-open = false;
@@ -1116,6 +1118,7 @@ export component MainWindow inherits Window {
             toggle-mute => root.toggle-mute();
             settings-requested => { if !root.transport-blocked { root.settings-toggle(); } }
             playlists-requested => { SavedLists.action("open", 0, ""); }
+            media-lists-requested => { SavedLists.action("open-media", 0, ""); }
             info-requested => { root.info-toggle(); }
         }
     }
@@ -1267,7 +1270,7 @@ export component MainWindow inherits Window {
     // Лента скрывается ВМЕСТЕ с тулбаром (автоскрытие по бездействию мыши):
     // возвращается мгновенно при движении мыши (hud-visible) и остаётся
     // видимой, пока курсор над лентой/тулбаром или открыта панель.
-    property <bool> strip-shown: root.is-image && root.filmstrip-open && !root.settings-open && !root.info-open
+    property <bool> strip-shown: root.is-image && Options.toolbar-image-filmstrip && root.filmstrip-open && !root.settings-open && !root.info-open
         && root.hud-visible
         && !root.crop-open && !root.resize-open && !root.save-open
         && !root.rename-open && !root.overwrite-open && !root.batch-open;
@@ -1327,16 +1330,18 @@ export component MainWindow inherits Window {
         export-frame => { root.save-requested(); }
     }
 
-    tiff-pager := TiffPageControls {
-        visible: root.is-image && root.tiff-page-count > 1 && toolbar.visible
+    tiff-pager := DocumentPageControls {
+        visible: root.is-image && (root.archive-page || root.tiff-page-count > 1) && toolbar.visible
             && !root.animation-active && !root.color-open && !root.trans-popover-open
             && !root.view-popover-open && !root.file-popover-open && !root.bg-open
             && !root.ctx-open && !root.eyedropper-active
             && toolbar.y >= 36px + Design.gap;
         available-height: max(36px, toolbar.y - Design.gap);
-        width: min(220px * Design.scale, max(1px, parent.width - 24px));
+        width: min((root.archive-page ? 440px : 220px) * Design.scale, max(1px, parent.width - 24px));
         x: (parent.width - self.width) / 2;
         y: max(0px, toolbar.y - self.height - Design.gap);
+        archive: root.archive-page;
+        page-name: root.archive-page-name;
         page-index: root.tiff-page-index;
         page-count: root.tiff-page-count;
         busy: root.tiff-page-busy;
@@ -2450,6 +2455,7 @@ export component MainWindow inherits Window {
         info => root.info-toggle();
         settings => { root.ctx-open = false; root.settings-toggle(); }
         playlists => { root.ctx-open = false; SavedLists.action("open", 0, ""); }
+        media-lists => { root.ctx-open = false; SavedLists.action("open-media", 0, ""); }
     }
 
     // Export is independent of the current playback mode after submission.

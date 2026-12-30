@@ -32,6 +32,26 @@ impl FileVersion {
         self.modified >= UNIX_EPOCH
     }
 
+    /// Read all version fields from the actual open source handle, rather
+    /// than looking up its path again between metadata and identity checks.
+    pub(crate) fn from_file(file: &File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::other("Not a regular file"));
+        }
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified()?,
+            #[cfg(windows)]
+            identity: windows_file_id(file)?,
+            #[cfg(unix)]
+            identity: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino())
+            },
+        })
+    }
+
     pub(crate) fn read(path: &Path) -> io::Result<Self> {
         let meta = fs::symlink_metadata(path)?;
         if !meta.is_file() {

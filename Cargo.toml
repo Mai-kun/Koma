@@ -1,6 +1,6 @@
 [package]
 name = "media-player"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2024"
 license = "GPL-3.0-only"
 
@@ -50,6 +50,8 @@ zune-core = "0.5.3"
 # изображений: Bilinear/Bicubic/Lanczos3 без тяжёлых зависимостей (image).
 fast_image_resize = "6.1"
 lofty = "0.25.5"
+# Read-only ZIP/CBZ page access. No extraction, AES or legacy compression.
+zip = { version = "=9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [build-dependencies]
 anyhow = "1.0.104"

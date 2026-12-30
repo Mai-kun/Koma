@@ -92,6 +92,9 @@ impl PrefetchCache {
 
     /// Взять готовое изображение из кэша (LRU-касание).
     pub fn get(&self, path: &Path) -> Option<DecodedImage> {
+        if crate::archive::is_archive_path(path) {
+            return None;
+        }
         let mut inner = self.inner.lock().expect("prefetch lock");
         let hit = inner.map.contains_key(path);
         tracing::debug!(target: "app", path = %path.display(), hit, "кэш предзагрузки: get");
@@ -111,7 +114,11 @@ impl PrefetchCache {
     pub fn put(&self, img: DecodedImage, stamp: u64) {
         let path = PathBuf::from(&img.path);
         let mut inner = self.inner.lock().expect("prefetch lock");
-        if img.page_index() != 0 || self.generation.load(Ordering::Acquire) != stamp {
+        if img.is_archive()
+            || crate::archive::is_archive_path(&path)
+            || img.page_index() != 0
+            || self.generation.load(Ordering::Acquire) != stamp
+        {
             inner.in_flight.remove(&path);
             return;
         }
@@ -163,6 +170,9 @@ impl PrefetchCache {
 
     /// Задача ещё не завершена (не спавним дубликат).
     pub fn mark_in_flight(&self, path: &Path) -> bool {
+        if crate::archive::is_archive_path(path) {
+            return false;
+        }
         let mut inner = self.inner.lock().expect("prefetch lock");
         inner.in_flight.len() < 4 && inner.in_flight.insert(path.to_path_buf())
     }
@@ -243,6 +253,7 @@ impl PrefetchCache {
         for idx in candidates {
             let p = &paths[idx];
             if p != current
+                && !crate::archive::is_archive_path(p)
                 && !inner.map.contains_key(p)
                 && !inner.in_flight.contains(p)
                 && !out.contains(p)
@@ -264,6 +275,10 @@ pub struct Thumb {
 /// Декод файла и уменьшение до миниатюры ленты (вписывание в
 /// [`THUMB_W`]×[`THUMB_H`]). Вызывается ТОЛЬКО из рабочего потока.
 pub fn decode_thumbnail(path: &Path) -> anyhow::Result<Thumb> {
+    anyhow::ensure!(
+        !crate::archive::is_archive_path(path),
+        "ZIP: archive thumbnail prefetch is intentionally disabled"
+    );
     let img = crate::render::image_pass::decode_image_file(path)?;
     thumb_from_pixels(&img.pixels, img.width, img.height)
 }

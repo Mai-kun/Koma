@@ -62,10 +62,48 @@ impl Profile {
                 profile.choose_position(choice);
             }
         });
+        let weak = Rc::downgrade(&profile);
+        ui.global::<Options>()
+            .on_toolbar_group(move |group, visible| {
+                if let Some(profile) = weak.upgrade() {
+                    profile.change(|p| {
+                        p.toolbar.set_group(group.as_str(), visible);
+                    });
+                    if let Some(ui) = profile.ui.upgrade() {
+                        profile.project_toolbar(&ui);
+                    }
+                }
+            });
+        let weak = Rc::downgrade(&profile);
+        ui.global::<Options>().on_toolbar_reset(move |mode| {
+            if let Some(profile) = weak.upgrade() {
+                profile.change(|p| {
+                    p.toolbar.reset_mode(mode.as_str());
+                });
+                if let Some(ui) = profile.ui.upgrade() {
+                    profile.project_toolbar(&ui);
+                }
+            }
+        });
+        profile.project_toolbar(ui);
         profile
     }
 
+    fn project_toolbar(&self, ui: &MainWindow) {
+        let p = self.read();
+        let options = ui.global::<Options>();
+        options.set_toolbar_image_edit_tools(p.toolbar.image_edit_tools);
+        options.set_toolbar_image_filmstrip(p.toolbar.image_filmstrip);
+        options.set_toolbar_video_steps(p.toolbar.video_steps);
+        options.set_toolbar_video_picture_tools(p.toolbar.video_picture_tools);
+        options.set_toolbar_video_snapshot(p.toolbar.video_snapshot);
+        options.set_toolbar_audio_sound_tools(p.toolbar.audio_sound_tools);
+        options.set_toolbar_audio_metadata_tools(p.toolbar.audio_metadata_tools);
+        options.set_toolbar_audio_list(p.toolbar.audio_list);
+    }
+
     pub fn project(&self, ui: &MainWindow) {
+        self.project_toolbar(ui);
         let p = self.read();
         let options = ui.global::<Options>();
         #[cfg(windows)]

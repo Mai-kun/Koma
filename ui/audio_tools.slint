@@ -1,3 +1,4 @@
+import { Options } from "settings.slint";
 import { ActionButton, CloseGlyph, Design } from "controls.slint";
 import { Shortcuts } from "shortcuts.slint";
 
@@ -761,6 +762,12 @@ export component SpeedPopover inherits Rectangle {
 // Стеклянный тулбар воспроизведения аудио:
 // Повтор, Перемешивание, Петля [A], [B], [Сброс A-B], Скорость, Эквалайзер, Спектр, Ножницы, Теги.
 export component AudioToolbar inherits Rectangle {
+    property <bool> show-sound: Options.toolbar-audio-sound-tools;
+    changed show-sound => { bar-flick.content-x = 0px; }
+    property <bool> show-list: Options.toolbar-audio-list;
+    changed show-list => { bar-flick.content-x = 0px; }
+    property <bool> show-metadata: Options.toolbar-audio-metadata-tools;
+    changed show-metadata => { bar-flick.content-x = 0px; }
     in property <length> bar-max-width: 10000px;
     in property <string> diag-tooltip: "";
     in property <int> repeat-mode: 0; // 0: Off, 1: Track, 2: All
@@ -827,25 +834,25 @@ export component AudioToolbar inherits Rectangle {
         btn-lb.has-hover ? btn-lb.tooltip :
         btn-rst.has-hover ? btn-rst.tooltip :
         spd-ta.has-hover ? ("Скорость воспроизведения (" + root.speed-text + ")") :
-        btn-eq.has-hover ? btn-eq.tooltip :
-        btn-viz.has-hover ? btn-viz.tooltip :
-        btn-edt.has-hover ? btn-edt.tooltip :
-        btn-tag.has-hover ? btn-tag.tooltip :
-        btn-list.has-hover ? btn-list.tooltip : "";
+        root.show-sound && btn-eq.has-hover ? btn-eq.tooltip :
+        root.show-sound && btn-viz.has-hover ? btn-viz.tooltip :
+        root.show-metadata && btn-edt.has-hover ? btn-edt.tooltip :
+        root.show-metadata && btn-tag.has-hover ? btn-tag.tooltip :
+        root.show-list && btn-list.has-hover ? btn-list.tooltip : "";
 
     out property <length> active-tooltip-center-x:
-        root.diag-tooltip != "" ? (bar-flick.x + bar-flick.content-x + btn-eq.x + btn-eq.width / 2) :
+        root.diag-tooltip != "" ? (bar-flick.x + bar-flick.content-x + (root.show-sound ? btn-eq.x + btn-eq.width / 2 : spd-btn.x + spd-btn.width / 2)) :
         btn-rep.has-hover ? (bar-flick.x + bar-flick.content-x + btn-rep.x + btn-rep.width / 2) :
         btn-shf.has-hover ? (bar-flick.x + bar-flick.content-x + btn-shf.x + btn-shf.width / 2) :
         btn-la.has-hover ? (bar-flick.x + bar-flick.content-x + btn-la.x + btn-la.width / 2) :
         btn-lb.has-hover ? (bar-flick.x + bar-flick.content-x + btn-lb.x + btn-lb.width / 2) :
         btn-rst.has-hover ? (bar-flick.x + bar-flick.content-x + btn-rst.x + btn-rst.width / 2) :
         spd-ta.has-hover ? (bar-flick.x + bar-flick.content-x + spd-btn.x + spd-btn.width / 2) :
-        btn-eq.has-hover ? (bar-flick.x + bar-flick.content-x + btn-eq.x + btn-eq.width / 2) :
-        btn-viz.has-hover ? (bar-flick.x + bar-flick.content-x + btn-viz.x + btn-viz.width / 2) :
-        btn-edt.has-hover ? (bar-flick.x + bar-flick.content-x + btn-edt.x + btn-edt.width / 2) :
-        btn-tag.has-hover ? (bar-flick.x + bar-flick.content-x + btn-tag.x + btn-tag.width / 2) :
-        btn-list.has-hover ? (bar-flick.x + bar-flick.content-x + btn-list.x + btn-list.width / 2) : 0px;
+        root.show-sound && btn-eq.has-hover ? (bar-flick.x + bar-flick.content-x + btn-eq.x + btn-eq.width / 2) :
+        root.show-sound && btn-viz.has-hover ? (bar-flick.x + bar-flick.content-x + btn-viz.x + btn-viz.width / 2) :
+        root.show-metadata && btn-edt.has-hover ? (bar-flick.x + bar-flick.content-x + btn-edt.x + btn-edt.width / 2) :
+        root.show-metadata && btn-tag.has-hover ? (bar-flick.x + bar-flick.content-x + btn-tag.x + btn-tag.width / 2) :
+        root.show-list && btn-list.has-hover ? (bar-flick.x + bar-flick.content-x + btn-list.x + btn-list.width / 2) : 0px;
 
     bar-flick := Flickable {
         x: 12px;
@@ -943,16 +950,22 @@ export component AudioToolbar inherits Rectangle {
 
             // Эквалайзер (кнопка открывает панель EQ)
             btn-eq := AudioToolButton {
+                visible: root.show-sound;
+                width: root.show-sound ? 38px : 0px;
+                enabled: root.show-sound;
                 icon: @image-url("icons/equalizer.svg");
                 tooltip: "10-полосный эквалайзер";
                 active: root.eq-open || root.eq-active;
                 clicked => root.toggle-eq();
             }
 
-            AudioSep {}
+            if root.show-sound || root.show-metadata || root.show-list: AudioSep {}
 
             // Анализатор спектра
             btn-viz := AudioToolButton {
+                visible: root.show-sound;
+                width: root.show-sound ? 38px : 0px;
+                enabled: root.show-sound;
                 icon: @image-url("icons/waveform.svg");
                 tooltip: "Анализатор спектра";
                 active: root.viz-open;
@@ -961,6 +974,9 @@ export component AudioToolbar inherits Rectangle {
 
             // Неразрушающий редактор аудио (Trim, Fade, Gain)
             btn-edt := AudioToolButton {
+                visible: root.show-metadata;
+                width: root.show-metadata ? 38px : 0px;
+                enabled: root.show-metadata;
                 icon: @image-url("icons/scissors.svg");
                 tooltip: "Редактировать аудио (обрезка, эффекты)";
                 active: root.edit-open;
@@ -969,6 +985,9 @@ export component AudioToolbar inherits Rectangle {
 
             // Редактор тегов
             btn-tag := AudioToolButton {
+                visible: root.show-metadata;
+                width: root.show-metadata ? 38px : 0px;
+                enabled: root.show-metadata;
                 icon: @image-url("icons/tag.svg");
                 tooltip: "Редактор метаданных (теги)";
                 active: root.tags-open;
@@ -977,6 +996,9 @@ export component AudioToolbar inherits Rectangle {
 
             // Панель «Список треков» (аналог ленты миниатюр в режиме фото)
             btn-list := AudioToolButton {
+                visible: root.show-list;
+                width: root.show-list ? 38px : 0px;
+                enabled: root.show-list;
                 icon: @image-url("icons/list.svg");
                 tooltip: Shortcuts.tip("Список треков", "toggle-list");
                 active: root.list-open;

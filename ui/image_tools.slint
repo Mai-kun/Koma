@@ -1,3 +1,4 @@
+import { Options } from "settings.slint";
 import { Design, MenuRow, ActionButton as PageAction } from "controls.slint";
 import { PresetButton } from "presets.slint";
 import { Shortcuts } from "shortcuts.slint";
@@ -15,11 +16,13 @@ import { Shortcuts } from "shortcuts.slint";
 
 import { Slider, ComboBox, CheckBox, LineEdit } from "std-widgets.slint";
 
-// Compact, independent page navigation for a confirmed multipage TIFF.
-// The outer window owns the page state and accepts requests asynchronously.
-export component TiffPageControls inherits Rectangle {
+// Compact, independent page navigation for an immutable document. The
+// outer window owns confirmed page identity and accepts requests asynchronously.
+export component DocumentPageControls inherits Rectangle {
     in property <int> page-index: 0;
     in property <int> page-count: 0;
+    in property <string> page-name: "";
+    in property <bool> archive: false;
     in property <bool> busy: false;
     in property <length> available-height: 10000px;
     out property <bool> hover: hit.has-hover;
@@ -33,6 +36,8 @@ export component TiffPageControls inherits Rectangle {
     property <length> side: min(Design.control, max(1px, (root.width - 4 * Design.gap) / 3));
 
     property <length> vertical-inset: min(Design.gap, max(3px, (root.height - 32px) / 2));
+    property <bool> entry-on-second-line: root.archive && root.page-name != ""
+        && root.height - 2 * root.vertical-inset >= Design.body + Design.note + 6px;
     hit := TouchArea {}
     HorizontalLayout {
         padding: Design.gap;
@@ -41,25 +46,41 @@ export component TiffPageControls inherits Rectangle {
         spacing: Design.gap;
         PageAction {
             label: "‹";
-            description: @tr("Предыдущая страница TIFF");
+            description: @tr("Предыдущая страница");
             width: root.side;
             enabled: root.page-count > 1 && root.page-index > 0
                 && root.page-index < root.page-count && !root.busy;
             clicked => { root.step(-1); }
         }
-        Text {
-            text: (root.page-index + 1) + "/" + root.page-count;
-            font-size: Design.body;
-            color: Design.text;
-            horizontal-alignment: center;
-            vertical-alignment: center;
+        VerticalLayout {
             horizontal-stretch: 1;
             min-width: 0px;
-            overflow: elide;
+            spacing: 1px;
+            alignment: center;
+            Text {
+                text: (root.archive ? @tr("Архив") + " · " : "")
+                    + (root.page-index + 1) + "/" + root.page-count
+                    + (root.archive && !root.entry-on-second-line && root.page-name != "" ? " · " + root.page-name : "");
+                font-size: Design.body;
+                color: Design.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                min-width: 0px;
+                overflow: elide;
+            }
+            if root.entry-on-second-line: Text {
+                text: root.page-name;
+                accessible-label: root.page-name;
+                font-size: Design.note;
+                color: Design.muted;
+                horizontal-alignment: center;
+                min-width: 0px;
+                overflow: elide;
+            }
         }
         PageAction {
             label: "›";
-            description: @tr("Следующая страница TIFF");
+            description: @tr("Следующая страница");
             width: root.side;
             enabled: root.page-count > 1 && root.page-index >= 0
                 && root.page-index < root.page-count - 1 && !root.busy;
@@ -67,6 +88,10 @@ export component TiffPageControls inherits Rectangle {
         }
     }
 }
+
+// Compatibility component for the existing TIFF integration; the same UI
+// now serves archive documents with a display-only name.
+export component TiffPageControls inherits DocumentPageControls { }
 
 // Shared non-interactive tooltip for the compact media toolbars. Its width
 // stays inside the viewport and its text uses the same logical scale as settings.
@@ -481,6 +506,10 @@ component ActionButton inherits Rectangle {
 // разъехаться со своей панелью. В узком окне панель тулбара прокручивается
 // (Flickable) - ни одна кнопка не обрезается.
 export component ImageToolbar inherits Rectangle {
+    property <bool> show-edit-tools: Options.toolbar-image-edit-tools;
+    changed show-edit-tools => { bar-flick.content-x = 0px; }
+    property <bool> show-filmstrip: Options.toolbar-image-filmstrip;
+    changed show-filmstrip => { bar-flick.content-x = 0px; }
     // When the page strip is visible above the toolbar, reserve its height
     // for tooltips too; otherwise keep the original toolbar anchor.
     in property <length> page-strip-offset: 0px;
@@ -607,11 +636,11 @@ export component ImageToolbar inherits Rectangle {
     property <string> active-tooltip:
         trans-btn.has-hover ? trans-btn.tooltip :
         view-btn.has-hover ? view-btn.tooltip :
-        film-btn.has-hover ? film-btn.tooltip :
-        crop-btn.has-hover ? crop-btn.tooltip :
-        resize-btn.has-hover ? resize-btn.tooltip :
-        color-btn.has-hover ? color-btn.tooltip :
-        pipette-btn.has-hover ? pipette-btn.tooltip :
+        root.show-filmstrip && film-btn.has-hover ? film-btn.tooltip :
+        root.show-edit-tools && crop-btn.has-hover ? crop-btn.tooltip :
+        root.show-edit-tools && resize-btn.has-hover ? resize-btn.tooltip :
+        root.show-edit-tools && color-btn.has-hover ? color-btn.tooltip :
+        root.show-edit-tools && pipette-btn.has-hover ? pipette-btn.tooltip :
         undo-btn.has-hover ? undo-btn.tooltip :
         redo-btn.has-hover ? redo-btn.tooltip :
         compare-btn.has-hover ? compare-btn.tooltip :
@@ -622,11 +651,11 @@ export component ImageToolbar inherits Rectangle {
     property <length> active-tooltip-center-x:
         trans-btn.has-hover ? (bar-flick.x + bar-flick.content-x + trans-btn.x + trans-btn.width / 2) :
         view-btn.has-hover ? (bar-flick.x + bar-flick.content-x + view-btn.x + view-btn.width / 2) :
-        film-btn.has-hover ? (bar-flick.x + bar-flick.content-x + film-btn.x + film-btn.width / 2) :
-        crop-btn.has-hover ? (bar-flick.x + bar-flick.content-x + crop-btn.x + crop-btn.width / 2) :
-        resize-btn.has-hover ? (bar-flick.x + bar-flick.content-x + resize-btn.x + resize-btn.width / 2) :
-        color-btn.has-hover ? (bar-flick.x + bar-flick.content-x + color-btn.x + color-btn.width / 2) :
-        pipette-btn.has-hover ? (bar-flick.x + bar-flick.content-x + pipette-btn.x + pipette-btn.width / 2) :
+        root.show-filmstrip && film-btn.has-hover ? (bar-flick.x + bar-flick.content-x + film-btn.x + film-btn.width / 2) :
+        root.show-edit-tools && crop-btn.has-hover ? (bar-flick.x + bar-flick.content-x + crop-btn.x + crop-btn.width / 2) :
+        root.show-edit-tools && resize-btn.has-hover ? (bar-flick.x + bar-flick.content-x + resize-btn.x + resize-btn.width / 2) :
+        root.show-edit-tools && color-btn.has-hover ? (bar-flick.x + bar-flick.content-x + color-btn.x + color-btn.width / 2) :
+        root.show-edit-tools && pipette-btn.has-hover ? (bar-flick.x + bar-flick.content-x + pipette-btn.x + pipette-btn.width / 2) :
         undo-btn.has-hover ? (bar-flick.x + bar-flick.content-x + undo-btn.x + undo-btn.width / 2) :
         redo-btn.has-hover ? (bar-flick.x + bar-flick.content-x + redo-btn.x + redo-btn.width / 2) :
         compare-btn.has-hover ? (bar-flick.x + bar-flick.content-x + compare-btn.x + compare-btn.width / 2) :
@@ -788,38 +817,49 @@ export component ImageToolbar inherits Rectangle {
 
                 // Группа 3: просмотр и инструменты.
                 film-btn := ToolButton {
+                visible: root.show-filmstrip;
+                width: root.show-filmstrip ? 38px : 0px;
+                enabled: root.show-filmstrip;
                     icon: @image-url("icons/filmstrip.svg");
                     tooltip: Shortcuts.tip("Показать ленту миниатюр", "toggle-list");
                     active: root.filmstrip-open;
                     clicked => root.filmstrip-toggle();
                 }
                 crop-btn := ToolButton {
+                visible: root.show-edit-tools;
+                width: root.show-edit-tools ? 38px : 0px;
                     icon: @image-url("icons/crop.svg");
                     tooltip: Shortcuts.tip("Кадрирование и рамка", "crop-toggle");
-                    enabled: !root.read-only && !root.busy;
+                    enabled: root.show-edit-tools && (!root.read-only && !root.busy);
                     clicked => root.crop-requested();
                 }
                 resize-btn := ToolButton {
+                visible: root.show-edit-tools;
+                width: root.show-edit-tools ? 38px : 0px;
                     icon: @image-url("icons/resize.svg");
                     tooltip: "Изменить размер изображения";
-                    enabled: !root.read-only && !root.busy;
+                    enabled: root.show-edit-tools && (!root.read-only && !root.busy);
                     clicked => root.resize-requested();
                 }
                 color-btn := ToolButton {
+                visible: root.show-edit-tools;
+                width: root.show-edit-tools ? 38px : 0px;
                     icon: @image-url("icons/palette.svg");
                     tooltip: "Панель цветокоррекции";
                     active: root.color-open;
-                    enabled: !root.read-only;
+                    enabled: root.show-edit-tools && (!root.read-only);
                     clicked => root.color-toggle();
                 }
                 pipette-btn := ToolButton {
+                visible: root.show-edit-tools;
+                width: root.show-edit-tools ? 38px : 0px;
                     icon: @image-url("icons/eyedropper.svg");
                     tooltip: Shortcuts.tip("Цвет пикселя под курсором", "eyedropper-toggle");
                     active: root.eyedropper-active;
-                    enabled: !root.read-only;
+                    enabled: root.show-edit-tools && (!root.read-only);
                     clicked => root.eyedropper-toggle();
                 }
-                Sep {}
+                if root.show-edit-tools || root.show-filmstrip: Sep {}
 
                 // Группа 4: действия правки.
                 undo-btn := ToolButton {

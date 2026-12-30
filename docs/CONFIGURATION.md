@@ -30,11 +30,16 @@ These version 1 JSON documents load when needed. Each uses its own file version,
 | Document | Location and limits | Behavior |
 |---|---|---|
 | `playlists.json` | Beside `state.json`, up to 2 MiB. Up to 128 lists, 4,096 tracks total and 80 characters per list name. | Lists and individual occurrences have persistent IDs. Duplicate paths are allowed. Editing saves automatically. Play takes a snapshot of available local audio files. Missing tracks remain in the saved list. |
+| `media-lists.json` | Beside `state.json`, up to 2 MiB. Up to 128 lists, 4,096 entries total and 80 characters per list name. | Separate version 1 mixed local images, audio and video collections (including qualified archive documents). Duplicate occurrences have stable IDs; missing entries remain visible but cannot open. Opening takes an available-entry snapshot; editing the active queue does not change the stored list. |
 | `color-presets.json` | Beside `preferences.json`, up to 256 KiB. Up to 96 entries and 48 characters per name. | Stable IDs survive rename and update. Apply, paste and reset use the target editor's undo history. Copy keeps only color parameters in the current window. |
 
 Names must be nonempty and unique within each document, ignoring case. Deleting a list or preset leaves the media unchanged. Each preset contains the twelve color adjustments, including sharpening. Geometry, timing, file and track selections stay with the open media. A target with narrower ranges rejects incompatible values. JSON interchange accepts a single version 1 preset up to 8 KiB. Export requires a new `.json` file.
 
 Open or import one local UTF-8 M3U/M3U8 file up to 2 MiB. Entries resolve relative to the playlist directory. Review the counts and save before playing. Import skips web URLs, UNC paths and non-audio entries. HLS playlists are rejected. The Windows playback check excludes mapped network drives and reparse points. Use only trusted local folders. Export publishes a new UTF-8 file containing absolute paths and duplicates. Folder addition scans one directory without recursion. Clearing history does not remove authored lists.
+
+The Media collections tab uses the corresponding mixed local-media import policy and an independent file. The audio-only tab keeps its original policy and storage. Neither scope writes simply from loading it; choose an available row to open the exact occurrence and clear a search before opening the whole collection. A missing entry can be removed or refreshed without touching any local source.
+
+Appearance includes toolbar groups for Image, Video and Audio. All optional groups default to visible, including when a legacy preferences document lacks the `toolbar` object. The group switches affect appearance only, and the per-mode reset restores that mode without changing the others. Essential commands remain reachable; hidden optional tools have context-menu alternatives. Toolbar preferences use the existing save and stale-writer protection.
 
 ## Preferences matrix
 

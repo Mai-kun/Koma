@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 mod animation;
+mod archive;
 #[cfg(windows)]
 mod associations;
 mod audio;
@@ -930,7 +931,10 @@ fn request_thumbs(
     let mut requested = 0usize;
     for i in lo..hi {
         let m = &pl.items()[i];
-        if m.kind != router::MediaKind::Image || thumbs.contains_key(&m.path) {
+        if m.kind != router::MediaKind::Image
+            || archive::is_archive_path(&m.path)
+            || thumbs.contains_key(&m.path)
+        {
             continue;
         }
         if !in_flight.borrow_mut().insert(m.path.clone()) {
@@ -1433,11 +1437,113 @@ fn explicit_page_outlives_empty_generic_decode_slot_and_blocks_stale_upgrades() 
     assert!(upgrade_is_current(7, 7, false));
 }
 
+// Ordinary cursor movement restores the exact prior occurrence on image failure.
+// A replacement queue may be restored only if no subsequent live edits changed it.
+fn restore_image_queue(
+    queue: &mut router::Playlist,
+    mut before: router::Playlist,
+    replaced: Option<&[router::MediaFile]>,
+) -> bool {
+    if queue.items() != replaced.unwrap_or(before.items()) {
+        return false;
+    }
+    if replaced.is_none() {
+        return queue.jump_index(before.position());
+    }
+    before.set_repeat_mode(queue.repeat_mode());
+    before.set_shuffle(queue.is_shuffle());
+    *queue = before;
+    true
+}
+
+type QueueRollback = Rc<RefCell<Option<(router::Playlist, Option<Vec<router::MediaFile>>)>>>;
+
+fn rollback_failed_open(
+    ui: &MainWindow,
+    queue: &Rc<RefCell<router::Playlist>>,
+    rollback: &QueueRollback,
+    scan_id: &Cell<u64>,
+    scan_pending: &Cell<bool>,
+) {
+    if let Some((before, replaced)) = rollback.borrow_mut().take() {
+        if restore_image_queue(&mut queue.borrow_mut(), before, replaced.as_deref()) {
+            scan_id.set(scan_id.get().wrapping_add(1));
+            scan_pending.set(false);
+        }
+        ui.global::<Collection>().invoke_project(0, false);
+    }
+}
+
+fn document_pager(
+    img: &render::image_pass::DecodedImage,
+) -> Option<render::image_pass::DocumentPage> {
+    img.document_page()
+        .filter(|p| img.is_archive() || p.count > 1)
+}
+
+fn project_document_pager(ui: &MainWindow, img: Option<&render::image_pass::DecodedImage>) {
+    let page = img.and_then(document_pager);
+    ui.set_tiff_page_index(page.map_or(0, |p| p.index as i32));
+    ui.set_tiff_page_count(page.map_or(0, |p| p.count as i32));
+    ui.set_archive_page(img.is_some_and(|img| img.is_archive()));
+    ui.set_archive_page_name(
+        img.and_then(|img| img.meta.archive_page.as_ref())
+            .map_or_else(Default::default, |page| page.name.as_str().into()),
+    );
+}
+
 fn tiff_step(index: u32, count: u32, step: i32) -> Option<u32> {
     if count <= 1 || !matches!(step, -1 | 1) {
         return None;
     }
     index.checked_add_signed(step).filter(|&next| next < count)
+}
+
+#[test]
+fn failed_mixed_image_restores_exact_duplicate_occurrence_not_path_lookup() {
+    use router::{MediaFile, MediaKind, Playlist};
+    let image = MediaFile {
+        path: "duplicate.png".into(),
+        kind: MediaKind::Image,
+    };
+    let broken = MediaFile {
+        path: "broken.cbz".into(),
+        kind: MediaKind::Image,
+    };
+    let movie = MediaFile {
+        path: "movie.mp4".into(),
+        kind: MediaKind::Video,
+    };
+    let before = Playlist::selected(vec![image.clone(), movie.clone(), image, broken], 2);
+    let mut queue = before.clone();
+    queue.next();
+    assert!(restore_image_queue(&mut queue, before.clone(), None));
+    assert_eq!(queue.position(), 2);
+    queue.append(vec![movie]);
+    assert!(!restore_image_queue(&mut queue, before, None));
+    assert_eq!(queue.len(), 5);
+}
+
+#[test]
+fn archive_pager_is_visible_even_for_a_single_page() {
+    use render::image_pass::{DecodedImage, TiffPage};
+    let mut image = DecodedImage::default();
+    assert!(document_pager(&image).is_none());
+    image.meta.tiff_page = Some(TiffPage { index: 0, count: 1 });
+    assert!(document_pager(&image).is_none());
+    image.meta.archive_page = Some(archive::ArchivePage {
+        index: 0,
+        count: 1,
+        ordinal: 3,
+        name: "chapter/001.png".into(),
+        crc32: 0,
+        compressed_size: 1,
+        uncompressed_size: 1,
+    });
+    assert_eq!(document_pager(&image).unwrap().count, 1);
+    image.meta.archive_page = None;
+    image.meta.tiff_page = Some(TiffPage { index: 1, count: 2 });
+    assert_eq!(document_pager(&image).unwrap().index, 1);
 }
 
 #[test]
@@ -1935,9 +2041,11 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     // и при попадании в LRU-кэш предзагрузки, и при приходе результата из воркера.
     // Keep at most one clean, shared revision until a replacement decodes.
     let previous_image = Rc::new(RefCell::new(None::<render::image_pass::EditSnapshot>));
+    let image_queue_rollback: QueueRollback = Rc::default();
     let apply_image = {
         let profile = profile.clone();
         let previous = previous_image.clone();
+        let queue_rollback = image_queue_rollback.clone();
         let ui = ui.as_weak();
         let renderer = Rc::clone(&renderer);
         let editor = Rc::clone(&editor);
@@ -1968,13 +2076,14 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 let Some(ui) = ui.upgrade() else { return };
                 previous.borrow_mut().take();
                 let is_cover = img.path == "cover-art";
+                if !is_cover {
+                    queue_rollback.borrow_mut().take();
+                }
                 let animated = !is_cover && img.meta.animation_delay.is_some();
                 let is_proxy = img.is_proxy;
 
                 if !is_cover {
-                    let tiff = img.meta.tiff_page.filter(|p| p.count > 1);
-                    ui.set_tiff_page_index(tiff.map_or(0, |p| p.index as i32));
-                    ui.set_tiff_page_count(tiff.map_or(0, |p| p.count as i32));
+                    project_document_pager(&ui, Some(&img));
                 }
                 if is_cover {
                     let rgba = match img.pixels.as_ref() {
@@ -2044,6 +2153,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let timer = Rc::clone(&poll_timer);
         let apply = Rc::clone(&apply_image);
         let previous = previous_image.clone();
+        let queue_rollback = image_queue_rollback.clone();
         let scan = spawn_playlist_scan.clone();
         let editor = Rc::clone(&editor);
         let tiff_pending = Rc::clone(&tiff_pending);
@@ -2114,8 +2224,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         {
                             apply(gen_id, img, true);
                         }
-                        Ok(_) => ui.set_status_text("TIFF page source changed".into()),
-                        Err(err) => ui.set_status_text(format!("TIFF: {err}").into()),
+                        Ok(_) => ui.set_status_text("Document page source changed".into()),
+                        Err(err) => ui.set_status_text(format!("Document: {err}").into()),
                     }
                     ui.set_tiff_page_busy(false);
                     continue;
@@ -2127,10 +2237,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     Err(err) => {
                         ui.set_rename_open(false);
                         ui.set_overwrite_open(false);
+                        let rollback = queue_rollback.borrow_mut().take();
                         if let Some(snapshot) = previous.borrow_mut().take() {
-                            let tiff = snapshot.img.meta.tiff_page.filter(|p| p.count > 1);
-                            ui.set_tiff_page_index(tiff.map_or(0, |p| p.index as i32));
-                            ui.set_tiff_page_count(tiff.map_or(0, |p| p.count as i32));
+                            project_document_pager(&ui, Some(&snapshot.img));
                             let path = PathBuf::from(&snapshot.img.path);
                             ui.set_file_title(snapshot.img.path.as_str().into());
                             *poll_current_media.borrow_mut() =
@@ -2141,11 +2250,35 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                                 .restore_edit(snapshot);
                             editor.borrow_mut().on_image_loaded();
                             ui.invoke_animation_source(true);
-                            scan(path);
+                            if let Some((before, replaced)) = rollback {
+                                if restore_image_queue(
+                                    &mut poll_playlist.borrow_mut(),
+                                    before,
+                                    replaced.as_deref(),
+                                ) {
+                                    poll_scan_id.set(poll_scan_id.get().wrapping_add(1));
+                                    playlist_pending.set(false);
+                                }
+                                // Never replace a newer live explicit queue by rescanning a folder.
+                                sync_filmstrip(&ui, &poll_playlist, &poll_thumbs);
+                                ui.global::<Collection>().invoke_project(0, false);
+                            } else {
+                                scan(path);
+                            }
                             ui.window().request_redraw();
                         } else if ui.get_media_mode() == 1 {
-                            ui.set_tiff_page_index(0);
-                            ui.set_tiff_page_count(0);
+                            if let Some((before, replaced)) = rollback {
+                                if restore_image_queue(
+                                    &mut poll_playlist.borrow_mut(),
+                                    before,
+                                    replaced.as_deref(),
+                                ) {
+                                    poll_scan_id.set(poll_scan_id.get().wrapping_add(1));
+                                    playlist_pending.set(false);
+                                }
+                                ui.global::<Collection>().invoke_project(0, false);
+                            }
+                            project_document_pager(&ui, None);
                             poll_renderer.borrow_mut().clear_image();
                             *poll_current_media.borrow_mut() = None;
                             ui.set_media_mode(0);
@@ -2170,6 +2303,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 let is_current = pass.image_pass().active_image().is_some_and(|img| {
                     img.path == full_img.path
                         && img.page_index() == full_img.page_index()
+                        && img.meta.archive_page == full_img.meta.archive_page
                         && img.file_version == full_img.file_version
                 });
                 let is_proxy = pass.image_pass().is_proxy();
@@ -2302,8 +2436,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             tiff_pending.borrow_mut().take();
             if let Some(ui) = ui.upgrade() {
                 ui.set_tiff_page_busy(false);
-                ui.set_tiff_page_count(0);
-                ui.set_tiff_page_index(0);
+                project_document_pager(&ui, None);
                 ui.invoke_animation_source(false);
             }
             upgrade.stop();
@@ -2332,7 +2465,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let ui_sync_us = t_ui0.elapsed().as_micros() as u64;
 
             let t_cache0 = Instant::now();
-            let cached_img = prefetch_cache.get(&path);
+            let cached_img = (!archive::is_archive_path(&path))
+                .then(|| prefetch_cache.get(&path))
+                .flatten();
             let cache_lookup_us = t_cache0.elapsed().as_micros() as u64;
             let is_cached = cached_img.is_some();
             let miss_reason = if !is_cached {
@@ -2489,7 +2624,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let Some(img) = render.image_pass().active_image() else {
                 return;
             };
-            let Some(page) = img.meta.tiff_page else {
+            let Some(page) = img.document_page() else {
                 return;
             };
             let Some(index) = tiff_step(page.index, page.count, step) else {
@@ -2505,21 +2640,33 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             start_poll();
         }
     });
+    let advance_track_slot = Rc::new(RefCell::new(None::<Rc<dyn Fn(isize)>>));
     let nav_image: Rc<dyn Fn(isize)> = {
+        let advance_track_slot = advance_track_slot.clone();
         let can_leave = Rc::clone(&can_leave);
         let playlist = Rc::clone(&playlist);
         let switch_image = Rc::clone(&switch_image);
+        let queue_rollback = image_queue_rollback.clone();
         let last_nav_time = Rc::new(Cell::new(
             Instant::now()
                 .checked_sub(Duration::from_secs(10))
                 .unwrap_or_else(Instant::now),
         ));
         Rc::new(move |dir: isize| {
+            if playlist.borrow().is_explicit_mixed() {
+                if let Some(advance) = advance_track_slot.borrow().as_ref() {
+                    advance(dir);
+                }
+                return;
+            }
             if !can_leave(LeaveImage::Step(dir)) {
                 return;
             }
             let next = {
                 let mut pl = playlist.borrow_mut();
+                if pl.curated() && queue_rollback.borrow().is_none() {
+                    queue_rollback.replace(Some((pl.clone(), None)));
+                }
                 pl.step_kind(dir, router::MediaKind::Image).cloned()
             };
             if let Some(f) = next {
@@ -2775,6 +2922,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let busy = Rc::clone(&fs_busy);
         let timer = Rc::clone(&slideshow_timer);
         let weak = ui.as_weak();
+        let queue_rollback = image_queue_rollback.clone();
         let playlist = Rc::clone(&playlist);
         let thumbs = Rc::clone(&thumbs);
         Rc::new(move || {
@@ -2792,6 +2940,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let weak2 = weak.clone();
             let playlist2 = Rc::clone(&playlist);
             let thumbs2 = Rc::clone(&thumbs);
+            let queue_rollback = queue_rollback.clone();
             let open_slot = Rc::clone(&open_image_slot);
             timer.start(
                 slint::TimerMode::Repeated,
@@ -2821,10 +2970,13 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         return;
                     }
                     // Листаем к следующему изображению папки.
-                    let next = playlist2
-                        .borrow_mut()
-                        .step_kind(1, router::MediaKind::Image)
-                        .cloned();
+                    let next = {
+                        let mut pl = playlist2.borrow_mut();
+                        if pl.curated() && queue_rollback.borrow().is_none() {
+                            queue_rollback.replace(Some((pl.clone(), None)));
+                        }
+                        pl.step_kind(1, router::MediaKind::Image).cloned()
+                    };
                     if let Some(f) = next
                         && let Some(open) = open_slot.borrow().as_ref()
                     {
@@ -2991,6 +3143,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
     let music_pending = Rc::new(Cell::new(false));
     let open_resolved: router::ResolvedOpen = {
         let pending = music_pending.clone();
+        let queue_rollback = image_queue_rollback.clone();
+        let scan_id = playlist_generation.clone();
+        let scan_pending = playlist_pending.clone();
         let profile = profile.clone();
         let reload = reload_resources.clone();
         let pause_show = pause_slideshow.clone();
@@ -3048,6 +3203,15 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             if !can_leave(LeaveImage::Open(path.clone(), route)) {
                 return;
             }
+            // Explicit navigators have already moved the cursor. An unrelated
+            // direct open supersedes a pending transition and its rollback.
+            if !playlist
+                .borrow()
+                .current()
+                .is_some_and(|file| file.path == path && file.kind == route)
+            {
+                queue_rollback.borrow_mut().take();
+            }
             profile.checkpoint(player.borrow().position_us());
             video_trim.borrow_mut().reset_for_source(None);
             sync_video_trim(&ui, &video_trim.borrow());
@@ -3055,8 +3219,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             generation.fetch_add(1, Ordering::SeqCst);
             tiff_pending.borrow_mut().take();
             ui.set_tiff_page_busy(false);
-            ui.set_tiff_page_count(0);
-            ui.set_tiff_page_index(0);
+            project_document_pager(&ui, None);
             ui.invoke_animation_source(false);
             audio::waveform::cancel_waveform();
             *history.borrow_mut() = Default::default();
@@ -3218,6 +3381,14 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                             ui.window().request_redraw();
                         }
                         Err(err) => {
+                            rollback_failed_open(
+                                &ui,
+                                &playlist,
+                                &queue_rollback,
+                                &scan_id,
+                                &scan_pending,
+                            );
+                            pending.set(false);
                             player.borrow_mut().stop();
                             ui.set_playing(false);
                             ui.set_has_audio(false);
@@ -3307,6 +3478,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                     ui.set_volume(player.borrow().volume());
                     match opened {
                         Ok(info) => {
+                            queue_rollback.borrow_mut().take();
                             ui.set_has_audio(info.has_audio);
                             ui.set_has_video(true);
                             video_trim.borrow_mut().reset_for_source(info.duration_us);
@@ -3343,6 +3515,13 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         }
                         Err(err) => {
                             tracing::error!(target: "app", error = %err, "не удалось открыть видео");
+                            rollback_failed_open(
+                                &ui,
+                                &playlist,
+                                &queue_rollback,
+                                &scan_id,
+                                &scan_pending,
+                            );
                             *current_media.borrow_mut() = None;
                             *video_prefs.borrow_mut() = VideoPrefs::default();
                             refresh_settings_panel(&ui, &video_prefs.borrow());
@@ -3372,6 +3551,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let pending = playlist_pending.clone();
         let generation = playlist_generation.clone();
         let removed = removed_tracks.clone();
+        let queue_rollback = image_queue_rollback.clone();
+        let weak = ui.as_weak();
         Rc::new(move |list| {
             let Some(file) = list.current().cloned() else {
                 return;
@@ -3385,6 +3566,15 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             generation.set(generation.get().wrapping_add(1));
             pending.set(false);
             removed.borrow_mut().clear();
+            if weak.upgrade().is_some_and(|ui| ui.get_media_mode() != 0) {
+                let expected = Some(list.items().to_vec());
+                let mut rollback = queue_rollback.borrow_mut();
+                if let Some((_, replaced)) = rollback.as_mut() {
+                    *replaced = expected;
+                } else {
+                    *rollback = Some((queue.borrow().clone(), expected));
+                }
+            }
             *queue.borrow_mut() = list;
             open(file.path, Some(file.kind));
         })
@@ -3439,12 +3629,19 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let open = Rc::clone(&open_resolved);
         let weak = ui.as_weak();
         let open_image = Rc::clone(&open_image);
+        let queue_rollback = image_queue_rollback.clone();
         Rc::new(move |dir| {
             if !can_leave(LeaveImage::Track(dir)) {
                 return;
             }
             let next = {
                 let mut pl = playlist.borrow_mut();
+                if pl.curated()
+                    && queue_rollback.borrow().is_none()
+                    && weak.upgrade().is_some_and(|ui| ui.get_media_mode() != 0)
+                {
+                    queue_rollback.replace(Some((pl.clone(), None)));
+                }
                 if weak.upgrade().is_some_and(|ui| ui.get_media_mode() == 2) {
                     pl.step_audio(dir).cloned()
                 } else if dir >= 0 {
@@ -3465,6 +3662,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             }
         })
     };
+
+    *advance_track_slot.borrow_mut() = Some(advance_track.clone());
 
     // Track selection belongs to demux and its packet channels. Prepare a
     // replacement off-thread while the original session continues playing.
@@ -3656,6 +3855,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let ui = ui.as_weak();
         let open = Rc::clone(&open_resolved);
         let video_trim = Rc::clone(&video_trim);
+        let queue_rollback = image_queue_rollback.clone();
         Rc::new(move || {
             let Some(ui) = ui.upgrade() else { return };
             tracing::debug!(target: "app", items = playlist.borrow().len(), "трек закончился: авто-переключение");
@@ -3681,7 +3881,15 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             // An automatic transition must not dismiss a form or change the
             // source behind a dialog. Explicit Play/Activate still works.
             let next_target = if !ui.get_source_dialog_open() && can_leave(LeaveImage::Track(1)) {
-                next_after_eof(&mut playlist.borrow_mut(), trim_active)
+                let mut queue = playlist.borrow_mut();
+                let before = queue.curated().then(|| queue.clone());
+                let next = next_after_eof(&mut queue, trim_active);
+                if next.is_some() && queue_rollback.borrow().is_none() {
+                    if let Some(before) = before {
+                        queue_rollback.replace(Some((before, None)));
+                    }
+                }
+                next
             } else {
                 None
             };
@@ -3752,6 +3960,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let playlist = Rc::clone(&playlist);
         let underruns_last = Rc::clone(&audio_underruns_last);
         let audio_info = Rc::clone(&audio_info);
+        let queue_rollback = image_queue_rollback.clone();
         let renderer = Rc::clone(&renderer);
         let audio_edit_history = Rc::clone(&audio_edit_history);
         let viz_processor = Rc::clone(&viz_processor);
@@ -3920,6 +4129,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         // Характеристики дорожки - панель «ⓘ» (аудио и
                         // аудиодорожка видео-контейнера).
                         if ui.get_media_mode() == 2 {
+                            if music_pending.get() {
+                                queue_rollback.borrow_mut().take();
+                            }
                             player.borrow_mut().music_version = info.source_version;
                             if music_pending.replace(false)
                                 && let Some((path, router::MediaKind::Audio)) =
@@ -3959,6 +4171,15 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                         }
                     }
                     player::AudioEvent::OpenFailed(msg) => {
+                        if music_pending.replace(false) {
+                            rollback_failed_open(
+                                &ui,
+                                &playlist,
+                                &queue_rollback,
+                                &playlist_generation,
+                                &playlist_pending,
+                            );
+                        }
                         player.borrow_mut().stop();
                         audio::waveform::cancel_waveform();
                         ui.set_playing(false);
@@ -7319,6 +7540,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let can_leave = Rc::clone(&can_leave);
         let open = open_resolved.clone();
         let pending = playlist_pending.clone();
+        let queue_rollback = image_queue_rollback.clone();
         ui.global::<Collection>().on_activate(move |index, path| {
             let Some(ui) = weak.upgrade() else { return };
             let index = index as usize;
@@ -7331,9 +7553,16 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             if ui.global::<Collection>().get_opened() {
                 ui.global::<Collection>().invoke_dismiss();
             }
-            if !can_leave(LeaveImage::Pick(index, item.path.clone()))
-                || !playlist.borrow_mut().jump_index(index)
+            if !can_leave(LeaveImage::Pick(index, item.path.clone())) {
+                return;
+            }
+            if ui.get_media_mode() != 0
+                && playlist.borrow().curated()
+                && queue_rollback.borrow().is_none()
             {
+                queue_rollback.replace(Some((playlist.borrow().clone(), None)));
+            }
+            if !playlist.borrow_mut().jump_index(index) {
                 return;
             }
             if item.kind == router::MediaKind::Image && ui.get_media_mode() == 1 {
@@ -7421,10 +7650,11 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let Some((path, kind)) = current_media.borrow().clone() else {
                 return;
             };
-            if kind != router::MediaKind::Image || fs_busy.get() {
+            if kind != router::MediaKind::Image || archive::is_archive_path(&path) || fs_busy.get()
+            {
                 return;
             }
-            if editor.borrow().is_multipage_tiff() {
+            if editor.borrow().is_readonly_document() {
                 return;
             }
             let Some(version) = editor.borrow().file_version() else {
@@ -7456,7 +7686,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let Some((path, kind)) = current_media.borrow().clone() else {
                 return;
             };
-            if kind != router::MediaKind::Image || ui.get_tiff_page_count() > 1 {
+            if kind != router::MediaKind::Image
+                || archive::is_archive_path(&path)
+                || ui.get_tiff_page_count() > 1
+            {
                 return;
             }
             let base = path
@@ -7492,7 +7725,8 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let Some((path, kind)) = current_media.borrow().clone() else {
                 return;
             };
-            if kind != router::MediaKind::Image || fs_busy.get() {
+            if kind != router::MediaKind::Image || archive::is_archive_path(&path) || fs_busy.get()
+            {
                 return;
             }
             let name = name.trim().to_string();
@@ -7520,7 +7754,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             if editor.borrow().is_busy() {
                 return;
             }
-            if editor.borrow().is_multipage_tiff() {
+            if editor.borrow().is_readonly_document() {
                 return;
             }
             let Some(version) = editor.borrow().file_version() else {
@@ -7579,14 +7813,14 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         let weak = ui.as_weak();
         let busy = Rc::clone(&fs_busy);
         ui.on_save_direct_requested(move || {
-            if busy.get() || editor.borrow().is_busy() || editor.borrow().is_multipage_tiff() {
+            if busy.get() || editor.borrow().is_busy() || editor.borrow().is_readonly_document() {
                 return;
             }
             let Some(ui) = weak.upgrade() else { return };
             let Some((path, kind)) = current_media.borrow().clone() else {
                 return;
             };
-            if kind != router::MediaKind::Image {
+            if kind != router::MediaKind::Image || archive::is_archive_path(&path) {
                 return;
             }
             if ui.get_animation_active() {
@@ -7619,7 +7853,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
         ui.on_overwrite_confirm(move |dont_ask| {
             let Some(ui) = weak.upgrade() else { return };
             ui.set_overwrite_open(false);
-            if editor.borrow().is_multipage_tiff() {
+            if editor.borrow().is_readonly_document() {
                 return;
             }
             if dont_ask {
@@ -7748,7 +7982,7 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             let update = Rc::clone(&update);
             move || {
                 let Some(ui) = weak.upgrade() else { return };
-                if batch_busy.get() || editor.borrow().is_multipage_tiff() {
+                if batch_busy.get() || editor.borrow().is_readonly_document() {
                     return;
                 }
                 let source = ui.get_batch_source_index();
@@ -8088,6 +8322,10 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
             "playlists" => ui
                 .global::<SavedLists>()
                 .invoke_action("open".into(), 0, "".into()),
+            "media-lists" => {
+                ui.global::<SavedLists>()
+                    .invoke_action("open-media".into(), 0, "".into())
+            }
             "collection" => {
                 let panel = ui.global::<Collection>();
                 panel.set_opened(true);

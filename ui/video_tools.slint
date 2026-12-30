@@ -1,3 +1,4 @@
+import { Options } from "settings.slint";
 import { CloseGlyph, Design, ActionButton as ZoomAction } from "controls.slint";
 import { PresetButton } from "presets.slint";
 import { Shortcuts } from "shortcuts.slint";
@@ -338,6 +339,12 @@ component VideoChip inherits Rectangle {
 // Flickable со стрелками < / > на узком окне.
 // ---------------------------------------------------------------------------
 export component VideoToolbar inherits Rectangle {
+    property <bool> show-picture: Options.toolbar-video-picture-tools;
+    changed show-picture => { bar-flick.content-x = 0px; }
+    property <bool> show-steps: Options.toolbar-video-steps;
+    changed show-steps => { bar-flick.content-x = 0px; }
+    property <bool> show-snapshot: Options.toolbar-video-snapshot;
+    changed show-snapshot => { bar-flick.content-x = 0px; }
     in property <length> bar-max-width: 10000px;
     in property <bool> speed-open: false;
     in property <bool> geo-open: false;
@@ -411,38 +418,38 @@ export component VideoToolbar inherits Rectangle {
 
     // Тултипы (экспортируются для рендера на верхнем уровне main.slint).
     out property <string> active-tooltip:
-        btn-back.has-hover ? btn-back.tooltip :
-        btn-fwd.has-hover ? btn-fwd.tooltip :
+        root.show-steps && btn-back.has-hover ? btn-back.tooltip :
+        root.show-steps && btn-fwd.has-hover ? btn-fwd.tooltip :
         btn-trim.has-hover ? btn-trim.tooltip :
         btn-repeat.has-hover ? btn-repeat.tooltip :
         spd-ta.has-hover ? ("Скорость воспроизведения (" + root.speed-text + ")") :
         btn-geo.has-hover ? btn-geo.tooltip :
         btn-zoom.has-hover ? btn-zoom.tooltip :
-        btn-crop.has-hover ? btn-crop.tooltip :
-        btn-color.has-hover ? btn-color.tooltip :
+        root.show-picture && btn-crop.has-hover ? btn-crop.tooltip :
+        root.show-picture && btn-color.has-hover ? btn-color.tooltip :
         btn-undo.has-hover ? btn-undo.tooltip :
         btn-redo.has-hover ? btn-redo.tooltip :
         btn-clear.has-hover ? btn-clear.tooltip :
         btn-cmp.has-hover ? "Показать оригинал (удерживать \\)" :
         btn-export.has-hover ? btn-export.tooltip :
-        btn-cam.has-hover ? btn-cam.tooltip : "";
+        root.show-snapshot && btn-cam.has-hover ? btn-cam.tooltip : "";
 
     out property <length> active-tooltip-center-x:
-        btn-back.has-hover ? (bar-flick.x + bar-flick.content-x + btn-back.x + btn-back.width / 2) :
-        btn-fwd.has-hover ? (bar-flick.x + bar-flick.content-x + btn-fwd.x + btn-fwd.width / 2) :
+        root.show-steps && btn-back.has-hover ? (bar-flick.x + bar-flick.content-x + btn-back.x + btn-back.width / 2) :
+        root.show-steps && btn-fwd.has-hover ? (bar-flick.x + bar-flick.content-x + btn-fwd.x + btn-fwd.width / 2) :
         btn-trim.has-hover ? (bar-flick.x + bar-flick.content-x + btn-trim.x + btn-trim.width / 2) :
         btn-repeat.has-hover ? (bar-flick.x + bar-flick.content-x + btn-repeat.x + btn-repeat.width / 2) :
         spd-ta.has-hover ? (bar-flick.x + bar-flick.content-x + spd-btn.x + spd-btn.width / 2) :
         btn-geo.has-hover ? (bar-flick.x + bar-flick.content-x + btn-geo.x + btn-geo.width / 2) :
         btn-zoom.has-hover ? (bar-flick.x + bar-flick.content-x + btn-zoom.x + btn-zoom.width / 2) :
-        btn-crop.has-hover ? (bar-flick.x + bar-flick.content-x + btn-crop.x + btn-crop.width / 2) :
-        btn-color.has-hover ? (bar-flick.x + bar-flick.content-x + btn-color.x + btn-color.width / 2) :
+        root.show-picture && btn-crop.has-hover ? (bar-flick.x + bar-flick.content-x + btn-crop.x + btn-crop.width / 2) :
+        root.show-picture && btn-color.has-hover ? (bar-flick.x + bar-flick.content-x + btn-color.x + btn-color.width / 2) :
         btn-undo.has-hover ? (bar-flick.x + bar-flick.content-x + btn-undo.x + btn-undo.width / 2) :
         btn-redo.has-hover ? (bar-flick.x + bar-flick.content-x + btn-redo.x + btn-redo.width / 2) :
         btn-clear.has-hover ? (bar-flick.x + bar-flick.content-x + btn-clear.x + btn-clear.width / 2) :
         btn-cmp.has-hover ? (bar-flick.x + bar-flick.content-x + btn-cmp.x + btn-cmp.width / 2) :
         btn-export.has-hover ? (bar-flick.x + bar-flick.content-x + btn-export.x + btn-export.width / 2) :
-        btn-cam.has-hover ? (bar-flick.x + bar-flick.content-x + btn-cam.x + btn-cam.width / 2) : 0px;
+        root.show-snapshot && btn-cam.has-hover ? (bar-flick.x + bar-flick.content-x + btn-cam.x + btn-cam.width / 2) : 0px;
 
     bar-flick := Flickable {
         x: 12px;
@@ -477,17 +484,23 @@ export component VideoToolbar inherits Rectangle {
 
             // Пошагово: −1 / +1 кадр (пауза включается автоматически).
             btn-back := VideoToolButton {
+                visible: root.show-steps;
+                width: root.show-steps ? 38px : 0px;
+                enabled: root.show-steps;
                 icon: @image-url("icons/step-back.svg");
                 tooltip: Shortcuts.tip("Назад на кадр", "step-back");
                 clicked => root.step-back();
             }
             btn-fwd := VideoToolButton {
+                visible: root.show-steps;
+                width: root.show-steps ? 38px : 0px;
+                enabled: root.show-steps;
                 icon: @image-url("icons/step-fwd.svg");
                 tooltip: Shortcuts.tip("Вперёд на кадр", "step-forward");
                 clicked => root.step-fwd();
             }
 
-            VideoSep {}
+            if root.show-steps: VideoSep {}
 
             btn-repeat := VideoToolButton {
                 icon: root.trim-active ? @image-url("icons/loop.svg")
@@ -554,6 +567,9 @@ export component VideoToolbar inherits Rectangle {
 
             // Кроп видео (интерактивный оверлей).
             btn-crop := VideoToolButton {
+                visible: root.show-picture;
+                width: root.show-picture ? 38px : 0px;
+                enabled: root.show-picture;
                 icon: @image-url("icons/crop.svg");
                 tooltip: "Кроп видео (без пересоздания сессии)";
                 active: root.crop-open;
@@ -562,6 +578,9 @@ export component VideoToolbar inherits Rectangle {
 
             // Цвет видео (панель коррекции).
             btn-color := VideoToolButton {
+                visible: root.show-picture;
+                width: root.show-picture ? 38px : 0px;
+                enabled: root.show-picture;
                 icon: @image-url("icons/palette.svg");
                 tooltip: "Цвет видео (яркость, контраст, экспозиция…)";
                 active: root.color-open;
@@ -599,10 +618,13 @@ export component VideoToolbar inherits Rectangle {
                 hold-changed(on) => root.compare-hold(on);
             }
 
-            VideoSep {}
+            if root.show-snapshot: VideoSep {}
 
             // Снимок кадра в PNG (F12).
             btn-cam := VideoToolButton {
+                visible: root.show-snapshot;
+                width: root.show-snapshot ? 38px : 0px;
+                enabled: root.show-snapshot;
                 icon: @image-url("icons/camera.svg");
                 tooltip: Shortcuts.tip("Кадр с правками", "snapshot") + " · " + Shortcuts.tip("Исходный", "snapshot-source");
                 clicked => root.snapshot();

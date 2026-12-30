@@ -122,6 +122,7 @@ export component Hud inherits Rectangle {
     callback toggle-mute();
     callback settings-requested();
     callback playlists-requested();
+    callback media-lists-requested();
     // Панель «Характеристики медиа» (клавиша I дублирует).
     callback info-requested();
 
@@ -211,12 +212,20 @@ export component Hud inherits Rectangle {
             if root.height >= (actions.stacked ? 365px : 265px) * Design.scale: HorizontalLayout {
                 alignment: center;
                 height: Design.control;
+                spacing: actions.gap;
                 ActionButton {
-                    width: actions.item-width;
+                    width: min(actions.item-width, max(1px, (root.width - 24px - actions.gap) / 2));
                     navigation: true;
-                    label: "Мои плейлисты";
+                    label: "Плейлисты";
                     enabled: root.actions-enabled;
                     clicked => { root.playlists-requested(); }
+                }
+                ActionButton {
+                    width: min(actions.item-width, max(1px, (root.width - 24px - actions.gap) / 2));
+                    navigation: true;
+                    label: "Медиаподборки";
+                    enabled: root.actions-enabled;
+                    clicked => { root.media-lists-requested(); }
                 }
             }
 

@@ -5,11 +5,16 @@ export struct PlaylistEntry {
     key: int,
     title: string,
     folder: string,
+    kind: int,
+    available: bool,
 }
 
 export global SavedLists {
     in-out property <bool> opened;
+    // Backend-confirmed scope: 0 = audio playlists, 1 = local media collections.
+    in property <int> scope: 0;
     in-out property <bool> busy;
+    in property <bool> can-open: false;
     in-out property <string> status;
     in-out property <string> form;
     in-out property <string> preview-name;
@@ -42,6 +47,8 @@ component Track inherits Rectangle {
     in property <PlaylistEntry> item;
     in property <int> index;
     in property <bool> compact;
+    property <string> kind-label: root.item.kind == 0 ? "Фото" : root.item.kind == 1 ? "Аудио"
+        : root.item.kind == 2 ? "Видео" : "Файл";
     height: 7 * Design.gap;
     border-radius: Design.radius;
     background: Math.mod(root.index, 2) == 0 ? #1a1f2e : transparent;
@@ -50,25 +57,36 @@ component Track inherits Rectangle {
         spacing: root.compact ? 2px : Design.gap;
         ActionButton {
             navigation: true;
-            enabled: !SavedLists.busy;
-            description: "Воспроизвести " + root.item.title + " · " + root.item.folder;
+            enabled: !SavedLists.busy && root.item.available;
+            description: (root.item.available ? (SavedLists.scope == 1 ? "Открыть " : "Воспроизвести ") : "Недоступен: ")
+                + root.item.title + " · " + root.item.folder + " · " + root.kind-label;
             clicked => { SavedLists.action("play", root.item.key, ""); }
             VerticalLayout {
                 spacing: 1px;
                 padding: 4px;
-                Text {
-                    min-width: 0px;
-                    text: root.item.title;
-                    overflow: elide;
-                    color: Design.text;
-                    font-size: Design.body;
-                    vertical-alignment: center;
+                HorizontalLayout {
+                    spacing: Design.gap;
+                    Text {
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        text: root.item.title;
+                        overflow: elide;
+                        color: root.item.available ? Design.text : #939db3;
+                        font-size: Design.body;
+                        vertical-alignment: center;
+                    }
+                    if SavedLists.scope == 1: Text {
+                        text: root.kind-label;
+                        font-size: Design.menu-hint;
+                        color: root.item.available ? Design.accent : #939db3;
+                        vertical-alignment: center;
+                    }
                 }
                 Text {
                     min-width: 0px;
-                    text: root.item.folder;
+                    text: (root.item.available ? "" : "Недоступен · ") + root.item.folder;
                     overflow: elide;
-                    color: Design.muted;
+                    color: root.item.available ? Design.muted : #939db3;
                     font-size: Design.menu-hint;
                     vertical-alignment: center;
                 }
@@ -88,7 +106,7 @@ component Track inherits Rectangle {
         }
         SmallButton {
             danger: true;
-            description: "Убрать трек из плейлиста";
+            description: SavedLists.scope == 1 ? "Убрать файл из подборки" : "Убрать трек из плейлиста";
             icon: @image-url("icons/close.svg");
             show-icon: true;
             clicked => { SavedLists.action("remove", root.item.key, ""); }
@@ -101,7 +119,8 @@ export component PlaylistPanel inherits Rectangle {
     visible: SavedLists.opened;
     background: #070a13a0;
     private property <bool> compact: panel.width < 490px * Design.scale;
-    private property <bool> has-list: SavedLists.current >= 0;
+    private property <bool> has-list: SavedLists.current >= 0 && SavedLists.current < SavedLists.names.length;
+    private property <bool> mixed: SavedLists.scope == 1;
     private property <bool> importing: SavedLists.preview-name != "";
     private property <bool> editing: SavedLists.form != "" || root.importing;
     private property <bool> usable: root.has-list && !SavedLists.busy && !root.editing;
@@ -141,7 +160,7 @@ export component PlaylistPanel inherits Rectangle {
             spacing: Design.gap;
             Row {
                 Text {
-                    text: "Мои плейлисты";
+                    text: root.mixed ? "Мои медиаподборки" : "Мои аудиоплейлисты";
                     color: Design.text;
                     font-weight: 600;
                     font-size: root.compact ? Design.section : Design.title;
@@ -157,6 +176,24 @@ export component PlaylistPanel inherits Rectangle {
                     clicked => { root.dismiss(); }
                 }
             }
+            // Explicit scopes are separate saved documents; switching tabs
+            // never adopts a playback queue and is blocked during edits.
+            Row {
+                ActionButton {
+                    label: "Аудиоплейлисты";
+                    description: "Сохранённые аудиоплейлисты";
+                    active: !root.mixed;
+                    enabled: !SavedLists.busy && !root.editing;
+                    clicked => { if root.mixed { SavedLists.action("scope", 0, ""); } }
+                }
+                ActionButton {
+                    label: "Медиаподборки";
+                    description: "Сохранённые подборки фото, аудио и видео";
+                    active: root.mixed;
+                    enabled: !SavedLists.busy && !root.editing;
+                    clicked => { if !root.mixed { SavedLists.action("scope", 1, ""); } }
+                }
+            }
             scroll := ScrollView {
                 vertical-stretch: 1;
                 horizontal-scrollbar-policy: always-off;
@@ -168,14 +205,27 @@ export component PlaylistPanel inherits Rectangle {
                     padding-right: Design.gap;
                     spacing: Design.gap;
                     Row {
-                        selector := ComboBox {
-                            enabled: !SavedLists.busy && !root.editing && root.has-list;
+                        if root.has-list: ComboBox {
+                            enabled: !SavedLists.busy && !root.editing;
                             min-width: 0px;
                             horizontal-stretch: 1;
                             model: SavedLists.names;
                             current-index: SavedLists.current;
-                            accessible-label: "Выберите плейлист";
-                            selected(value) => { SavedLists.action("select", self.current-index, ""); }
+                            accessible-label: root.mixed ? "Выберите медиаподборку" : "Выберите плейлист";
+                            selected(value) => {
+                                if self.current-index >= 0 && self.current-index < SavedLists.names.length {
+                                    SavedLists.action("select", self.current-index, "");
+                                }
+                            }
+                        }
+                        if !root.has-list: Text {
+                            text: root.mixed ? "Нет медиаподборок" : "Нет плейлистов";
+                            font-size: Design.body;
+                            color: Design.muted;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            vertical-alignment: center;
+                            overflow: elide;
                         }
                         ActionButton {
                             label: "Создать";
@@ -197,17 +247,28 @@ export component PlaylistPanel inherits Rectangle {
                             enabled: root.usable;
                             clicked => { SavedLists.form = "delete"; SavedLists.status = ""; }
                         }
+                        ActionButton {
+                            label: "Очистить";
+                            danger: true;
+                            enabled: root.usable && SavedLists.filter == "" && SavedLists.entries.length > 0;
+                            clicked => { SavedLists.form = "clear"; SavedLists.status = ""; }
+                        }
                     }
-                    if SavedLists.form == "delete": VerticalLayout {
+                    if SavedLists.form == "delete" || SavedLists.form == "clear": VerticalLayout {
                         spacing: Design.gap;
-                        Hint { text: "Удалить этот плейлист? Сами файлы останутся на диске."; }
+                        Hint {
+                            text: SavedLists.form == "clear"
+                                ? "Убрать все записи из этого списка? Сами файлы останутся на диске."
+                                : root.mixed ? "Удалить эту подборку? Сами файлы останутся на диске."
+                                : "Удалить этот плейлист? Сами файлы останутся на диске.";
+                        }
                         Row {
                             ActionButton { label: "Отмена"; enabled: !SavedLists.busy; clicked => { root.dismiss(); } }
                             ActionButton {
-                                label: "Удалить";
+                                label: SavedLists.form == "clear" ? "Очистить" : "Удалить";
                                 danger: true;
                                 enabled: !SavedLists.busy;
-                                clicked => { SavedLists.action("delete", 0, ""); }
+                                clicked => { SavedLists.action(SavedLists.form, 0, ""); }
                             }
                         }
                     }
@@ -217,9 +278,9 @@ export component PlaylistPanel inherits Rectangle {
                             min-width: 0px;
                             height: Design.control;
                             text: root.importing ? SavedLists.preview-name
-                                : SavedLists.form == "rename" ? SavedLists.names[SavedLists.current] : "";
-                            placeholder-text: "Название плейлиста";
-                            accessible-label: "Название плейлиста";
+                                : SavedLists.form == "rename" && root.has-list ? SavedLists.names[SavedLists.current] : "";
+                            placeholder-text: root.mixed ? "Название подборки" : "Название плейлиста";
+                            accessible-label: root.mixed ? "Название подборки" : "Название плейлиста";
                             enabled: !SavedLists.busy;
                             init => { self.focus(); }
                             accepted => { if self.text != "" { save.clicked(); } }
@@ -252,17 +313,24 @@ export component PlaylistPanel inherits Rectangle {
                             min-width: 0px;
                             horizontal-stretch: 1;
                             placeholder-text: root.compact ? "Поиск" : "Поиск по треку или папке";
-                            accessible-label: "Поиск трека";
+                            accessible-label: root.mixed ? "Поиск файла" : "Поиск трека";
                             edited => { SavedLists.action("search", 0, ""); }
+                        }
+                        SmallButton {
+                            icon: @image-url("icons/rotate-cw.svg");
+                            show-icon: true;
+                            description: "Обновить наличие файлов";
+                            enabled: root.usable;
+                            clicked => { SavedLists.action("refresh", 0, ""); }
                         }
                         ActionButton {
                             primary: true;
                             horizontal-stretch: 0;
                             icon: @image-url("icons/play.svg");
-                            show-icon: !root.compact;
-                            label: "Слушать";
-                            description: "Воспроизвести весь плейлист";
-                            enabled: root.usable && SavedLists.entries.length > 0;
+                            show-icon: !root.compact && !root.mixed;
+                            label: root.mixed ? "Открыть" : "Слушать";
+                            description: root.mixed ? "Открыть подборку как очередь" : "Воспроизвести весь плейлист";
+                            enabled: root.usable && SavedLists.filter == "" && SavedLists.can-open && SavedLists.entries.length > 0;
                             clicked => { SavedLists.action("play", 0, ""); }
                         }
                     }
@@ -280,23 +348,28 @@ export component PlaylistPanel inherits Rectangle {
                         vertical-stretch: 1;
                         horizontal-alignment: center;
                         text: root.editing || SavedLists.busy ? "" : !root.has-list
-                            ? "Создайте плейлист или импортируйте локальный M3U или M3U8 в UTF-8."
-                            : SavedLists.filter == "" ? "Добавьте аудиофайлы в плейлист." : "Треки не найдены.";
+                            ? (root.mixed ? "Создайте подборку или импортируйте локальный M3U/M3U8."
+                                : "Создайте плейлист или импортируйте локальный M3U или M3U8 в UTF-8.")
+                            : SavedLists.filter == "" ? (root.mixed ? "Добавьте фото, аудио или видео." : "Добавьте аудиофайлы в плейлист.")
+                                 : root.mixed ? "Файлы не найдены." : "Треки не найдены.";
                     }
                     Hint {
                         text: SavedLists.busy ? "Подождите…" : SavedLists.status != "" ? SavedLists.status
-                            : SavedLists.filter != "" ? "Показано: \{SavedLists.entries.length}. Очистите поиск, чтобы менять порядок."
-                            : "Только локальные аудиофайлы. Недоступные треки пропускаются.";
+                            : SavedLists.filter != "" ? "Найдено: {SavedLists.entries.length}. Выберите конкретный файл или очистите поиск, чтобы открыть весь список."
+                            : root.mixed ? "Только локальные файлы. Открытие создаёт очередь; PageUp/PageDown — соседние файлы."
+                                : "Только локальные аудиофайлы. Недоступные треки пропускаются.";
                         color: SavedLists.status == "" ? Design.muted : Design.accent;
                     }
                     if !root.editing: Row {
                         ActionButton {
-                            label: root.compact ? "Импорт" : "Импорт M3U";
+                            label: "Импорт M3U";
+                            description: root.mixed ? "Импорт локальной медиаподборки M3U" : "Импорт аудиоплейлиста M3U";
                             enabled: !SavedLists.busy;
                             clicked => { SavedLists.action("import", 0, ""); }
                         }
                         ActionButton {
-                            label: root.compact ? "Экспорт" : "Экспорт M3U";
+                            label: "Экспорт M3U";
+                            description: root.mixed ? "Экспорт локальной медиаподборки M3U" : "Экспорт аудиоплейлиста M3U";
                             enabled: root.usable;
                             clicked => { SavedLists.action("export", 0, ""); }
                         }

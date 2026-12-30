@@ -137,6 +137,9 @@ pub(crate) fn is_playlist(path: &Path) -> bool {
 
 /// No file access. This is the only classifier used for unselected siblings.
 pub(crate) fn classify_extension(path: &Path) -> Option<MediaKind> {
+    if crate::archive::is_archive_path(path) {
+        return Some(MediaKind::Image);
+    }
     [
         (MediaKind::Image, IMAGE_EXTS),
         (MediaKind::Audio, AUDIO_EXTS),
@@ -154,6 +157,9 @@ pub fn classify(path: &Path) -> Option<MediaKind> {
         return None;
     }
     let hint = classify_extension(path);
+    if crate::archive::is_archive_path(path) {
+        return hint;
+    }
     read_header(path, hint).or(hint)
 }
 
@@ -463,6 +469,14 @@ impl Playlist {
             explicit: true,
             ..Self::default()
         }
+    }
+
+    pub fn is_explicit_mixed(&self) -> bool {
+        self.explicit
+            && self
+                .items
+                .first()
+                .is_some_and(|first| self.items.iter().any(|item| item.kind != first.kind))
     }
 
     pub fn curated(&self) -> bool {
@@ -918,6 +932,42 @@ mod tests {
         assert_eq!(list.next().unwrap().path, Path::new("a.wav"));
         assert_eq!(list.step_audio(1).unwrap().path, Path::new("c.mp4"));
         assert!(list.on_track_ended().is_none());
+    }
+
+    #[test]
+    fn explicit_mixed_queue_keeps_occurrences_and_archive_paths() {
+        let items = [
+            ("a.png", MediaKind::Image),
+            ("b.mp4", MediaKind::Video),
+            ("c.flac", MediaKind::Audio),
+            ("a.png", MediaKind::Image),
+        ]
+        .into_iter()
+        .map(|(path, kind)| MediaFile {
+            path: path.into(),
+            kind,
+        })
+        .collect::<Vec<_>>();
+        let mut queue = Playlist::selected(items.clone(), 0);
+        assert!(queue.is_explicit_mixed());
+        assert_eq!(queue.next().unwrap().kind, MediaKind::Video);
+        assert_eq!(queue.next().unwrap().kind, MediaKind::Audio);
+        assert_eq!(queue.next().unwrap().kind, MediaKind::Image);
+        assert_eq!(queue.position(), 3);
+        assert!(
+            !Playlist {
+                items,
+                ..Playlist::default()
+            }
+            .is_explicit_mixed()
+        );
+        for ext in ["zip", "CBZ"] {
+            assert_eq!(
+                classify_extension(Path::new(&format!("book.{ext}"))),
+                Some(MediaKind::Image)
+            );
+        }
+        assert!(!IMAGE_EXTS.contains(&"zip"));
     }
 
     #[test]

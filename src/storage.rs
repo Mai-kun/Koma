@@ -120,6 +120,15 @@ impl<T: Default + Clone + PartialEq + Serialize + DeserializeOwned> Store<T> {
         )
     }
 
+    pub(crate) fn media_lists() -> (Self, T, Option<String>) {
+        let name = "media-lists.json";
+        Self::open_bounded(
+            location(true).map(|p| p.with_file_name(name)),
+            name,
+            2 * 1024 * 1024,
+        )
+    }
+
     fn open_bounded(path: Result<PathBuf>, name: &str, limit: usize) -> (Self, T, Option<String>) {
         match path
             .and_then(|path| read::<T>(&path, limit).map(|(stamp, value)| (path, stamp, value)))
@@ -223,6 +232,59 @@ mod tests {
 
     fn open(path: &Path) -> (Store<Preferences>, Preferences, Option<String>) {
         Store::open(Ok(path.to_owned()), "preferences.json")
+    }
+
+    #[test]
+    fn mixed_store_preserves_audio_document_and_detects_conflicts() {
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        struct ListDoc {
+            version: u32,
+            names: Vec<String>,
+        }
+        impl Default for ListDoc {
+            fn default() -> Self {
+                Self {
+                    version: 1,
+                    names: Vec::new(),
+                }
+            }
+        }
+        let dir = test_dir();
+        let audio = dir.join("playlists.json");
+        let mixed = dir.join("media-lists.json");
+        let legacy = br#"{"version":1,"next_id":2,"active":1,"lists":[{"id":1,"name":"Audio","tracks":[]}]}"#;
+        fs::write(&audio, legacy).unwrap();
+        let open_mixed = || {
+            Store::<ListDoc>::open_bounded(Ok(mixed.clone()), "media-lists.json", 2 * 1024 * 1024)
+        };
+        let (mut store, mut doc, error) = open_mixed();
+        assert!(error.is_none());
+        store.save(&doc).unwrap();
+        assert!(!mixed.exists());
+        doc.names.push("Mixed".into());
+        store.save(&doc).unwrap();
+        let (mut concurrent, mut other, _) = open_mixed();
+        other.names.push("Concurrent".into());
+        concurrent.save(&other).unwrap();
+        doc.names.push("Stale".into());
+        assert!(store.save(&doc).is_err());
+        assert_eq!(open_mixed().1, other);
+        assert_eq!(fs::read(&audio).unwrap().as_slice(), legacy.as_slice());
+        let draft = r#"{"version":0,"names":["Draft"]}"#;
+        fs::write(&mixed, draft).unwrap();
+        let (mut store, migrated, error) = open_mixed();
+        assert!(error.is_none());
+        assert_eq!(migrated.version, 1);
+        store.save(&migrated).unwrap();
+        assert_eq!(fs::read_to_string(&mixed).unwrap(), draft);
+        for invalid in [r#"{"version":2,"names":[]}"#, "{broken"] {
+            fs::write(&mixed, invalid).unwrap();
+            let (mut store, _, error) = open_mixed();
+            assert!(error.is_some());
+            assert!(store.save(&doc).is_err());
+            assert_eq!(fs::read_to_string(&mixed).unwrap(), invalid);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

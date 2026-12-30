@@ -31,9 +31,10 @@ fn decode_checked_page(
     anyhow::ensure!(
         image.path == crate::router::media_path_text(path)?
             && image.file_version == Some(expected)
-            && image.is_multipage_tiff()
+            && image.is_readonly_document()
+            && image.is_archive() == crate::archive::is_archive_path(path)
             && image.page_index() == index,
-        "Decoded TIFF page does not match the request"
+        "Decoded document page does not match the request"
     );
     Ok(image)
 }
@@ -91,7 +92,7 @@ impl ImageMailbox {
         self.enqueue(path, None);
     }
 
-    /// Explicit TIFF navigation (including return to page zero) bypasses the path cache.
+    /// Explicit document navigation (including return to page zero) bypasses the path cache.
     pub(super) fn submit_page(&self, path: PathBuf, index: u32, expected: FileVersion) -> u64 {
         self.enqueue(path, Some((index, expected)))
     }

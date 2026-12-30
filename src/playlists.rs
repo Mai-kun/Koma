@@ -1,4 +1,4 @@
-//! User-authored playlists are independent from the current playback queue.
+//! User-authored audio and mixed media lists are independent from the current playback queue.
 //! Only Play publishes a snapshot. All profile and media I/O runs off the UI.
 use crate::{
     MainWindow, PlaylistEntry, SavedLists, dialog,
@@ -21,6 +21,29 @@ const MAX_LISTS: usize = 128;
 const MAX_TRACKS: usize = 4096;
 const MAX_PATH: usize = 4096;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Scope {
+    #[default]
+    Audio,
+    Mixed,
+}
+impl Scope {
+    fn index(self) -> usize {
+        if self == Self::Audio { 0 } else { 1 }
+    }
+    fn from_index(index: i32) -> Self {
+        if index == 1 { Self::Mixed } else { Self::Audio }
+    }
+    fn allows(self, path: &Path) -> bool {
+        local_path(path)
+            && match router::classify_extension(path) {
+                Some(MediaKind::Audio) => true,
+                Some(MediaKind::Image | MediaKind::Video) => self == Self::Mixed,
+                None => false,
+            }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 struct Track {
@@ -68,7 +91,7 @@ impl Library {
             .position(|list| Some(list.id) == self.active)
     }
 
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, scope: Scope) -> Result<()> {
         ensure!(
             self.version == 1 && self.next_id > 0 && self.lists.len() <= MAX_LISTS,
             "Недопустимый формат плейлистов"
@@ -101,7 +124,7 @@ impl Library {
                     "Повтор идентификатора"
                 );
                 ensure!(
-                    local_audio(&track.path),
+                    scope.allows(&track.path),
                     "Плейлист содержит некорректный путь"
                 );
             }
@@ -158,6 +181,7 @@ impl Library {
                 self.lists.remove(index);
                 self.active = self.lists.first().map(|item| item.id);
             }
+            "clear" => list.tracks.clear(),
             "up" | "down" | "remove" => {
                 let items = &mut list.tracks;
                 let pos = items
@@ -177,10 +201,6 @@ impl Library {
         }
         Ok(())
     }
-}
-
-fn local_audio(path: &Path) -> bool {
-    router::classify_extension(path) == Some(MediaKind::Audio) && local_path(path)
 }
 
 // No URI schemes, UNC, ADS, root-relative or device paths. Imported paths
@@ -231,7 +251,7 @@ fn local_path(path: &Path) -> bool {
     })
 }
 
-fn resolve(base: &Path, entry: &str) -> Option<PathBuf> {
+fn resolve(base: &Path, entry: &str, scope: Scope) -> Option<PathBuf> {
     if entry.len() > MAX_PATH
         || entry.starts_with('\\')
         || entry.starts_with("//")
@@ -256,7 +276,7 @@ fn resolve(base: &Path, entry: &str) -> Option<PathBuf> {
             _ => resolved.push(part),
         }
     }
-    local_audio(&resolved).then_some(resolved)
+    scope.allows(&resolved).then_some(resolved)
 }
 
 // Check the drive before touching *any* path component, then reject redirects
@@ -311,7 +331,7 @@ struct Import {
     skipped: usize,
 }
 
-fn parse(text: &str, source: &Path) -> Result<Import> {
+fn parse(text: &str, source: &Path, scope: Scope) -> Result<Import> {
     ensure!(text.len() <= MAX_BYTES, "Плейлист больше 2 МиБ");
     let base = source.parent().context("Нет каталога плейлиста")?;
     let name = source
@@ -339,7 +359,7 @@ fn parse(text: &str, source: &Path) -> Result<Import> {
         if entry.is_empty() || entry.starts_with('#') {
             continue;
         }
-        match resolve(base, entry) {
+        match resolve(base, entry, scope) {
             Some(path) => {
                 ensure!(
                     import.paths.len() < MAX_TRACKS,
@@ -357,7 +377,7 @@ fn parse(text: &str, source: &Path) -> Result<Import> {
     Ok(import)
 }
 
-fn import(source: &Path) -> Result<Import> {
+fn import(source: &Path, scope: Scope) -> Result<Import> {
     let source = std::path::absolute(source)?;
     ensure!(
         router::is_playlist(&source) && plain_local(&source),
@@ -370,10 +390,10 @@ fn import(source: &Path) -> Result<Import> {
         .read_to_string(&mut text)
         .context("Требуется плейлист в UTF-8")?;
     version.verify(&source)?;
-    parse(&text, &source)
+    parse(&text, &source, scope)
 }
 
-fn export(list: &Playlist, target: &Path) -> Result<()> {
+fn export(list: &Playlist, target: &Path, scope: Scope) -> Result<()> {
     ensure!(
         router::is_playlist(target)
             && local_path(target)
@@ -382,7 +402,7 @@ fn export(list: &Playlist, target: &Path) -> Result<()> {
     );
     let mut text = String::from("#EXTM3U\n");
     for track in &list.tracks {
-        ensure!(local_audio(&track.path), "Некорректный путь");
+        ensure!(scope.allows(&track.path), "Некорректный путь");
         text.push_str(router::media_path_text(&track.path)?);
         text.push('\n');
     }
@@ -393,7 +413,7 @@ fn export(list: &Playlist, target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn folder(path: &Path) -> Result<Vec<PathBuf>> {
+fn folder(path: &Path, scope: Scope) -> Result<Vec<PathBuf>> {
     ensure!(plain_local(path), "Выберите локальную папку без ссылок");
     let mut tracks = Vec::new();
     for (n, entry) in fs::read_dir(path)?.enumerate() {
@@ -402,7 +422,7 @@ fn folder(path: &Path) -> Result<Vec<PathBuf>> {
             "Слишком большая папка. Выберите отдельные файлы"
         );
         let entry = entry?;
-        if entry.file_type()?.is_file() && local_audio(&entry.path()) {
+        if entry.file_type()?.is_file() && scope.allows(&entry.path()) {
             ensure!(tracks.len() < MAX_TRACKS, "Слишком много треков");
             tracks.push(entry.path());
         }
@@ -418,6 +438,8 @@ fn folder(path: &Path) -> Result<Vec<PathBuf>> {
 }
 
 struct Session {
+    scope: Scope,
+    available: HashSet<i32>,
     store: Store<Library>,
     library: Library,
     preview: Option<Import>,
@@ -449,15 +471,20 @@ fn queue(list: &Playlist, id: i32) -> Result<Selection> {
 }
 
 impl Session {
-    fn load() -> Result<Self> {
-        let (store, library, error) = Store::<Library>::playlists();
+    fn load(scope: Scope) -> Result<Self> {
+        let (store, library, error) = match scope {
+            Scope::Audio => Store::<Library>::playlists(),
+            Scope::Mixed => Store::<Library>::media_lists(),
+        };
         if let Some(message) = error {
             bail!(message);
         }
         library
-            .validate()
+            .validate(scope)
             .context("Проверьте playlists.json. Запись отключена")?;
         Ok(Self {
+            scope,
+            available: HashSet::new(),
             store,
             library,
             preview: None,
@@ -479,6 +506,7 @@ impl Session {
                 self.preview = None;
                 return Ok((message, None));
             }
+            "refresh" => return Ok((message, None)),
             "import" | "external" => {
                 let source = if op == "external" {
                     PathBuf::from(arg)
@@ -487,7 +515,7 @@ impl Session {
                 } else {
                     return Ok((message, None));
                 };
-                let preview = import(&source)?;
+                let preview = import(&source, self.scope)?;
                 message = format!(
                     "Локальных аудиотреков: {}. Пропущено: {}. Сохраните, чтобы добавить плейлист.",
                     preview.paths.len(),
@@ -512,13 +540,31 @@ impl Session {
             }
             "new" => next.create(arg)?,
             "files" => {
-                let paths =
-                    dialog::pick_files("Добавить аудиофайлы", &[("Аудио", router::AUDIO_EXTS)]);
+                let mut all_media = Vec::new();
+                if self.scope == Scope::Mixed {
+                    all_media.extend_from_slice(router::IMAGE_EXTS);
+                    all_media.extend_from_slice(&["zip", "cbz"]);
+                    all_media.extend_from_slice(router::AUDIO_EXTS);
+                    all_media.extend_from_slice(router::VIDEO_EXTS);
+                }
+                let paths = dialog::pick_files(
+                    "Добавить аудиофайлы",
+                    &match self.scope {
+                        Scope::Audio => vec![("Аудио", router::AUDIO_EXTS)],
+                        Scope::Mixed => vec![
+                            ("Media", all_media.as_slice()),
+                            ("Images", router::IMAGE_EXTS),
+                            ("Archives", &["zip", "cbz"]),
+                            ("Audio", router::AUDIO_EXTS),
+                            ("Video", router::VIDEO_EXTS),
+                        ],
+                    },
+                );
                 if paths.is_empty() {
                     return Ok((message, None));
                 }
                 ensure!(
-                    paths.iter().all(|p| local_audio(p)),
+                    paths.iter().all(|p| self.scope.allows(p)),
                     "Выберите только локальные аудиофайлы"
                 );
                 next.add(paths)?;
@@ -528,7 +574,7 @@ impl Session {
                 else {
                     return Ok((message, None));
                 };
-                next.add(folder(&dir)?)?;
+                next.add(folder(&dir, self.scope)?)?;
             }
             "export" => {
                 let list = current()?;
@@ -538,7 +584,7 @@ impl Session {
                     if target.extension().is_none() {
                         target.set_extension("m3u8");
                     }
-                    export(list, &target)?;
+                    export(list, &target, self.scope)?;
                     message = "Плейлист экспортирован".into();
                 }
                 return Ok((message, None));
@@ -546,7 +592,7 @@ impl Session {
             "play" => return Ok((message, Some(queue(current()?, id)?))),
             _ => next.edit(op, id, arg)?,
         }
-        next.validate()?;
+        next.validate(self.scope)?;
         self.store
             .save(&next)
             .context("Не удалось сохранить плейлист. Проверьте размер и изменения в другом окне")?;
@@ -555,8 +601,20 @@ impl Session {
         Ok(("Изменения сохранены".into(), None))
     }
 
+    fn refresh_availability(&mut self) {
+        self.available.clear();
+        if let Some(index) = self.library.current() {
+            for track in &self.library.lists[index].tracks {
+                if plain_local(&track.path) && track.path.is_file() {
+                    self.available.insert(track.id);
+                }
+            }
+        }
+    }
     fn project(&self, ui: &MainWindow) {
         let view = ui.global::<SavedLists>();
+        view.set_scope(self.scope.index() as i32);
+        view.set_can_open(!self.available.is_empty());
         let active = self.library.current();
         view.set_names(
             Rc::new(VecModel::from(
@@ -589,6 +647,13 @@ impl Session {
                 if needle.is_empty() || path.to_lowercase().contains(&needle) {
                     rows.push(PlaylistEntry {
                         key: track.id,
+                        available: self.available.contains(&track.id),
+                        kind: match router::classify_extension(&track.path) {
+                            Some(MediaKind::Image) => 0,
+                            Some(MediaKind::Audio) => 1,
+                            Some(MediaKind::Video) => 2,
+                            None => -1,
+                        },
                         title: format!(
                             "{} · {}",
                             pos + 1,
@@ -620,22 +685,22 @@ pub fn open(ui: &MainWindow, path: &Path) {
 }
 
 pub fn install(ui: &MainWindow, play: Rc<dyn Fn(Vec<PathBuf>, usize)>) {
-    let state: Rc<RefCell<Option<Session>>> = Rc::default();
+    let state: Rc<RefCell<[Option<Session>; 2]>> = Rc::default();
     let weak = ui.as_weak();
     let poll = Rc::new(Timer::default());
     ui.global::<SavedLists>().on_action(move |op, id, arg| {
         let Some(ui) = weak.upgrade() else { return };
         let view = ui.global::<SavedLists>();
         if op == "search" {
-            if let Some(s) = &*state.borrow() {
+            if let Some(s) = &state.borrow()[Scope::from_index(view.get_scope()).index()] {
                 s.filter(&ui);
             }
             return;
         }
-        if view.get_busy() {
+        if view.get_busy() || (op == "scope" && !matches!(id, 0 | 1)) {
             return;
         }
-        if matches!(op.as_str(), "open" | "external") {
+        if matches!(op.as_str(), "open" | "open-media" | "external") {
             if ui.get_transport_blocked() && !view.get_opened() {
                 return;
             }
@@ -644,20 +709,37 @@ pub fn install(ui: &MainWindow, play: Rc<dyn Fn(Vec<PathBuf>, usize)>) {
         }
         view.set_status("".into());
         view.set_busy(true);
-        let mut session = state.borrow_mut().take();
+        let scope = match op.as_str() {
+            "open" | "external" => Scope::Audio,
+            "open-media" => Scope::Mixed,
+            "scope" => Scope::from_index(id),
+            _ => Scope::from_index(view.get_scope()),
+        };
+        let mut session = state.borrow_mut()[scope.index()].take();
         let (tx, rx) = crossbeam_channel::bounded(1);
-        let (cmd, value) = (op.to_string(), arg.to_string());
+        let (cmd, value) = (
+            if matches!(op.as_str(), "scope" | "open-media") {
+                "open".to_string()
+            } else {
+                op.to_string()
+            },
+            arg.to_string(),
+        );
         let job = std::thread::Builder::new()
             .name("playlists".into())
             .spawn(move || {
                 let result = (|| {
                     if session.is_none() {
-                        session = Some(Session::load()?);
+                        session = Some(Session::load(scope)?);
                     }
-                    session
+                    let result = session
                         .as_mut()
                         .context("Не удалось открыть плейлисты")?
-                        .perform(&cmd, id, &value)
+                        .perform(&cmd, id, &value);
+                    if let Some(session) = session.as_mut() {
+                        session.refresh_availability();
+                    }
+                    result
                 })();
                 let _ = tx.send((session, result));
             });
@@ -686,15 +768,24 @@ pub fn install(ui: &MainWindow, play: Rc<dyn Fn(Vec<PathBuf>, usize)>) {
                 view.set_form("".into());
                 if matches!(
                     op.as_str(),
-                    "select" | "new" | "delete" | "save-import" | "open" | "external"
+                    "select"
+                        | "new"
+                        | "delete"
+                        | "save-import"
+                        | "open"
+                        | "open-media"
+                        | "scope"
+                        | "external"
                 ) {
                     view.set_filter("".into());
                 }
             }
-            if let Some(s) = session.as_ref() {
+            if let Some(s) = session.as_ref()
+                && (result.is_ok() || Scope::from_index(view.get_scope()) == scope)
+            {
                 s.project(&ui);
             }
-            *state.borrow_mut() = session;
+            state.borrow_mut()[scope.index()] = session;
             view.set_busy(false);
             match result {
                 Ok((_, Some((queue, index)))) => {
@@ -714,6 +805,51 @@ mod tests {
     use crate::files::test_dir;
 
     #[test]
+    fn mixed_list_preserves_missing_duplicate_occurrences_and_scope() {
+        let dir = test_dir();
+        let image = dir.join("a.png");
+        let video = dir.join("b.mp4");
+        let audio = dir.join("c.flac");
+        let missing = dir.join("missing.cbz");
+        for p in [&image, &video, &audio] {
+            fs::write(p, b"fixture").unwrap();
+        }
+        let mut library = Library::default();
+        library.create("Mixed").unwrap();
+        library
+            .add([
+                missing.clone(),
+                image.clone(),
+                video.clone(),
+                audio.clone(),
+                image.clone(),
+            ])
+            .unwrap();
+        assert!(library.validate(Scope::Audio).is_err());
+        library.validate(Scope::Mixed).unwrap();
+        let list = &library.lists[0];
+        let last = list.tracks[4].id;
+        assert_eq!(
+            queue(list, last).unwrap(),
+            (
+                vec![image.clone(), video.clone(), audio.clone(), image.clone()],
+                3
+            )
+        );
+        assert!(queue(list, list.tracks[0].id).is_err());
+        let target = dir.join("mixed.m3u8");
+        export(list, &target, Scope::Mixed).unwrap();
+        assert_eq!(
+            import(&target, Scope::Mixed).unwrap().paths,
+            [missing, image.clone(), video, audio.clone(), image]
+        );
+        assert_eq!(import(&target, Scope::Audio).unwrap().paths, [audio]);
+        library.edit("clear", 0, "").unwrap();
+        assert!(library.lists[0].tracks.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn bounded_interchange_resolves_relative_unicode_and_skips_remote_or_non_audio() {
         let dir = test_dir();
         let path = dir.join("lists/поездка.m3u8");
@@ -723,17 +859,17 @@ mod tests {
             "music:bad.mp3\nphoto.jpg\nvideo.mp4\nnext.m3u8\nNUL.mp3\n",
             "../диск/Б.flac\nmissing.wav\n"
         );
-        let parsed = parse(text, &path).unwrap();
+        let parsed = parse(text, &path, Scope::Audio).unwrap();
         assert_eq!(parsed.skipped, 9);
         let track = dir.join("диск/Б.flac");
         assert_eq!(
             parsed.paths,
             [track.clone(), track, dir.join("lists/missing.wav")]
         );
-        assert!(parse("#EXT-X-TARGETDURATION:5\nsong.mp3", &path).is_err());
-        assert!(parse(&"A".repeat(MAX_PATH + 1), &path).is_err());
-        assert!(parse(&"song.wav\n".repeat(MAX_TRACKS + 1), &path).is_err());
-        assert!(parse(&"#\n".repeat(MAX_BYTES / 2 + 1), &path).is_err());
+        assert!(parse("#EXT-X-TARGETDURATION:5\nsong.mp3", &path, Scope::Audio).is_err());
+        assert!(parse(&"A".repeat(MAX_PATH + 1), &path, Scope::Audio).is_err());
+        assert!(parse(&"song.wav\n".repeat(MAX_TRACKS + 1), &path, Scope::Audio).is_err());
+        assert!(parse(&"#\n".repeat(MAX_BYTES / 2 + 1), &path, Scope::Audio).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -751,7 +887,7 @@ mod tests {
         library
             .add([dir.join("missing.mp3"), song.clone(), song.clone()])
             .unwrap();
-        library.validate().unwrap();
+        library.validate(Scope::Audio).unwrap();
         let id = library.lists[1].tracks[2].id;
         assert_eq!(queue(&library.lists[1], id).unwrap().1, 1);
         assert!(queue(&library.lists[1], library.lists[1].tracks[0].id).is_err());
@@ -761,14 +897,14 @@ mod tests {
         library.active = first;
         library.edit("delete", 0, "").unwrap();
         assert_eq!(library.active, active);
-        library.validate().unwrap();
+        library.validate(Scope::Audio).unwrap();
         let restored: Library =
             serde_json::from_slice(&serde_json::to_vec(&library).unwrap()).unwrap();
         assert_eq!(restored, library);
         let list = &restored.lists[0];
         let target = dir.join("Проверка.m3u8");
-        export(list, &target).unwrap();
-        let imported = import(&target).unwrap();
+        export(list, &target, Scope::Audio).unwrap();
+        let imported = import(&target, Scope::Audio).unwrap();
         assert_eq!(
             imported.paths,
             [dir.join("missing.mp3"), song.clone(), song.clone()]
@@ -776,7 +912,7 @@ mod tests {
         let snapshot = fs::read(&target).unwrap();
         library.edit("remove", id, "").unwrap();
         assert_eq!(library.lists[0].tracks.len(), 2);
-        assert!(export(&library.lists[0], &target).is_err());
+        assert!(export(&library.lists[0], &target, Scope::Audio).is_err());
         assert_eq!(fs::read(&target).unwrap(), snapshot);
         assert_eq!(fs::read(&song).unwrap(), b"source");
         fs::remove_dir_all(dir).unwrap();
@@ -787,11 +923,11 @@ mod tests {
         let mut library = Library::default();
         library.create("Name").unwrap();
         library.create("name").unwrap();
-        assert!(library.validate().is_err());
+        assert!(library.validate(Scope::Audio).is_err());
         library.edit("rename", 0, "Other").unwrap();
-        library.validate().unwrap();
+        library.validate(Scope::Audio).unwrap();
         library.lists[1].id = library.lists[0].id;
-        assert!(library.validate().is_err());
+        assert!(library.validate(Scope::Audio).is_err());
         #[cfg(unix)]
         {
             let dir = test_dir();

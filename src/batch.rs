@@ -188,8 +188,8 @@ pub fn run(
 /// Отмена до публикации не учитывается как успех или ошибка.
 fn reject_multipage_input(img: &crate::render::image_pass::DecodedImage) -> anyhow::Result<()> {
     anyhow::ensure!(
-        !img.is_multipage_tiff(),
-        "Multipage TIFF must be exported one page at a time"
+        !img.is_readonly_document(),
+        "Read-only documents must be exported one page at a time"
     );
     Ok(())
 }
@@ -324,6 +324,17 @@ mod tests {
         img.meta.tiff_page = Some(TiffPage { index: 0, count: 1 });
         assert!(reject_multipage_input(&img).is_ok());
         img.meta.tiff_page = Some(TiffPage { index: 0, count: 2 });
+        assert!(reject_multipage_input(&img).is_err());
+        img.meta.tiff_page = None;
+        img.meta.archive_page = Some(crate::archive::ArchivePage {
+            index: 0,
+            count: 1,
+            ordinal: 0,
+            name: "page.png".into(),
+            crc32: 0,
+            compressed_size: 1,
+            uncompressed_size: 1,
+        });
         assert!(reject_multipage_input(&img).is_err());
     }
 

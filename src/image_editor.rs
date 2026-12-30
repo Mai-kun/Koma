@@ -275,15 +275,15 @@ impl ImageEditor {
 
     // Rotation and color may coalesce during a bake. Never accept them while
     // showing the original or waiting for the file to move or disappear.
-    pub(crate) fn is_multipage_tiff(&self) -> bool {
+    pub(crate) fn is_readonly_document(&self) -> bool {
         self.pass_ref().is_some_and(|pass| {
             pass.active_image()
-                .is_some_and(|img| img.is_multipage_tiff())
+                .is_some_and(|img| img.is_readonly_document())
         })
     }
 
     fn edits_frozen(&self) -> bool {
-        self.fs_busy.get() || self.compare_saved.is_some() || self.is_multipage_tiff()
+        self.fs_busy.get() || self.compare_saved.is_some() || self.is_readonly_document()
     }
 
     fn push_undo(&mut self) {
@@ -301,7 +301,7 @@ impl ImageEditor {
     /// Undo последней операции (буферы - Arc: без копирования пикселей).
     /// Текущее состояние уходит в redo-стек.
     pub fn undo(&mut self) {
-        if self.is_multipage_tiff() {
+        if self.is_readonly_document() {
             return;
         }
         if self.is_busy() || self.compare_saved.is_some() {
@@ -328,7 +328,7 @@ impl ImageEditor {
 
     /// Redo (Ctrl+Y / Ctrl+Shift+Z): повтор последней отменённой операции.
     pub fn redo(&mut self) {
-        if self.is_multipage_tiff() {
+        if self.is_readonly_document() {
             return;
         }
         if self.is_busy() || self.compare_saved.is_some() {
@@ -408,7 +408,7 @@ impl ImageEditor {
     /// Полный сброс к исходному изображению (кроп + поворот + ресайз + цвет).
     /// Текущее состояние уходит в redo - сброс сам обратим через Ctrl+Y.
     pub fn reset_all(&mut self) {
-        if self.is_multipage_tiff() {
+        if self.is_readonly_document() {
             return;
         }
         if self.is_busy() || self.compare_saved.is_some() {
@@ -656,7 +656,7 @@ impl ImageEditor {
     /// Начало жеста слайдера: undo-шаг = состояние ДО движения (один жест -
     /// один шаг; нажатие, клик и драг обрабатываются одинаково).
     pub fn begin_color_edit(&mut self) {
-        if self.is_multipage_tiff() {
+        if self.is_readonly_document() {
             return;
         }
         self.push_undo();
@@ -842,7 +842,7 @@ impl ImageEditor {
     /// «Вставить коррекцию» (Ctrl+Shift+V): применить к текущему фото
     /// (один шаг в undo-стеке).
     pub fn paste_correction(&mut self) {
-        if self.is_multipage_tiff() {
+        if self.is_readonly_document() {
             return;
         }
         if self.edits_frozen() {
@@ -913,7 +913,7 @@ impl ImageEditor {
     /// (HEX / RGB / RGBA / HSL / GLSL). Копирование - `eyedropper_format_copy`
     /// (main.rs: буфер обмена + тост).
     pub fn eyedropper_pick(&mut self) {
-        if self.is_multipage_tiff() {
+        if self.is_readonly_document() {
             return;
         }
         let Some(ui) = self.ui() else { return };
@@ -1101,7 +1101,7 @@ impl ImageEditor {
     /// трогается) - рамка и затемнение рисуются оверлеем; обрезка происходит
     /// только по «Применить» / Enter.
     pub fn crop_begin(&mut self) {
-        if self.is_multipage_tiff() {
+        if self.is_readonly_document() {
             return;
         }
         let Some(ui) = self.ui() else { return };
@@ -1184,7 +1184,7 @@ impl ImageEditor {
     }
 
     pub fn crop_apply(&mut self) {
-        if self.is_multipage_tiff() {
+        if self.is_readonly_document() {
             return;
         }
         if self.is_busy() {
@@ -1521,7 +1521,7 @@ impl ImageEditor {
 
     /// Открыть панель ресайза: поля предзаполнены текущими размерами.
     pub fn resize_begin(&mut self) {
-        if self.is_multipage_tiff() {
+        if self.is_readonly_document() {
             return;
         }
         let Some(ui) = self.ui() else { return };
@@ -1598,7 +1598,7 @@ impl ImageEditor {
     /// Применить ресайз: кроп выпекается в буфер, пиксели масштабируются
     /// выбранным методом в рабочем потоке.
     pub fn resize_apply(&mut self) {
-        if self.is_multipage_tiff() {
+        if self.is_readonly_document() {
             return;
         }
         if self.is_busy() || self.compare_saved.is_some() {
@@ -1694,23 +1694,9 @@ impl ImageEditor {
 
     /// Имя файла по умолчанию: стем пути текущего буфера + расширение формата.
     fn default_save_name(&self, format: ExportFormat) -> String {
-        let base = self
-            .pass()
-            .edit_snapshot()
-            .and_then(|s| {
-                std::path::Path::new(&s.img.path)
-                    .file_stem()
-                    .and_then(|n| n.to_str().map(str::to_string))
-            })
-            .unwrap_or_else(|| "image".into());
-        if let Some(page) = self
-            .pass_ref()
-            .and_then(|pass| pass.active_image().and_then(|img| img.meta.tiff_page))
-            .filter(|p| p.count > 1)
-        {
-            return format!("{base}_page-{}.{}", page.index + 1, format.extension());
-        }
-        format!("{base}_edited.{}", format.extension())
+        self.pass_ref()
+            .and_then(|pass| pass.active_image().map(|img| raster_save_name(img, format)))
+            .unwrap_or_else(|| format!("image_edited.{}", format.extension()))
     }
 
     /// «Сохранить» (Ctrl+S): записать правки в ТЕКУЩИЙ файл в его исходном
@@ -1720,7 +1706,7 @@ impl ImageEditor {
         let Some(snap) = self.pass().edit_snapshot() else {
             return;
         };
-        if snap.img.is_multipage_tiff() {
+        if snap.img.is_readonly_document() {
             return;
         }
         let path = std::path::PathBuf::from(&snap.img.path);
@@ -1925,7 +1911,7 @@ impl ImageEditor {
             return;
         };
         snap.buffer_orient = self.buffer_orient;
-        if replace && snap.img.is_multipage_tiff() {
+        if replace && snap.img.is_readonly_document() {
             return;
         }
         self.saving = replace.then(|| snap.clone());
@@ -2340,6 +2326,18 @@ fn validate_crop(rect: Rect, w: u32, h: u32) -> anyhow::Result<()> {
     Ok(())
 }
 
+// A document member name is display-only, never a proposed filesystem path.
+fn raster_save_name(img: &DecodedImage, format: ExportFormat) -> String {
+    let base = std::path::Path::new(&img.path)
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image");
+    if let Some(page) = img.document_page().filter(|_| img.is_readonly_document()) {
+        return format!("{base}_page-{}.{}", page.index + 1, format.extension());
+    }
+    format!("{base}_edited.{}", format.extension())
+}
+
 fn checked_pixels(snap: &mut EditSnapshot) -> anyhow::Result<Arc<Pixels>> {
     let (w, h) = (snap.img.width, snap.img.height);
     if let Some(rect) = snap.crop {
@@ -2535,6 +2533,27 @@ fn baked_image(source: DecodedImage, pixels: Pixels, width: u32, height: u32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_export_name_uses_container_stem_not_member_name() {
+        let mut img = DecodedImage {
+            path: "album.cbz".into(),
+            ..Default::default()
+        };
+        img.meta.archive_page = Some(crate::archive::ArchivePage {
+            index: 0,
+            count: 1,
+            ordinal: 7,
+            name: "chapter/secret.png".into(),
+            crc32: 0,
+            compressed_size: 1,
+            uncompressed_size: 1,
+        });
+        assert_eq!(
+            raster_save_name(&img, ExportFormat::Png),
+            "album_page-1.png"
+        );
+    }
 
     #[test]
     fn ratio_rect_fits() {

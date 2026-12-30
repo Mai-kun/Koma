@@ -15,6 +15,71 @@ pub struct EqPreset {
     pub preamp: f32,
 }
 
+/// Optional toolbar groups only. Essential actions are never configurable.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolbarPreferences {
+    pub image_edit_tools: bool,
+    pub image_filmstrip: bool,
+    pub video_steps: bool,
+    pub video_picture_tools: bool,
+    pub video_snapshot: bool,
+    pub audio_sound_tools: bool,
+    pub audio_metadata_tools: bool,
+    pub audio_list: bool,
+}
+impl Default for ToolbarPreferences {
+    fn default() -> Self {
+        Self {
+            image_edit_tools: true,
+            image_filmstrip: true,
+            video_steps: true,
+            video_picture_tools: true,
+            video_snapshot: true,
+            audio_sound_tools: true,
+            audio_metadata_tools: true,
+            audio_list: true,
+        }
+    }
+}
+impl ToolbarPreferences {
+    pub fn set_group(&mut self, group: &str, visible: bool) -> bool {
+        let flag = match group {
+            "image-edit-tools" => &mut self.image_edit_tools,
+            "image-filmstrip" => &mut self.image_filmstrip,
+            "video-steps" => &mut self.video_steps,
+            "video-picture-tools" => &mut self.video_picture_tools,
+            "video-snapshot" => &mut self.video_snapshot,
+            "audio-sound-tools" => &mut self.audio_sound_tools,
+            "audio-metadata-tools" => &mut self.audio_metadata_tools,
+            "audio-list" => &mut self.audio_list,
+            _ => return false,
+        };
+        *flag = visible;
+        true
+    }
+    pub fn reset_mode(&mut self, mode: &str) -> bool {
+        match mode {
+            "image" => {
+                self.image_edit_tools = true;
+                self.image_filmstrip = true;
+            }
+            "video" => {
+                self.video_steps = true;
+                self.video_picture_tools = true;
+                self.video_snapshot = true;
+            }
+            "audio" => {
+                self.audio_sound_tools = true;
+                self.audio_metadata_tools = true;
+                self.audio_list = true;
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -24,6 +89,7 @@ pub struct Preferences {
     pub update_weekly: bool,
     pub last_update: u64,
     pub ui_scale: u8,
+    pub toolbar: ToolbarPreferences,
     pub overlay: bool,
     pub frameless: bool,
     pub remember_window: bool,
@@ -68,6 +134,7 @@ impl Default for Preferences {
             update_weekly: false,
             last_update: 0,
             ui_scale: 0,
+            toolbar: ToolbarPreferences::default(),
             overlay: true,
             frameless: false,
             remember_window: true,
@@ -244,6 +311,28 @@ fn existing_profiles_never_opt_into_installation() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn toolbar_choices_migrate_and_reset_only_the_selected_mode() {
+        let mut prefs: Preferences =
+            serde_json::from_str(r#"{"ui_scale":2,"toolbar":{"image_filmstrip":false}}"#).unwrap();
+        assert_eq!(prefs.ui_scale, 2);
+        assert!(prefs.toolbar.image_edit_tools);
+        assert!(!prefs.toolbar.image_filmstrip);
+        assert!(prefs.toolbar.set_group("video-steps", false));
+        assert!(prefs.toolbar.set_group("audio-list", false));
+        assert!(!prefs.toolbar.set_group("video-export", false));
+        assert!(!prefs.toolbar.reset_mode("unknown"));
+        assert!(prefs.toolbar.reset_mode("image"));
+        assert_eq!(prefs.ui_scale, 2);
+        assert!(prefs.toolbar.image_filmstrip);
+        assert!(!prefs.toolbar.video_steps);
+        assert!(!prefs.toolbar.audio_list);
+        prefs.validate();
+        let json = serde_json::to_string(&prefs).unwrap();
+        assert_eq!(serde_json::from_str::<Preferences>(&json).unwrap(), prefs);
+        assert!(serde_json::from_str::<Preferences>(r#"{"toolbar":{"video_steps":42}}"#).is_err());
+    }
+
     #[test]
     fn resume_modes_preserve_legacy_automatic_and_respect_private_profiles() {
         for (data, expected) in [

@@ -79,6 +79,11 @@ impl Model for Projection {
             name: path.file_name()?.to_str()?.into(),
             folder: path.parent()?.to_str()?.into(),
             path: path.to_str()?.into(),
+            kind: match item.kind {
+                MediaKind::Image => 0,
+                MediaKind::Audio => 1,
+                MediaKind::Video => 2,
+            },
         })
     }
 
@@ -299,6 +304,19 @@ mod tests {
         }
         .project(&AtomicU64::new(8))
         .unwrap()
+    }
+
+    #[test]
+    fn collection_rows_project_media_kind_without_losing_occurrence() {
+        let paths = ["dir/01.png", "dir/02.wav", "dir/03.mp4", "dir/01.png"];
+        let list = selection(paths.map(PathBuf::from).to_vec(), 3, None).unwrap();
+        let rows = sorted(&list, 0, false, "");
+        let kinds: Vec<_> = (0..rows.row_count())
+            .map(|index| rows.row_data(index).unwrap().kind)
+            .collect();
+        assert_eq!(kinds, [0, 1, 2, 0]);
+        assert_eq!(rows.row_data(3).unwrap().index, 3);
+        assert_eq!(list.position(), 3);
     }
 
     #[test]

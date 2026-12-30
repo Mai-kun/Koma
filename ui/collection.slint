@@ -6,6 +6,7 @@ export struct CollectionRow {
     name: string,
     folder: string,
     path: string,
+    kind: int,
 }
 
 export global Collection {
@@ -132,7 +133,10 @@ export component CollectionPanel inherits Rectangle {
                     border-radius: Design.radius;
                     background: nav.has-focus || hit.has-hover ? #2b3348 : row.index == Collection.current ? #25395c : transparent;
                     accessible-role: button;
-                    accessible-label: row.path;
+                    property <string> kind-label: row.kind == 0 ? "Фото" : row.kind == 1 ? "Аудио"
+                        : row.kind == 2 ? "Видео" : "Файл";
+                    accessible-label: row.path + " · " + self.kind-label;
+                    accessible-enabled: !Collection.busy;
                     accessible-action-default => { if !Collection.busy { Collection.activate(row.index, row.path); } }
                     nav := FocusScope {
                         enabled: !Collection.busy;
@@ -148,12 +152,22 @@ export component CollectionPanel inherits Rectangle {
                         padding-left: Design.gap;
                         padding-right: Design.gap;
                         alignment: center;
-                        Text {
-                            min-width: 0px;
-                            text: row.name;
-                            font-size: Design.body;
-                            color: row.index == Collection.current ? Design.accent : Design.text;
-                            overflow: elide;
+                        HorizontalLayout {
+                            spacing: Design.gap;
+                            Text {
+                                min-width: 0px;
+                                horizontal-stretch: 1;
+                                text: row.name;
+                                font-size: Design.body;
+                                color: row.index == Collection.current ? Design.accent : Design.text;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: row.kind == 0 ? "Фото" : row.kind == 1 ? "Аудио" : row.kind == 2 ? "Видео" : "Файл";
+                                font-size: Design.menu-hint;
+                                color: Design.muted;
+                                vertical-alignment: center;
+                            }
                         }
                         Text {
                             min-width: 0px;
