@@ -20,9 +20,27 @@ struct Job {
     control: Arc<Control>,
 }
 
+// Move decoded pixels into shared ownership once, so cache hits and queued UI
+// completions do not allocate another pixel Vec. The UI still copies to Slint.
+fn cached_frame(
+    frames: &mut VecDeque<(u64, Arc<Vec<u8>>)>,
+    time_us: u64,
+    load: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<Arc<Vec<u8>>> {
+    if let Some((_, bytes)) = frames.iter().find(|f| f.0 == time_us) {
+        return Some(Arc::clone(bytes));
+    }
+    let bytes = Arc::new(load()?);
+    if frames.len() == CACHE {
+        frames.pop_front();
+    }
+    frames.push_back((time_us, Arc::clone(&bytes)));
+    Some(bytes)
+}
+
 fn decode(rx: Receiver<Job>, window: slint::Weak<MainWindow>) {
     // At most 12 x 256 x 144 RGBA8 pixels, discarded on a session change.
-    let mut frames = VecDeque::<(u64, Vec<u8>)>::new();
+    let mut frames = VecDeque::new();
     let mut source = None;
     for Job {
         frame,
@@ -37,16 +55,7 @@ fn decode(rx: Receiver<Job>, window: slint::Weak<MainWindow>) {
             frames.clear();
             source = Some(session);
         }
-        let rgba = if let Some((_, bytes)) = frames.iter().find(|f| f.0 == frame.time_us) {
-            Some(bytes.clone())
-        } else {
-            frame.decode(&control).ok().inspect(|bytes| {
-                if frames.len() == CACHE {
-                    frames.pop_front();
-                }
-                frames.push_back((frame.time_us, bytes.clone()));
-            })
-        };
+        let rgba = cached_frame(&mut frames, frame.time_us, || frame.decode(&control).ok());
         let (width, height) = frame.size;
         if control.cancelled() {
             continue;
@@ -56,7 +65,9 @@ fn decode(rx: Receiver<Job>, window: slint::Weak<MainWindow>) {
             if !control.cancelled() {
                 if let Some(bytes) = rgba {
                     let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-                        &bytes, width, height,
+                        bytes.as_slice(),
+                        width,
+                        height,
                     );
                     ui.set_preview_image(slint::Image::from_rgba8(buffer));
                 }
@@ -230,4 +241,46 @@ fn timeline_buckets_are_bounded_by_duration() {
     assert_eq!(sample(3, 10_000_000), Some(750_000));
     assert_eq!(sample(4, 1_000_000), Some(750_000));
     assert_eq!(sample(i32::MAX, 1_050_000), Some(1_000_000));
+}
+
+#[test]
+fn preview_cache_reuses_pixel_allocation() {
+    let mut frames = VecDeque::new();
+    let pixels = vec![123_u8; 256 * 144 * 4];
+    let allocation = pixels.as_ptr();
+    let first = cached_frame(&mut frames, 0, || Some(pixels)).unwrap();
+    let repeated = cached_frame(&mut frames, 0, || panic!("cache hit decoded again")).unwrap();
+    assert_eq!(first.as_ref().as_ptr(), allocation);
+    assert!(Arc::ptr_eq(&first, &repeated));
+    assert_eq!(repeated.as_slice()[0], 123);
+}
+
+#[test]
+fn preview_cache_evicts_oldest_entry_even_after_a_hit() {
+    let mut frames = VecDeque::new();
+    for bucket in 0..12 {
+        cached_frame(&mut frames, bucket, || Some(vec![bucket as u8])).unwrap();
+    }
+    let oldest = cached_frame(&mut frames, 0, || panic!("oldest entry was not cached")).unwrap();
+    cached_frame(&mut frames, 12, || Some(vec![12])).unwrap();
+    assert_eq!(frames.len(), 12);
+    assert!(cached_frame(&mut frames, 0, || None).is_none());
+    let next = cached_frame(&mut frames, 1, || panic!("wrong entry evicted")).unwrap();
+    assert_eq!(next.as_slice(), &[1]);
+    // A queued UI completion remains valid even when the cache evicts its entry.
+    assert_eq!(oldest.as_slice(), &[0]);
+}
+
+#[test]
+fn preview_cache_failed_decode_neither_evicts_nor_caches() {
+    let mut frames = VecDeque::new();
+    for bucket in 0..12 {
+        cached_frame(&mut frames, bucket, || Some(vec![bucket as u8])).unwrap();
+    }
+    assert!(cached_frame(&mut frames, 12, || None).is_none());
+    assert_eq!(frames.len(), 12);
+    let oldest = cached_frame(&mut frames, 0, || panic!("failure evicted an entry")).unwrap();
+    assert_eq!(oldest.as_slice(), &[0]);
+    let decoded = cached_frame(&mut frames, 12, || Some(vec![42])).unwrap();
+    assert_eq!(decoded.as_slice(), &[42]);
 }
