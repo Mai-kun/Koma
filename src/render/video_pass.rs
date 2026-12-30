@@ -53,6 +53,18 @@ const LATE_DROP_US: u64 = 20_000;
 
 pub const VIDEO_TICK: Duration = Duration::from_millis(8);
 
+/// Leave the normal and paused polling paths alone. Faster media has too
+/// little scheduling headroom at 8 ms (120 fps has 8.33 ms per frame).
+/// Only poll sooner; redraw eligibility still follows the media clock.
+pub fn video_poll_interval(fps: f64, speed: f32, playing: bool) -> Duration {
+    let effective_fps = fps * f64::from(speed);
+    if playing && effective_fps.is_finite() && effective_fps > 75.0 {
+        Duration::from_millis(4)
+    } else {
+        VIDEO_TICK
+    }
+}
+
 /// Interpolate within audio already submitted. CPAL advances the master in
 /// whole buffers, which otherwise beats against the frame and timer periods.
 /// A stopped master is a hard ceiling, including on an underrun.
@@ -3104,6 +3116,29 @@ impl Drop for VideoPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_rate_playing_media_gets_polling_headroom() {
+        for (fps, speed) in [
+            (24.0, 1.0),
+            (60.0, 1.0),
+            (75.0, 1.0),
+            (120.0, 0.5),
+            (0.0, 1.0),
+            (f64::NAN, 1.0),
+            (f64::INFINITY, 1.0),
+            (120.0, f32::NAN),
+        ] {
+            assert_eq!(video_poll_interval(fps, speed, true), VIDEO_TICK);
+        }
+        for (fps, speed) in [(90.0, 1.0), (119.88, 1.0), (120.0, 1.0), (60.0, 2.0)] {
+            assert_eq!(
+                video_poll_interval(fps, speed, true),
+                Duration::from_millis(4)
+            );
+            assert_eq!(video_poll_interval(fps, speed, false), VIDEO_TICK);
+        }
+    }
 
     #[test]
     fn vfr_step_uses_adjacent_decoded_timestamps() {

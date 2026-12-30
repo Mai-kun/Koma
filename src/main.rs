@@ -1139,6 +1139,23 @@ fn video_tick(
         timer.stop();
         return;
     }
+    // Re-evaluate here, not in start_video_timer: its callers may hold a
+    // mutable Player or Renderer borrow. Change only when the cadence changes.
+    let interval = {
+        let player = player.borrow();
+        player
+            .video_session()
+            .map_or(render::video_pass::VIDEO_TICK, |session| {
+                render::video_pass::video_poll_interval(
+                    session.info.fps,
+                    player.speed(),
+                    ui.get_playing(),
+                )
+            })
+    };
+    if timer.interval() != interval {
+        timer.set_interval(interval);
+    }
     // Чистый текст субтитров (Plain Text) - опрос в UI.
     let text = renderer
         .borrow()
