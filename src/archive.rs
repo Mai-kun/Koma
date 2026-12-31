@@ -423,7 +423,7 @@ mod tests {
         fs::write(&original, &bytes).unwrap();
         fs::write(&other, &replacement).unwrap();
         let expected = FileVersion::read(&original).unwrap();
-        let mut file = File::options().read(true).write(true).open(&other).unwrap();
+        let file = File::options().read(true).write(true).open(&other).unwrap();
         // Matching size and modification time cannot substitute for the
         // identity of the handle whose bytes are actually being read.
         file.set_modified(fs::metadata(&original).unwrap().modified().unwrap())
