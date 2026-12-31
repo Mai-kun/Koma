@@ -9,6 +9,18 @@ import re
 
 
 class ExportLayoutTest(unittest.TestCase):
+    def test_top_level_focus_router_does_not_consume_first_modal_press(self):
+        source = (Path(__file__).resolve().parents[1] / "ui/main.slint").read_text(encoding="utf-8")
+        router = source.split("app-keys := FocusScope {", 1)[1]
+        guard = re.search(r"focus-on-click:\s*([^;]+);", router)
+        self.assertIsNotNone(guard)
+        # Slint 1.18.1 accepts a mouse press when a FocusScope with
+        # focus-on-click enabled lacks focus. Keep it disabled while these
+        # four panels own focus, but preserve ordinary player click focus.
+        clauses = {part.strip() for part in guard.group(1).split("&&")}
+        self.assertEqual(clauses, {"!root.settings-open", "!root.export-modal",
+                                   "!root.saved-lists-open", "!root.collection-open"})
+
     def test_scroll_extent_uses_preferred_height_at_the_actual_viewport_width(self):
         source = (Path(__file__).resolve().parents[1] / "ui/video_export.slint").read_text(encoding="utf-8")
         body = source.split("body-scroll := ScrollView {", 1)[1].split("footer := VerticalLayout {", 1)[0]

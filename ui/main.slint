@@ -2513,8 +2513,9 @@ export component MainWindow inherits Window {
     }
     app-keys := FocusScope {
         // This topmost keyboard router must not consume the first pointer press
-        // after Settings or VideoExportDialog takes focus.
-        focus-on-click: !root.settings-open && !root.export-modal;
+        // after Settings, Export, Saved Lists or the Collection panel takes focus.
+        focus-on-click: !root.settings-open && !root.export-modal
+            && !root.saved-lists-open && !root.collection-open;
         property <bool> recording: Shortcuts.recording && root.settings-open;
         changed recording => {
             if self.recording { self.focus(); }
