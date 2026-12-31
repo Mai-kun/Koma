@@ -481,6 +481,7 @@ export component Hud inherits Rectangle {
                     // its normal seek gesture, even directly below either edge.
                     trim-band := Rectangle {
                         visible: root.show-trim-grips;
+                        y: 0px;
                         width: 100%;
                         height: root.grip-band;
                         for grip in [

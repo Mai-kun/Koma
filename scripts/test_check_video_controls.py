@@ -1,9 +1,21 @@
 import unittest
+from pathlib import Path
 
 from check_video_controls import STEPS, verify
 
 
 class VideoControlsTest(unittest.TestCase):
+    def test_trim_grip_band_and_seek_area_have_disjoint_vertical_bounds(self):
+        # Slint centers a shorter Rectangle when y is implicit. The trim
+        # band must start at zero and end exactly where the seek area starts;
+        # otherwise the later seek TouchArea intercepts visible grip pixels.
+        hud = (Path(__file__).resolve().parents[1] / "ui" / "hud.slint").read_text(encoding="utf-8")
+        band = hud.split("trim-band := Rectangle {", 1)[1].split("for grip in", 1)[0]
+        seek = hud.split("timeline-ta := TouchArea {", 1)[1].split("pointer-event(ev)", 1)[0]
+        self.assertRegex(band, r"(?m)^\s*y:\s*0px\s*;")
+        self.assertRegex(band, r"(?m)^\s*height:\s*root\.grip-band\s*;")
+        self.assertRegex(seek, r"(?m)^\s*y:\s*root\.grip-band\s*;")
+
     def setUp(self):
         self.pts = [4_960_000, 5_000_000, 5_040_000, 5_120_000, 5_200_000, 5_280_000,
                     5_360_000, 5_400_000]
