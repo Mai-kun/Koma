@@ -189,7 +189,7 @@ component Interval inherits VerticalLayout {
     Hint { text: root.help; }
 }
 component TrackCard inherits Rectangle {
-    in property <ExportTrackRow> row;
+    in property <ExportTrackRow> track-row;
     in property <int> kind;
     in property <int> position;
     in property <int> count;
@@ -203,47 +203,47 @@ component TrackCard inherits Rectangle {
             height: Design.menu-row;
             spacing: 4px;
             Label { text: (root.kind == 0 ? "Аудио " : "Субтитры ") + (root.position + 1); horizontal-stretch: 1; }
-            Action { label: "↑"; description: "Переместить дорожку выше"; width: Design.menu-row; enabled: root.position > 0; clicked => ExportPanel.track-action(root.kind, root.row.key, "up", ""); }
-            Action { label: "↓"; description: "Переместить дорожку ниже"; width: Design.menu-row; enabled: root.position + 1 < root.count; clicked => ExportPanel.track-action(root.kind, root.row.key, "down", ""); }
-            Action { label: "×"; description: "Удалить дорожку"; width: Design.menu-row; danger: true; clicked => ExportPanel.track-action(root.kind, root.row.key, "remove", ""); }
+            Action { label: "↑"; description: "Переместить дорожку выше"; width: Design.menu-row; enabled: root.position > 0; clicked => ExportPanel.track-action(root.kind, root.track-row.key, "up", ""); }
+            Action { label: "↓"; description: "Переместить дорожку ниже"; width: Design.menu-row; enabled: root.position + 1 < root.count; clicked => ExportPanel.track-action(root.kind, root.track-row.key, "down", ""); }
+            Action { label: "×"; description: "Удалить дорожку"; width: Design.menu-row; danger: true; clicked => ExportPanel.track-action(root.kind, root.track-row.key, "remove", ""); }
         }
         ThemedChoice {
             model: root.kind == 0 ? ExportPanel.audio-tracks : ExportPanel.subtitles;
-            current-index: root.row.source;
+            current-index: root.track-row.source;
             min-width: 0px;
             horizontal-stretch: 1;
             height: Design.menu-row;
-            selected => ExportPanel.track-action(root.kind, root.row.key, "source", "" + self.current-index);
+            selected => ExportPanel.track-action(root.kind, root.track-row.key, "source", "" + self.current-index);
         }
-        if root.row.external: HorizontalLayout {
+        if root.track-row.external: HorizontalLayout {
             height: Design.menu-row;
             spacing: 4px;
-            Label { text: root.row.file == "" ? "Файл не выбран" : root.row.file; horizontal-stretch: 1; }
-            Action { label: "Выбрать"; width: 96px * Design.scale; clicked => ExportPanel.track-pick(root.kind, root.row.key); }
+            Label { text: root.track-row.file == "" ? "Файл не выбран" : root.track-row.file; horizontal-stretch: 1; }
+            Action { label: "Выбрать"; width: 96px * Design.scale; clicked => ExportPanel.track-pick(root.kind, root.track-row.key); }
         }
         Row {
             label: "Сдвиг, мс";
             LineEdit {
                 min-width: 0px; horizontal-stretch: 1; height: Design.menu-row;
-                text: root.row.offset;
+                text: root.track-row.offset;
                 accessible-label: "Сдвиг дорожки, мс";
-                edited => ExportPanel.track-action(root.kind, root.row.key, "offset", self.text);
+                edited => ExportPanel.track-action(root.kind, root.track-row.key, "offset", self.text);
             }
         }
         if root.kind == 0: Row {
             label: "Кбит/с";
             LineEdit {
                 min-width: 0px; horizontal-stretch: 1; height: Design.menu-row;
-                text: root.row.kbps;
+                text: root.track-row.kbps;
                 accessible-label: "Битрейт дорожки, кбит/с";
-                edited => ExportPanel.track-action(root.kind, root.row.key, "kbps", self.text);
+                edited => ExportPanel.track-action(root.kind, root.track-row.key, "kbps", self.text);
             }
         }
         if root.kind == 1: ThemedChoice {
             model: ["Отдельная дорожка", "Встроить в изображение"];
-            current-index: root.row.burn ? 1 : 0;
+            current-index: root.track-row.burn ? 1 : 0;
             min-width: 0px; horizontal-stretch: 1; height: Design.menu-row;
-            selected => ExportPanel.track-action(root.kind, root.row.key, "burn", "" + self.current-index);
+            selected => ExportPanel.track-action(root.kind, root.track-row.key, "burn", "" + self.current-index);
         }
         Rectangle { height: 1px; background: Design.line; }
     }
@@ -428,7 +428,7 @@ component Draft inherits Rectangle {
         }
         if root.audio-empty: Hint { text: root.empty-audio-hint; }
         for row[idx] in root.visible-audio-rows: TrackCard {
-            row: row; kind: 0; position: idx; count: ExportPanel.audio-rows.length;
+            track-row: row; kind: 0; position: idx; count: ExportPanel.audio-rows.length;
             row-gap: root.card-gap;
             height: root.card-base-height + (row.external ? root.card-extra-height : 0px);
         }
@@ -440,7 +440,7 @@ component Draft inherits Rectangle {
         }
         if root.subtitles-empty: Hint { text: root.empty-subtitles-hint; }
         for row[idx] in root.visible-subtitle-rows: TrackCard {
-            row: row; kind: 1; position: idx; count: ExportPanel.subtitle-rows.length;
+            track-row: row; kind: 1; position: idx; count: ExportPanel.subtitle-rows.length;
             row-gap: root.card-gap;
             height: root.card-base-height + (row.external ? root.card-extra-height : 0px);
         }

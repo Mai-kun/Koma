@@ -95,7 +95,7 @@ class ExportLayoutTest(unittest.TestCase):
         # Each audio/subtitle card is header + source + offset + bitrate/mode,
         # plus optional file chooser and one separator. Every row is fixed.
         rows = Counter(re.findall(r"^        (?:(if .+): )?(?:Row|HorizontalLayout|ThemedChoice) \{", card, re.MULTILINE))
-        self.assertEqual(rows, Counter({"": 3, "if root.row.external": 1,
+        self.assertEqual(rows, Counter({"": 3, "if root.track-row.external": 1,
                                        "if root.kind == 0": 1, "if root.kind == 1": 1}))
         self.assertIn("Rectangle { height: 1px; background: Design.line; }", card)
         self.assertIn("height: parent.height;", card)
@@ -125,6 +125,9 @@ class ExportLayoutTest(unittest.TestCase):
         # A long ordered list is simply many fixed-height cards; no estimates
         # based on aggregate implicit layout height, even at 16 external rows.
         self.assertNotIn("preferred-height", card)
+        self.assertIn("in property <ExportTrackRow> track-row;", card)
+        self.assertNotIn("in property <ExportTrackRow> row;", card)
+        self.assertEqual(draft.count("track-row: row;"), 2)
 
     def test_footer_is_anchored_independently_of_wrapped_scrollable_draft(self):
         source = (Path(__file__).resolve().parents[1] / "ui/video_export.slint").read_text(encoding="utf-8")
