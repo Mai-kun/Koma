@@ -3884,10 +3884,9 @@ fn run(early_video: Rc<RefCell<Option<media::video_dec::VideoOpen>>>) -> anyhow:
                 let mut queue = playlist.borrow_mut();
                 let before = queue.curated().then(|| queue.clone());
                 let next = next_after_eof(&mut queue, trim_active);
-                if next.is_some() && queue_rollback.borrow().is_none() {
-                    if let Some(before) = before {
-                        queue_rollback.replace(Some((before, None)));
-                    }
+                let stash_rollback = next.is_some() && queue_rollback.borrow().is_none();
+                if stash_rollback && let Some(before) = before {
+                    queue_rollback.replace(Some((before, None)));
                 }
                 next
             } else {
