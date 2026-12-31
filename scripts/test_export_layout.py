@@ -9,6 +9,17 @@ import re
 
 
 class ExportLayoutTest(unittest.TestCase):
+    def test_toolbar_checkbox_resynchronizes_after_user_toggle(self):
+        source = (Path(__file__).resolve().parents[1] / "ui/settings.slint").read_text(encoding="utf-8")
+        group = source.split("component ToolbarGroup inherits VerticalLayout", 1)[1].split("component ToolbarCustomization", 1)[0]
+        # Slint CheckBox sets its checked property on click, removing a
+        # one-way binding. A reset must still project Rust's authoritative
+        # value into the same live widget without switching tabs or reopening.
+        self.assertIn("toggle-box := CheckBox {", group)
+        self.assertIn("checked: root.checked;", group)
+        self.assertRegex(group, r"changed checked\s*=>\s*\{\s*toggle-box\.checked\s*=\s*root\.checked;\s*\}")
+        self.assertIn("toggled => Options.toolbar-group(root.group, self.checked);", group)
+
     def test_top_level_focus_router_does_not_consume_first_modal_press(self):
         source = (Path(__file__).resolve().parents[1] / "ui/main.slint").read_text(encoding="utf-8")
         router = source.split("app-keys := FocusScope {", 1)[1]

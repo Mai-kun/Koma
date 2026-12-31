@@ -129,7 +129,10 @@ component ToolbarGroup inherits VerticalLayout {
     in property <string> group;
     in property <bool> checked: true;
     spacing: 3px * Design.scale;
-    CheckBox {
+    // A native checkbox toggles its local property, replacing the initial
+    // one-way binding. Keep later authoritative preference changes visible.
+    changed checked => { toggle-box.checked = root.checked; }
+    toggle-box := CheckBox {
         text: root.label;
         checked: root.checked;
         toggled => Options.toolbar-group(root.group, self.checked);
