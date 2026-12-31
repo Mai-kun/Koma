@@ -343,7 +343,7 @@ fn verify_av_layout(
                 !sound["channel_layout"].is_string() || sound["channel_layout"] == layout,
                 "Неверная схема каналов аудиодорожки"
             );
-            if crate::audio::export::SYSTEM_AAC && req.container != Container::Webm {
+            if crate::audio::export::SYSTEM_AAC && row.codec == "aac" {
                 ensure!(
                     sound["profile"] == "LC",
                     "Кодировщик Windows не создал профиль AAC-LC"
@@ -534,6 +534,12 @@ fn verify_output(
     // Full decoded content/timing is checked by the synthetic fixture oracle.
     decode_sample(tools, path, ctl, "0:v:0", "-frames:v", false)?;
     for ordinal in 0..req.audio.len() {
+        if req.encoding.is_some() && audio::needs_aac_preroll(req.container) {
+            let expected_samples =
+                i64::try_from((i128::from(req.output_us()) * 48_000 + 500_000) / 1_000_000)?;
+            let sound = probe::stream(&output, 1 + ordinal, "audio")?;
+            probe::verify_aac_preroll(tools, path, ordinal, sound, expected_samples, ctl)?;
+        }
         decode_sample(
             tools,
             path,

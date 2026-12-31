@@ -33,6 +33,68 @@ pub(super) fn inspect(tools: &Tools, path: &Path, ctl: &Control) -> Result<Value
     Ok(data)
 }
 
+// System AAC needs an explicit MP4 edit-list skip for every audio row. A
+// successful encoder exit alone cannot establish that the preroll is hidden.
+fn validate_aac_preroll(stream: &Value, packets: &Value, expected_samples: i64) -> Result<()> {
+    let delay = super::audio::AAC_PREROLL;
+    ensure!(
+        expected_samples > 0
+            && stream["time_base"] == "1/48000"
+            && stream["start_pts"] == 0
+            && stream["duration_ts"]
+                .as_i64()
+                .is_some_and(|n| n.abs_diff(expected_samples) <= delay as u64),
+        "MP4 не сохранил начало или длительность аудиодорожки"
+    );
+    let rows = packets["packets"]
+        .as_array()
+        .context("Не найден первый пакет AAC")?;
+    ensure!(rows.len() == 1, "Не найден первый пакет AAC");
+    let first = &rows[0];
+    ensure!(
+        first["stream_index"] == stream["index"]
+            && first["codec_type"] == "audio"
+            && first["pts"].as_i64() == Some(-delay)
+            && first["duration"].as_i64().is_some_and(|n| n >= delay)
+            && first["side_data_list"].as_array().is_some_and(|side| side
+                .iter()
+                .any(|entry| entry["side_data_type"] == "Skip Samples"
+                    && entry["skip_samples"].as_i64() == Some(delay))),
+        "MP4 не сохранил компенсацию начальной задержки AAC; файл не опубликован"
+    );
+    Ok(())
+}
+
+pub(super) fn verify_aac_preroll(
+    tools: &Tools,
+    path: &Path,
+    ordinal: usize,
+    stream: &Value,
+    expected_samples: i64,
+    ctl: &Control,
+) -> Result<()> {
+    let mut cmd = tools.ffprobe();
+    cmd.args([
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        "mov",
+        "-select_streams",
+    ])
+    .arg(format!("a:{ordinal}"))
+    .args([
+        "-read_intervals",
+        "%+#1",
+        "-show_packets",
+        "-of",
+        "json",
+        "-i",
+    ])
+    .arg(path);
+    let bytes = process::capture(&mut cmd, ctl, 64 * 1024, Duration::from_secs(10))?;
+    validate_aac_preroll(stream, &serde_json::from_slice(&bytes)?, expected_samples)
+}
+
 pub(super) fn stream<'a>(probe: &'a Value, index: usize, kind: &str) -> Result<&'a Value> {
     let mut found = probe["streams"]
         .as_array()
@@ -109,6 +171,39 @@ pub(super) fn validate(req: &Request, probe: &Value) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn aac_preroll_requires_exact_leading_skip_and_bounded_stream_timing() {
+        let stream =
+            json!({"index": 2, "time_base": "1/48000", "start_pts": 0, "duration_ts": 48128});
+        let packets = json!({"packets": [{"codec_type":"audio", "stream_index":2,
+            "pts":-1024, "duration":1024, "side_data_list":[{"side_data_type":"Skip Samples", "skip_samples":1024}]}]});
+        validate_aac_preroll(&stream, &packets, 48_000).unwrap();
+        for (key, bad) in [
+            ("pts", json!(0)),
+            ("duration", json!(512)),
+            ("stream_index", json!(1)),
+            ("side_data_list", json!([])),
+            (
+                "side_data_list",
+                json!([{"side_data_type":"Skip Samples","skip_samples":512}]),
+            ),
+        ] {
+            let mut changed = packets.clone();
+            changed["packets"][0][key] = bad;
+            assert!(validate_aac_preroll(&stream, &changed, 48_000).is_err());
+        }
+        for (key, bad) in [
+            ("start_pts", json!(1024)),
+            ("duration_ts", json!(49025)),
+            ("duration_ts", json!(null)),
+            ("time_base", json!("1/1000")),
+        ] {
+            let mut changed = stream.clone();
+            changed[key] = bad;
+            assert!(validate_aac_preroll(&changed, &packets, 48_000).is_err());
+        }
+    }
 
     #[test]
     fn absolute_indices_exclude_cover_duplicates_and_type_changes() {

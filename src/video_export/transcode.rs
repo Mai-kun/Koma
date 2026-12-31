@@ -133,6 +133,9 @@ pub(super) fn configure(
     // in the original UI order, independent of input placement.
     cmd.arg("-map").arg(format!("0:{}", req.video));
     audio::configure(cmd, req, &prepared.audio)?;
+    if !req.audio.is_empty() && audio::needs_aac_preroll(req.container) {
+        cmd.args(["-avoid_negative_ts", "disabled", "-use_editlist", "1"]);
+    }
     let mut burn = Vec::new();
     for track in &prepared.subtitles {
         burn.extend(track.configure(cmd));
@@ -388,6 +391,69 @@ mod tests {
         assert_eq!(cancelled.get_args().count(), 0);
         Ok(())
     }
+    #[test]
+    fn only_system_mp4_with_audio_requests_priming_edit_list() -> Result<()> {
+        let dir = crate::files::test_dir();
+        let path = dir.join("source.mp4");
+        std::fs::write(&path, b"synthetic command-planning source only")?;
+        let source = json!({"streams":[
+            {"index":0,"codec_type":"video","codec_name":"h264","disposition":{"attached_pic":0},"width":320,"height":192,"pix_fmt":"yuv420p",
+             "color_space":"bt709","color_transfer":"bt709","color_primaries":"bt709","color_range":"tv","chroma_location":"left"},
+            {"index":1,"codec_type":"audio","codec_name":"aac","channels":1,"channel_layout":"mono","sample_rate":"48000"},
+        ]});
+        let tools = Tools {
+            ffmpeg: "unused-ffmpeg".into(),
+            ffprobe: "unused-ffprobe".into(),
+        };
+        let mut req = super::super::test_request(&path);
+        req.encoding = Some(profile());
+        for (container, include_audio) in [
+            (Container::Mp4, true),
+            (Container::Mp4, false),
+            (Container::Mkv, true),
+        ] {
+            req.container = container;
+            req.destination.set_extension(container.extension());
+            req.audio = if include_audio {
+                vec![AudioTrack {
+                    source: Audio::Embedded(1),
+                    offset_ms: 0,
+                    kbps: 128,
+                }]
+            } else {
+                Vec::new()
+            };
+            let mut cmd = Command::new("unused-ffmpeg");
+            let _prepared = configure(
+                &mut cmd,
+                &tools,
+                &req,
+                &source,
+                &Control::default(),
+                profile(),
+            )?;
+            let args = cmd
+                .get_args()
+                .map(|arg| arg.to_string_lossy())
+                .collect::<Vec<_>>();
+            let expected =
+                include_audio && crate::audio::export::SYSTEM_AAC && container == Container::Mp4;
+            assert_eq!(
+                args.windows(2)
+                    .any(|p| p[0] == "-avoid_negative_ts" && p[1] == "disabled"),
+                expected
+            );
+            assert_eq!(
+                args.windows(2)
+                    .any(|p| p[0] == "-use_editlist" && p[1] == "1"),
+                expected
+            );
+        }
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn reject_mirror_in_metadata() {
         let matrix = |a: &str| json!({"side_data_list":[{"side_data_type":"Display Matrix","displaymatrix":a,"rotation":90}]});

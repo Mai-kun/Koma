@@ -6,6 +6,34 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::process::Command;
 
+impl Container {
+    /// Effective audio codec for transcoding (Quick retains the source).
+    pub fn transcode_audio_codec(self) -> &'static str {
+        match self {
+            Self::Mp4 => "aac",
+            Self::Mkv | Self::Webm => "opus",
+        }
+    }
+}
+
+pub(super) fn encoder(container: Container) -> &'static str {
+    if container.transcode_audio_codec() == "aac" {
+        AAC_ENCODER
+    } else {
+        "libopus"
+    }
+}
+
+pub(super) fn needs_aac_preroll(container: Container) -> bool {
+    crate::audio::export::SYSTEM_AAC && container == Container::Mp4
+}
+
+pub(super) const AAC_PREROLL: i64 = 1024;
+// The pinned system AAC encoder/decoder suppresses the initial 10 ms without
+// preroll. MP4 edit lists preserve the negative first packet and exact skip.
+pub(super) const AAC_PREROLL_FILTER: &str =
+    "asetpts=N/SR/TB+1024/SR/TB,aresample=48000:async=1:first_pts=0,asetpts=N/SR/TB-1024/SR/TB";
+
 #[derive(Clone, Debug)]
 pub(super) struct PreparedAudio {
     pub input_index: usize,
@@ -67,9 +95,14 @@ fn filter(req: &Request, origin: i64, offset_ms: i32) -> Result<String> {
         chain.push_str(&format!(",asetrate={speed_hz},aresample=48000"));
     }
     // apad emits small blocks even when the audio ends before the selection.
-    Ok(format!(
-        "{chain},apad=whole_len={count},atrim=end_sample={count},asetpts=N/SR/TB"
-    ))
+    chain.push_str(&format!(
+        ",apad=whole_len={count},atrim=end_sample={count},asetpts=N/SR/TB"
+    ));
+    if needs_aac_preroll(req.container) {
+        chain.push(',');
+        chain.push_str(AAC_PREROLL_FILTER);
+    }
+    Ok(chain)
 }
 
 fn append_input(cmd: &mut Command, file: &Input, next_input: &mut usize) -> Result<usize> {
@@ -178,12 +211,10 @@ fn plan_row(
     );
     // Validate timeline before execution, not only when emitting the chain.
     filter(req, origin, track.offset_ms)?;
-    let codec = if req.container == Container::Webm {
-        "opus"
-    } else {
+    let codec = req.container.transcode_audio_codec();
+    if codec == "aac" {
         check_aac(48_000, channels, track.kbps)?;
-        "aac"
-    };
+    }
     let language = match audio.get("tags").and_then(|tags| tags.get("language")) {
         None => None,
         Some(value) => {
@@ -240,18 +271,9 @@ pub(super) fn configure(
                 },
             "Подготовка не соответствует порядку выбранных аудиопотоков"
         );
-        let codec = if req.container == Container::Webm {
-            "libopus"
-        } else {
-            AAC_ENCODER
-        };
+        let codec = encoder(req.container);
         ensure!(
-            plan.codec
-                == if req.container == Container::Webm {
-                    "opus"
-                } else {
-                    "aac"
-                },
+            plan.codec == req.container.transcode_audio_codec(),
             "Подготовленные аудиопотоки не соответствуют выходному контейнеру"
         );
         let disposition = match (plan.default, plan.forced) {
@@ -321,6 +343,39 @@ mod tests {
         assert!(chain.contains("asetrate=72000,aresample=48000,apad=whole_len=64000"));
         assert!(filter(&req, i64::MAX, 0).is_err());
         assert!(filter(&req, 0, i32::MIN).is_err());
+    }
+
+    #[test]
+    fn container_audio_policy_preserves_each_row_and_only_system_mp4_primes() {
+        let source = json!({"streams":[{"index":7,"codec_type":"audio","codec_name":"flac",
+            "channels":1,"channel_layout":"mono","tags":{"language":"fra"}}]});
+        let mut req = request();
+        req.rate = 2.0;
+        req.start = 500_000;
+        req.end = 2_500_000;
+        req.audio = vec![row(Audio::Embedded(7), -100, 128)];
+        for (container, codec, encoder) in [
+            (Container::Mp4, "aac", AAC_ENCODER),
+            (Container::Mkv, "opus", "libopus"),
+            (Container::Webm, "opus", "libopus"),
+        ] {
+            req.container = container;
+            let mut cmd = Command::new("ffmpeg");
+            let prepared =
+                prepare_with(&mut cmd, &req, &source, &mut 1, |_| unreachable!()).unwrap();
+            assert_eq!(prepared[0].codec, codec);
+            configure(&mut cmd, &req, &prepared).unwrap();
+            let args = cmd
+                .get_args()
+                .map(|arg| arg.to_string_lossy())
+                .collect::<Vec<_>>();
+            assert!(args.windows(2).any(|p| p[0] == "-c:a:0" && p[1] == encoder));
+            let chain = filter(&req, 0, -100).unwrap();
+            assert!(chain.starts_with("asetpts=PTS-(600000)/1000000/TB"));
+            assert!(chain.contains("apad=whole_len=48000,atrim=end_sample=48000"));
+            assert_eq!(chain.contains("asetpts=N/SR/TB+1024/SR/TB,aresample=48000:async=1:first_pts=0,asetpts=N/SR/TB-1024/SR/TB"),
+                crate::audio::export::SYSTEM_AAC && container == Container::Mp4);
+        }
     }
 
     #[test]

@@ -214,7 +214,6 @@ fn staged_multistream_cases() -> Result<()> {
     let caps = Caps::discover(&Control::default())?;
     let ctl = Control::default();
     let mut r = test_request(&dir.join("vfr.mkv"));
-    r.container = Container::Mkv;
     r.encoding = Some(Encoding {
         encoder: Encoder::Avc,
         kbps: 2400,
@@ -240,39 +239,107 @@ fn staged_multistream_cases() -> Result<()> {
         ),
         sub(Sub::Embedded(3), 0, SubtitleMode::Soft),
     ];
-    for rate in [1.0, 0.5, 1.5, 2.0] {
-        r.rate = rate;
-        r.destination = dir.join(format!("multi-rate-{}.mkv", (rate * 10.0) as u32));
+    for container in [Container::Mkv, Container::Mp4] {
+        r.container = container;
+        let ext = container.extension();
+        r.subtitles[1].mode = SubtitleMode::Soft;
+        for rate in [1.0, 0.5, 1.5, 2.0] {
+            r.rate = rate;
+            r.destination = dir.join(format!("multi-rate-{}.{ext}", (rate * 10.0) as u32));
+            caps.run(&r, &ctl)?;
+            let result = probe::inspect(&caps.tools, &r.destination, &ctl)?;
+            ensure!(
+                result["streams"].as_array().is_some_and(|s| s.len() == 7),
+                "Wrong stream count"
+            );
+            let video_origin = probe::origin(probe::stream(&result, 0, "video")?)? as f64 / 1e6;
+            for (i, (hz, pulse)) in [(660.0, 0.5), (880.0, 0.75), (440.0, 0.25)]
+                .into_iter()
+                .enumerate()
+            {
+                let audio_origin =
+                    probe::origin(probe::stream(&result, 1 + i, "audio")?)? as f64 / 1e6;
+                let shift = f64::from(r.audio[i].offset_ms) / 1000.0;
+                let onset: Vec<_> = (0..4)
+                    .filter_map(|n| {
+                        let t = f64::from(n) + pulse + shift;
+                        (t < 2.5 && t + 0.12 > 0.5).then_some((t - 0.5).max(0.0) / rate)
+                    })
+                    .collect();
+                check_tone(
+                    &caps.tools,
+                    &r.destination,
+                    i,
+                    hz * rate,
+                    2.0 / rate,
+                    &onset,
+                    audio_origin - video_origin,
+                )?;
+            }
+            for (i, label) in ["French", "sidecar", "English"].into_iter().enumerate() {
+                let mut cmd = caps.tools.ffmpeg();
+                cmd.args([
+                    "-protocol_whitelist",
+                    "file",
+                    "-format_whitelist",
+                    probe::FORMATS,
+                    "-i",
+                ])
+                .arg(&r.destination)
+                .arg("-map")
+                .arg(format!("0:s:{i}"))
+                .args(["-c:s", "srt", "-f", "srt", "pipe:1"]);
+                let text = process::capture(&mut cmd, &ctl, 128 * 1024, Duration::from_secs(60))?;
+                let actual = crate::media::subtitles::parse_srt(std::str::from_utf8(&text)?);
+                let shift = i64::from(r.subtitles[i].offset_ms) * 1000;
+                let expected: Vec<_> = [
+                    (100_000, 800_000),
+                    (1_250_000, 1_750_000),
+                    (2_100_000, 3_000_000),
+                    (3_500_000, 3_950_000),
+                ]
+                .into_iter()
+                .enumerate()
+                .filter_map(|(n, (a, b))| {
+                    let a = (a + shift).max(r.start);
+                    let b = (b + shift).min(r.end);
+                    (b > a).then_some((
+                        n + 1,
+                        (a - r.start) as f64 / 1e6 / rate,
+                        (b - r.start) as f64 / 1e6 / rate,
+                    ))
+                })
+                .collect();
+                ensure!(
+                    actual.len() == expected.len(),
+                    "Subtitle row {i} cue count mismatch"
+                );
+                for (event, (number, start, end)) in actual.iter().zip(expected) {
+                    ensure!(
+                        event.text == format!("{label} {number}")
+                            && (event.start_us as f64 / 1e6 - video_origin - start).abs() <= 0.03
+                            && (event.end_us as f64 / 1e6 - video_origin - end).abs() <= 0.03,
+                        "Subtitle row {i} text or timing mismatch: {:?}",
+                        event.text
+                    );
+                }
+            }
+            r.verify_inputs()?;
+        }
+        r.rate = 1.0;
+        r.subtitles[1].mode = SubtitleMode::Burn;
+        r.destination = dir.join(format!("multi-burn-two-soft.{ext}"));
         caps.run(&r, &ctl)?;
         let result = probe::inspect(&caps.tools, &r.destination, &ctl)?;
         ensure!(
-            result["streams"].as_array().is_some_and(|s| s.len() == 7),
-            "Wrong stream count"
+            result["streams"].as_array().is_some_and(|s| s.len() == 6),
+            "Wrong soft / burn count"
         );
-        let video_origin = probe::origin(probe::stream(&result, 0, "video")?)? as f64 / 1e6;
-        for (i, (hz, pulse)) in [(660.0, 0.5), (880.0, 0.75), (440.0, 0.25)]
-            .into_iter()
-            .enumerate()
-        {
-            let audio_origin = probe::origin(probe::stream(&result, 1 + i, "audio")?)? as f64 / 1e6;
-            let shift = f64::from(r.audio[i].offset_ms) / 1000.0;
-            let onset: Vec<_> = (0..4)
-                .filter_map(|n| {
-                    let t = f64::from(n) + pulse + shift;
-                    (t < 2.5 && t + 0.12 > 0.5).then_some((t - 0.5).max(0.0) / rate)
-                })
-                .collect();
-            check_tone(
-                &caps.tools,
-                &r.destination,
-                i,
-                hz * rate,
-                2.0 / rate,
-                &onset,
-                audio_origin - video_origin,
-            )?;
-        }
-        for (i, label) in ["French", "sidecar", "English"].into_iter().enumerate() {
+        // Sidecar's first cue crosses the in point (source [.220,.920)
+        // after its +120ms shift); it must affect the first decoded picture.
+        // Compare the same encoded/decoded picture with and without burn,
+        // requiring local visible changes where captions render.
+        let first_gray = |path: &Path| -> Result<Vec<u8>> {
             let mut cmd = caps.tools.ffmpeg();
             cmd.args([
                 "-protocol_whitelist",
@@ -281,113 +348,51 @@ fn staged_multistream_cases() -> Result<()> {
                 probe::FORMATS,
                 "-i",
             ])
-            .arg(&r.destination)
-            .arg("-map")
-            .arg(format!("0:s:{i}"))
-            .args(["-c:s", "srt", "-f", "srt", "pipe:1"]);
-            let text = process::capture(&mut cmd, &ctl, 128 * 1024, Duration::from_secs(60))?;
-            let actual = crate::media::subtitles::parse_srt(std::str::from_utf8(&text)?);
-            let shift = i64::from(r.subtitles[i].offset_ms) * 1000;
-            let expected: Vec<_> = [
-                (100_000, 800_000),
-                (1_250_000, 1_750_000),
-                (2_100_000, 3_000_000),
-                (3_500_000, 3_950_000),
-            ]
-            .into_iter()
-            .enumerate()
-            .filter_map(|(n, (a, b))| {
-                let a = (a + shift).max(r.start);
-                let b = (b + shift).min(r.end);
-                (b > a).then_some((
-                    n + 1,
-                    (a - r.start) as f64 / 1e6 / rate,
-                    (b - r.start) as f64 / 1e6 / rate,
-                ))
-            })
-            .collect();
-            ensure!(
-                actual.len() == expected.len(),
-                "Subtitle row {i} cue count mismatch"
-            );
-            for (event, (number, start, end)) in actual.iter().zip(expected) {
-                ensure!(
-                    event.text == format!("{label} {number}")
-                        && (event.start_us as f64 / 1e6 - video_origin - start).abs() <= 0.03
-                        && (event.end_us as f64 / 1e6 - video_origin - end).abs() <= 0.03,
-                    "Subtitle row {i} text or timing mismatch: {:?}",
-                    event.text
-                );
-            }
-        }
+            .arg(path)
+            .args([
+                "-map",
+                "0:v:0",
+                "-frames:v",
+                "1",
+                "-pix_fmt",
+                "gray",
+                "-threads:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ]);
+            process::capture(&mut cmd, &ctl, 128 * 1024, Duration::from_secs(60))
+        };
+        let plain = first_gray(&dir.join(format!("multi-rate-10.{ext}")))?;
+        let burned = first_gray(&r.destination)?;
+        ensure!(
+            plain.len() == 320 * 192 && burned.len() == plain.len(),
+            "Wrong decoded burn raster"
+        );
+        let changed = plain
+            .iter()
+            .zip(&burned)
+            .skip(320 * 96)
+            .filter(|(a, b)| a.abs_diff(**b) > 18)
+            .count();
+        ensure!(changed > 20, "Burn did not visibly affect decoded picture");
+        r.verify_inputs()?;
+
+        // Reject invalid multi-copy, duplicate and cancelled requests before publishing.
+        let mut bad = r.clone();
+        bad.encoding = None;
+        bad.destination = dir.join(format!("rejected-multi-copy.{ext}"));
+        assert!(caps.run(&bad, &ctl).is_err() && !bad.destination.exists());
+        bad = r.clone();
+        bad.audio.push(bad.audio[0].clone());
+        bad.destination = dir.join(format!("rejected-duplicate.{ext}"));
+        assert!(caps.run(&bad, &ctl).is_err() && !bad.destination.exists());
+        let cancelled = Control::default();
+        cancelled.cancel.store(true, Ordering::Release);
+        r.destination = dir.join(format!("rejected-cancelled-multi.{ext}"));
+        assert!(caps.run(&r, &cancelled).is_err() && !r.destination.exists());
         r.verify_inputs()?;
     }
-    r.rate = 1.0;
-    r.subtitles[1].mode = SubtitleMode::Burn;
-    r.destination = dir.join("multi-burn-two-soft.mkv");
-    caps.run(&r, &ctl)?;
-    let result = probe::inspect(&caps.tools, &r.destination, &ctl)?;
-    ensure!(
-        result["streams"].as_array().is_some_and(|s| s.len() == 6),
-        "Wrong soft / burn count"
-    );
-    // Sidecar's first cue crosses the in point (source [.220,.920)
-    // after its +120ms shift); it must affect the first decoded picture.
-    // Compare the same encoded/decoded picture with and without burn,
-    // requiring local visible changes where captions render.
-    let first_gray = |path: &Path| -> Result<Vec<u8>> {
-        let mut cmd = caps.tools.ffmpeg();
-        cmd.args([
-            "-protocol_whitelist",
-            "file",
-            "-format_whitelist",
-            probe::FORMATS,
-            "-i",
-        ])
-        .arg(path)
-        .args([
-            "-map",
-            "0:v:0",
-            "-frames:v",
-            "1",
-            "-pix_fmt",
-            "gray",
-            "-threads:v",
-            "1",
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ]);
-        process::capture(&mut cmd, &ctl, 128 * 1024, Duration::from_secs(60))
-    };
-    let plain = first_gray(&dir.join("multi-rate-10.mkv"))?;
-    let burned = first_gray(&r.destination)?;
-    ensure!(
-        plain.len() == 320 * 192 && burned.len() == plain.len(),
-        "Wrong decoded burn raster"
-    );
-    let changed = plain
-        .iter()
-        .zip(&burned)
-        .skip(320 * 96)
-        .filter(|(a, b)| a.abs_diff(**b) > 18)
-        .count();
-    ensure!(changed > 20, "Burn did not visibly affect decoded picture");
-    r.verify_inputs()?;
-
-    // Reject invalid multi-copy, duplicate and cancelled requests before publishing.
-    let mut bad = r.clone();
-    bad.encoding = None;
-    bad.destination = dir.join("rejected-multi-copy.mkv");
-    assert!(caps.run(&bad, &ctl).is_err() && !bad.destination.exists());
-    bad = r.clone();
-    bad.audio.push(bad.audio[0].clone());
-    bad.destination = dir.join("rejected-duplicate.mkv");
-    assert!(caps.run(&bad, &ctl).is_err() && !bad.destination.exists());
-    let cancelled = Control::default();
-    cancelled.cancel.store(true, Ordering::Release);
-    r.destination = dir.join("rejected-cancelled-multi.mkv");
-    assert!(caps.run(&r, &cancelled).is_err() && !r.destination.exists());
-    r.verify_inputs()?;
     Ok(())
 }

@@ -87,7 +87,7 @@ impl Caps {
         let mut encoders = names(&list("-encoders")?, "");
         if crate::audio::export::SYSTEM_AAC
             && encoders.contains(crate::audio::export::AAC_ENCODER)
-            && let Err(err) = tools.trial_aac(ctl)
+            && let Err(err) = tools.trial_aac_impl(ctl, true)
         {
             ctl.check()?;
             tracing::warn!(target:"export", %err, "Проверка AAC Windows не пройдена");
@@ -188,11 +188,7 @@ impl Caps {
         }
         if !req.audio.is_empty() {
             filters(&["atrim", "asetpts", "aresample", "asetrate", "apad"])?;
-            encoder(if req.container == Container::Webm {
-                "libopus"
-            } else {
-                crate::audio::export::AAC_ENCODER
-            })?;
+            encoder(super::audio::encoder(req.container))?;
         }
         if !req.subtitles.is_empty() {
             ensure!(self.srt_muxer, "Нет вывода SRT в FFmpeg");
@@ -213,6 +209,10 @@ impl Caps {
 
 impl Tools {
     pub(crate) fn trial_aac(&self, ctl: &Control) -> Result<()> {
+        self.trial_aac_impl(ctl, false)
+    }
+
+    fn trial_aac_impl(&self, ctl: &Control, primed_video: bool) -> Result<()> {
         let mut cmd = self.ffmpeg();
         cmd.args([
             "-f",
@@ -225,12 +225,36 @@ impl Tools {
             crate::audio::export::AAC_ENCODER,
             "-b:a",
             "128k",
-            "-f",
-            "ipod",
         ]);
+        if primed_video {
+            cmd.args([
+                "-af",
+                super::audio::AAC_PREROLL_FILTER,
+                "-avoid_negative_ts",
+                "disabled",
+                "-use_editlist",
+                "1",
+                "-f",
+                "mp4",
+            ]);
+        } else {
+            cmd.args(["-f", "ipod"]);
+        }
         StagedFile::write(&std::env::temp_dir().join("koma-trial"), |file, path| {
             process::encode(&mut cmd, file, ctl, Duration::from_secs(10))?;
-            self.verify_aac(path, 48_000, 2, ctl)
+            self.verify_aac(path, 48_000, 2, ctl)?;
+            if primed_video {
+                let output = super::probe::inspect(self, path, ctl)?;
+                super::probe::verify_aac_preroll(
+                    self,
+                    path,
+                    0,
+                    super::probe::stream(&output, 0, "audio")?,
+                    6000,
+                    ctl,
+                )?;
+            }
+            Ok(())
         })?;
         Ok(())
     }
