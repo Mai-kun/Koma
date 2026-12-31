@@ -78,6 +78,7 @@ component Label inherits Text {
 component Action inherits Rectangle {
     in property <string> label;
     in property <bool> active;
+    in property <bool> disclosure: false;
     in property <bool> enabled: true;
     in property <bool> danger;
     callback clicked();
@@ -111,9 +112,21 @@ component Action inherits Rectangle {
     }
     Label {
         text: root.label;
+        x: root.disclosure ? Design.gap : 0px;
+        width: root.disclosure ? max(0px, parent.width - 2 * Design.gap - 14px * Design.scale) : parent.width;
         color: !root.enabled ? #828998 : root.danger ? #ffb6ba : #f2f5ff;
         horizontal-alignment: center;
         font-weight: root.active ? 600 : 400;
+    }
+    if root.disclosure: Image {
+        source: @image-url("icons/chevron-down.svg");
+        width: 14px * Design.scale;
+        height: self.width;
+        x: parent.width - Design.gap - self.width;
+        y: (parent.height - self.height) / 2;
+        colorize: root.enabled ? Design.text : Design.muted;
+        transform-rotation: root.active ? 180deg : 0deg;
+        accessible-role: none;
     }
     hit := TouchArea {
         enabled: root.enabled;
@@ -293,7 +306,8 @@ component Draft inherits VerticalLayout {
         color: Design.accent;
     }
     Action {
-        label: ExportPanel.manual ? "Дополнительно  ▴" : "Дополнительно  ▾";
+        label: "Дополнительно";
+        disclosure: true;
         active: ExportPanel.manual;
         clicked => { ExportPanel.manual = !ExportPanel.manual; ExportPanel.change(); }
     }

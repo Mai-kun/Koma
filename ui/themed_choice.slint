@@ -68,11 +68,14 @@ export component ThemedChoice inherits Rectangle {
             vertical-alignment: center;
             overflow: elide;
         }
-        Text {
-            text: "⌄";
-            color: root.ink;
-            font-size: Design.body;
-            vertical-alignment: center;
+        Image {
+            source: @image-url("icons/chevron-down.svg");
+            width: 14px * Design.scale;
+            height: self.width;
+            cross-axis-self-alignment: center;
+            colorize: root.available ? root.ink : Design.muted;
+            transform-rotation: popup.is-open ? 180deg : 0deg;
+            accessible-role: none;
         }
     }
     control-hit := TouchArea {
