@@ -410,10 +410,16 @@ export component VideoExportDialog inherits FocusScope {
                 y: header.y + header.height + 10px;
                 width: max(0px, parent.width - 32px);
                 height: max(0px, footer.y - self.y - 10px);
-                VerticalLayout {
+                // The native ScrollView default uses the direct layout minimum,
+                // which can omit wrapped/nested rows from its scroll extent.
+                horizontal-scrollbar-policy: always-off;
+                content-width: self.visible-width;
+                content-height: max(self.visible-height, body.preferred-height);
+                body := VerticalLayout {
                     alignment: start;
                     spacing: Design.gap;
                     padding-right: Design.gap;
+                    padding-bottom: Design.gap;
                     if root.editing: Draft {}
                     if ExportPanel.probing: Hint { text: ExportPanel.choosing ? "Завершите выбор файла или закройте системное окно." : "Проверка FFmpeg и кодировщиков…"; }
                     if ExportPanel.busy && !ExportPanel.probing: VerticalLayout {
