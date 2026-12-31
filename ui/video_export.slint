@@ -293,9 +293,10 @@ component Draft inherits Rectangle {
     property <length> cards-height: self.card-count * self.card-base-height
         + (self.manual ? ExportPanel.external-track-count : 0) * self.card-extra-height;
     property <string> interval-hint: "Изменить интервал можно маркерами на шкале времени.";
-    property <string> method-hint: ExportPanel.advanced
+    property <string> method-hint: (ExportPanel.method-label == "" ? "" : ExportPanel.method-label + "\n")
+        + (ExportPanel.advanced
         ? "Точное вырезание выбранного интервала; выход SDR 8 бит."
-        : "Копирование без потерь. Для фрагмента нужны допустимые границы IDR; звук и субтитры ограничены.";
+        : "Копирование без потерь. Для фрагмента нужны допустимые границы IDR; звук и субтитры ограничены.");
     property <string> quality-hint: "Меньше число — выше качество. Очистите поле для выбора битрейта.";
     property <string> size-hint: "Пустые поля сохраняют размер после обрезки и поворота.";
     property <string> speed-hint: "Скорость меняет высоту звука. Цвет — SDR, 8 бит, 4:2:0. Масштаб окна, профиль монитора и шейдеры не применяются.";

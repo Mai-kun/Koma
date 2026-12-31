@@ -129,6 +129,27 @@ class ExportLayoutTest(unittest.TestCase):
         self.assertNotIn("in property <ExportTrackRow> row;", card)
         self.assertEqual(draft.count("track-row: row;"), 2)
 
+    def test_effective_codec_is_shared_by_auto_manual_and_summary(self):
+        root = Path(__file__).resolve().parents[1]
+        ui = (root / "ui/video_export.slint").read_text(encoding="utf-8")
+        controller = (root / "src/export_ui.rs").read_text(encoding="utf-8")
+        # Show the same effective route in the measured manual hint, compact
+        # Auto and the summary before submitting; don't add an unmeasured row.
+        manual_hint = ui.split("property <string> method-hint:", 1)[1].split(";\n", 1)[0]
+        self.assertIn("ExportPanel.method-label", manual_hint)
+        self.assertIn("self.manual ? self.method-hint : ExportPanel.method-label", ui)
+        self.assertIn("text: ExportPanel.method-label;", ui)
+        route = controller.split("fn planned_route(", 1)[1].split("\nfn ", 1)[0]
+        self.assertIn("req.container.transcode_audio_codec()", route)
+        self.assertIn("req.encoding.is_none()", route)
+        self.assertIn("req.audio.is_empty()", route)
+        self.assertIn("req.soft_count()", route)
+        refresh = controller.split("fn refresh(", 1)[1].split("\n    fn start(", 1)[0]
+        self.assertIn("let route = planned_route(&req, &d.audio)?;", refresh)
+        self.assertLess(refresh.index("d.auto_request(ui, self, caps)?"), refresh.index("planned_route(&req"))
+        self.assertLess(refresh.index("p.set_method_label(Default::default());"), refresh.index("planned_route(&req"))
+        self.assertIn("let mut summary = vec![route,", refresh)
+
     def test_footer_is_anchored_independently_of_wrapped_scrollable_draft(self):
         source = (Path(__file__).resolve().parents[1] / "ui/video_export.slint").read_text(encoding="utf-8")
         draft, dialog = source.split("component Draft inherits Rectangle", 1)[1].split("export component VideoExportDialog", 1)

@@ -66,6 +66,49 @@ fn tracks(list: &[StreamInfo], external: &str) -> ModelRc<SharedString> {
             .chain(std::iter::once(external.to_owned())),
     )
 }
+// Preview only the route of the validated request, not the last manual
+// choice. Quick keeps the selected source codec; transcoding uses the same
+// container policy as the worker and capability validation.
+fn planned_route(req: &Request, streams: &[StreamInfo]) -> Result<String> {
+    let audio = if req.audio.is_empty() {
+        "без аудио".to_owned()
+    } else {
+        let codec = if req.encoding.is_none() {
+            let [row] = req.audio.as_slice() else {
+                anyhow::bail!("Копирование поддерживает одну аудиодорожку");
+            };
+            let Audio::Embedded(index) = &row.source else {
+                anyhow::bail!("Копирование поддерживает только встроенную аудиодорожку");
+            };
+            streams
+                .iter()
+                .find(|s| s.index == *index)
+                .map(|s| s.codec.as_str())
+                .filter(|codec| !codec.is_empty())
+                .context("Неизвестный исходный аудиокодек")?
+        } else {
+            req.container.transcode_audio_codec()
+        };
+        let codec = if codec.eq_ignore_ascii_case("opus") {
+            "Opus".to_owned()
+        } else {
+            codec.to_ascii_uppercase()
+        };
+        format!("{codec} · аудио: {}", req.audio.len())
+    };
+    let soft = req.soft_count();
+    let burn = req.subtitles.len() - soft;
+    let subtitles = if burn == 0 {
+        format!("субтитры: {soft}")
+    } else {
+        format!("субтитры: {soft} + {burn} в кадре")
+    };
+    Ok(format!(
+        "{} · {audio} · {subtitles}",
+        req.container.extension().to_ascii_uppercase()
+    ))
+}
+
 fn name(path: &Path) -> SharedString {
     path.file_name()
         .unwrap_or_default()
@@ -809,6 +852,7 @@ impl Panel {
         let p = ui.global::<ExportPanel>();
         p.set_can_start(false);
         p.set_method_label(Default::default());
+        p.set_summary(Default::default());
         let caps = self.caps.borrow();
         let caps = caps.as_ref().context("Дождитесь проверки FFmpeg")?;
         p.set_hdr10_available(caps.preserve_hdr10_available());
@@ -838,15 +882,9 @@ impl Panel {
         } else {
             "Точный экспорт с перекодированием"
         };
-        p.set_method_label(
-            format!(
-                "{method} · аудио: {} · субтитры: {}",
-                req.audio.len(),
-                req.subtitles.len()
-            )
-            .into(),
-        );
-        let mut summary = vec![seconds(req.output_us()).to_string()];
+        let route = planned_route(&req, &d.audio)?;
+        p.set_method_label(format!("{route} · {method}").into());
+        let mut summary = vec![route, seconds(req.output_us()).to_string()];
         for row in &req.audio {
             match &row.source {
                 Audio::Embedded(i) => {
@@ -1293,6 +1331,78 @@ mod tests {
             is_forced: false,
         }
     }
+    #[test]
+    fn effective_route_discloses_codec_without_counting_burn_as_soft() {
+        let source = std::env::current_exe().unwrap();
+        let mut req = Request {
+            id: 1,
+            source: Input::read(source.clone()).unwrap(),
+            video: 0,
+            origin: 0,
+            duration: 4_000_000,
+            start: 0,
+            end: 4_000_000,
+            edits: Default::default(),
+            container: Container::Mp4,
+            encoding: None,
+            rate: 1.,
+            audio: Vec::new(),
+            subtitles: Vec::new(),
+            color_mode: ColorMode::Sdr,
+            chapters: false,
+            destination: source.with_extension("out.mp4"),
+        };
+        let mut stream = stub_track(9);
+        stream.codec = "flac".into();
+        let streams = [stream, stub_track(12)];
+        assert_eq!(
+            planned_route(&req, &streams).unwrap(),
+            "MP4 · без аудио · субтитры: 0"
+        );
+        let (audio, subtitles) = active_tracks(&streams, &streams, Some(9), Some(12)).unwrap();
+        req.audio = audio;
+        req.subtitles = subtitles;
+        req.container = Container::Mkv;
+        assert_eq!(
+            planned_route(&req, &streams).unwrap(),
+            "MKV · FLAC · аудио: 1 · субтитры: 1"
+        );
+        assert!(planned_route(&req, &[]).is_err());
+        req.encoding = Some(Encoding {
+            encoder: Encoder::Avc,
+            kbps: 0,
+            quality: Some(21),
+            preset: 1,
+            size: None,
+        });
+        req.audio.push(AudioTrack {
+            source: Audio::Embedded(12),
+            offset_ms: 100,
+            kbps: 128,
+        });
+        req.subtitles.push(SubtitleTrack {
+            source: Sub::Embedded(9),
+            offset_ms: 0,
+            mode: SubtitleMode::Burn,
+        });
+        for (container, expected) in [
+            (Container::Mp4, "MP4 · AAC"),
+            (Container::Mkv, "MKV · Opus"),
+            (Container::Webm, "WEBM · Opus"),
+        ] {
+            req.container = container;
+            assert_eq!(
+                planned_route(&req, &streams).unwrap(),
+                format!("{expected} · аудио: 2 · субтитры: 1 + 1 в кадре")
+            );
+        }
+        req.audio.clear();
+        assert_eq!(
+            planned_route(&req, &streams).unwrap(),
+            "WEBM · без аудио · субтитры: 1 + 1 в кадре"
+        );
+    }
+
     #[test]
     fn measured_external_rows_track_selection_not_file_presence_or_order() {
         let mut rows = TrackRows::default();
