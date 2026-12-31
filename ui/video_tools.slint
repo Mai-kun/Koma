@@ -70,6 +70,8 @@ component VideoToolButton inherits Rectangle {
 // Пилюля петли A/B: крупная цифра времени при установке точки.
 component VideoPillButton inherits Rectangle {
     in property <string> label;
+    in property <image> icon;
+    in property <bool> show-icon: false;
     in property <string> tooltip;
     in property <bool> active: false;
     in property <bool> enabled: true;
@@ -78,7 +80,7 @@ component VideoPillButton inherits Rectangle {
     callback clicked();
 
     height: 36px;
-    width: Math.max(38px, pill-text.preferred-width + 18px);
+    width: root.show-icon ? 38px : Math.max(38px, pill-text.preferred-width + 18px);
     border-radius: 18px;
     background: !root.enabled ? transparent : root.highlight
         ? (btn-ta.pressed ? #7398dc : btn-ta.has-hover ? #a4c3ff : Design.blue)
@@ -107,13 +109,26 @@ component VideoPillButton inherits Rectangle {
         mouse-cursor: root.enabled ? pointer : default;
         clicked => root.clicked();
     }
+    property <color> ink: !root.enabled ? #939db3 : root.highlight ? #10192b
+        : root.active ? #a8c4ff : btn-ta.pressed ? #ffffff : #d8d8e4;
+
+    if root.show-icon: Image {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(Design.icon, min(parent.width, parent.height) - 8px);
+        height: self.width;
+        image-fit: contain;
+        source: root.icon;
+        colorize: root.ink;
+    }
     pill-text := Text {
+        visible: !root.show-icon;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         text: root.label;
         font-size: Design.note;
         font-weight: 700;
-        color: !root.enabled ? #939db3 : root.highlight ? #10192b : root.active ? #a8c4ff : btn-ta.pressed ? #ffffff : #d8d8e4;
+        color: root.ink;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -463,13 +478,17 @@ export component VideoToolbar inherits Rectangle {
 
             btn-export := VideoPillButton {
                 label: "Экспорт";
-                tooltip: Shortcuts.tip("Обрезка и экспорт видео", "video-export");
+                icon: @image-url("icons/export.svg");
+                show-icon: true;
+                tooltip: Shortcuts.tip("Обрезка и экспорт видео / Export video", "video-export");
                 highlight: root.export-highlight;
                 clicked => root.export-video();
             }
             btn-trim := VideoPillButton {
                 label: "Обрезка";
-                tooltip: root.trim-visible ? "Скрыть границы обрезки" : "Показать границы обрезки";
+                icon: @image-url("icons/scissors.svg");
+                show-icon: true;
+                tooltip: root.trim-visible ? "Скрыть границы обрезки / Hide trim handles" : "Показать границы обрезки / Show trim handles";
                 active: root.trim-active;
                 enabled: root.trim-available;
                 clicked => root.toggle-trim();
