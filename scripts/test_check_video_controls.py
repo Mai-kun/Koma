@@ -40,6 +40,20 @@ class VideoControlsTest(unittest.TestCase):
         self.assertNotIn("animate y", bar)
         self.assertIn("pub const CROP_HIT_PX: f32 = 18.0;", (ui.parent / "src" / "video_tools.rs").read_text(encoding="utf-8"))
 
+    def test_crop_cursor_classification_is_bound_to_current_hover_position(self):
+        # Slint reads mouse_cursor in its input filter after updating mouse-x/y.
+        # TouchArea.moved only runs with a grab, so imperative hover updates
+        # there cannot classify normal unpressed pointer movement.
+        ui = Path(__file__).resolve().parents[1] / "ui"
+        crop = (ui / "video_tools.slint").read_text(encoding="utf-8").split(
+            "export component VideoCropOverlay", 1)[1]
+        touch = crop.split("crop-ta := TouchArea {", 1)[1].split("scroll-event(ev)", 1)[0]
+        self.assertRegex(touch, r"property <int> hover-code:\s*self\.has-hover && self\.enabled\s*\? root\.hit-test\(self\.mouse-x / 1px, self\.mouse-y / 1px\) : 0;")
+        self.assertIn("pure callback hit-test(float,float) -> int;", crop)
+        self.assertIn("pure callback video-crop-hit(float,float) -> int;", (ui / "main.slint").read_text(encoding="utf-8"))
+        self.assertIn("self.dragging ? self.drag-code : self.hover-code", touch)
+        self.assertNotIn("self.hover-code =", touch)
+
     def test_crop_dock_reference_geometry_at_narrow_and_full_bleed_sizes(self):
         # Numeric reference for the source contract above, not a native input
         # simulation. Actual Slint raster and grip drag checks are separate.

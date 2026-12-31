@@ -1306,7 +1306,7 @@ export component VideoCropOverlay inherits Rectangle {
     in property <length> dock-top: 8px;
     in property <length> dock-bottom: root.height - 8px;
 
-    callback hit-test(float,float) -> int;
+    pure callback hit-test(float,float) -> int;
     callback drag-start(float, float);
     callback drag-move(float, float);
     callback drag-end();
@@ -1326,7 +1326,10 @@ export component VideoCropOverlay inherits Rectangle {
     crop-ta := TouchArea {
         enabled: root.open && !root.busy;
         property <bool> dragging: false;
-        property <int> hover-code: 0;
+        // Slint samples mouse-cursor after updating mouse-x/y, but moved is
+        // only emitted while grabbed. Bind classification for unpressed hover.
+        property <int> hover-code: self.has-hover && self.enabled
+            ? root.hit-test(self.mouse-x / 1px, self.mouse-y / 1px) : 0;
         property <int> drag-code: 0;
         property <int> cursor-code: self.dragging ? self.drag-code : self.hover-code;
         mouse-cursor: !self.enabled ? MouseCursor.default
@@ -1341,14 +1344,9 @@ export component VideoCropOverlay inherits Rectangle {
             if self.dragging { root.drag-end(); }
             self.dragging = false;
         }
-        function refresh-hover() {
-            self.hover-code = self.has-hover && self.enabled
-                ? root.hit-test(self.mouse-x / 1px, self.mouse-y / 1px) : 0;
-        }
         changed enabled => {
-            if !self.enabled { self.stop-drag(); self.hover-code = 0; }
+            if !self.enabled { self.stop-drag(); }
         }
-        changed has-hover => { if !self.dragging { self.refresh-hover(); } }
         pointer-event(ev) => {
             if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
                 self.drag-code = root.hit-test(self.mouse-x / 1px, self.mouse-y / 1px);
@@ -1359,12 +1357,10 @@ export component VideoCropOverlay inherits Rectangle {
             } else if ev.kind == PointerEventKind.cancel
                 || (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left) {
                 self.stop-drag();
-                self.refresh-hover();
             }
         }
         moved => {
             if self.dragging { root.drag-move(self.mouse-x / 1px, self.mouse-y / 1px); }
-            else { self.refresh-hover(); }
         }
         scroll-event(ev) => { accept }
     }

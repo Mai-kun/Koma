@@ -731,7 +731,7 @@ export component MainWindow inherits Window {
     callback video-crop-apply();
     callback video-crop-cancel();
     callback video-crop-preset(int);
-    callback video-crop-hit(float,float) -> int;
+    pure callback video-crop-hit(float,float) -> int;
     callback video-crop-drag-start(float, float);
     callback video-crop-drag-move(float, float);
     callback video-crop-drag-end();
