@@ -69,15 +69,14 @@ impl Container {
         }
     }
 }
+// An omitted track has no row in the Request; every row has a source.
 #[derive(Clone, Debug)]
 pub enum Audio {
-    None,
     Embedded(usize),
     External(Input),
 }
 #[derive(Clone, Debug)]
 pub enum Sub {
-    None,
     Embedded(usize),
     External(Input),
 }
@@ -183,7 +182,6 @@ impl Request {
                 "Недопустимый сдвиг или битрейт аудиодорожки"
             );
             match &row.source {
-                Audio::None => anyhow::bail!("Пустая аудиодорожка"),
                 Audio::Embedded(index) => ensure!(
                     *index != self.video && embedded.insert(*index),
                     "Повторяющийся индекс дорожки"
@@ -197,7 +195,6 @@ impl Request {
                 "Недопустимый сдвиг субтитров"
             );
             match &row.source {
-                Sub::None => anyhow::bail!("Пустая дорожка субтитров"),
                 Sub::Embedded(index) => ensure!(
                     *index != self.video && embedded.insert(*index),
                     "Повторяющийся индекс дорожки"
@@ -691,7 +688,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_ordered_rows_reject_none_duplicates_offset_and_two_burns() {
+    fn bounded_ordered_rows_reject_duplicates_offset_and_two_burns() {
         let mut req = test_request(&std::env::current_exe().unwrap());
         req.audio = (1..=8).map(|i| audio_row(Audio::Embedded(i))).collect();
         req.subtitles = (9..=16)
@@ -721,12 +718,11 @@ mod tests {
         req.subtitles[0].mode = SubtitleMode::Soft;
         req.subtitles[0].source = Sub::Embedded(1); // audio index, wrong kind/duplicate
         assert!(req.validate().is_err());
-        req.subtitles[0].source = Sub::None;
-        assert!(req.validate().is_err());
         req.subtitles[0].source = Sub::Embedded(9);
-        req.audio[0].source = Audio::None;
-        assert!(req.validate().is_err());
-        req.audio[0].source = Audio::Embedded(1);
+        req.validate().unwrap();
+        // Omission is represented by absent rows, not a sentinel track.
+        req.audio.clear();
+        req.subtitles.clear();
         req.validate().unwrap();
     }
 

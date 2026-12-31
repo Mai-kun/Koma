@@ -855,7 +855,6 @@ impl Panel {
                     }
                 }
                 Audio::External(input) => summary.push(format!("Аудио {}", name(&input.path))),
-                Audio::None => {}
             }
         }
         if req.audio.len() < d.audio.len() || req.subtitles.len() < d.subs.len() {

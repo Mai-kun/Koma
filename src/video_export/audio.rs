@@ -120,7 +120,6 @@ fn prepare_with(
     for (output_ordinal, track) in req.audio.iter().enumerate() {
         let external;
         let (input_index, index, audio, origin) = match &track.source {
-            Audio::None => anyhow::bail!("Для аудиодорожки необходимо выбрать источник"),
             Audio::Embedded(index) => (
                 0,
                 *index,
@@ -238,7 +237,6 @@ pub(super) fn configure(
                 && match &track.source {
                     Audio::Embedded(i) => plan.input_index == 0 && plan.stream_index == *i,
                     Audio::External(_) => plan.input_index > 0,
-                    Audio::None => false,
                 },
             "Подготовка не соответствует порядку выбранных аудиопотоков"
         );

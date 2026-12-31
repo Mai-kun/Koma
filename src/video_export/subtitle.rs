@@ -175,7 +175,6 @@ fn prepare_one(
 ) -> Result<Prepared> {
     ctl.check()?;
     let (source, data, origin, metadata) = match &row.source {
-        Sub::None => anyhow::bail!("Для выбранной дорожки субтитров не указан источник"),
         Sub::External(input) => {
             input.verify()?;
             ensure!(

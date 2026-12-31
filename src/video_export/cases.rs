@@ -158,8 +158,10 @@ fn check_tone(
     )?;
     ensure!(pcm.len() % 2 == 0, "Invalid decoded PCM");
     let samples: Vec<_> = pcm
-        .chunks_exact(2)
-        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| i16::from_le_bytes(*pair))
         .collect();
     ensure!(
         (samples.len() as f64 / 48_000.0 - duration).abs() <= 0.065,
@@ -187,7 +189,7 @@ fn check_tone(
     // Select active 20 ms windows away from pulse edges and count upward
     // crossings, tolerance includes one crossing of quantization per window.
     let mut estimates = Vec::new();
-    for window in samples.chunks_exact(960) {
+    for window in samples.as_chunks::<960>().0 {
         if window.iter().filter(|x| x.unsigned_abs() > 2000).count() < 400 {
             continue;
         }
