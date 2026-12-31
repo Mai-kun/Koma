@@ -1860,6 +1860,8 @@ export component MainWindow inherits Window {
         open: root.is-video && root.video-crop-open;
         width: 100%;
         height: 100%;
+        dock-top: root.custom-chrome ? 44px : 8px;
+        dock-bottom: root.height - hud.playback-panel-height - 12px;
 
         img-x: root.video-crop-img-x;
         img-y: root.video-crop-img-y;

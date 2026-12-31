@@ -1303,6 +1303,8 @@ export component VideoCropOverlay inherits Rectangle {
     in property <string> size-text;
     in property <int> ratio-index: 0;
     in property <bool> busy: false;
+    in property <length> dock-top: 8px;
+    in property <length> dock-bottom: root.height - 8px;
 
     callback hit-test(float,float) -> int;
     callback drag-start(float, float);
@@ -1440,14 +1442,50 @@ export component VideoCropOverlay inherits Rectangle {
         }
     }
 
-    // Панель режима кропа: пресеты + размер + действия. Размещается в слоте
-    // тулбара (над HUD: 64px панель + 8px зазор) — HUD с таймлайном остаётся
-    // доступным во время кропа, панель не перекрывает его.
-    Rectangle {
-        x: (root.width - self.width) / 2;
-        y: root.height - self.height - (root.open ? 116px : 108px);
-        animate y { duration: 150ms; easing: ease-out; }
-        width: Math.min(root.width - 16px, crop-controls.preferred-width);
+    // Crop presets and actions: prefer the space above the disabled HUD.
+    crop-bar := Rectangle {
+        // Keep the entire blocking surface clear of Rust's resize hit bands
+        // (CROP_HIT_PX). Prefer outside the selection, then its safe interior
+        // or a free side strip. Existing horizontal scrolling fits narrow slots.
+        property <length> hit-x: min(18px, root.rw / 4);
+        property <length> hit-y: min(18px, root.rh / 4);
+        property <length> below-y: max(root.dock-top, min(root.img-y * 1px + root.img-h * 1px, root.ry + root.rh + self.hit-y) + 4px);
+        property <length> above-bottom: max(root.img-y * 1px, root.ry - self.hit-y) - 4px;
+        property <length> inside-left: max(8px, root.rx + self.hit-x + 4px);
+        property <length> inside-right: min(root.width - 8px, root.rx + root.rw - self.hit-x - 4px);
+        property <length> inside-top: max(root.dock-top, root.ry + self.hit-y + 4px);
+        property <length> inside-bottom: root.ry + root.rh - self.hit-y - 4px;
+        property <length> left-width: max(0px, max(root.img-x * 1px, root.rx - self.hit-x) - 12px);
+        property <length> right-start: min(root.img-x * 1px + root.img-w * 1px, root.rx + root.rw + self.hit-x) + 4px;
+        property <length> right-width: max(0px, root.width - 8px - self.right-start);
+        property <length> usable-width: min(72px, max(1px, root.width - 16px));
+        pure function choose-zone(limit: length) -> int {
+            if self.below-y + self.height <= limit { return 1; }
+            if min(limit, self.above-bottom) - self.height >= root.dock-top { return 2; }
+            if self.inside-right - self.inside-left >= self.usable-width
+                && min(limit, self.inside-bottom) - self.inside-top >= self.height { return 3; }
+            if limit - root.dock-top >= self.height {
+                if self.left-width >= self.usable-width && self.left-width >= self.right-width { return 4; }
+                if self.right-width >= self.usable-width { return 5; }
+            }
+            return 0;
+        }
+        property <length> preferred-bottom: min(root.dock-bottom, root.height - 8px);
+        property <int> preferred-zone: self.choose-zone(self.preferred-bottom);
+        // If the HUD leaves no safe slot, use the full client area. On a
+        // physically too small window, Enter/Esc remain available instead of
+        // hiding resize targets beneath a control strip.
+        property <length> limit: self.preferred-zone != 0 ? self.preferred-bottom : root.height - 8px;
+        property <int> zone: self.choose-zone(self.limit);
+        property <length> slot-left: self.zone == 3 ? self.inside-left : self.zone == 5 ? self.right-start : 8px;
+        property <length> slot-width: max(0px, self.zone == 3 ? self.inside-right - self.inside-left
+            : self.zone == 4 ? self.left-width : self.zone == 5 ? self.right-width : root.width - 16px);
+        visible: self.zone != 0;
+        clip: true;
+        x: self.slot-left + (self.slot-width - self.width) / 2;
+        y: self.zone == 1 ? self.below-y : self.zone == 2 ? min(self.limit, self.above-bottom) - self.height
+            : self.zone == 3 ? min(self.limit, self.inside-bottom) - self.height : self.limit - self.height;
+        width: min(crop-controls.preferred-width, self.slot-width);
         height: 44px;
         border-radius: 12px;
         background: #0e1017c7;
